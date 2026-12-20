@@ -1,0 +1,79 @@
+# Pixelogy Third-Party Notices & License Compliance
+
+Pixelogy is licensed under the [MIT License](LICENSE).
+
+## 1. Zero-Copyleft & Commercial-Safety Commitment
+
+Pixelogy enforces automated license verification via `cargo-deny` (`deny.toml` for the root Rust workspace and `apps/desktop/src-tauri/deny.toml` for the isolated Tauri v2 desktop shell):
+
+- **ZERO** GPL, AGPL, or LGPL crates or bundled binaries inside Pixelogy's scientific crates, WASM bundles, npm packages, or HPC binary (no Bio-Formats JVM runtime, no OpenSlide, no LGPLv3 ZEISS `libCZI`, no bundled Cairo/Ghostscript). On Linux desktop only, the isolated Tauri v2 shell dynamically links the operating system's system GTK3 / WebKitGTK / Cairo shared libraries via MIT Rust bindings.
+- Optional conversion of Tier-3 proprietary vendor formats (e.g., Bio-Rad `.scn`, Nikon `.nd2`, Leica `.lif`, Olympus `.vsi`/`.oib`/`.oir`, legacy JPEG-XR `.czi`) invokes **only** a user-installed external `bioformats2raw` executable out-of-process over CLI/OME-Zarr files. Zero GPL bytes are distributed with Pixelogy.
+- **ZERO** non-commercial (`CC-BY-NC`, `TissueNet`, `MoNuSeg`, `PanNuke`, `LIVECell`, `Commons Clause`) datasets or pretrained model weights are bundled in this repository or its release assets.
+- **ZERO** telemetry, analytics SDKs, or remote font fetches.
+
+## 2. Core Permissive Dependencies
+
+### Root Scientific Rust Crates (`crates/pixelogy-{codecs,engine,wasm,export,cli}`)
+All root scientific crates use strictly permissive **MIT / Apache-2.0 / BSD-2-Clause / BSD-3-Clause / Zlib / CC0-1.0 / ISC** licenses (zero MPL-2.0, zero GPL/LGPL):
+
+- `tiff` (MIT): TIFF / BigTIFF container primitives & PLOS-PACE LZW TIFF encoding
+- `zarrs` & `zarrs_storage` (MIT OR Apache-2.0): OME-Zarr NGFF v0.4 (Zarr v2) & v0.5 (Zarr v3 + sharding)
+- `ome_zarr_metadata` (MIT OR Apache-2.0): OME-NGFF metadata structures
+- `weezl` (MIT OR Apache-2.0): Pure-Rust LZW codec
+- `miniz_oxide` (MIT OR Zlib OR Apache-2.0) & `flate2` (`rust_backend`, MIT OR Apache-2.0): Pure-Rust Deflate/Zlib
+- `ruzstd` (MIT), `zstd` / `zstd-sys` (BSD-3-Clause / BSD-2-Clause), `blosc-src` (BSD-3-Clause), & `lz4-sys` (MIT): Zstandard, Blosc, and LZ4 compression support
+- `zune-jpeg` (MIT OR Apache-2.0 OR Zlib), `png` (MIT OR Apache-2.0), & `gif` (MIT OR Apache-2.0): Pure-Rust JPEG, PNG, and GIF decoding
+- `hayro-jpeg2000` (Apache-2.0 OR MIT): Pure-Rust JPEG 2000 decoding (Aperio `.svs` & Olympus `.vsi`)
+- `half` (MIT OR Apache-2.0): IEEE 754 `float16` support (LI-COR `.tif`)
+- `quick-xml` (MIT): OME-XML `2016-06`, Akoya QPI, and LI-COR XML parsing
+- `zip` (MIT, pure-Rust deflate): ImageJ `.zip` ROI sets and LI-COR `.zip` archives
+- `tract-onnx` (MIT OR Apache-2.0): Pure-Rust opt-in local Bring-Your-Own-ONNX inference engine (zero bundled weights)
+- `sha2` (MIT OR Apache-2.0), `blake3` (CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception), & `base64` (MIT OR Apache-2.0): Raw pixel & chunk Merkle provenance
+- `rand` & `rand_chacha` (MIT OR Apache-2.0): Deterministic `ChaCha8Rng`
+- `libm` (MIT): Bit-reproducible pure-software IEEE-754 transcendentals across native & WASM
+- `serde`, `serde_json`, `thiserror`, `bytemuck` (MIT OR Apache-2.0 / Zlib)
+- `wasm-bindgen`, `js-sys`, `serde-wasm-bindgen`, `wasm-bindgen-test` (MIT OR Apache-2.0)
+- `krilla` (MIT OR Apache-2.0): Pure-Rust zero-JPEG `/FlateDecode` publication PDF exporter (`pixelogy-export`)
+- `resvg` & `tiny-skia` (MIT / Apache-2.0 / BSD-3-Clause): Pure-Rust SVG rasterization for flattened publication TIFF export (`pixelogy-export`)
+- `clap` (MIT OR Apache-2.0) & `rayon` (MIT OR Apache-2.0): Zero-GUI Linux/HPC CLI & Slurm-bounded parallel execution (`pixelogy-cli`)
+
+### Isolated Desktop Shell (`apps/desktop/src-tauri`)
+- `tauri` & `tauri-build` (MIT OR Apache-2.0): Native macOS/Windows/Linux desktop shell and `bioimg://` async URI scheme protocol (Linux dynamically links system GTK3/WebKitGTK/Cairo via MIT bindings)
+- `rfd` (MIT): Native OS Save As / folder picker dialogs (macOS `NSSavePanel`, Windows `IFileSaveDialog`, Linux XDG portal)
+- `http` (MIT OR Apache-2.0) & `getrandom` (MIT OR Apache-2.0): Binary tile HTTP responses and CSPRNG token generation
+- **Scoped Upstream Transitive MPL-2.0 Notice (Desktop Shell Only):** Five transitive crates pulled by upstream Tauri v2 (`cssparser`, `cssparser-macros`, `dtoa-short`, `selectors`, `option-ext`) are licensed under the file-level Mozilla Public License 2.0 (MPL-2.0). Per MPL-2.0 §3.2 and §3.3, these unmodified upstream crates are compatible with MIT Larger Works and their source code is publicly available on crates.io:
+  - `cssparser`: `https://crates.io/crates/cssparser`
+  - `cssparser-macros`: `https://crates.io/crates/cssparser-macros`
+  - `dtoa-short`: `https://crates.io/crates/dtoa-short`
+  - `selectors`: `https://crates.io/crates/selectors`
+  - `option-ext`: `https://crates.io/crates/option-ext`
+  They are isolated strictly within `apps/desktop/src-tauri/deny.toml` and do not enter any root scientific library, WASM artifact, HPC binary, or npm package.
+
+### TypeScript / JavaScript Packages (`packages/*`, `apps/web`)
+- `zod` (MIT): Schema validation for `.pixelogy.json`, `RecipeV1`, `FigureSceneIR`, MCP requests, and Open BioSuite bridges
+- `fflate` (MIT): Pure-TS DEFLATE/ZIP utilities for `z1.` URL handoff codecs
+- `react` & `react-dom` (MIT): Studio UI framework (`apps/web`)
+- `framer-motion` (MIT): Spring chrome choreography with `prefers-reduced-motion` support (`apps/web`)
+- `lucide-react` (ISC): Crisp 16 px vector icons (`apps/web`)
+- `tailwindcss` & `@tailwindcss/vite` (MIT): Utility CSS engine (`apps/web`)
+- `vite` & `@vitejs/plugin-react` (MIT): Studio bundler (`apps/web`)
+- `typescript` (Apache-2.0), `@webgpu/types` (BSD-3-Clause), `vitest` (MIT), `tsx` (MIT), `@playwright/test` (Apache-2.0): Build, typing, and verification tooling
+
+## 3. Publication Export Typography & Color Assets
+
+- **Liberation Sans** (metric-identical Arial/Helvetica fallback when system fonts are unavailable): **SIL Open Font License 1.1** (non-infectious). Proprietary Arial and Helvetica font binaries are never redistributed.
+- **Standard sRGB IEC61966-2.1 ICC Profile**: **CC0 1.0 Universal**.
+
+## 4. Public Scientific Benchmark Datasets & Bundled Starter Specimens
+
+Five small, strictly permissive (CC0 1.0 / Public Domain / no known copyright restrictions) scientific bio-imaging specimens (`1.52 MB` total) are bundled in `apps/web/public/samples/` as interactive default starter images with inline UI citations (`nih_gel_blot.tif`, `nih_fluorescent_cells.tif`, `bbbc039_u2os_nuclei.tif`, `cmmi_ihc_hdab.png`, and `nih_cell_colony.tif`). No CC-BY or full third-party benchmark archives are redistributed in this repository; `scripts/verify_public_datasets.py` and `scripts/verify_v2_public_datasets.py` download the verification suites on demand outside the repository (`/tmp/pixelogy-public-benchmark/`). Rendered screenshots (`docs/screenshots/studio-real-*.png`) and frames of the README commercial animation (`assets/pixelogy-commercial.webp`, `assets/pixelogy-commercial-poster.png`) display only the CC0 / Public Domain samples noted below.
+
+- **Broad Bioimage Benchmark Collection (`BBBC038v1`, 2018 Data Science Bowl):** Public Domain / **CC0 1.0**. Caicedo et al., *"Nucleus segmentation across imaging experiments: the 2018 Data Science Bowl,"* *Nature Methods* 16, 1247–1253 (2019), DOI: `10.1038/s41592-019-0612-7`. Source: `https://bbbc.broadinstitute.org/BBBC038`
+- **Broad Bioimage Benchmark Collection (`BBBC039v1`, Nuclei of U2OS cells in a chemical screen):** Public Domain / **CC0 1.0**. Caicedo et al., *Cytometry Part A* (2019), DOI: `10.1002/cyto.a.23863`; Ljosa, Sokolnicki & Carpenter, *"Annotated high-throughput microscopy image sets for validation,"* *Nature Methods* 9, 637 (2012), DOI: `10.1038/nmeth.2083`. Source: `https://bbbc.broadinstitute.org/BBBC039`
+- **Broad Bioimage Benchmark Collection (`BBBC008v1`, Human HT29 colon-cancer cells):** Public Domain / **CC0 1.0**. Carpenter et al., *Genome Biology* 7, R100 (2006), DOI: `10.1186/gb-2006-7-10-r100`; Ljosa, Sokolnicki & Carpenter, *Nature Methods* 9, 637 (2012), DOI: `10.1038/nmeth.2083`. Source: `https://bbbc.broadinstitute.org/BBBC008`
+- **Open Microscopy Environment (OME) `2016-06` OME-TIFF Sample Suite (`tubhiswt-4D/3D/2D` & artificial series):** Licensed under **CC-BY-4.0** (`https://creativecommons.org/licenses/by/4.0/`). Credit: Open Microscopy Environment (OME) Consortium; Linkert et al., *"Metadata matters: access to image data in the real world,"* *J. Cell Biol.* 189(5), 777–782 (2010), DOI: `10.1083/jcb.201004104`. Source: `https://downloads.openmicroscopy.org/images/OME-TIFF/2016-06/` *(Used unmodified as external verification inputs only; no OME-TIFF images are redistributed or embedded in screenshots.)*
+- **NIH ImageJ Official Sample Images:** **Public Domain** (US National Institutes of Health / Wayne Rasband and contributing laboratories). Schneider, Rasband & Eliceiri, *"NIH Image to ImageJ: 25 years of image analysis,"* *Nature Methods* 9, 671–675 (2012), DOI: `10.1038/nmeth.2089`. Source: `https://wsr.imagej.net/images/` *(Rendered previews of `gel.tif` and `hela-cells.tif` appear in `docs/screenshots/` and the README commercial.)*
+- **OpenSlide Aperio `.svs` Test Data (`CMU-1-Small-Region.svs`, `JP2K-33003-1.svs`):** **CC0 1.0**. Credit: OpenSlide / Carnegie Mellon University; Goode et al., *"OpenSlide: A vendor-neutral software foundation for digital pathology,"* *J. Pathol. Inform.* 4, 27 (2013), DOI: `10.4103/2153-3539.119005`. Source: `https://openslide.cs.cmu.edu/download/openslide-testdata/Aperio/` *(Rendered preview of `CMU-1-Small-Region.svs` appears in the README commercial.)*
+- **CMMI / `scikit-image` H-DAB Immunohistochemistry Sample (`skimage/data/ihc.png`):** CC0 / no known copyright restrictions (distributed with `scikit-image`, BSD-3-Clause). Colonic glands stained with Hematoxylin & FHL2-DAB, acquired at the **Center for Microscopy and Molecular Imaging (CMMI), Université Libre de Bruxelles (Gosselies, Belgium)**; van der Walt et al., *"scikit-image: image processing in Python,"* *PeerJ* 2, e453 (2014), DOI: `10.7717/peerj.453`. Source: `https://raw.githubusercontent.com/scikit-image/scikit-image/v0.21.0/skimage/data/ihc.png` *(Rendered preview appears in `docs/screenshots/studio-real-histology-hdab.png` and the README commercial.)*
+- **NiBabel Neuroimaging Test Volumes (`anatomical.nii`, `example4d.nii.gz`, `example_nifti2.nii.gz`):** Licensed under the **MIT License** (Copyright © NiBabel Developers; Brett et al., DOI: `10.5281/zenodo.591597`). Source: `https://github.com/nipy/nibabel/tree/master/nibabel/tests/data` *(Used unmodified as external downloaded NIfTI-1/NIfTI-2 verification inputs only; no NIfTI binaries are redistributed in this repository.)*
+- **Optical-Density Color Deconvolution Reference:** Ruifrok & Johnston, *"Quantification of histochemical staining by color deconvolution,"* *Anal. Quant. Cytol. Histol.* 23(4), 291–299 (2001).

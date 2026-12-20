@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="722" height="176" viewBox="0 0 722 176" role="img" aria-label="Pixelogy">
+  <defs>
+    <linearGradient id="pxw-l-aperture" gradientUnits="userSpaceOnUse" x1="4" y1="4" x2="60" y2="60">
+      <stop stop-color="#1D4ED8"/>
+      <stop offset=".5" stop-color="#0E7490"/>
+      <stop offset="1" stop-color="#0D9488"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(12 18) scale(2.1875)">
+    <g fill="#173652">
+      <rect x="4" y="4" width="16" height="16" rx="4"/>
+      <rect x="44" y="4" width="16" height="16" rx="4"/>
+      <rect x="4" y="44" width="16" height="16" rx="4"/>
+      <rect x="44" y="44" width="16" height="16" rx="4"/>
+    </g>
+    <g fill="url(#pxw-l-aperture)">
+      <rect x="24" y="4" width="16" height="16" rx="4"/>
+      <rect x="4" y="24" width="16" height="16" rx="4"/>
+      <rect x="44" y="24" width="16" height="16" rx="4"/>
+      <rect x="24" y="44" width="16" height="16" rx="4"/>
+    </g>
+    <rect x="24" y="24" width="16" height="16" rx="4" fill="#F59E0B"/>
+  </g>
+  <g id="pxw-type" fill="#111214" fill-rule="evenodd" transform="translate(174 25)">
+    <path transform="translate(0)" d="M0 0H38C60 0 73 13 73 33S60 66 38 66H18V100H0ZM18 16V50H37C49 50 55 44 55 33S49 16 37 16Z"/>
+    <path transform="translate(83)" d="M0 26H17V100H0ZM-1 3Q-1 -3 5 -3H12Q18 -3 18 3V10Q18 16 12 16H5Q-1 16 -1 10Z"/>
+    <path transform="translate(109)" d="M0 26H20L36 50L52 26H72L47 62L73 100H53L36 74L19 100H-1L25 62Z"/>
+    <path transform="translate(182)" d="M73 68H17C18 80 26 87 38 87C47 87 53 84 57 77L71 84C65 96 53 102 37 102C15 102 0 86 0 63C0 41 16 24 37 24C59 24 73 40 73 62ZM17 56H56C55 45 48 38 37 38C27 38 19 45 17 56Z"/>
+    <path transform="translate(265)" d="M0 0H17V100H0Z"/>
+    <path transform="translate(293)" d="M0 63C0 41 17 24 39 24S78 41 78 63S61 102 39 102S0 85 0 63ZM17.5 63C17.5 77 26 86.5 39 86.5S60.5 77 60.5 63S52 39.5 39 39.5S17.5 49 17.5 63Z"/>
+    <path transform="translate(379)" d="M60 26H77V94C77 118 62 132 38 132C21 132 8 125 2 112L17 105C21 113 28 117 38 117C52 117 60 109 60 95V88C55 96 46 100 35 100C15 100 0 84 0 62S15 24 35 24C46 24 55 28 60 36ZM17.5 62C17.5 75 26 85 39 85S60.5 75 60.5 62S52 39 39 39S17.5 49 17.5 62Z"/>
+    <path transform="translate(464)" d="M0 26H19L40 79L59 26H78L46 108C39 126 31 132 16 132H5L12 117H15C23 117 27 114 30 106L32 100Z"/>
+  </g>
+</svg>

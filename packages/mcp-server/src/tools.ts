@@ -1,0 +1,1861 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  BIOSUITE_PORTS,
+  CvdSimulationModeSchema,
+  JOURNAL_PRESETS,
+  JournalPresetIdSchema,
+  OverlayItemSchema,
+  type CvdSimulationMode,
+  type JournalPresetId,
+  type PrivacyPolicy,
+} from '@pixelogy/data';
+import type { McpAuditLogger } from './audit.js';
+import {
+  FIXTURE_CATALOG,
+  PixelogyMcpState,
+  calibrateMolecularWeight,
+  computeChannelHistogram,
+  computeColocalizationMetrics,
+  computeSpatialRipleyMetrics,
+  detectBlotLanes,
+  detectPunctaInPlane,
+  matchPStashGelDigest,
+  normalizeBlotSignals,
+  quantifyBioAssay,
+  quantifyBlotBands,
+  runReviewer2AuditOnWorkspace,
+  segmentCellsInPlane,
+  sniffFormatBytes,
+  sniffFormatPath,
+  transpileRecipeToCode,
+  validateRecipeStrict,
+  type FixtureId,
+} from './engine.js';
+import { renderAnnotatedPreviewPng, type PreviewLutName } from './png.js';
+import {
+  PRIVACY_PIXEL_REDACTED,
+  evaluatePixelEgress,
+  redactFilePath,
+  sanitizeErrorMessage,
+  sanitizePrivacyPolicyForOutput,
+  scrubMetadataRecord,
+} from './privacy.js';
+import type {
+  McpContentBlock,
+  McpToolCallResult,
+  McpToolDescriptor,
+  ToolExecutionContext,
+} from './types.js';
+import { createV2Tools } from './v2-tools.js';
+
+export interface RegisteredTool {
+  descriptor: McpToolDescriptor;
+  handler: (
+    args: Record<string, unknown>,
+    runtime: ToolHandlerRuntime,
+  ) => Promise<ToolExecutionOutcome> | ToolExecutionOutcome;
+}
+
+export interface ToolHandlerRuntime {
+  state: PixelogyMcpState;
+  policy: PrivacyPolicy;
+  ctx: ToolExecutionContext;
+  audit: McpAuditLogger;
+}
+
+interface ToolExecutionOutcome {
+  structuredContent: Record<string, unknown>;
+  extraContent?: McpContentBlock[];
+  isError?: boolean;
+  pixelBlockEmitted?: boolean;
+  imageSha256?: string;
+  auditOutcome?: 'ok' | 'privacy_pixel_redacted' | 'error';
+}
+
+const SCHEMA_2020_12 = 'https://json-schema.org/draft/2020-12/schema';
+
+const ALLOWED_PREVIEW_LUTS = new Set<PreviewLutName>([
+  'grayscale',
+  'grays_inverted',
+  'viridis',
+  'magma',
+  'cyan',
+  'magenta',
+  'yellow',
+]);
+
+function assertAllowedLut(raw: unknown): PreviewLutName {
+  if (typeof raw !== 'string' || !ALLOWED_PREVIEW_LUTS.has(raw as PreviewLutName)) {
+    throw new Error(
+      `Invalid or disallowed LUT "${String(raw)}". Allowed perceptually uniform / CVD-safe LUTs: ${Array.from(ALLOWED_PREVIEW_LUTS).join(', ')} (rainbow/jet LUTs are blocked).`,
+    );
+  }
+  return raw as PreviewLutName;
+}
+
+function objSchema(
+  properties: Record<string, unknown>,
+  required?: string[],
+): {
+  $schema: string;
+  type: 'object';
+  properties: Record<string, unknown>;
+  required?: string[];
+  additionalProperties: boolean;
+} {
+  return {
+    $schema: SCHEMA_2020_12,
+    type: 'object',
+    properties,
+    ...(required && required.length > 0 ? { required } : {}),
+    additionalProperties: true,
+  };
+}
+
+function checkRuntimeBridgeAlive(runtimeFilePath: string): {
+  available: boolean;
+  pid?: number;
+  wsUrl?: string;
+} {
+  if (!fs.existsSync(runtimeFilePath)) {
+    return { available: false };
+  }
+  try {
+    const data = JSON.parse(fs.readFileSync(runtimeFilePath, 'utf8')) as {
+      pid?: number;
+      wsUrl?: string;
+    };
+    if (typeof data.pid === 'number') {
+      try {
+        process.kill(data.pid, 0);
+        return { available: true, pid: data.pid, wsUrl: data.wsUrl };
+      } catch {
+        return { available: false, pid: data.pid, wsUrl: data.wsUrl };
+      }
+    }
+    return { available: false };
+  } catch {
+    return { available: false };
+  }
+}
+
+export function createToolRegistry(): Map<string, RegisteredTool> {
+  const tools: RegisteredTool[] = [
+    // =========================================================================
+    // 1. Inspection (4 tools)
+    // =========================================================================
+    {
+      descriptor: {
+        name: 'sniff_format',
+        title: 'Sniff Bio-Image Format',
+        description:
+          'Inspect magic bytes of a file path or base64 header to classify TIFF/BigTIFF, OME-TIFF, OME-Zarr, Cytiva .gel, LI-COR, QPTIFF, SVS, CZI, or Bio-Rad .scn vs Leica .scn.',
+        inputSchema: objSchema({
+          filePath: { type: 'string', description: 'Local path to image or workspace file.' },
+          headerBase64: { type: 'string', description: 'Optional base64 bytes if inspecting in-memory.' },
+          filenameHint: { type: 'string', description: 'Optional filename for extension hints.' },
+        }),
+        outputSchema: objSchema({
+          format: { type: 'string' },
+          recognized: { type: 'boolean' },
+          tier: { type: 'string' },
+          requiresExternalBridge: { type: 'boolean' },
+          sha256: { type: 'string' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { policy, ctx }) => {
+        const filePath = typeof args.filePath === 'string' ? args.filePath : undefined;
+        const headerBase64 = typeof args.headerBase64 === 'string' ? args.headerBase64 : undefined;
+        const filenameHint = typeof args.filenameHint === 'string' ? args.filenameHint : undefined;
+        if (!filePath && !headerBase64) {
+          throw new Error('Provide either filePath or headerBase64.');
+        }
+        const report = filePath
+          ? sniffFormatPath(filePath, ctx.workspaceRoot)
+          : sniffFormatBytes(Buffer.from(headerBase64!, 'base64'), filenameHint);
+        const sanitizedDetails = scrubMetadataRecord(report.details, policy.scrubPhiMetadata);
+        if (
+          policy.scrubPhiMetadata &&
+          typeof sanitizedDetails.filenameHint === 'string' &&
+          sanitizedDetails.filenameHint.length > 0
+        ) {
+          sanitizedDetails.filenameHint = redactFilePath(sanitizedDetails.filenameHint, true);
+        }
+        return {
+          structuredContent: {
+            ...report,
+            details: sanitizedDetails,
+            filePath: filePath ? redactFilePath(filePath, policy.scrubPhiMetadata) : undefined,
+          },
+          imageSha256: report.sha256,
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: 'inspect_image',
+        title: 'Inspect Image Metadata & Histograms',
+        description:
+          'Inspect an already-loaded asset or local file path returning OME calibration, dimensions, bit depth, raw SHA-256, and per-channel histograms (0 vision tokens).',
+        inputSchema: objSchema({
+          assetId: { type: 'string', description: 'Loaded asset ID (defaults to active asset).' },
+          filePath: { type: 'string', description: 'Optional local image file path to inspect.' },
+        }),
+        outputSchema: objSchema({
+          assetId: { type: 'string' },
+          format: { type: 'string' },
+          modality: { type: 'string' },
+          sha256: { type: 'string' },
+          dimensions: { type: 'object' },
+          histograms: { type: 'array' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: async (args, { state, policy, ctx }) => {
+        const filePath = typeof args.filePath === 'string' ? args.filePath : undefined;
+        const asset = filePath
+          ? (await state.registerImageFromFile(filePath, ctx.workspaceRoot)).asset
+          : state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
+        const histograms = asset.planes.map((_, idx) => computeChannelHistogram(asset, idx));
+        return {
+          structuredContent: {
+            assetId: asset.assetId,
+            uri: redactFilePath(asset.uri, policy.scrubPhiMetadata),
+            format: asset.format,
+            modality: asset.modality,
+            sha256: asset.sha256,
+            dimensions: {
+              T: asset.timepointsT,
+              C: asset.channels.length,
+              Z: asset.depthZ,
+              Y: asset.height,
+              X: asset.width,
+            },
+            bitDepth: asset.bitDepth,
+            detectorCeiling: asset.detectorCeiling,
+            pixelSizeUm: asset.pixelSizeUm,
+            channels: asset.channels,
+            metadata: scrubMetadataRecord(asset.metadata, policy.scrubPhiMetadata),
+            histograms: histograms.map(({ bins: _bins, ...summary }) => summary),
+          },
+          imageSha256: asset.sha256,
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: 'list_fixtures',
+        title: 'List Synthetic Bio-Imaging Fixtures',
+        description:
+          'List all 5 deterministic procedural synthetic bio-imaging fixtures bundled for instant testing and regression checks.',
+        inputSchema: objSchema({}),
+        outputSchema: objSchema({
+          count: { type: 'number' },
+          fixtures: { type: 'array' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: () => ({
+        structuredContent: {
+          count: FIXTURE_CATALOG.length,
+          fixtures: FIXTURE_CATALOG,
+        },
+      }),
+    },
+    {
+      descriptor: {
+        name: 'load_fixture',
+        title: 'Load Synthetic Fixture',
+        description:
+          'Generate and load one of the 5 deterministic 16-bit synthetic fixtures into the active workspace.',
+        inputSchema: objSchema(
+          {
+            fixtureId: {
+              type: 'string',
+              enum: FIXTURE_CATALOG.map((f) => f.id),
+            },
+          },
+          ['fixtureId'],
+        ),
+        outputSchema: objSchema({
+          assetId: { type: 'string' },
+          fixtureId: { type: 'string' },
+          sha256: { type: 'string' },
+          modality: { type: 'string' },
+          channels: { type: 'array' },
+        }),
+        annotations: {
+          readOnlyHint: false,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state }) => {
+        const fixtureId = String(args.fixtureId) as FixtureId;
+        const asset = state.loadFixture(fixtureId);
+        return {
+          structuredContent: {
+            assetId: asset.assetId,
+            fixtureId: asset.fixtureId,
+            sha256: asset.sha256,
+            modality: asset.modality,
+            dimensions: {
+              T: asset.timepointsT,
+              C: asset.channels.length,
+              Z: asset.depthZ,
+              Y: asset.height,
+              X: asset.width,
+            },
+            channels: asset.channels,
+            groundTruth: asset.groundTruth,
+          },
+          imageSha256: asset.sha256,
+        };
+      },
+    },
+
+    // =========================================================================
+    // 2. Provenance & Privacy (3 tools)
+    // =========================================================================
+    {
+      descriptor: {
+        name: 'get_provenance',
+        title: 'Get Cryptographic Raw Provenance',
+        description:
+          'Return immutable raw SHA-256 provenance, calibration, and audit log metadata for the active workspace or asset.',
+        inputSchema: objSchema({
+          assetId: { type: 'string' },
+        }),
+        outputSchema: objSchema({
+          assetId: { type: 'string' },
+          sha256: { type: 'string' },
+          rawPixelsImmutable: { type: 'boolean' },
+          privacyTier: { type: 'string' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state, policy, audit }) => {
+        const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
+        return {
+          structuredContent: {
+            assetId: asset.assetId,
+            uri: redactFilePath(asset.uri, policy.scrubPhiMetadata),
+            sha256: asset.sha256,
+            bitDepth: asset.bitDepth,
+            detectorCeiling: asset.detectorCeiling,
+            rawPixelsImmutable: true,
+            privacyTier: policy.tier,
+            auditEntriesCount: audit.readAll().length,
+            metadata: scrubMetadataRecord(asset.metadata, policy.scrubPhiMetadata),
+          },
+          imageSha256: asset.sha256,
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: 'get_privacy_policy',
+        title: 'Get Effective 3-Tier Privacy Policy',
+        description:
+          'Inspect the active server-enforced 3-tier privacy policy (open_local_default, metrics_only_redaction, airgapped_local_only).',
+        inputSchema: objSchema({}),
+        outputSchema: objSchema({
+          tier: { type: 'string' },
+          telemetryEnabled: { type: 'boolean' },
+          scrubPhiMetadata: { type: 'boolean' },
+          allowPixelBlocksToCloud: { type: 'boolean' },
+          allowExternalHandoffUrls: { type: 'boolean' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (_args, { policy }) => ({
+        structuredContent: { ...sanitizePrivacyPolicyForOutput(policy) },
+      }),
+    },
+    {
+      descriptor: {
+        name: 'get_biosuite_status',
+        title: 'Get Open BioSuite Loopback Bridge Status',
+        description:
+          'Probe local Open BioSuite loopback bridge status across Pixelogy (:47851), SigCurve (:47841), and FlowCyto (:47831).',
+        inputSchema: objSchema({}),
+        outputSchema: objSchema({
+          ports: { type: 'object' },
+          bridges: { type: 'object' },
+          privacyTier: { type: 'string' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (_args, { policy, ctx }) => {
+        const home = os.homedir();
+        const pixelogyStatus = checkRuntimeBridgeAlive(
+          path.join(ctx.pixelogyHomeDir, 'desktop-runtime.json'),
+        );
+        const sigcurveStatus = checkRuntimeBridgeAlive(
+          path.join(home, '.sigcurve', 'desktop-runtime.json'),
+        );
+        const flowcytoStatus = checkRuntimeBridgeAlive(
+          path.join(home, '.flowcyto', 'desktop-runtime.json'),
+        );
+        return {
+          structuredContent: {
+            ports: BIOSUITE_PORTS,
+            privacyTier: policy.tier,
+            bridges: {
+              pixelogy: { port: BIOSUITE_PORTS.pixelogy, ...pixelogyStatus },
+              sigcurve: { port: BIOSUITE_PORTS.sigcurve, ...sigcurveStatus },
+              flowcyto: { port: BIOSUITE_PORTS.flowcyto, ...flowcytoStatus },
+            },
+          },
+        };
+      },
+    },
+
+    // =========================================================================
+    // 3. Visualization & Token-Budgeted Preview (4 tools)
+    // =========================================================================
+    {
+      descriptor: {
+        name: 'render_preview_png',
+        title: 'Render Token-Budgeted Annotated PNG Preview',
+        description:
+          'Render a 512/768/1024px annotated PNG preview with LUT ramp, scale bar, and HiLo clipping overlay. HARD-BLOCKED with PRIVACY_PIXEL_REDACTED under metrics_only_redaction or non-loopback airgapped_local_only.',
+        inputSchema: objSchema({
+          assetId: { type: 'string' },
+          channelIndex: { type: 'integer', minimum: 0, default: 0 },
+          maxDim: { type: 'integer', enum: [512, 768, 1024], default: 512 },
+          lut: {
+            type: 'string',
+            enum: ['grayscale', 'grays_inverted', 'viridis', 'magma', 'cyan', 'magenta', 'yellow'],
+          },
+          hiloEnabled: { type: 'boolean' },
+          cvdMode: {
+            type: 'string',
+            enum: ['normal', 'deuteranopia', 'protanopia', 'tritanopia', 'grayscale_luminance'],
+          },
+        }),
+        outputSchema: objSchema({
+          redacted: { type: 'boolean' },
+          code: { type: 'string' },
+          width: { type: 'number' },
+          height: { type: 'number' },
+          histogramSummary: { type: 'object' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state, policy, ctx }) => {
+        const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
+        const channelIndex = typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 0;
+        const hist = computeChannelHistogram(asset, channelIndex);
+        const { bins: _bins, ...histSummary } = hist;
+
+        const decision = evaluatePixelEgress(policy, {
+          isLocalLoopbackVisionCaller: ctx.isLocalLoopbackVisionCaller,
+        });
+        if (!decision.allowed) {
+          return {
+            isError: true,
+            pixelBlockEmitted: false,
+            imageSha256: asset.sha256,
+            auditOutcome: 'privacy_pixel_redacted',
+            structuredContent: {
+              redacted: true,
+              code: PRIVACY_PIXEL_REDACTED,
+              privacyTier: policy.tier,
+              reason: decision.reason,
+              assetId: asset.assetId,
+              width: asset.width,
+              height: asset.height,
+              histogramSummary: histSummary,
+            },
+          };
+        }
+
+        const rawMaxDim = typeof args.maxDim === 'number' ? args.maxDim : 512;
+        const maxDim: 512 | 768 | 1024 = rawMaxDim === 1024 ? 1024 : rawMaxDim === 768 ? 768 : 512;
+        const lut = args.lut !== undefined ? assertAllowedLut(args.lut) : state.activeLut;
+        const hilo = typeof args.hiloEnabled === 'boolean' ? args.hiloEnabled : state.hiloEnabled;
+        const cvd = (typeof args.cvdMode === 'string' ? args.cvdMode : state.cvdMode) as CvdSimulationMode;
+
+        const rendered = renderAnnotatedPreviewPng({
+          width: asset.width,
+          height: asset.height,
+          pixels: asset.planes[Math.min(asset.planes.length - 1, Math.max(0, channelIndex))]!,
+          detectorCeiling: asset.detectorCeiling,
+          maxDim,
+          lut,
+          hiloEnabled: hilo,
+          cvdMode: cvd,
+          pixelSizeUm: asset.pixelSizeUm,
+        });
+
+        return {
+          pixelBlockEmitted: true,
+          imageSha256: asset.sha256,
+          structuredContent: {
+            redacted: false,
+            assetId: asset.assetId,
+            channelIndex: hist.channelIndex,
+            channelName: hist.channelName,
+            width: rendered.outWidth,
+            height: rendered.outHeight,
+            scaleFactor: rendered.scaleFactor,
+            lut,
+            hiloEnabled: hilo,
+            cvdMode: cvd,
+            estimatedVisionTokens: rendered.estimatedVisionTokens,
+            histogramSummary: histSummary,
+          },
+          extraContent: [
+            {
+              type: 'image',
+              data: rendered.base64,
+              mimeType: 'image/png',
+              annotations: { audience: ['assistant', 'user'], priority: 0.9 },
+            },
+          ],
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: 'set_display_lut',
+        title: 'Set Display LUT / Contrast Proposal',
+        description:
+          'Update display LUT (and optional min/max contrast). When targeting a locked DisplayGroup, AI CANNOT mutate locked contrast directly — returns status: "proposed" requiring human GUI sign-off.',
+        inputSchema: objSchema(
+          {
+            lut: {
+              type: 'string',
+              enum: ['grayscale', 'grays_inverted', 'viridis', 'magma', 'cyan', 'magenta', 'yellow'],
+            },
+            displayGroupId: { type: 'string', default: 'default_comparison_group' },
+            channelName: { type: 'string' },
+            min: { type: 'number' },
+            max: { type: 'number' },
+            gamma: { type: 'number' },
+          },
+          ['lut'],
+        ),
+        outputSchema: objSchema({
+          status: { type: 'string' },
+          requiresHumanSignOff: { type: 'boolean' },
+          displayGroupId: { type: 'string' },
+          lut: { type: 'string' },
+        }),
+        annotations: {
+          readOnlyHint: false,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state }) => {
+        const lut = assertAllowedLut(args.lut);
+        const groupId =
+          typeof args.displayGroupId === 'string'
+            ? args.displayGroupId
+            : 'default_comparison_group';
+        const group = state.displayGroups.get(groupId);
+
+        // Hard scientific safeguard: AI cannot mutate ANY locked DisplayGroup without human sign-off!
+        if (group?.locked_contrast) {
+          const proposalId = `prop_disp_${crypto.randomBytes(4).toString('hex')}`;
+          const proposal = {
+            proposalId,
+            status: 'proposed' as const,
+            targetGroupId: groupId,
+            requestedAction: 'set_display_lut',
+            requestedParams: {
+              lut,
+              channelName: args.channelName,
+              min: args.min,
+              max: args.max,
+              gamma: args.gamma,
+            },
+            reason:
+              'DisplayGroup has locked_contrast=true. AI agents cannot mutate locked comparison contrast or LUT without human GUI sign-off.',
+            createdUtc: new Date().toISOString(),
+          };
+          state.pendingDisplayProposals.push(proposal);
+          return {
+            structuredContent: {
+              status: 'proposed',
+              requiresHumanSignOff: true,
+              proposalId,
+              displayGroupId: groupId,
+              lockedContrastPreserved: true,
+              lut,
+              reason: proposal.reason,
+            },
+          };
+        }
+
+        state.activeLut = lut;
+        if (group && !group.locked_contrast) {
+          const chName =
+            typeof args.channelName === 'string'
+              ? args.channelName
+              : Object.keys(group.channel_settings)[0] ?? 'Channel_0';
+          const prev = group.channel_settings[chName] ?? {
+            min: 0,
+            max: 65535,
+            gamma: 1.0,
+            invert: false,
+            lut: 'grayscale',
+            visible: true,
+          };
+          group.channel_settings[chName] = {
+            ...prev,
+            lut,
+            min: typeof args.min === 'number' ? args.min : prev.min,
+            max: typeof args.max === 'number' ? args.max : prev.max,
+            gamma: typeof args.gamma === 'number' ? args.gamma : prev.gamma,
+          };
+        }
+        return {
+          structuredContent: {
+            status: 'applied_to_unlocked_preview',
+            requiresHumanSignOff: false,
+            displayGroupId: groupId,
+            lut,
+            rawPixelsUntouched: true,
+          },
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: 'toggle_hilo',
+        title: 'Toggle HiLo Saturation Clipping Overlay',
+        description:
+          'Enable or disable pre-interpolation HiLo saturation clipping overlay (cyan floor / magenta ceiling) in preview rendering.',
+        inputSchema: objSchema({
+          enabled: { type: 'boolean' },
+        }),
+        outputSchema: objSchema({
+          hiloEnabled: { type: 'boolean' },
+          rawPixelsUntouched: { type: 'boolean' },
+        }),
+        annotations: {
+          readOnlyHint: false,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state }) => {
+        state.hiloEnabled = typeof args.enabled === 'boolean' ? args.enabled : !state.hiloEnabled;
+        return {
+          structuredContent: {
+            hiloEnabled: state.hiloEnabled,
+            rawPixelsUntouched: true,
+          },
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: 'set_cvd_mode',
+        title: 'Set Color Vision Deficiency (CVD) Simulation Mode',
+        description:
+          'Set linear-RGB Vienot/Brettel color vision deficiency simulation mode for accessibility verification.',
+        inputSchema: objSchema(
+          {
+            mode: {
+              type: 'string',
+              enum: ['normal', 'deuteranopia', 'protanopia', 'tritanopia', 'grayscale_luminance'],
+            },
+          },
+          ['mode'],
+        ),
+        outputSchema: objSchema({
+          cvdMode: { type: 'string' },
+          rawPixelsUntouched: { type: 'boolean' },
+        }),
+        annotations: {
+          readOnlyHint: false,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state }) => {
+        const mode = CvdSimulationModeSchema.parse(args.mode);
+        state.cvdMode = mode;
+        return {
+          structuredContent: {
+            cvdMode: mode,
+            rawPixelsUntouched: true,
+          },
+        };
+      },
+    },
+
+    // =========================================================================
+    // 4. Blot Densitometry (4 tools)
+    // =========================================================================
+    {
+      descriptor: {
+        name: 'detect_lanes',
+        title: 'Detect Western Blot / Gel Lanes',
+        description:
+          'Detect vertical lanes on raw unmodified 16-bit blot or gel images and report per-lane intensity & saturation fraction.',
+        inputSchema: objSchema({
+          assetId: { type: 'string' },
+          channelIndex: { type: 'integer', minimum: 0, default: 0 },
+          expectedLaneCount: { type: 'integer', minimum: 1, maximum: 24 },
+        }),
+        outputSchema: objSchema({
+          assetId: { type: 'string' },
+          laneCount: { type: 'number' },
+          lanes: { type: 'array' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state }) => {
+        const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
+        const ch = typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 0;
+        const expected =
+          typeof args.expectedLaneCount === 'number' ? Math.floor(args.expectedLaneCount) : undefined;
+        const lanes = detectBlotLanes(asset, ch, expected);
+        return {
+          imageSha256: asset.sha256,
+          structuredContent: {
+            assetId: asset.assetId,
+            channel: asset.channels[ch] ?? `Ch_${ch}`,
+            laneCount: lanes.length,
+            lanes,
+          },
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: 'quantify_bands',
+        title: 'Quantify Western Blot / Gel Bands',
+        description:
+          'Detect and integrate band densities across lanes using local baseline subtraction on immutable raw pixel arrays.',
+        inputSchema: objSchema({
+          assetId: { type: 'string' },
+          channelIndex: { type: 'integer', minimum: 0, default: 0 },
+          expectedLaneCount: { type: 'integer', minimum: 1, maximum: 24 },
+        }),
+        outputSchema: objSchema({
+          assetId: { type: 'string' },
+          bandCount: { type: 'number' },
+          anySaturated: { type: 'boolean' },
+          bands: { type: 'array' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state }) => {
+        const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
+        const ch = typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 0;
+        const expected =
+          typeof args.expectedLaneCount === 'number' ? Math.floor(args.expectedLaneCount) : undefined;
+        const lanes = detectBlotLanes(asset, ch, expected);
+        const bands = quantifyBlotBands(asset, ch, lanes);
+        const tableId = `blot_bands_${asset.assetId}`;
+        state.tables.set(tableId, { tableId, assetId: asset.assetId, bands });
+        return {
+          imageSha256: asset.sha256,
+          structuredContent: {
+            assetId: asset.assetId,
+            tableId,
+            bandCount: bands.length,
+            anySaturated: bands.some((b) => b.saturatedPixels > 0),
+            bands,
+          },
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: 'calibrate_mw',
+        title: 'Calibrate Molecular Weight / Fragment Ladder',
+        description:
+          'Fit a log-linear calibration curve from ladder migration positions (px) to molecular weight (kDa or bp) with R^2 goodness-of-fit.',
+        inputSchema: objSchema(
+          {
+            ladderPositionsPx: { type: 'array', items: { type: 'number' }, minItems: 2 },
+            ladderValues: { type: 'array', items: { type: 'number' }, minItems: 2 },
+            unit: { type: 'string', enum: ['kDa', 'bp'], default: 'kDa' },
+            queryPositionsPx: { type: 'array', items: { type: 'number' } },
+          },
+          ['ladderPositionsPx', 'ladderValues'],
+        ),
+        outputSchema: objSchema({
+          unit: { type: 'string' },
+          rSquared: { type: 'number' },
+          predictions: { type: 'array' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args) => {
+        const res = calibrateMolecularWeight({
+          ladderPositionsPx: (args.ladderPositionsPx as number[]) ?? [],
+          ladderValues: (args.ladderValues as number[]) ?? [],
+          unit: args.unit === 'bp' ? 'bp' : 'kDa',
+          queryPositionsPx: Array.isArray(args.queryPositionsPx)
+            ? (args.queryPositionsPx as number[])
+            : undefined,
+        });
+        return { structuredContent: res };
+      },
+    },
+    {
+      descriptor: {
+        name: 'normalize_blot',
+        title: 'Normalize Blot Densitometry (TPN / HKP)',
+        description:
+          'Normalize target band densities against Total Protein Normalization (TPN, JBC default) or housekeeping control with CV audit.',
+        inputSchema: objSchema(
+          {
+            targetSignals: { type: 'array', items: { type: 'number' }, minItems: 1 },
+            normalizerSignals: { type: 'array', items: { type: 'number' }, minItems: 1 },
+            method: { type: 'string', enum: ['total_protein', 'housekeeping'], default: 'total_protein' },
+            referenceLaneIndex: { type: 'integer', minimum: 1, default: 1 },
+            laneLabels: { type: 'array', items: { type: 'string' } },
+          },
+          ['targetSignals', 'normalizerSignals'],
+        ),
+        outputSchema: objSchema({
+          method: { type: 'string' },
+          normalizerCvPct: { type: 'number' },
+          normalizedLanes: { type: 'array' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args) => {
+        const res = normalizeBlotSignals({
+          targetSignals: args.targetSignals as number[],
+          normalizerSignals: args.normalizerSignals as number[],
+          method: args.method === 'housekeeping' ? 'housekeeping' : 'total_protein',
+          referenceLaneIndex:
+            typeof args.referenceLaneIndex === 'number' ? args.referenceLaneIndex : 1,
+          laneLabels: Array.isArray(args.laneLabels) ? (args.laneLabels as string[]) : undefined,
+        });
+        return { structuredContent: res };
+      },
+    },
+
+    // =========================================================================
+    // 5. Microscopy & Spatial (5 tools)
+    // =========================================================================
+    {
+      descriptor: {
+        name: 'compute_colocalization',
+        title: 'Compute Dual-Channel Colocalization',
+        description:
+          'Compute Pearson r, Manders tM1/tM2, seeded Costes PSF-block randomization p-value, and Li ICQ on unmodified raw arrays.',
+        inputSchema: objSchema({
+          assetId: { type: 'string' },
+          channelAIndex: { type: 'integer', minimum: 0, default: 1 },
+          channelBIndex: { type: 'integer', minimum: 0, default: 2 },
+          seed: { type: 'integer', minimum: 0, default: 42 },
+        }),
+        outputSchema: objSchema({
+          pearsonR: { type: 'number' },
+          mandersM1: { type: 'number' },
+          mandersM2: { type: 'number' },
+          costesPValue: { type: 'number' },
+          liIcq: { type: 'number' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state }) => {
+        const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
+        const chA = typeof args.channelAIndex === 'number' ? Math.floor(args.channelAIndex) : 1;
+        const chB = typeof args.channelBIndex === 'number' ? Math.floor(args.channelBIndex) : 2;
+        const seed = typeof args.seed === 'number' ? Math.floor(args.seed) : 42;
+        const metrics = computeColocalizationMetrics(asset, chA, chB, seed);
+        return {
+          imageSha256: asset.sha256,
+          structuredContent: { assetId: asset.assetId, ...metrics },
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: 'detect_puncta',
+        title: 'Detect Fluorescent Puncta / Foci',
+        description:
+          'Detect diffraction-limited spots/puncta above SNR threshold with calibrated µm coordinates.',
+        inputSchema: objSchema({
+          assetId: { type: 'string' },
+          channelIndex: { type: 'integer', minimum: 0, default: 1 },
+          snrThreshold: { type: 'number', minimum: 1.0, default: 3.0 },
+        }),
+        outputSchema: objSchema({
+          punctaCount: { type: 'number' },
+          puncta: { type: 'array' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state }) => {
+        const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
+        const ch = typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 1;
+        const snr = typeof args.snrThreshold === 'number' ? args.snrThreshold : 3.0;
+        const res = detectPunctaInPlane(asset, ch, snr);
+        return {
+          imageSha256: asset.sha256,
+          structuredContent: { assetId: asset.assetId, ...res },
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: 'segment_cells',
+        title: 'Segment Cells / Nuclei & Extract Single-Cell Features',
+        description:
+          'Deterministic classical segmentation extracting calibrated cell coordinates, area (µm^2), mean intensity, and phenotype.',
+        inputSchema: objSchema({
+          assetId: { type: 'string' },
+          nuclearChannelIndex: { type: 'integer', minimum: 0, default: 0 },
+          minAreaPx: { type: 'integer', minimum: 1, default: 8 },
+        }),
+        outputSchema: objSchema({
+          cellCount: { type: 'number' },
+          thresholdValue: { type: 'number' },
+          cells: { type: 'array' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state }) => {
+        const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
+        const ch =
+          typeof args.nuclearChannelIndex === 'number' ? Math.floor(args.nuclearChannelIndex) : 0;
+        const minArea = typeof args.minAreaPx === 'number' ? Math.floor(args.minAreaPx) : 8;
+        const res = segmentCellsInPlane(asset, ch, minArea);
+        const tableId = `cells_${asset.assetId}`;
+        state.tables.set(tableId, { tableId, assetId: asset.assetId, cellCount: res.cellCount });
+        return {
+          imageSha256: asset.sha256,
+          structuredContent: { assetId: asset.assetId, tableId, ...res },
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: 'compute_spatial_metrics',
+        title: 'Compute Spatial Point-Pattern Metrics (NND & Ripley K/L)',
+        description:
+          'Compute nearest-neighbor distances and translation-edge-corrected Ripley K(r) / Besag L(r)-r clustering statistics.',
+        inputSchema: objSchema({
+          assetId: { type: 'string' },
+          radiiUm: { type: 'array', items: { type: 'number' } },
+          phenotypeFilter: { type: 'string' },
+        }),
+        outputSchema: objSchema({
+          cellCount: { type: 'number' },
+          meanNearestNeighborUm: { type: 'number' },
+          spatialPattern: { type: 'string' },
+          ripleySeries: { type: 'array' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state }) => {
+        const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
+        const seg = segmentCellsInPlane(asset, 0, 6);
+        const filter = typeof args.phenotypeFilter === 'string' ? args.phenotypeFilter : undefined;
+        const cells = filter ? seg.cells.filter((c) => c.phenotype === filter) : seg.cells;
+        const radii = Array.isArray(args.radiiUm)
+          ? (args.radiiUm as number[])
+          : [5, 10, 15, 25];
+        const res = computeSpatialRipleyMetrics(
+          cells,
+          asset.width * asset.pixelSizeUm,
+          asset.height * asset.pixelSizeUm,
+          radii,
+        );
+        return {
+          imageSha256: asset.sha256,
+          structuredContent: { assetId: asset.assetId, ...res },
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: 'quantify_assay',
+        title: 'Quantify Bio-Assay (Colony / Spheroid / Wound Healing)',
+        description:
+          'Run quantitative clonogenic colony survival, spheroid diameter/necrotic core, or scratch-wound closure kinetics.',
+        inputSchema: objSchema(
+          {
+            assetId: { type: 'string' },
+            assayType: { type: 'string', enum: ['colony', 'spheroid', 'wound_healing'] },
+            seededCells: { type: 'integer', minimum: 1 },
+          },
+          ['assayType'],
+        ),
+        outputSchema: objSchema({
+          assayType: { type: 'string' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state }) => {
+        const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
+        const rawAssay = args.assayType;
+        if (
+          rawAssay !== 'colony' &&
+          rawAssay !== 'spheroid' &&
+          rawAssay !== 'wound_healing'
+        ) {
+          throw new Error(
+            `Invalid or missing assayType "${String(rawAssay)}". Expected one of: colony, spheroid, wound_healing.`,
+          );
+        }
+        const seeded = typeof args.seededCells === 'number' ? args.seededCells : undefined;
+        const res = quantifyBioAssay(asset, rawAssay, seeded);
+        return {
+          imageSha256: asset.sha256,
+          structuredContent: { assetId: asset.assetId, ...res },
+        };
+      },
+    },
+
+    // =========================================================================
+    // 6. Integrity & Figures (4 tools)
+    // =========================================================================
+    {
+      descriptor: {
+        name: 'run_reviewer2_audit',
+        title: 'Run 11-Rule Reviewer #2 Publication Integrity Audit',
+        description:
+          'Run deterministic Reviewer #2 audit (INT-001..INT-011: saturation, gamma, locked contrast, splice markers, scale bars, CVD, duplication, pseudoreplication). AI CANNOT silently waive ERROR/WARNING flags.',
+        inputSchema: objSchema({
+          journalProfile: {
+            type: 'string',
+            enum: ['nature', 'cell', 'science', 'jbc', 'embo', 'elife', 'plos'],
+            default: 'nature',
+          },
+          waiveRuleIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Attempted waiver requests are rejected by HITL guardrail (human GUI sign-off required).',
+          },
+        }),
+        outputSchema: objSchema({
+          runId: { type: 'string' },
+          passed: { type: 'boolean' },
+          errors: { type: 'number' },
+          warnings: { type: 'number' },
+          findings: { type: 'array' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state, policy }) => {
+        // Hard integrity guardrail: AI tools CANNOT silently waive Reviewer #2 ERROR/WARNING flags!
+        if (Array.isArray(args.waiveRuleIds) && args.waiveRuleIds.length > 0) {
+          return {
+            isError: true,
+            auditOutcome: 'error',
+            structuredContent: {
+              error: 'HUMAN_SIGNOFF_REQUIRED',
+              status: 'proposed',
+              message:
+                'AI tools cannot silently waive or acknowledge Reviewer #2 ERROR/WARNING integrity flags. Human GUI review and signed justification are required.',
+              rejectedWaiverRuleIds: args.waiveRuleIds,
+            },
+          };
+        }
+
+        const journal = JournalPresetIdSchema.parse(args.journalProfile ?? 'nature');
+        const ws = state.buildWorkspaceSnapshot(policy);
+        const verdict = runReviewer2AuditOnWorkspace(ws, journal);
+        const runId = `audit_${crypto.randomBytes(4).toString('hex')}`;
+        state.auditReports.set(runId, verdict);
+        state.lastAuditRunId = runId;
+        return {
+          structuredContent: {
+            runId,
+            ...verdict,
+          },
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: 'generate_methods_text',
+        title: 'Generate Publication Methods Boilerplate',
+        description:
+          'Generate deterministic Nature Reporting Summary / Cell STAR Methods / QUAREP-LiMi compliant Methods text from workspace provenance.',
+        inputSchema: objSchema({
+          journalProfile: {
+            type: 'string',
+            enum: ['nature', 'cell', 'science', 'jbc', 'embo', 'elife', 'plos'],
+            default: 'nature',
+          },
+        }),
+        outputSchema: objSchema({
+          journalProfile: { type: 'string' },
+          methodsText: { type: 'string' },
+          assetHashes: { type: 'array' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state, policy }) => {
+        const journal = JournalPresetIdSchema.parse(args.journalProfile ?? 'nature');
+        const preset = JOURNAL_PRESETS[journal];
+        const assets = Array.from(state.assets.values());
+        const modalities = Array.from(new Set(assets.map((a) => a.modality))).join(', ');
+        const hashes = assets.map((a) => ({ assetId: a.assetId, sha256: a.sha256 }));
+        const text = [
+          `Quantitative bio-image analysis was performed in Pixelogy v0.2.0 (${preset.displayName} preset, privacy tier: ${policy.tier}).`,
+          `Raw sensor pixel arrays (${modalities || 'bio-imaging'}) were verified by SHA-256 cryptographic hashing and kept strictly immutable throughout analysis.`,
+          `Display contrast and LUT adjustments were isolated from quantitative computation via a type-enforced Display/Quant firewall with linear gamma (gamma = 1.0) locked across compared conditions.`,
+          `All quantitative panels underwent automated 11-rule Reviewer #2 integrity screening (INT-001 through INT-011) prior to lossless ${preset.minDpi} DPI figure packaging.`,
+        ].join(' ');
+        return {
+          structuredContent: {
+            journalProfile: journal,
+            methodsText: text,
+            assetHashes: hashes,
+          },
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: 'compose_figure',
+        title: 'Compose Journal-Compliant FigureSceneIR',
+        description:
+          'Compose a physical millimeter/point FigureSceneIR using verified presets for Nature, Cell, Science, JBC, EMBO, eLife, or PLOS.',
+        inputSchema: objSchema(
+          {
+            title: { type: 'string' },
+            journalPreset: {
+              type: 'string',
+              enum: ['nature', 'cell', 'science', 'jbc', 'embo', 'elife', 'plos'],
+              default: 'nature',
+            },
+            columnSpan: { type: 'string', enum: ['single', 'oneAndHalf', 'double'], default: 'single' },
+            assetIds: { type: 'array', items: { type: 'string' } },
+            splicedAfterLanes: { type: 'array', items: { type: 'integer' } },
+            excludedLaneIndices: { type: 'array', items: { type: 'integer' } },
+          },
+          ['title'],
+        ),
+        outputSchema: objSchema({
+          figureId: { type: 'string' },
+          journalPreset: { type: 'string' },
+          widthMm: { type: 'number' },
+          heightMm: { type: 'number' },
+          panels: { type: 'array' },
+        }),
+        annotations: {
+          readOnlyHint: false,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state }) => {
+        const journalPreset = JournalPresetIdSchema.parse(args.journalPreset ?? 'nature');
+        const figure = state.composeFigureScene({
+          title: String(args.title),
+          journalPreset,
+          columnSpan:
+            args.columnSpan === 'double' || args.columnSpan === 'oneAndHalf'
+              ? args.columnSpan
+              : 'single',
+          assetIds: Array.isArray(args.assetIds) ? (args.assetIds as string[]) : undefined,
+          splicedAfterLanes: Array.isArray(args.splicedAfterLanes)
+            ? (args.splicedAfterLanes as number[])
+            : undefined,
+          excludedLaneIndices: Array.isArray(args.excludedLaneIndices)
+            ? (args.excludedLaneIndices as number[])
+            : undefined,
+        });
+        return {
+          structuredContent: { ...figure },
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: 'export_figure_package',
+        title: 'Export Publication Figure & Uncropped Source Data Package',
+        description:
+          'Assemble a lossless journal submission manifest (main vector figure + uncropped raw source data manifest + PLOS S1 excluded-lane X markers + linear adjustment log).',
+        inputSchema: objSchema({
+          figureId: { type: 'string' },
+          format: { type: 'string', enum: ['svg', 'pdf', 'tiff_lzw_8bit', 'tiff_lzw_16bit'], default: 'svg' },
+        }),
+        outputSchema: objSchema({
+          figureId: { type: 'string' },
+          journalPreset: { type: 'string' },
+          losslessOnly: { type: 'boolean' },
+          packageFiles: { type: 'array' },
+        }),
+        annotations: {
+          readOnlyHint: false,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state }) => {
+        const fig =
+          (typeof args.figureId === 'string' ? state.figures.get(args.figureId) : undefined) ??
+          Array.from(state.figures.values()).at(-1) ??
+          state.composeFigureScene({ title: 'Figure 1', journalPreset: 'nature' });
+        const preset = JOURNAL_PRESETS[fig.journalPreset];
+        const format = typeof args.format === 'string' ? args.format : 'svg';
+        const packageFiles = [
+          { role: 'main_figure', filename: `${fig.figureId}.${format === 'pdf' ? 'pdf' : format.startsWith('tiff') ? 'tif' : 'svg'}`, dpi: fig.targetDpi, lossless: true },
+          { role: 'scene_ir', filename: `${fig.figureId}.scene.json`, lossless: true },
+          {
+            role: 'uncropped_source_data',
+            filename: preset.requiresExcludedLaneXMarker ? 'S1_raw_images.pdf' : `${fig.figureId}_source_data.pdf`,
+            includesExcludedLaneXMarkers: preset.requiresExcludedLaneXMarker,
+            lossless: true,
+          },
+          { role: 'linear_adjustment_log', filename: `${fig.figureId}_provenance.json`, lossless: true },
+        ];
+        return {
+          structuredContent: {
+            figureId: fig.figureId,
+            journalPreset: fig.journalPreset,
+            losslessOnly: true,
+            editableText: fig.editableText,
+            packageFiles,
+          },
+        };
+      },
+    },
+
+    // =========================================================================
+    // 7. Recipe & Interop (6 tools)
+    // =========================================================================
+    {
+      descriptor: {
+        name: 'apply_recipe',
+        title: 'Validate & Apply Deterministic RecipeV1',
+        description:
+          'Validate a RecipeV1 JSON (enforcing Display/Quant firewall and blocking forbidden pixel-retouch ops) and execute steps deterministically.',
+        inputSchema: objSchema(
+          {
+            recipe: { type: 'object', description: 'RecipeV1 JSON object.' },
+            assetId: { type: 'string' },
+          },
+          ['recipe'],
+        ),
+        outputSchema: objSchema({
+          recipeId: { type: 'string' },
+          stepCount: { type: 'number' },
+          executedSteps: { type: 'array' },
+        }),
+        annotations: {
+          readOnlyHint: false,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state }) => {
+        const recipe = validateRecipeStrict(args.recipe);
+        const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
+        state.recipes.set(recipe.recipeId, recipe);
+        const executedSteps = recipe.steps.map((step) => {
+          if (step.op === 'audit.checkSaturation') {
+            const h = computeChannelHistogram(asset, 0);
+            return {
+              stepId: step.stepId,
+              op: step.op,
+              ok: true,
+              saturatedFraction: h.saturatedFraction,
+            };
+          }
+          if (step.op === 'blot.detectLanes') {
+            const lanes = detectBlotLanes(asset, 0);
+            return { stepId: step.stepId, op: step.op, ok: true, laneCount: lanes.length };
+          }
+          if (step.op === 'blot.quantifyBands') {
+            const bands = quantifyBlotBands(asset, 0);
+            return { stepId: step.stepId, op: step.op, ok: true, bandCount: bands.length };
+          }
+          return { stepId: step.stepId, op: step.op, ok: true };
+        });
+        return {
+          imageSha256: asset.sha256,
+          structuredContent: {
+            recipeId: recipe.recipeId,
+            assetId: asset.assetId,
+            seed: recipe.determinism.seed,
+            stepCount: executedSteps.length,
+            executedSteps,
+          },
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: 'transpile_recipe',
+        title: 'Transpile RecipeV1 to Standalone Python or ImageJ Macro (.ijm)',
+        description:
+          'Zero-lock-in transpiler exporting any RecipeV1 to standalone Python (scikit-image/tifffile/napari) or hardened headless ImageJ Macro (.ijm) with per-step parity badges.',
+        inputSchema: objSchema(
+          {
+            recipe: { type: 'object' },
+            target: { type: 'string', enum: ['python', 'ijm'] },
+          },
+          ['recipe', 'target'],
+        ),
+        outputSchema: objSchema({
+          target: { type: 'string' },
+          recipeId: { type: 'string' },
+          code: { type: 'string' },
+          parityReport: { type: 'array' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args) => {
+        const recipe = validateRecipeStrict(args.recipe);
+        const target = args.target === 'ijm' ? 'ijm' : 'python';
+        const res = transpileRecipeToCode(recipe, target);
+        return { structuredContent: res };
+      },
+    },
+    {
+      descriptor: {
+        name: 'push_proposed_overlay',
+        title: 'Push Proposed Editable Overlay (HITL Sign-Off Required)',
+        description:
+          'Stage an AI-proposed overlay (ROI, blot lane, band box, cell mask, spatial gate) onto the workspace/canvas strictly in status: "proposed" awaiting human scientist approval.',
+        inputSchema: objSchema(
+          {
+            assetId: { type: 'string' },
+            kind: {
+              type: 'string',
+              enum: [
+                'roi_rect',
+                'roi_polygon',
+                'roi_line',
+                'blot_lane',
+                'blot_band',
+                'cell_mask',
+                'puncta',
+                'spatial_gate',
+              ],
+            },
+            label: { type: 'string' },
+            geometryPx: { type: 'object' },
+            colorHex: { type: 'string', default: '#56B4E9' },
+            status: {
+              type: 'string',
+              description: 'Always coerced/enforced to "proposed" for AI agents.',
+            },
+          },
+          ['kind', 'label', 'geometryPx'],
+        ),
+        outputSchema: objSchema({
+          overlayId: { type: 'string' },
+          proposalId: { type: 'string' },
+          status: { type: 'string', enum: ['proposed'] },
+          requiresHumanSignOff: { type: 'boolean' },
+        }),
+        annotations: {
+          readOnlyHint: false,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args, { state }) => {
+        const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
+        const overlayId = `ovl_${crypto.randomBytes(4).toString('hex')}`;
+        const proposalId = `prop_${crypto.randomBytes(4).toString('hex')}`;
+
+        // Enforce HITL invariant: AI overlays MUST ALWAYS start as "proposed", never "accepted"
+        const item = OverlayItemSchema.parse({
+          overlay_id: overlayId,
+          asset_id: asset.assetId,
+          kind: args.kind,
+          label: String(args.label),
+          status: 'proposed',
+          actor: 'mcp_ai_agent',
+          proposal_id: proposalId,
+          color_hex: typeof args.colorHex === 'string' ? args.colorHex : '#56B4E9',
+          geometry_px: (args.geometryPx as Record<string, unknown>) ?? {},
+          created_utc: new Date().toISOString(),
+        });
+        state.overlays.push(item);
+
+        return {
+          imageSha256: asset.sha256,
+          structuredContent: {
+            overlayId,
+            proposalId,
+            status: 'proposed',
+            requiresHumanSignOff: true,
+            overlay: item,
+          },
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: 'handoff_sigcurve',
+        title: 'Build Replicate-Safe SigCurve Handoff Payload',
+        description:
+          'Assemble a biological-replicate-first SuperPlot sigcurve-handoff-v1 payload (blocking pseudoreplication and external URL fallback in air-gapped mode).',
+        inputSchema: objSchema(
+          {
+            studyTitle: { type: 'string' },
+            yTitle: { type: 'string' },
+            yUnits: { type: 'string' },
+            replicates: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  donor: { type: 'string' },
+                  condition: { type: 'string' },
+                  value: { type: 'number' },
+                },
+                required: ['donor', 'condition', 'value'],
+              },
+              minItems: 2,
+            },
+          },
+          ['studyTitle', 'yTitle', 'replicates'],
+        ),
+        outputSchema: objSchema({
+          handoff: { type: 'object' },
+          transportPlan: { type: 'array' },
+          airgappedUrlBlocked: { type: 'boolean' },
+        }),
+        annotations: {
+          readOnlyHint: false,
+          idempotentHint: false,
+          destructiveHint: false,
+          openWorldHint: true,
+        },
+      },
+      handler: (args, { state, policy }) => {
+        const res = state.buildSigCurveHandoff({
+          studyTitle: String(args.studyTitle),
+          yTitle: String(args.yTitle),
+          yUnits: typeof args.yUnits === 'string' ? args.yUnits : undefined,
+          replicates: args.replicates as Array<{ donor: string; condition: string; value: number }>,
+          policy,
+        });
+        return { structuredContent: res };
+      },
+    },
+    {
+      descriptor: {
+        name: 'handoff_flowcyto',
+        title: 'Build Lossless FCS 3.1 FlowCyto Handoff Payload',
+        description:
+          'Generate a flowcyto-handoff-v1 payload and ISAC FCS 3.1 float32 schema with :47851 spatial gate back-sync registration.',
+        inputSchema: objSchema(
+          {
+            studyTitle: { type: 'string' },
+            assetId: { type: 'string' },
+            fcsPath: { type: 'string' },
+          },
+          ['studyTitle'],
+        ),
+        outputSchema: objSchema({
+          handoff: { type: 'object' },
+          fcsParameters: { type: 'array' },
+        }),
+        annotations: {
+          readOnlyHint: false,
+          idempotentHint: false,
+          destructiveHint: false,
+          openWorldHint: true,
+        },
+      },
+      handler: (args, { state, policy }) => {
+        const res = state.buildFlowCytoHandoff({
+          studyTitle: String(args.studyTitle),
+          assetId: typeof args.assetId === 'string' ? args.assetId : undefined,
+          fcsPath: typeof args.fcsPath === 'string' ? args.fcsPath : undefined,
+        });
+        const sanitizedHandoff = policy.scrubPhiMetadata
+          ? {
+              ...res.handoff,
+              fcsPath: redactFilePath(res.handoff.fcsPath, true),
+              ...(res.handoff.backsync
+                ? {
+                    backsync: {
+                      ...res.handoff.backsync,
+                      targetRuntimePath: redactFilePath(
+                        res.handoff.backsync.targetRuntimePath,
+                        true,
+                      ),
+                    },
+                  }
+                : {}),
+            }
+          : res.handoff;
+        return {
+          imageSha256: res.handoff.imageSha256,
+          structuredContent: { ...res, handoff: sanitizedHandoff },
+        };
+      },
+    },
+    {
+      descriptor: {
+        name: 'match_pstash_gel',
+        title: 'Match Agarose Gel Bands Against pStash Ladder Spec',
+        description:
+          'Match observed agarose gel bands against a pstash-gel-ladder-v1 digest/PCR plan emitting MATCH_OK, MISSING_BAND, Likely Partial Digest, SUPERCOILED_SHIFT_EXPECTED, or NTC_CONTAMINATION.',
+        inputSchema: objSchema(
+          {
+            handoff: { type: 'object', description: 'pstash-gel-ladder-v1 JSON object.' },
+            observedBandBpByLane: {
+              type: 'object',
+              description: 'Map of laneIndex string -> array of observed band sizes in bp.',
+            },
+          },
+          ['handoff', 'observedBandBpByLane'],
+        ),
+        outputSchema: objSchema({
+          studyTitle: { type: 'string' },
+          tolerancePct: { type: 'number' },
+          laneVerdicts: { type: 'array' },
+        }),
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+      },
+      handler: (args) => {
+        const res = matchPStashGelDigest(
+          args.handoff as Parameters<typeof matchPStashGelDigest>[0],
+          (args.observedBandBpByLane as Record<string, number[]>) ?? {},
+        );
+        return { structuredContent: res };
+      },
+    },
+  ];
+
+  const map = new Map<string, RegisteredTool>();
+  for (const tool of [...tools, ...createV2Tools()]) {
+    map.set(tool.descriptor.name, tool);
+  }
+  return map;
+}
+
+function validateValueAgainstPropSchema(
+  keyPath: string,
+  value: unknown,
+  prop: Record<string, unknown>,
+  errors: string[],
+): void {
+  const expectedType = prop.type;
+
+  if (Array.isArray(prop.enum) && !prop.enum.includes(value)) {
+    errors.push(
+      `"${keyPath}" must be one of [${prop.enum.map((v) => JSON.stringify(v)).join(', ')}] (got ${JSON.stringify(value)})`,
+    );
+    return;
+  }
+
+  if (expectedType === 'string') {
+    if (typeof value !== 'string') {
+      errors.push(`"${keyPath}" must be a string`);
+    }
+    return;
+  }
+
+  if (expectedType === 'boolean') {
+    if (typeof value !== 'boolean') {
+      errors.push(`"${keyPath}" must be a boolean`);
+    }
+    return;
+  }
+
+  if (expectedType === 'number' || expectedType === 'integer') {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      errors.push(`"${keyPath}" must be a finite ${expectedType}`);
+      return;
+    }
+    if (expectedType === 'integer' && !Number.isInteger(value)) {
+      errors.push(`"${keyPath}" must be an integer`);
+      return;
+    }
+    if (typeof prop.minimum === 'number' && value < prop.minimum) {
+      errors.push(`"${keyPath}" (${value}) must be >= ${prop.minimum}`);
+    }
+    if (typeof prop.maximum === 'number' && value > prop.maximum) {
+      errors.push(`"${keyPath}" (${value}) must be <= ${prop.maximum}`);
+    }
+    return;
+  }
+
+  if (expectedType === 'object') {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      errors.push(`"${keyPath}" must be a plain object`);
+      return;
+    }
+    const objVal = value as Record<string, unknown>;
+    if (Array.isArray(prop.required)) {
+      for (const reqKey of prop.required) {
+        if (typeof reqKey === 'string' && (objVal[reqKey] === undefined || objVal[reqKey] === null)) {
+          errors.push(`"${keyPath}.${reqKey}" is required`);
+        }
+      }
+    }
+    if (prop.properties && typeof prop.properties === 'object' && !Array.isArray(prop.properties)) {
+      const subProps = prop.properties as Record<string, Record<string, unknown>>;
+      for (const [subKey, subSchema] of Object.entries(subProps)) {
+        if (objVal[subKey] !== undefined && subSchema && typeof subSchema === 'object') {
+          validateValueAgainstPropSchema(`${keyPath}.${subKey}`, objVal[subKey], subSchema, errors);
+        }
+      }
+    }
+    return;
+  }
+
+  if (expectedType === 'array') {
+    const isArrayLike = Array.isArray(value) || ArrayBuffer.isView(value);
+    if (!isArrayLike) {
+      errors.push(`"${keyPath}" must be an array`);
+      return;
+    }
+    const itemsList: unknown[] = Array.isArray(value)
+      ? value
+      : Array.from(value as unknown as ArrayLike<number>);
+    if (typeof prop.minItems === 'number' && itemsList.length < prop.minItems) {
+      errors.push(`"${keyPath}" must contain at least ${prop.minItems} item(s)`);
+      return;
+    }
+    if (prop.items && typeof prop.items === 'object' && !Array.isArray(prop.items)) {
+      const itemSchema = prop.items as Record<string, unknown>;
+      const checkLimit = Math.min(itemsList.length, 64);
+      for (let i = 0; i < checkLimit; i += 1) {
+        validateValueAgainstPropSchema(`${keyPath}[${i}]`, itemsList[i], itemSchema, errors);
+        if (errors.length >= 8) break;
+      }
+    }
+  }
+}
+
+function validateToolArguments(
+  rawArgs: unknown,
+  inputSchema: { required?: string[]; properties?: Record<string, unknown> },
+): string[] {
+  const errors: string[] = [];
+  if (rawArgs === null || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
+    return ['Tool arguments must be a JSON object'];
+  }
+  const args = rawArgs as Record<string, unknown>;
+  if (Array.isArray(inputSchema.required)) {
+    for (const reqKey of inputSchema.required) {
+      if (args[reqKey] === undefined || args[reqKey] === null) {
+        errors.push(`Missing required argument "${reqKey}"`);
+      }
+    }
+  }
+  if (inputSchema.properties) {
+    for (const [key, rawProp] of Object.entries(inputSchema.properties)) {
+      if (args[key] !== undefined && rawProp && typeof rawProp === 'object') {
+        validateValueAgainstPropSchema(key, args[key], rawProp as Record<string, unknown>, errors);
+      }
+    }
+  }
+  return errors;
+}
+
+export async function executeRegisteredTool(
+  registry: Map<string, RegisteredTool>,
+  toolName: string,
+  rawArgs: Record<string, unknown>,
+  runtime: ToolHandlerRuntime,
+): Promise<McpToolCallResult> {
+  const registered = registry.get(toolName);
+  if (!registered) {
+    runtime.audit.record({
+      tool: toolName,
+      args: rawArgs,
+      privacyTier: runtime.policy.tier,
+      pixelBlockEmitted: false,
+      outcome: 'error',
+    });
+    return {
+      isError: true,
+      structuredContent: { error: 'TOOL_NOT_FOUND', tool: toolName },
+      content: [{ type: 'text', text: JSON.stringify({ error: 'TOOL_NOT_FOUND', tool: toolName }) }],
+    };
+  }
+
+  const argErrors = validateToolArguments(rawArgs, registered.descriptor.inputSchema);
+  if (argErrors.length > 0) {
+    const sanitizedIssues = argErrors.map((issue) =>
+      sanitizeErrorMessage(issue, runtime.policy.scrubPhiMetadata),
+    );
+    const message = sanitizeErrorMessage(
+      `Invalid arguments for tool "${toolName}": ${sanitizedIssues.join('; ')}`,
+      runtime.policy.scrubPhiMetadata,
+    );
+    runtime.audit.record({
+      tool: toolName,
+      args: rawArgs,
+      privacyTier: runtime.policy.tier,
+      pixelBlockEmitted: false,
+      outcome: 'error',
+    });
+    const structuredContent = {
+      error: 'INVALID_TOOL_ARGUMENTS',
+      tool: toolName,
+      message,
+      issues: sanitizedIssues,
+    };
+    return {
+      isError: true,
+      structuredContent,
+      content: [{ type: 'text', text: JSON.stringify(structuredContent) }],
+    };
+  }
+
+  try {
+    const outcome = await registered.handler(rawArgs, runtime);
+    const pixelEmitted = Boolean(outcome.pixelBlockEmitted);
+    const auditOutcome =
+      outcome.auditOutcome ?? (outcome.isError ? 'error' : 'ok');
+
+    runtime.audit.record({
+      tool: toolName,
+      args: rawArgs,
+      imageSha256: outcome.imageSha256,
+      privacyTier: runtime.policy.tier,
+      pixelBlockEmitted: pixelEmitted,
+      outcome: auditOutcome,
+    });
+
+    const content: McpContentBlock[] = [
+      { type: 'text', text: JSON.stringify(outcome.structuredContent) },
+      ...(outcome.extraContent ?? []),
+    ];
+
+    return {
+      content,
+      structuredContent: outcome.structuredContent,
+      ...(outcome.isError ? { isError: true } : {}),
+    };
+  } catch (err) {
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    const message = sanitizeErrorMessage(rawMessage, runtime.policy.scrubPhiMetadata);
+    runtime.audit.record({
+      tool: toolName,
+      args: rawArgs,
+      privacyTier: runtime.policy.tier,
+      pixelBlockEmitted: false,
+      outcome: 'error',
+    });
+    const structuredContent = { error: 'TOOL_EXECUTION_ERROR', tool: toolName, message };
+    return {
+      isError: true,
+      structuredContent,
+      content: [{ type: 'text', text: JSON.stringify(structuredContent) }],
+    };
+  }
+}

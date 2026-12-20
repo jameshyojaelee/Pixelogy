@@ -1,0 +1,22 @@
+[package]
+name = "pixelogy-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-GUI deterministic static Linux/HPC CLI binary (pixelogy-hpc) for Slurm, Nextflow, and Snakemake bio-imaging pipelines"
+
+[[bin]]
+name = "pixelogy-hpc"
+path = "src/main.rs"
+
+[dependencies]
+pixelogy-codecs = { path = "../pixelogy-codecs" }
+pixelogy-engine = { path = "../pixelogy-engine" }
+pixelogy-export = { path = "../pixelogy-export" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+clap = { version = "4", features = ["derive"] }
+rayon = "1.12"

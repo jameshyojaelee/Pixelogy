@@ -1,0 +1,37 @@
+{
+  "name": "@pixelogy/plugin-sdk",
+  "version": "0.2.0",
+  "description": "Sandboxed user plugin SDK (Zod manifest schemas, Worker+VM isolation, immutable RawPlaneView, reference plugins, and CLI commands) for Pixelogy",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jameshyojaelee/Pixelogy.git",
+    "directory": "packages/plugin-sdk"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run test"
+  },
+  "dependencies": {
+    "zod": "^3.24.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

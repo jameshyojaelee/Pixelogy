@@ -1,0 +1,675 @@
+//! Compile-time and runtime type-enforced scientific integrity firewall separating
+//! quantitative computation (`QuantDag`) from visualization (`DisplayDag`).
+//!
+//! By construction:
+//! 1. `QuantInputRef` can ONLY refer to an immutable raw asset or another `QuantNode`.
+//!    Connecting a `DisplayNode` output to a `QuantNode` input is unrepresentable in
+//!    strongly typed Rust construction and rejected at runtime by `validate_pipeline`.
+//! 2. Prohibited pixel-retouching / GenAI synthesis operations (Clone Stamp, Healing
+//!    Brush, Patch, Content-Aware Fill, Eraser, Generative Fill) are structurally absent
+//!    from the operator enums and rejected by `validate_pipeline`.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{EngineError, EngineResult};
+
+/// Strongly typed immutable raw asset identifier.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RawAssetId(pub String);
+
+/// Strongly typed quantitative DAG node identifier.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct QuantNodeId(pub String);
+
+/// Strongly typed display DAG node identifier.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct DisplayNodeId(pub String);
+
+/// Phantom-typed handle enforcing that quantitative functions only accept raw or quant tensors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuantTensorRef<T> {
+    source_id: String,
+    data: T,
+}
+
+/// Phantom-typed handle representing display-only sRGB/LUT output that cannot feed quant ops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayBufferRef<T> {
+    display_node_id: DisplayNodeId,
+    data: T,
+}
+
+impl<T> QuantTensorRef<T> {
+    pub fn from_raw(asset_id: &RawAssetId, data: T) -> Self {
+        Self {
+            source_id: asset_id.0.clone(),
+            data,
+        }
+    }
+
+    pub fn source_id(&self) -> &str {
+        &self.source_id
+    }
+
+    pub fn data(&self) -> &T {
+        &self.data
+    }
+
+    pub fn map_quant<U, F: FnOnce(T) -> U>(self, node_id: &QuantNodeId, f: F) -> QuantTensorRef<U> {
+        QuantTensorRef {
+            source_id: node_id.0.clone(),
+            data: f(self.data),
+        }
+    }
+
+    pub fn into_display<U, F: FnOnce(&T) -> U>(
+        &self,
+        display_node_id: DisplayNodeId,
+        f: F,
+    ) -> DisplayBufferRef<U> {
+        DisplayBufferRef {
+            display_node_id,
+            data: f(&self.data),
+        }
+    }
+}
+
+impl<T> DisplayBufferRef<T> {
+    pub fn display_node_id(&self) -> &DisplayNodeId {
+        &self.display_node_id
+    }
+
+    pub fn data(&self) -> &T {
+        &self.data
+    }
+}
+
+/// Compile-time firewall: a `QuantNode` input may ONLY point to a raw asset or another `QuantNode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum QuantInputRef {
+    RawAsset {
+        asset_id: RawAssetId,
+        channel: usize,
+    },
+    QuantOutput {
+        node_id: QuantNodeId,
+    },
+}
+
+/// A `DisplayNode` input may read from a raw asset, a `QuantNode` (read-only), or another `DisplayNode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DisplayInputRef {
+    RawAsset {
+        asset_id: RawAssetId,
+        channel: usize,
+    },
+    QuantOutput {
+        node_id: QuantNodeId,
+    },
+    DisplayOutput {
+        node_id: DisplayNodeId,
+    },
+}
+
+/// Whitelisted quantitative operators operating strictly in linear calibrated physical intensity space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuantOp {
+    BackgroundRollingBall,
+    BackgroundSlidingParaboloid,
+    BackgroundLocalBorderMedian,
+    BackgroundValleyToValley,
+    FlatFieldProspective,
+    SpectralUnmixNnls,
+    PhaseRegistration,
+    ThresholdAuto,
+    WatershedNuclei,
+    VoronoiCytoplasm,
+    PunctaDetect,
+    Colocalization,
+    BlotQuantifyLanes,
+    DotBlotQuantify,
+    SpatialMetrics,
+    ColonyAssay,
+    SpheroidAssay,
+    WoundAssay,
+    Custom(String),
+}
+
+impl QuantOp {
+    pub fn op_name(&self) -> &str {
+        match self {
+            Self::BackgroundRollingBall => "background.rolling_ball",
+            Self::BackgroundSlidingParaboloid => "background.sliding_paraboloid",
+            Self::BackgroundLocalBorderMedian => "background.local_border_median",
+            Self::BackgroundValleyToValley => "background.valley_to_valley",
+            Self::FlatFieldProspective => "illumination.flat_field_prospective",
+            Self::SpectralUnmixNnls => "spectral.unmix_nnls",
+            Self::PhaseRegistration => "registration.phase_cross_correlation",
+            Self::ThresholdAuto => "segmentation.threshold_auto",
+            Self::WatershedNuclei => "segmentation.watershed_nuclei",
+            Self::VoronoiCytoplasm => "segmentation.voronoi_cytoplasm",
+            Self::PunctaDetect => "microscopy.puncta_detect",
+            Self::Colocalization => "microscopy.colocalization",
+            Self::BlotQuantifyLanes => "blot.quantify_lanes",
+            Self::DotBlotQuantify => "blot.quantify_dot_blot",
+            Self::SpatialMetrics => "spatial.metrics",
+            Self::ColonyAssay => "assay.colony",
+            Self::SpheroidAssay => "assay.spheroid",
+            Self::WoundAssay => "assay.scratch_wound",
+            Self::Custom(name) => name.as_str(),
+        }
+    }
+}
+
+/// Non-destructive visualization operators (cannot feed back into `QuantDag`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayOp {
+    LinearWindowLut,
+    InvertGrayscale,
+    ColormapLut,
+    GammaDisplay,
+    BlotStripCrop,
+    BlotLaneSplice,
+    ScaleBarOverlay,
+    InsetZoom,
+    CvdSimulation,
+    CompositeMerge,
+    Custom(String),
+}
+
+impl DisplayOp {
+    pub fn op_name(&self) -> &str {
+        match self {
+            Self::LinearWindowLut => "display.linear_window_lut",
+            Self::InvertGrayscale => "display.invert_grayscale",
+            Self::ColormapLut => "display.colormap_lut",
+            Self::GammaDisplay => "display.gamma_display",
+            Self::BlotStripCrop => "display.blot_strip_crop",
+            Self::BlotLaneSplice => "display.blot_lane_splice",
+            Self::ScaleBarOverlay => "display.scale_bar_overlay",
+            Self::InsetZoom => "display.inset_zoom",
+            Self::CvdSimulation => "display.cvd_simulation",
+            Self::CompositeMerge => "display.composite_merge",
+            Self::Custom(name) => name.as_str(),
+        }
+    }
+}
+
+/// Single node inside `QuantDag`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuantNode {
+    pub id: QuantNodeId,
+    pub op: QuantOp,
+    pub inputs: Vec<QuantInputRef>,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+/// Shared contrast-lock group across conditions (enforces INT-003).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DisplayChannelSetting {
+    pub min: f64,
+    pub max: f64,
+    pub gamma: f64,
+    pub invert: bool,
+    pub lut: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DisplayGroup {
+    pub group_id: String,
+    pub locked_contrast: bool,
+    pub channel_settings: BTreeMap<usize, DisplayChannelSetting>,
+}
+
+/// Single node inside `DisplayDag`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DisplayNode {
+    pub id: DisplayNodeId,
+    pub op: DisplayOp,
+    pub inputs: Vec<DisplayInputRef>,
+    pub display_group: Option<String>,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+/// Quantitative computation graph (strictly isolated from `DisplayDag`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuantDag {
+    pub nodes: Vec<QuantNode>,
+}
+
+/// Visualization computation graph (read-only sink of raw assets & `QuantDag`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DisplayDag {
+    pub display_groups: Vec<DisplayGroup>,
+    pub nodes: Vec<DisplayNode>,
+}
+
+/// Untyped edge `(from_node_id, to_node_id)` for validating deserialized JSON graphs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineEdge {
+    pub from: String,
+    pub to: String,
+}
+
+/// Validated topological execution plan returned by `validate_pipeline`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineValidationReport {
+    pub valid: bool,
+    pub quant_execution_order: Vec<String>,
+    pub display_execution_order: Vec<String>,
+    pub raw_asset_count: usize,
+    pub quant_node_count: usize,
+    pub display_node_count: usize,
+}
+
+/// Prohibited pixel-retouching / generative-fill operation patterns banned by Nature, Cell,
+/// Science, JBC, EMBO, eLife, and PLOS image-integrity policies.
+pub const FORBIDDEN_RETOUCH_PATTERNS: &[&str] = &[
+    "healing_brush",
+    "spot_healing",
+    "clone_stamp",
+    "patch_tool",
+    "content_aware_fill",
+    "content_aware_move",
+    "remove_tool",
+    "eraser",
+    "dodge",
+    "burn",
+    "local_contrast_brush",
+    "inpaint",
+    "genai_fill",
+    "generative_fill",
+    "generative_ai",
+    "pixel_retouch",
+    "smudge",
+    "blur_brush",
+    "band_erase",
+    "stamp",
+];
+
+/// Returns `true` if `op_name` matches any prohibited pixel-retouching / GenAI synthesis op.
+/// Normalizes by stripping all non-alphanumeric ASCII characters so camelCase, dot-separated,
+/// slash-separated, or punctuation-obfuscated variants are caught.
+pub fn is_forbidden_retouch_op(op_name: &str) -> bool {
+    let stripped: String = op_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    FORBIDDEN_RETOUCH_PATTERNS.iter().any(|pat| {
+        let pat_stripped: String = pat
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        stripped.contains(&pat_stripped)
+    })
+}
+
+/// Validate both `QuantDag` and `DisplayDag` (plus any external untyped edges from deserialized
+/// workspaces) against the scientific integrity firewall:
+/// - Rejects any `DisplayNode -> QuantNode` edge
+/// - Rejects any forbidden pixel-retouch / GenAI op
+/// - Rejects duplicate or colliding IDs across raw/quant/display namespaces
+/// - Rejects missing references and cycles
+pub fn validate_pipeline(
+    raw_asset_ids: &[RawAssetId],
+    quant_dag: &QuantDag,
+    display_dag: &DisplayDag,
+    extra_edges: &[PipelineEdge],
+) -> EngineResult<PipelineValidationReport> {
+    let mut raw_set: BTreeSet<&str> = BTreeSet::new();
+    for r in raw_asset_ids {
+        if !raw_set.insert(r.0.as_str()) {
+            return Err(EngineError::DagFirewallViolation(format!(
+                "duplicate raw asset id '{}'",
+                r.0
+            )));
+        }
+    }
+
+    let mut quant_set: BTreeSet<&str> = BTreeSet::new();
+    for q in &quant_dag.nodes {
+        if is_forbidden_retouch_op(q.op.op_name()) {
+            return Err(EngineError::ForbiddenOperation(format!(
+                "quant node '{}' uses prohibited operation '{}'",
+                q.id.0,
+                q.op.op_name()
+            )));
+        }
+        if let QuantOp::Custom(ref name) = q.op {
+            let norm: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            const DISPLAY_OP_STEMS: &[&str] = &[
+                "linearwindowlut",
+                "gammadisplay",
+                "colormaplut",
+                "invertgrayscale",
+                "blotstripcrop",
+                "blotlanesplice",
+                "cvdsimulation",
+            ];
+            if norm.contains("display") || DISPLAY_OP_STEMS.iter().any(|stem| norm.contains(stem)) {
+                return Err(EngineError::DagFirewallViolation(format!(
+                    "quant node '{}' cannot execute display-namespace custom op '{}'",
+                    q.id.0, name
+                )));
+            }
+        }
+        if raw_set.contains(q.id.0.as_str()) {
+            return Err(EngineError::DagFirewallViolation(format!(
+                "quant node id '{}' collides with raw asset id",
+                q.id.0
+            )));
+        }
+        if !quant_set.insert(q.id.0.as_str()) {
+            return Err(EngineError::DagFirewallViolation(format!(
+                "duplicate quant node id '{}'",
+                q.id.0
+            )));
+        }
+    }
+
+    let mut display_set: BTreeSet<&str> = BTreeSet::new();
+    let group_set: BTreeSet<&str> = display_dag
+        .display_groups
+        .iter()
+        .map(|g| g.group_id.as_str())
+        .collect();
+
+    for d in &display_dag.nodes {
+        if is_forbidden_retouch_op(d.op.op_name()) {
+            return Err(EngineError::ForbiddenOperation(format!(
+                "display node '{}' uses prohibited operation '{}'",
+                d.id.0,
+                d.op.op_name()
+            )));
+        }
+        if raw_set.contains(d.id.0.as_str()) || quant_set.contains(d.id.0.as_str()) {
+            return Err(EngineError::DagFirewallViolation(format!(
+                "display node id '{}' collides with raw/quant node id",
+                d.id.0
+            )));
+        }
+        if !display_set.insert(d.id.0.as_str()) {
+            return Err(EngineError::DagFirewallViolation(format!(
+                "duplicate display node id '{}'",
+                d.id.0
+            )));
+        }
+        if let Some(ref gid) = d.display_group {
+            if !group_set.contains(gid.as_str()) {
+                return Err(EngineError::DagFirewallViolation(format!(
+                    "display node '{}' references unknown display_group '{}'",
+                    d.id.0, gid
+                )));
+            }
+        }
+    }
+
+    // Check untyped extra edges for Display -> Quant firewall breaches
+    for edge in extra_edges {
+        if display_set.contains(edge.from.as_str()) && quant_set.contains(edge.to.as_str()) {
+            return Err(EngineError::DagFirewallViolation(format!(
+                "Display->Quant firewall violation: display node '{}' cannot feed quant node '{}'",
+                edge.from, edge.to
+            )));
+        }
+        if !raw_set.contains(edge.from.as_str())
+            && !quant_set.contains(edge.from.as_str())
+            && !display_set.contains(edge.from.as_str())
+        {
+            return Err(EngineError::DagFirewallViolation(format!(
+                "edge source '{}' does not exist",
+                edge.from
+            )));
+        }
+        if !quant_set.contains(edge.to.as_str()) && !display_set.contains(edge.to.as_str()) {
+            return Err(EngineError::DagFirewallViolation(format!(
+                "edge target '{}' is not a valid quant or display node",
+                edge.to
+            )));
+        }
+    }
+
+    // Validate quant node inputs and run Kahn's topological sort
+    let mut q_adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut q_indeg: BTreeMap<&str, usize> = BTreeMap::new();
+    for q in &quant_dag.nodes {
+        q_adj.insert(q.id.0.as_str(), Vec::new());
+        q_indeg.insert(q.id.0.as_str(), 0);
+    }
+    for q in &quant_dag.nodes {
+        for inp in &q.inputs {
+            match inp {
+                QuantInputRef::RawAsset { asset_id, .. } => {
+                    if !raw_set.contains(asset_id.0.as_str()) {
+                        return Err(EngineError::DagFirewallViolation(format!(
+                            "quant node '{}' references unknown raw asset '{}'",
+                            q.id.0, asset_id.0
+                        )));
+                    }
+                }
+                QuantInputRef::QuantOutput { node_id } => {
+                    if display_set.contains(node_id.0.as_str()) {
+                        return Err(EngineError::DagFirewallViolation(format!(
+                            "Display->Quant firewall violation: '{}' cannot feed '{}'",
+                            node_id.0, q.id.0
+                        )));
+                    }
+                    if !quant_set.contains(node_id.0.as_str()) {
+                        return Err(EngineError::DagFirewallViolation(format!(
+                            "quant node '{}' references unknown quant node '{}'",
+                            q.id.0, node_id.0
+                        )));
+                    }
+                    q_adj
+                        .get_mut(node_id.0.as_str())
+                        .expect("exists")
+                        .push(q.id.0.as_str());
+                    *q_indeg.get_mut(q.id.0.as_str()).expect("exists") += 1;
+                }
+            }
+        }
+    }
+    for edge in extra_edges {
+        if quant_set.contains(edge.from.as_str()) && quant_set.contains(edge.to.as_str()) {
+            q_adj
+                .get_mut(edge.from.as_str())
+                .expect("exists")
+                .push(edge.to.as_str());
+            *q_indeg.get_mut(edge.to.as_str()).expect("exists") += 1;
+        }
+    }
+    let quant_order = topo_sort(&q_adj, &q_indeg, "quant_dag")?;
+
+    // Validate display node inputs and run Kahn's topological sort
+    let mut d_adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut d_indeg: BTreeMap<&str, usize> = BTreeMap::new();
+    for d in &display_dag.nodes {
+        d_adj.insert(d.id.0.as_str(), Vec::new());
+        d_indeg.insert(d.id.0.as_str(), 0);
+    }
+    for d in &display_dag.nodes {
+        for inp in &d.inputs {
+            match inp {
+                DisplayInputRef::RawAsset { asset_id, .. } => {
+                    if !raw_set.contains(asset_id.0.as_str()) {
+                        return Err(EngineError::DagFirewallViolation(format!(
+                            "display node '{}' references unknown raw asset '{}'",
+                            d.id.0, asset_id.0
+                        )));
+                    }
+                }
+                DisplayInputRef::QuantOutput { node_id } => {
+                    if !quant_set.contains(node_id.0.as_str()) {
+                        return Err(EngineError::DagFirewallViolation(format!(
+                            "display node '{}' references unknown quant node '{}'",
+                            d.id.0, node_id.0
+                        )));
+                    }
+                }
+                DisplayInputRef::DisplayOutput { node_id } => {
+                    if !display_set.contains(node_id.0.as_str()) {
+                        return Err(EngineError::DagFirewallViolation(format!(
+                            "display node '{}' references unknown display node '{}'",
+                            d.id.0, node_id.0
+                        )));
+                    }
+                    d_adj
+                        .get_mut(node_id.0.as_str())
+                        .expect("exists")
+                        .push(d.id.0.as_str());
+                    *d_indeg.get_mut(d.id.0.as_str()).expect("exists") += 1;
+                }
+            }
+        }
+    }
+    for edge in extra_edges {
+        if display_set.contains(edge.from.as_str()) && display_set.contains(edge.to.as_str()) {
+            d_adj
+                .get_mut(edge.from.as_str())
+                .expect("exists")
+                .push(edge.to.as_str());
+            *d_indeg.get_mut(edge.to.as_str()).expect("exists") += 1;
+        }
+    }
+    let display_order = topo_sort(&d_adj, &d_indeg, "display_dag")?;
+
+    Ok(PipelineValidationReport {
+        valid: true,
+        quant_execution_order: quant_order,
+        display_execution_order: display_order,
+        raw_asset_count: raw_asset_ids.len(),
+        quant_node_count: quant_dag.nodes.len(),
+        display_node_count: display_dag.nodes.len(),
+    })
+}
+
+fn topo_sort(
+    adj: &BTreeMap<&str, Vec<&str>>,
+    indeg_init: &BTreeMap<&str, usize>,
+    dag_name: &str,
+) -> EngineResult<Vec<String>> {
+    let mut indeg = indeg_init.clone();
+    let mut queue: VecDeque<&str> = indeg
+        .iter()
+        .filter(|(_, &deg)| deg == 0)
+        .map(|(&id, _)| id)
+        .collect();
+    let mut order = Vec::with_capacity(indeg.len());
+
+    while let Some(u) = queue.pop_front() {
+        order.push(u.to_string());
+        if let Some(neighbors) = adj.get(u) {
+            for &v in neighbors {
+                let d = indeg.get_mut(v).expect("exists");
+                *d -= 1;
+                if *d == 0 {
+                    queue.push_back(v);
+                }
+            }
+        }
+    }
+
+    if order.len() != indeg.len() {
+        return Err(EngineError::DagFirewallViolation(format!(
+            "cycle detected in {dag_name}"
+        )));
+    }
+    Ok(order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_valid_firewalled_pipeline() {
+        let raw = vec![RawAssetId("raw_blot_01".into())];
+        let qdag = QuantDag {
+            nodes: vec![
+                QuantNode {
+                    id: QuantNodeId("q_bg".into()),
+                    op: QuantOp::BackgroundSlidingParaboloid,
+                    inputs: vec![QuantInputRef::RawAsset {
+                        asset_id: RawAssetId("raw_blot_01".into()),
+                        channel: 0,
+                    }],
+                    params: serde_json::json!({ "radius_px": 50 }),
+                },
+                QuantNode {
+                    id: QuantNodeId("q_lanes".into()),
+                    op: QuantOp::BlotQuantifyLanes,
+                    inputs: vec![QuantInputRef::QuantOutput {
+                        node_id: QuantNodeId("q_bg".into()),
+                    }],
+                    params: serde_json::json!({}),
+                },
+            ],
+        };
+        let ddag = DisplayDag {
+            display_groups: vec![],
+            nodes: vec![DisplayNode {
+                id: DisplayNodeId("d_lut".into()),
+                op: DisplayOp::LinearWindowLut,
+                inputs: vec![DisplayInputRef::RawAsset {
+                    asset_id: RawAssetId("raw_blot_01".into()),
+                    channel: 0,
+                }],
+                display_group: None,
+                params: serde_json::json!({ "min": 100, "max": 50000 }),
+            }],
+        };
+
+        let rep = validate_pipeline(&raw, &qdag, &ddag, &[]).unwrap();
+        assert!(rep.valid);
+        assert_eq!(rep.quant_execution_order, vec!["q_bg", "q_lanes"]);
+        assert_eq!(rep.display_execution_order, vec!["d_lut"]);
+
+        // Adding a Display -> Quant edge MUST be rejected!
+        let err = validate_pipeline(
+            &raw,
+            &qdag,
+            &ddag,
+            &[PipelineEdge {
+                from: "d_lut".into(),
+                to: "q_lanes".into(),
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngineError::DagFirewallViolation(_)));
+    }
+
+    #[test]
+    fn test_forbidden_retouch_op_rejected() {
+        let raw = vec![RawAssetId("raw_01".into())];
+        let qdag = QuantDag::default();
+        let ddag = DisplayDag {
+            display_groups: vec![],
+            nodes: vec![DisplayNode {
+                id: DisplayNodeId("d_bad".into()),
+                op: DisplayOp::Custom("photoshop.clone_stamp".into()),
+                inputs: vec![DisplayInputRef::RawAsset {
+                    asset_id: RawAssetId("raw_01".into()),
+                    channel: 0,
+                }],
+                display_group: None,
+                params: serde_json::json!({}),
+            }],
+        };
+        let err = validate_pipeline(&raw, &qdag, &ddag, &[]).unwrap_err();
+        assert!(matches!(err, EngineError::ForbiddenOperation(_)));
+    }
+}

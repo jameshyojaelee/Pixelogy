@@ -1,0 +1,14 @@
+# Shared Cargo configuration for Pixelogy workspace and Tauri desktop crate.
+# Centralizing wasm32 SIMD128 flags here (instead of ad-hoc RUSTFLAGS env vars)
+# guarantees identical compiler fingerprints across `cargo check/clippy/test
+# --target wasm32-unknown-unknown` and `wasm-pack build/test`, preventing
+# duplicate target/ artifact rebuilds.
+
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]
+
+# Keep dev/test/clippy target/ directories lean (< 5 GB) by omitting DWARF
+# debuginfo for external third-party crates while retaining full debuginfo
+# for workspace crates and leaving release profiles untouched.
+[profile.dev.package."*"]
+debug = false

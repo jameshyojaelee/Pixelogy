@@ -1,0 +1,1714 @@
+{
+  "generated_at_utc": "2026-12-20T16:15:18.829581+00:00",
+  "cli_binary": "pixelogy-hpc",
+  "cli_version": "pixelogy-hpc 0.1.0",
+  "total_wall_seconds": 100.39,
+  "license_policy": "Strictly permissive public datasets ONLY: Public Domain (NIH), CC0 1.0 (Broad BBBC039/BBBC038, OpenSlide Aperio), CC-BY-4.0 (OME 2016-06), BSD-3/No-known-restrictions (CMMI/scikit-image), and MIT (NiBabel). ZERO CC-BY-NC, TissueNet, MoNuSeg, PanNuke, or LIVECell.",
+  "transparency_note": "All 3D Z-stack, pixel classification, EM, microbiology, FISH, comet, IHC/histology, DICOM/NIfTI codec, and manuscript negative-control runs execute directly on unmodified real public datasets. Manuscript positive controls apply controlled adversarial transformations (exact copy, 90-deg rotation, H-flip, 160x160 crop, and vertical blot splice seam) to real Public Domain NIH blobs.gif and gel.tif in /tmp/. AVI codec verification uses controlled standard MJPG & BI_RGB RIFF/AVI round-trips encoded from real Public Domain NIH confocal-series.tif frames. Cavalieri stereology and 3D tumor VOI runs apply derived/geometric masks over real Public Domain NIH mri-stack.tif and MIT NiBabel anatomical.nii.",
+  "summary": {
+    "total_checks": 82,
+    "total_passed": 82,
+    "overall_pass_rate_pct": 100.0,
+    "v2_engine_runs_total": 65,
+    "v2_engine_runs_passed": 65,
+    "medical_video_codecs_total": 9,
+    "medical_video_codecs_passed": 9,
+    "manuscript_checks_total": 8,
+    "manuscript_checks_passed": 8,
+    "manuscript_negative_bbbc039_fp_rate_pct": 0.0,
+    "manuscript_negative_mixed_fp_rate_pct": 0.0,
+    "manuscript_positive_recall_pct": 100.0,
+    "ruo_checks_total": 22,
+    "ruo_checks_verified": 22,
+    "panics_or_crashes": 0,
+    "nan_or_inf_outputs": 0,
+    "engine_latency_ms": {
+      "p50": 80.33,
+      "p95": 1774.77,
+      "max": 17060.94
+    }
+  },
+  "suites": {
+    "suite_1_3d_deconv_objects3d_vesselness": {
+      "suite": "3d_deconv_objects3d_vesselness",
+      "total": 10,
+      "passed": 10,
+      "pass_rate_pct": 100.0,
+      "median_latency_ms": 1180.71,
+      "runs": [
+        {
+          "id": "deconv_3d_confocal_series",
+          "assay": "deconv",
+          "dataset": "NIH ImageJ confocal-series.tif",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/confocal-series/confocal-series.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 17060.94,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "dims": "400x400x25",
+            "iterations": 10,
+            "sharpening_ratio": 1.405,
+            "flux_relative_error": 0.000301
+          },
+          "error": ""
+        },
+        {
+          "id": "objects3d_confocal_series",
+          "assay": "objects3d",
+          "dataset": "NIH ImageJ confocal-series.tif",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/confocal-series/confocal-series.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 760.42,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "dims": "400x400x25",
+            "object_count": 29,
+            "median_volume_um3": 0.017,
+            "median_sphericity": 0.6472,
+            "threshold_used": 48.426
+          },
+          "error": ""
+        },
+        {
+          "id": "vesselness_3d_confocal_series",
+          "assay": "vesselness",
+          "dataset": "NIH ImageJ confocal-series.tif",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/confocal-series/confocal-series.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 1601.0,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "dims": "400x400x25",
+            "mode": "3d",
+            "max_response": 0.33344,
+            "mean_response": 0.000854,
+            "scales": [
+              1.0,
+              2.0
+            ]
+          },
+          "error": ""
+        },
+        {
+          "id": "deconv_3d_mitosis",
+          "assay": "deconv",
+          "dataset": "NIH ImageJ mitosis.tif",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/mitosis.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 1789.39,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "dims": "171x196x5",
+            "iterations": 10,
+            "sharpening_ratio": 1.3844,
+            "flux_relative_error": 1.7e-05
+          },
+          "error": ""
+        },
+        {
+          "id": "objects3d_mitosis",
+          "assay": "objects3d",
+          "dataset": "NIH ImageJ mitosis.tif",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/mitosis.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 169.52,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "dims": "171x196x5",
+            "object_count": 1,
+            "median_volume_um3": 0.91,
+            "median_sphericity": 0.3475,
+            "threshold_used": 8887.848
+          },
+          "error": ""
+        },
+        {
+          "id": "vesselness_3d_mitosis",
+          "assay": "vesselness",
+          "dataset": "NIH ImageJ mitosis.tif",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/mitosis.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 230.37,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "dims": "171x196x5",
+            "mode": "3d",
+            "max_response": 0.21269,
+            "mean_response": 0.000324,
+            "scales": [
+              1.0,
+              2.0
+            ]
+          },
+          "error": ""
+        },
+        {
+          "id": "deconv_3d_ome_z_series",
+          "assay": "deconv",
+          "dataset": "OME 2016-06 multi-channel-z-series.ome.tif",
+          "license": "CC-BY-4.0",
+          "file": "ome_tiff_2016_06/artificial/multi-channel-z-series.ome.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 2754.85,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "dims": "439x167x5",
+            "iterations": 8,
+            "sharpening_ratio": 1.3681,
+            "flux_relative_error": 0.0
+          },
+          "error": ""
+        },
+        {
+          "id": "objects3d_ome_z_series",
+          "assay": "objects3d",
+          "dataset": "OME 2016-06 multi-channel-z-series.ome.tif",
+          "license": "CC-BY-4.0",
+          "file": "ome_tiff_2016_06/artificial/multi-channel-z-series.ome.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 100.66,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "dims": "439x167x5",
+            "object_count": 13,
+            "median_volume_um3": 1065.0,
+            "median_sphericity": 0.6957,
+            "threshold_used": 46.363
+          },
+          "error": ""
+        },
+        {
+          "id": "vesselness_2d_rat_neuron",
+          "assay": "vesselness",
+          "dataset": "NIH ImageJ Rat_Hippocampal_Neuron.tif",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/Rat_Hippocampal_Neuron/Rat_Hippocampal_Neuron.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 79.83,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "dims": "512x512x1",
+            "mode": "2d",
+            "max_response": 0.59668,
+            "mean_response": 0.000968,
+            "scales": [
+              1.0,
+              2.0,
+              3.0
+            ]
+          },
+          "error": ""
+        },
+        {
+          "id": "deconv_2d_bbbc039_hoechst",
+          "assay": "deconv",
+          "dataset": "Broad BBBC039v1 Hoechst",
+          "license": "CC0 1.0",
+          "file": "bbbc039/images/images/IXMtest_A02_s1_w1051DAA7C-7042-435F-99F0-1E847D9B42CB.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 1716.28,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "dims": "696x520x1",
+            "iterations": 12,
+            "sharpening_ratio": 1.2086,
+            "flux_relative_error": 8.1e-05
+          },
+          "error": ""
+        }
+      ]
+    },
+    "suite_2_classifier_em_microbio_fish_comet": {
+      "suite": "classifier_em_microbio_fish_comet",
+      "total": 33,
+      "passed": 33,
+      "pass_rate_pct": 100.0,
+      "median_latency_ms": 59.07,
+      "runs": [
+        {
+          "id": "classify_pixels_bbbc039_1",
+          "assay": "classify-pixels",
+          "dataset": "Broad BBBC039v1 Hoechst (sparse GT brush)",
+          "license": "CC0 1.0",
+          "file": "bbbc039/images/images/IXMtest_A02_s1_w1051DAA7C-7042-435F-99F0-1E847D9B42CB.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 158.21,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "sparse_brush_pixels": 300,
+            "oob_accuracy": 0.98,
+            "gt_fg_area_pct": 19.53,
+            "pred_fg_area_pct": 20.17
+          },
+          "error": ""
+        },
+        {
+          "id": "classify_pixels_bbbc039_2",
+          "assay": "classify-pixels",
+          "dataset": "Broad BBBC039v1 Hoechst (sparse GT brush)",
+          "license": "CC0 1.0",
+          "file": "bbbc039/images/images/IXMtest_A06_s6_w1B9577918-4973-4A87-BA73-A168AA755527.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 172.58,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "sparse_brush_pixels": 300,
+            "oob_accuracy": 0.9933,
+            "gt_fg_area_pct": 13.03,
+            "pred_fg_area_pct": 14.07
+          },
+          "error": ""
+        },
+        {
+          "id": "classify_pixels_bbbc039_3",
+          "assay": "classify-pixels",
+          "dataset": "Broad BBBC039v1 Hoechst (sparse GT brush)",
+          "license": "CC0 1.0",
+          "file": "bbbc039/images/images/IXMtest_A09_s1_w1CE70AD49-290D-4312-82E6-CDC717F32637.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 171.97,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "sparse_brush_pixels": 300,
+            "oob_accuracy": 0.9667,
+            "gt_fg_area_pct": 28.05,
+            "pred_fg_area_pct": 31.95
+          },
+          "error": ""
+        },
+        {
+          "id": "classify_pixels_bbbc039_transfer",
+          "assay": "classify-pixels",
+          "dataset": "Broad BBBC039v1 held-out transfer",
+          "license": "CC0 1.0",
+          "file": "bbbc039/images/images/IXMtest_A12_s7_w1EAEEA614-51ED-43B3-A4FF-088730911E4C.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 148.8,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "mode": "saved_model_transfer",
+            "gt_fg_area_pct": 4.53,
+            "pred_fg_area_pct": 4.48,
+            "class_pixel_counts": [
+              345722,
+              16198
+            ]
+          },
+          "error": ""
+        },
+        {
+          "id": "classify_pixels_bbbc038_fluo",
+          "assay": "classify-pixels",
+          "dataset": "Broad BBBC038v1 (fluo)",
+          "license": "CC0 1.0",
+          "file": "bbbc038_train/00071198d059ba7f5914a526d124d28e6d010c92466da21d4a04cd5413362552/images/00071198d059ba7f5914a526d124d28e6d010c92466da21d4a04cd5413362552.png",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 56.09,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "oob_accuracy": 0.9733,
+            "gt_fg_area_pct": 8.72,
+            "pred_fg_area_pct": 11.33
+          },
+          "error": ""
+        },
+        {
+          "id": "classify_pixels_bbbc038_he",
+          "assay": "classify-pixels",
+          "dataset": "Broad BBBC038v1 (he)",
+          "license": "CC0 1.0",
+          "file": "bbbc038_train/00ae65c1c6631ae6f2be1a449902976e6eb8483bf6b0740d00530220832c6d3e/images/00ae65c1c6631ae6f2be1a449902976e6eb8483bf6b0740d00530220832c6d3e.png",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 90.48,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "oob_accuracy": 0.9567,
+            "gt_fg_area_pct": 35.86,
+            "pred_fg_area_pct": 39.72
+          },
+          "error": ""
+        },
+        {
+          "id": "classify_pixels_nih_blobs",
+          "assay": "classify-pixels",
+          "dataset": "NIH ImageJ blobs.gif",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/blobs.gif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 40.28,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "oob_accuracy": 0.9958
+          },
+          "error": ""
+        },
+        {
+          "id": "em_vesicles_nih_blobs",
+          "assay": "em:vesicles",
+          "dataset": "NIH ImageJ blobs.gif",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/blobs.gif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 18.37,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "particle_count": 5,
+            "d50_nm": 156.76,
+            "mean_diameter_nm": 380.41,
+            "cv_pct": 144.14
+          },
+          "error": ""
+        },
+        {
+          "id": "em_vesicles_nih_particles",
+          "assay": "em:vesicles",
+          "dataset": "NIH ImageJ particles.gif",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/particles.gif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 407.57,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "particle_count": 2993,
+            "d50_nm": 33.38,
+            "mean_diameter_nm": 43.92,
+            "cv_pct": 68.3
+          },
+          "error": ""
+        },
+        {
+          "id": "em_vesicles_nih_tem_filter",
+          "assay": "em:vesicles",
+          "dataset": "NIH ImageJ TEM_filter_sample.jpg",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/TEM_filter_sample.jpg",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 35.95,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "particle_count": 40,
+            "d50_nm": 13.54,
+            "mean_diameter_nm": 16.2,
+            "cv_pct": 55.93
+          },
+          "error": ""
+        },
+        {
+          "id": "em_vesicles_nih_smartsem",
+          "assay": "em:vesicles",
+          "dataset": "NIH ImageJ SmartSEMSample.tif",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/SmartSEMSample.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 263.48,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "particle_count": 806,
+            "d50_nm": 131.59,
+            "mean_diameter_nm": 137.1,
+            "cv_pct": 63.56
+          },
+          "error": ""
+        },
+        {
+          "id": "em_vesicles_nih_embryos",
+          "assay": "em:vesicles",
+          "dataset": "NIH ImageJ embryos.jpg",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/embryos.jpg",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 346.45,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "particle_count": 42,
+            "d50_nm": 546.53,
+            "mean_diameter_nm": 431.75,
+            "cv_pct": 50.76
+          },
+          "error": ""
+        },
+        {
+          "id": "em_fft_nih_tem_filter",
+          "assay": "em:fft-dspacing",
+          "dataset": "NIH ImageJ TEM_filter_sample.jpg",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/TEM_filter_sample.jpg",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 41.59,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "peaks_detected": 1,
+            "primary_d_spacing_nm": 10.6888,
+            "primary_d_spacing_angstrom": 106.89,
+            "radial_bins": 208
+          },
+          "error": ""
+        },
+        {
+          "id": "em_fft_nih_smartsem",
+          "assay": "em:fft-dspacing",
+          "dataset": "NIH ImageJ SmartSEMSample.tif",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/SmartSEMSample.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 171.48,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "peaks_detected": 1,
+            "primary_d_spacing_nm": 3.0035,
+            "primary_d_spacing_angstrom": 30.04,
+            "radial_bins": 384
+          },
+          "error": ""
+        },
+        {
+          "id": "em_fft_nih_diatoms",
+          "assay": "em:fft-dspacing",
+          "dataset": "NIH ImageJ Diatoms.jpg",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/Diatoms.jpg",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 51.14,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "peaks_detected": 5,
+            "primary_d_spacing_nm": 7.5474,
+            "primary_d_spacing_angstrom": 75.47,
+            "radial_bins": 243
+          },
+          "error": ""
+        },
+        {
+          "id": "em_fft_nih_aupbsn",
+          "assay": "em:fft-dspacing",
+          "dataset": "NIH ImageJ AuPbSn40.jpg",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/AuPbSn40.jpg",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 46.95,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "peaks_detected": 0,
+            "primary_d_spacing_nm": null,
+            "primary_d_spacing_angstrom": null,
+            "radial_bins": 206
+          },
+          "error": ""
+        },
+        {
+          "id": "microbio_plaque_cell_colony",
+          "assay": "microbio:viral-plaque",
+          "dataset": "NIH ImageJ Cell_Colony.jpg",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/Cell_Colony.jpg",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 38.33,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "well_count": 1,
+            "total_plaques": 127,
+            "overall_mean_pfu_per_ml": 1270.0
+          },
+          "error": ""
+        },
+        {
+          "id": "microbio_plaque_cell_colony2",
+          "assay": "microbio:viral-plaque",
+          "dataset": "NIH ImageJ Cell_Colony2.jpg",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/Cell_Colony2.jpg",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 41.76,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "well_count": 1,
+            "total_plaques": 137,
+            "overall_mean_pfu_per_ml": 1370.0
+          },
+          "error": ""
+        },
+        {
+          "id": "microbio_elispot_cell_colony",
+          "assay": "microbio:elispot",
+          "dataset": "NIH ImageJ Cell_Colony.jpg",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/Cell_Colony.jpg",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 50.08,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "well_count": 1
+          },
+          "error": ""
+        },
+        {
+          "id": "microbio_elispot_dot_blot",
+          "assay": "microbio:elispot",
+          "dataset": "NIH ImageJ Dot_Blot.jpg",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/Dot_Blot.jpg",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 59.07,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "well_count": 1
+          },
+          "error": ""
+        },
+        {
+          "id": "microbio_xgal_embryos",
+          "assay": "microbio:colony-xgal",
+          "dataset": "NIH ImageJ embryos.jpg",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/embryos.jpg",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 464.01,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "total_colonies": 109,
+            "blue_count": 0,
+            "white_count": 109
+          },
+          "error": ""
+        },
+        {
+          "id": "microbio_transwell_blobs",
+          "assay": "microbio:transwell",
+          "dataset": "NIH ImageJ blobs.gif",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/blobs.gif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 17.21,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "invading_cell_count": 50
+          },
+          "error": ""
+        },
+        {
+          "id": "microbio_transwell_particles",
+          "assay": "microbio:transwell",
+          "dataset": "NIH ImageJ particles.gif",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/particles.gif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 363.19,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "invading_cell_count": 559
+          },
+          "error": ""
+        },
+        {
+          "id": "microbio_kirby_bauer_dot_blot",
+          "assay": "microbio:kirby-bauer",
+          "dataset": "NIH ImageJ Dot_Blot.jpg",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/Dot_Blot.jpg",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 12.91,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "disk_count": 0
+          },
+          "error": ""
+        },
+        {
+          "id": "microbio_organoid_fluo_cells",
+          "assay": "microbio:organoid",
+          "dataset": "NIH ImageJ FluorescentCells.tif",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/FluorescentCells/FluorescentCells.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 59.71,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "calcein_shell_to_core_ratio": 2.0585,
+            "area_um2": 150036.0
+          },
+          "error": ""
+        },
+        {
+          "id": "fish_bbbc039_1",
+          "assay": "fish",
+          "dataset": "Broad BBBC039v1 Hoechst",
+          "license": "CC0 1.0",
+          "file": "bbbc039/images/images/IXMtest_A02_s1_w1051DAA7C-7042-435F-99F0-1E847D9B42CB.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 287.69,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "ruo_notice_verified": true,
+            "cell_count": 97,
+            "total_primary_dots_in_cells": 1223,
+            "mean_dots_per_cell": 12.608,
+            "rnascope_h_score": 284.54
+          },
+          "error": ""
+        },
+        {
+          "id": "fish_bbbc039_2",
+          "assay": "fish",
+          "dataset": "Broad BBBC039v1 Hoechst",
+          "license": "CC0 1.0",
+          "file": "bbbc039/images/images/IXMtest_A06_s6_w1B9577918-4973-4A87-BA73-A168AA755527.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 196.47,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "ruo_notice_verified": true,
+            "cell_count": 73,
+            "total_primary_dots_in_cells": 985,
+            "mean_dots_per_cell": 13.493,
+            "rnascope_h_score": 302.74
+          },
+          "error": ""
+        },
+        {
+          "id": "fish_nih_fluorescent_cells",
+          "assay": "fish",
+          "dataset": "NIH ImageJ FluorescentCells.tif",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/FluorescentCells/FluorescentCells.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 273.26,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "ruo_notice_verified": true,
+            "cell_count": 195,
+            "total_primary_dots_in_cells": 60,
+            "mean_dots_per_cell": 0.308,
+            "rnascope_h_score": 12.82
+          },
+          "error": ""
+        },
+        {
+          "id": "fish_nih_hela_cells",
+          "assay": "fish",
+          "dataset": "NIH ImageJ hela-cells.tif",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/hela-cells/hela-cells.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 309.47,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "ruo_notice_verified": true,
+            "cell_count": 103,
+            "total_primary_dots_in_cells": 84,
+            "mean_dots_per_cell": 0.816,
+            "rnascope_h_score": 34.95
+          },
+          "error": ""
+        },
+        {
+          "id": "comet_bbbc039_1",
+          "assay": "comet",
+          "dataset": "Broad BBBC039v1 Hoechst",
+          "license": "CC0 1.0",
+          "file": "bbbc039/images/images/IXMtest_A02_s1_w1051DAA7C-7042-435F-99F0-1E847D9B42CB.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 56.54,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "comet_count": 59,
+            "mean_pct_tail_dna": 0.0,
+            "mean_olive_tail_moment": 0.0
+          },
+          "error": ""
+        },
+        {
+          "id": "comet_bbbc039_2",
+          "assay": "comet",
+          "dataset": "Broad BBBC039v1 Hoechst",
+          "license": "CC0 1.0",
+          "file": "bbbc039/images/images/IXMtest_A06_s6_w1B9577918-4973-4A87-BA73-A168AA755527.tif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 51.39,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "comet_count": 43,
+            "mean_pct_tail_dna": 0.0,
+            "mean_olive_tail_moment": 0.0
+          },
+          "error": ""
+        },
+        {
+          "id": "comet_bbbc038_fluo_1",
+          "assay": "comet",
+          "dataset": "Broad BBBC038v1 Fluorescence",
+          "license": "CC0 1.0",
+          "file": "bbbc038_train/00071198d059ba7f5914a526d124d28e6d010c92466da21d4a04cd5413362552/images/00071198d059ba7f5914a526d124d28e6d010c92466da21d4a04cd5413362552.png",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 13.36,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "comet_count": 1,
+            "mean_pct_tail_dna": 0.0,
+            "mean_olive_tail_moment": 0.0
+          },
+          "error": ""
+        },
+        {
+          "id": "comet_nih_blobs",
+          "assay": "comet",
+          "dataset": "NIH ImageJ blobs.gif",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/blobs.gif",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 12.02,
+          "panic": false,
+          "nan_or_inf": false,
+          "metrics": {
+            "comet_count": 0,
+            "mean_pct_tail_dna": 0.0,
+            "mean_olive_tail_moment": 0.0
+          },
+          "error": ""
+        }
+      ]
+    },
+    "suite_3_pathology_ihc_stain_stereology_ruo": {
+      "suite": "pathology_ihc_stain_stereology_ruo",
+      "total": 14,
+      "passed": 14,
+      "pass_rate_pct": 100.0,
+      "ruo_notice_verified_count": 14,
+      "ruo_notice_all_present": true,
+      "median_latency_ms": 77.51,
+      "runs": [
+        {
+          "id": "pathology_ihc_ki67_cmmi",
+          "assay": "pathology:ihc",
+          "dataset": "CMMI / scikit-image ihc.png",
+          "license": "No known restrictions / BSD-3",
+          "file": "skimage_ihc/ihc_hdab.png",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 81.69,
+          "panic": false,
+          "nan_or_inf": false,
+          "ruo_notice_verified": true,
+          "metrics": {
+            "ruo_notice_verified": true,
+            "total_cells": 388,
+            "positive_cell_pct": 100.0,
+            "h_score": 217.268,
+            "ki67_positive_pct": 100.0,
+            "tissue_fraction": 0.7856,
+            "reconstruction_rmse": 0.0453
+          },
+          "error": ""
+        },
+        {
+          "id": "pathology_ihc_her2_cmmi",
+          "assay": "pathology:ihc",
+          "dataset": "CMMI / scikit-image ihc.png",
+          "license": "No known restrictions / BSD-3",
+          "file": "skimage_ihc/ihc_hdab.png",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 67.32,
+          "panic": false,
+          "nan_or_inf": false,
+          "ruo_notice_verified": true,
+          "metrics": {
+            "ruo_notice_verified": true,
+            "total_cells": 183,
+            "positive_cell_pct": 41.5301,
+            "h_score": 75.9563,
+            "tissue_fraction": 0.7856,
+            "reconstruction_rmse": 0.0453,
+            "her2_score": "2+"
+          },
+          "error": ""
+        },
+        {
+          "id": "pathology_ihc_er_pr_allred_cmmi",
+          "assay": "pathology:ihc",
+          "dataset": "CMMI / scikit-image ihc.png",
+          "license": "No known restrictions / BSD-3",
+          "file": "skimage_ihc/ihc_hdab.png",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 73.6,
+          "panic": false,
+          "nan_or_inf": false,
+          "ruo_notice_verified": true,
+          "metrics": {
+            "ruo_notice_verified": true,
+            "total_cells": 388,
+            "positive_cell_pct": 100.0,
+            "h_score": 217.268,
+            "tissue_fraction": 0.7856,
+            "reconstruction_rmse": 0.0453,
+            "allred_total_score": 7
+          },
+          "error": ""
+        },
+        {
+          "id": "pathology_ihc_pdl1_cmmi",
+          "assay": "pathology:ihc",
+          "dataset": "CMMI / scikit-image ihc.png",
+          "license": "No known restrictions / BSD-3",
+          "file": "skimage_ihc/ihc_hdab.png",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 65.91,
+          "panic": false,
+          "nan_or_inf": false,
+          "ruo_notice_verified": true,
+          "metrics": {
+            "ruo_notice_verified": true,
+            "total_cells": 183,
+            "positive_cell_pct": 42.0765,
+            "h_score": 75.9563,
+            "tissue_fraction": 0.7856,
+            "reconstruction_rmse": 0.0453,
+            "pdl1_tps_pct": 28.17,
+            "pdl1_cps": 100.0
+          },
+          "error": ""
+        },
+        {
+          "id": "pathology_stain_massons_trichrome_cmmi",
+          "assay": "pathology:stain",
+          "dataset": "CMMI / scikit-image ihc.png",
+          "license": "No known restrictions / BSD-3",
+          "file": "skimage_ihc/ihc_hdab.png",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 66.73,
+          "panic": false,
+          "nan_or_inf": false,
+          "ruo_notice_verified": true,
+          "metrics": {
+            "ruo_notice_verified": true,
+            "positive_area_pct": 13.4299,
+            "tissue_fraction": 0.7856,
+            "reconstruction_rmse": 0.0055
+          },
+          "error": ""
+        },
+        {
+          "id": "pathology_stain_picrosirius_red_cmmi",
+          "assay": "pathology:stain",
+          "dataset": "CMMI / scikit-image ihc.png",
+          "license": "No known restrictions / BSD-3",
+          "file": "skimage_ihc/ihc_hdab.png",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 90.42,
+          "panic": false,
+          "nan_or_inf": false,
+          "ruo_notice_verified": true,
+          "metrics": {
+            "ruo_notice_verified": true,
+            "positive_area_pct": 71.6144,
+            "tissue_fraction": 0.7856,
+            "reconstruction_rmse": 0.0023
+          },
+          "error": ""
+        },
+        {
+          "id": "pathology_stain_oil_red_o_cmmi",
+          "assay": "pathology:stain",
+          "dataset": "CMMI / scikit-image ihc.png",
+          "license": "No known restrictions / BSD-3",
+          "file": "skimage_ihc/ihc_hdab.png",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 80.33,
+          "panic": false,
+          "nan_or_inf": false,
+          "ruo_notice_verified": true,
+          "metrics": {
+            "ruo_notice_verified": true,
+            "positive_area_pct": 66.5267,
+            "tissue_fraction": 0.7856,
+            "reconstruction_rmse": 0.1112
+          },
+          "error": ""
+        },
+        {
+          "id": "pathology_stain_alizarin_red_cmmi",
+          "assay": "pathology:stain",
+          "dataset": "CMMI / scikit-image ihc.png",
+          "license": "No known restrictions / BSD-3",
+          "file": "skimage_ihc/ihc_hdab.png",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 74.69,
+          "panic": false,
+          "nan_or_inf": false,
+          "ruo_notice_verified": true,
+          "metrics": {
+            "ruo_notice_verified": true,
+            "positive_area_pct": 70.8728,
+            "tissue_fraction": 0.7856,
+            "reconstruction_rmse": 0.0955
+          },
+          "error": ""
+        },
+        {
+          "id": "pathology_stain_sa_beta_gal_cmmi",
+          "assay": "pathology:stain",
+          "dataset": "CMMI / scikit-image ihc.png",
+          "license": "No known restrictions / BSD-3",
+          "file": "skimage_ihc/ihc_hdab.png",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 116.21,
+          "panic": false,
+          "nan_or_inf": false,
+          "ruo_notice_verified": true,
+          "metrics": {
+            "ruo_notice_verified": true,
+            "positive_area_pct": 34.7495,
+            "tissue_fraction": 0.7856,
+            "reconstruction_rmse": 0.001
+          },
+          "error": ""
+        },
+        {
+          "id": "pathology_ihc_ki67_aperio_svs",
+          "assay": "pathology:ihc",
+          "dataset": "OpenSlide Aperio CMU-1-Small-Region.svs",
+          "license": "CC0 1.0",
+          "file": "openslide_aperio/CMU-1-Small-Region.svs",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 1307.95,
+          "panic": false,
+          "nan_or_inf": false,
+          "ruo_notice_verified": true,
+          "metrics": {
+            "ruo_notice_verified": true,
+            "total_cells": 41,
+            "positive_cell_pct": 100.0,
+            "h_score": 300.0,
+            "ki67_positive_pct": 100.0,
+            "tissue_fraction": 0.3369,
+            "reconstruction_rmse": 0.2517
+          },
+          "error": ""
+        },
+        {
+          "id": "pathology_ihc_her2_aperio_svs",
+          "assay": "pathology:ihc",
+          "dataset": "OpenSlide Aperio CMU-1-Small-Region.svs",
+          "license": "CC0 1.0",
+          "file": "openslide_aperio/CMU-1-Small-Region.svs",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 1177.5,
+          "panic": false,
+          "nan_or_inf": false,
+          "ruo_notice_verified": true,
+          "metrics": {
+            "ruo_notice_verified": true,
+            "total_cells": 31,
+            "positive_cell_pct": 100.0,
+            "h_score": 183.871,
+            "tissue_fraction": 0.3369,
+            "reconstruction_rmse": 0.2517,
+            "her2_score": "2+"
+          },
+          "error": ""
+        },
+        {
+          "id": "pathology_stain_trichrome_aperio_svs",
+          "assay": "pathology:stain",
+          "dataset": "OpenSlide Aperio CMU-1-Small-Region.svs",
+          "license": "CC0 1.0",
+          "file": "openslide_aperio/CMU-1-Small-Region.svs",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 1637.75,
+          "panic": false,
+          "nan_or_inf": false,
+          "ruo_notice_verified": true,
+          "metrics": {
+            "ruo_notice_verified": true,
+            "positive_area_pct": 57.7688,
+            "tissue_fraction": 0.3369,
+            "reconstruction_rmse": 0.0647
+          },
+          "error": ""
+        },
+        {
+          "id": "pathology_ihc_ki67_bbbc038_he",
+          "assay": "pathology:ihc",
+          "dataset": "Broad BBBC038v1 Brightfield H&E",
+          "license": "CC0 1.0",
+          "file": "bbbc038_train/00ae65c1c6631ae6f2be1a449902976e6eb8483bf6b0740d00530220832c6d3e/images/00ae65c1c6631ae6f2be1a449902976e6eb8483bf6b0740d00530220832c6d3e.png",
+          "data_origin": "real_public_unmodified",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 22.39,
+          "panic": false,
+          "nan_or_inf": false,
+          "ruo_notice_verified": true,
+          "metrics": {
+            "ruo_notice_verified": true,
+            "total_cells": 67,
+            "positive_cell_pct": 100.0,
+            "h_score": 158.209,
+            "ki67_positive_pct": 100.0,
+            "tissue_fraction": 0.5091,
+            "reconstruction_rmse": 0.2207
+          },
+          "error": ""
+        },
+        {
+          "id": "pathology_cavalieri_nih_mri_stack",
+          "assay": "pathology:cavalieri",
+          "dataset": "NIH ImageJ mri-stack.tif (derived tissue mask stack)",
+          "license": "Public Domain (NIH)",
+          "file": "nih_imagej/mri-stack/mri-stack.tif",
+          "data_origin": "derived_mask_from_real_public",
+          "pass": true,
+          "exit_code": 0,
+          "latency_ms": 12.99,
+          "panic": false,
+          "nan_or_inf": false,
+          "ruo_notice_verified": true,
+          "metrics": {
+            "ruo_notice_verified": true,
+            "estimated_volume_um3": 575300000.0
+          },
+          "error": ""
+        }
+      ]
+    },
+    "suite_4_manuscript_integrity_stress_test": {
+      "suite": "manuscript_integrity_stress_test",
+      "negative_control_bbbc039_10_full": {
+        "panel_count": 10,
+        "data_origin": "real_public_unmodified",
+        "scanner_mode": "cross_panel + intra_panel + splice_seams (tile_sizes=[48], stride_px=48)",
+        "exit_code": 0,
+        "latency_ms": 41564.11,
+        "total_matches": 0,
+        "total_splice_seams": 0,
+        "clean": true,
+        "false_positive_rate_pct": 0.0,
+        "pass": true,
+        "sources": [
+          "bbbc039/images/images/IXMtest_A02_s1_w1051DAA7C-7042-435F-99F0-1E847D9B42CB.tif",
+          "bbbc039/images/images/IXMtest_A06_s6_w1B9577918-4973-4A87-BA73-A168AA755527.tif",
+          "bbbc039/images/images/IXMtest_A09_s1_w1CE70AD49-290D-4312-82E6-CDC717F32637.tif",
+          "bbbc039/images/images/IXMtest_A12_s7_w1EAEEA614-51ED-43B3-A4FF-088730911E4C.tif",
+          "bbbc039/images/images/IXMtest_A15_s5_w1825174D4-ED30-490C-9635-6196417D6C9D.tif",
+          "bbbc039/images/images/IXMtest_A16_s2_w15AF20A10-82AE-48FA-AC50-7AE8AC3AA544.tif",
+          "bbbc039/images/images/IXMtest_A16_s3_w1032BE329-E21B-4E1B-B4B8-58700685EE0C.tif",
+          "bbbc039/images/images/IXMtest_A18_s1_w1BFDF1C94-9C1F-4F5F-BBC1-05196333B1BF.tif",
+          "bbbc039/images/images/IXMtest_A20_s4_w153DE191F-B112-471B-AC0A-FAD27990714B.tif",
+          "bbbc039/images/images/IXMtest_A21_s1_w1D8BF2790-C628-4109-94AF-DF6D8A3480B6.tif"
+        ]
+      },
+      "negative_control_mixed_10_duplication": {
+        "panel_count": 10,
+        "data_origin": "real_public_unmodified",
+        "scanner_mode": "cross_panel + intra_panel (`--no-splice`, tile_sizes=[48], stride_px=48)",
+        "exit_code": 0,
+        "latency_ms": 3455.16,
+        "total_matches": 0,
+        "total_splice_seams": 0,
+        "clean": true,
+        "false_positive_rate_pct": 0.0,
+        "pass": true,
+        "sources": [
+          "bbbc038_train/00071198d059ba7f5914a526d124d28e6d010c92466da21d4a04cd5413362552/images/00071198d059ba7f5914a526d124d28e6d010c92466da21d4a04cd5413362552.png",
+          "bbbc038_train/003cee89357d9fe13516167fd67b609a164651b21934585648c740d2c3d86dc1/images/003cee89357d9fe13516167fd67b609a164651b21934585648c740d2c3d86dc1.png",
+          "bbbc038_train/0280fa8f60f6bcae0f97d93c28f60be194f9309ff610dc5845e60455b0f87c21/images/0280fa8f60f6bcae0f97d93c28f60be194f9309ff610dc5845e60455b0f87c21.png",
+          "bbbc038_train/0287e7ee5b007c91ae2bd7628d09735e70496bc6127ecb7f3dd043e04ce37426/images/0287e7ee5b007c91ae2bd7628d09735e70496bc6127ecb7f3dd043e04ce37426.png",
+          "bbbc038_train/03398329ced0c23b9ac3fac84dd53a87d9ffe4d9d10f1b5fe8df8fac12380776/images/03398329ced0c23b9ac3fac84dd53a87d9ffe4d9d10f1b5fe8df8fac12380776.png",
+          "bbbc038_train/04acab7636c4cf61d288a5962f15fa456b7bde31a021e5deedfbf51288e4001e/images/04acab7636c4cf61d288a5962f15fa456b7bde31a021e5deedfbf51288e4001e.png",
+          "nih_imagej/blobs.gif",
+          "nih_imagej/Cell_Colony.jpg",
+          "nih_imagej/FluorescentCells.jpg",
+          "nih_imagej/Fibroblast_Cell_Nucleus.jpg"
+        ],
+        "note": "8-bit JPEG/GIF images exhibit 8x8 DCT block boundaries and zero-MAD quantized flat backgrounds that trigger 1D blot-splice edge Z-scores; blot-splice detection should be run on lossless TIFF/PNG blots."
+      },
+      "positive_control_fault_injection": {
+        "total_injected_faults": 5,
+        "detected_faults": 5,
+        "recall_pct": 100.0,
+        "cases": [
+          {
+            "fault_type": "exact_duplication",
+            "source_real_image": "nih_imagej/blobs.gif",
+            "data_origin": "controlled_fault_injection_on_real_public",
+            "exit_code": 4,
+            "latency_ms": 2897.54,
+            "detected": true,
+            "match_count": 1,
+            "top_kind": "exact_duplicate",
+            "top_transform": "identity",
+            "top_ncc": 1.0,
+            "top_confidence": 1.0
+          },
+          {
+            "fault_type": "rotation_90deg",
+            "source_real_image": "nih_imagej/blobs.gif",
+            "data_origin": "controlled_fault_injection_on_real_public",
+            "exit_code": 4,
+            "latency_ms": 2160.4,
+            "detected": true,
+            "match_count": 1,
+            "top_kind": "transformed_duplicate",
+            "top_transform": "rot270",
+            "top_ncc": 1.0,
+            "top_confidence": 1.0
+          },
+          {
+            "fault_type": "horizontal_flip",
+            "source_real_image": "nih_imagej/blobs.gif",
+            "data_origin": "controlled_fault_injection_on_real_public",
+            "exit_code": 4,
+            "latency_ms": 1175.72,
+            "detected": true,
+            "match_count": 1,
+            "top_kind": "transformed_duplicate",
+            "top_transform": "flip_h",
+            "top_ncc": 1.0,
+            "top_confidence": 1.0
+          },
+          {
+            "fault_type": "partial_crop_overlap",
+            "source_real_image": "nih_imagej/blobs.gif",
+            "data_origin": "controlled_fault_injection_on_real_public",
+            "injected_crop_bbox": {
+              "x": 48,
+              "y": 40,
+              "width": 160,
+              "height": 160
+            },
+            "exit_code": 4,
+            "latency_ms": 388.46,
+            "detected": true,
+            "match_count": 1,
+            "top_kind": "exact_duplicate",
+            "top_transform": "identity",
+            "detected_source_bbox": {
+              "x": 48,
+              "y": 40,
+              "width": 160,
+              "height": 160
+            },
+            "top_ncc": 1.0,
+            "top_confidence": 1.0
+          },
+          {
+            "fault_type": "vertical_blot_splice_seam",
+            "source_real_image": "nih_imagej/gel.gif -> gel.tif",
+            "data_origin": "controlled_fault_injection_on_real_public",
+            "injected_seam_x_px": 138,
+            "exit_code": 4,
+            "latency_ms": 315.11,
+            "detected": true,
+            "seam_count": 17,
+            "detected_coordinate_px": 138,
+            "orientation": "vertical",
+            "z_score": 40.469,
+            "bg_step_sigma": 0.576,
+            "coherence": 0.75,
+            "confidence": 0.7009,
+            "severity": "critical"
+          }
+        ]
+      },
+      "allow_flagged_override": {
+        "exit_code": 0,
+        "latency_ms": 4475.89,
+        "integrity_blocked": true,
+        "integrity_blocked_overridden": true,
+        "pass": true
+      },
+      "all_passed": true
+    },
+    "suite_5_medical_video_codecs_and_preclinical_physio": {
+      "suite": "medical_video_codecs_and_preclinical_physio_molbio",
+      "real_public_and_roundtrip_codecs": {
+        "total": 9,
+        "passed": 9,
+        "pass_rate_pct": 100.0,
+        "files": [
+          {
+            "file": "v2_medical_video/nih_dicom/ct.dcm",
+            "collection": "nih_imagej_medical",
+            "license": "Public Domain (NIH / US Gov)",
+            "url": "https://wsr.imagej.net/images/ct.dcm",
+            "modality": "Head CT slice (DICOM PS3.10, 16-bit signed)",
+            "data_origin": "real_public_unmodified",
+            "bytes": 882452,
+            "sniff_format": "dicom",
+            "sniff_ms": 6.33,
+            "quantify_ms": 91.44,
+            "dims": "888x495xZ1xT1",
+            "dtype": "int16",
+            "ruo_metadata": "Research Use Only \u2014 Not for Clinical Diagnosis (RUO)",
+            "pass": true,
+            "error": ""
+          },
+          {
+            "file": "v2_medical_video/nih_dicom/ct2.dcm",
+            "collection": "nih_imagej_medical",
+            "license": "Public Domain (NIH / US Gov)",
+            "url": "https://wsr.imagej.net/images/ct2.dcm",
+            "modality": "Abdominal CT slice (DICOM PS3.10, 16-bit signed)",
+            "data_origin": "real_public_unmodified",
+            "bytes": 525968,
+            "sniff_format": "dicom",
+            "sniff_ms": 4.71,
+            "quantify_ms": 63.31,
+            "dims": "512x512xZ1xT1",
+            "dtype": "int16",
+            "ruo_metadata": "Research Use Only \u2014 Not for Clinical Diagnosis (RUO)",
+            "pass": true,
+            "error": ""
+          },
+          {
+            "file": "v2_medical_video/nih_dicom/im2.dcm",
+            "collection": "nih_imagej_medical",
+            "license": "Public Domain (NIH / US Gov)",
+            "url": "https://wsr.imagej.net/images/im2.dcm",
+            "modality": "Calibrated CT scout slice with PixelSpacing & Window/Level (DICOM PS3.10)",
+            "data_origin": "real_public_unmodified",
+            "bytes": 816720,
+            "sniff_format": "dicom",
+            "sniff_ms": 5.33,
+            "quantify_ms": 77.28,
+            "dims": "888x458xZ1xT1",
+            "dtype": "int16",
+            "ruo_metadata": "Research Use Only \u2014 Not for Clinical Diagnosis (RUO)",
+            "pass": true,
+            "error": ""
+          },
+          {
+            "file": "v2_medical_video/nih_dicom/cardio.dcm",
+            "collection": "nih_imagej_medical",
+            "license": "Public Domain (NIH / US Gov)",
+            "url": "https://wsr.imagej.net/images/cardio.dcm",
+            "modality": "Cardiac angiography image (DICOM PS3.10, 8-bit)",
+            "data_origin": "real_public_unmodified",
+            "bytes": 3002352,
+            "sniff_format": "dicom",
+            "sniff_ms": 4.58,
+            "quantify_ms": 169.32,
+            "dims": "1000x1000xZ1xT1",
+            "dtype": "uint8",
+            "ruo_metadata": "Research Use Only \u2014 Not for Clinical Diagnosis (RUO)",
+            "pass": true,
+            "error": ""
+          },
+          {
+            "file": "v2_medical_video/nibabel_mit/anatomical.nii",
+            "collection": "nibabel_mit",
+            "license": "MIT",
+            "url": "https://raw.githubusercontent.com/nipy/nibabel/master/nibabel/tests/data/anatomical.nii",
+            "modality": "3D anatomical MRI volume (NIfTI-1)",
+            "data_origin": "real_public_unmodified",
+            "bytes": 68002,
+            "sniff_format": "nifti",
+            "sniff_ms": 4.64,
+            "quantify_ms": 5.06,
+            "dims": "33x41xZ25xT1",
+            "dtype": "int16",
+            "ruo_metadata": "Research Use Only \u2014 Not for Clinical Diagnosis (RUO)",
+            "pass": true,
+            "error": ""
+          },
+          {
+            "file": "v2_medical_video/nibabel_mit/example4d.nii.gz",
+            "collection": "nibabel_mit",
+            "license": "MIT",
+            "url": "https://raw.githubusercontent.com/nipy/nibabel/master/nibabel/tests/data/example4d.nii.gz",
+            "modality": "4D neuroimaging volume (gzipped NIfTI-1)",
+            "data_origin": "real_public_unmodified",
+            "bytes": 346451,
+            "sniff_format": "nifti",
+            "sniff_ms": 4.36,
+            "quantify_ms": 12.48,
+            "dims": "128x96xZ24xT2",
+            "dtype": "int16",
+            "ruo_metadata": "Research Use Only \u2014 Not for Clinical Diagnosis (RUO)",
+            "pass": true,
+            "error": ""
+          },
+          {
+            "file": "v2_medical_video/nibabel_mit/example_nifti2.nii.gz",
+            "collection": "nibabel_mit",
+            "license": "MIT",
+            "url": "https://raw.githubusercontent.com/nipy/nibabel/master/nibabel/tests/data/example_nifti2.nii.gz",
+            "modality": "4D neuroimaging volume (gzipped NIfTI-2)",
+            "data_origin": "real_public_unmodified",
+            "bytes": 21160,
+            "sniff_format": "nifti",
+            "sniff_ms": 35.58,
+            "quantify_ms": 4.65,
+            "dims": "32x20xZ12xT2",
+            "dtype": "int16",
+            "ruo_metadata": "Research Use Only \u2014 Not for Clinical Diagnosis (RUO)",
+            "pass": true,
+            "error": ""
+          },
+          {
+            "file": "v2_derived/confocal_mjpg_roundtrip.avi",
+            "collection": "nih_imagej_confocal_avi_roundtrip",
+            "license": "Public Domain (NIH)",
+            "url": "https://wsr.imagej.net/images/confocal-series.zip",
+            "modality": "RIFF/AVI (MJPG) round-trip encoded from real NIH confocal-series.tif frames",
+            "data_origin": "controlled_avi_roundtrip_from_real_public",
+            "bytes": 41854,
+            "sniff_format": "avi",
+            "sniff_ms": 6.56,
+            "quantify_ms": 53.26,
+            "dims": "200x200xZ1xT12",
+            "dtype": "uint8",
+            "pass": true,
+            "error": ""
+          },
+          {
+            "file": "v2_derived/confocal_raw_roundtrip.avi",
+            "collection": "nih_imagej_confocal_avi_roundtrip",
+            "license": "Public Domain (NIH)",
+            "url": "https://wsr.imagej.net/images/confocal-series.zip",
+            "modality": "RIFF/AVI (BI_RGB) round-trip encoded from real NIH confocal-series.tif frames",
+            "data_origin": "controlled_avi_roundtrip_from_real_public",
+            "bytes": 481344,
+            "sniff_format": "avi",
+            "sniff_ms": 41.51,
+            "quantify_ms": 43.33,
+            "dims": "200x200xZ1xT12",
+            "dtype": "uint8",
+            "pass": true,
+            "error": ""
+          }
+        ],
+        "observed_compatibility_notes": [
+          "NIH ImageJ legacy `jpeg.avi` uses lowercase QuickTime FourCC `'jpeg'` (handler `'DIB'`); Pixelogy's clean-room AVI decoder supports standard `'MJPG'`, `'BI_RGB'`/`'DIB'`, and `'Y800'`/`'GREY'` streams (verified via MJPG & BI_RGB round-trip from real NIH `confocal-series.tif`).",
+          "pydicom's `CT_small.dcm` / `MR_small.dcm` are dual-personality TIFF+DICOM polyglots (`II*\\0` TIFF header inside the 128-byte DICOM preamble before `DICM`); Pixelogy's magic-byte router checks offset-0 TIFF before offset-128 DICOM, whereas all 4 standard PS3.10 NIH ImageJ DICOMs (`ct.dcm`, `ct2.dcm`, `im2.dcm`, `cardio.dcm`) decode natively."
+        ]
+      },
+      "v2_engines": {
+        "total": 8,
+        "passed": 8,
+        "pass_rate_pct": 100.0,
+        "median_latency_ms": 23.02,
+        "runs": [
+          {
+            "id": "preclinical_micro_ct_nibabel_nii",
+            "assay": "preclinical:micro-ct",
+            "dataset": "NiBabel anatomical.nii",
+            "license": "MIT",
+            "file": "v2_medical_video/nibabel_mit/anatomical.nii",
+            "data_origin": "real_public_unmodified",
+            "pass": true,
+            "exit_code": 0,
+            "latency_ms": 37.89,
+            "panic": false,
+            "nan_or_inf": false,
+            "ruo_notice_verified": true,
+            "metrics": {
+              "ruo_notice_verified": true,
+              "bv_tv_pct": 68.2483,
+              "tb_th_um": 84.2555,
+              "tb_sp_um": 41.954,
+              "tb_n_per_mm": 7.9233
+            },
+            "error": ""
+          },
+          {
+            "id": "preclinical_tumor3d_nibabel_nii",
+            "assay": "preclinical:tumor3d",
+            "dataset": "NiBabel anatomical.nii (central 3D VOI mask)",
+            "license": "MIT",
+            "file": "v2_medical_video/nibabel_mit/anatomical.nii",
+            "data_origin": "real_public_with_geometric_voi_mask",
+            "pass": true,
+            "exit_code": 0,
+            "latency_ms": 10.36,
+            "panic": false,
+            "nan_or_inf": false,
+            "ruo_notice_verified": true,
+            "metrics": {
+              "ruo_notice_verified": true,
+              "volume_mm3": 1472.0,
+              "surface_area_mm2": 617.3336,
+              "sphericity": 1.0,
+              "recist_3d_longest_diameter_mm": 13.9642
+            },
+            "error": ""
+          },
+          {
+            "id": "preclinical_micro_ct_nih_mri_stack",
+            "assay": "preclinical:micro-ct",
+            "dataset": "NIH ImageJ mri-stack.tif",
+            "license": "Public Domain (NIH)",
+            "file": "nih_imagej/mri-stack/mri-stack.tif",
+            "data_origin": "real_public_unmodified",
+            "pass": true,
+            "exit_code": 0,
+            "latency_ms": 6363.56,
+            "panic": false,
+            "nan_or_inf": false,
+            "ruo_notice_verified": true,
+            "metrics": {
+              "ruo_notice_verified": true,
+              "bv_tv_pct": 50.1786,
+              "tb_th_um": 110.8928,
+              "tb_sp_um": 536.4656,
+              "tb_n_per_mm": 1.5447
+            },
+            "error": ""
+          },
+          {
+            "id": "preclinical_ivis_nih_pet_scan",
+            "assay": "preclinical:ivis",
+            "dataset": "NIH ImageJ PET_Scan.gif",
+            "license": "Public Domain (NIH)",
+            "file": "nih_imagej/PET_Scan.gif",
+            "data_origin": "real_public_unmodified",
+            "pass": true,
+            "exit_code": 0,
+            "latency_ms": 6.64,
+            "panic": false,
+            "nan_or_inf": false,
+            "ruo_notice_verified": true,
+            "metrics": {
+              "ruo_notice_verified": true,
+              "roi_count": 2,
+              "target_total_flux_p_s": 35913.25,
+              "target_sbr": 0.904
+            },
+            "error": ""
+          },
+          {
+            "id": "physio_beat_confocal_mjpg_avi",
+            "assay": "physio:beat",
+            "dataset": "NIH confocal-series.tif -> MJPG AVI round-trip",
+            "license": "Public Domain (NIH)",
+            "file": "v2_derived/confocal_mjpg_roundtrip.avi",
+            "data_origin": "controlled_avi_roundtrip_from_real_public",
+            "pass": true,
+            "exit_code": 0,
+            "latency_ms": 24.22,
+            "panic": false,
+            "nan_or_inf": false,
+            "ruo_notice_verified": null,
+            "metrics": {
+              "bpm": 250.2653,
+              "beat_count": 2
+            },
+            "error": ""
+          },
+          {
+            "id": "physio_plant_nih_leaf",
+            "assay": "physio:plant",
+            "dataset": "NIH ImageJ leaf.jpg",
+            "license": "Public Domain (NIH)",
+            "file": "nih_imagej/leaf.jpg",
+            "data_origin": "real_public_unmodified",
+            "pass": true,
+            "exit_code": 0,
+            "latency_ms": 12.74,
+            "panic": false,
+            "nan_or_inf": false,
+            "ruo_notice_verified": null,
+            "metrics": {
+              "leaf_area_px": 116903
+            },
+            "error": ""
+          },
+          {
+            "id": "molbio_tlc_nih_gel",
+            "assay": "tlc",
+            "dataset": "NIH ImageJ gel.gif",
+            "license": "Public Domain (NIH)",
+            "file": "nih_imagej/gel.gif",
+            "data_origin": "real_public_unmodified",
+            "pass": true,
+            "exit_code": 0,
+            "latency_ms": 21.83,
+            "panic": false,
+            "nan_or_inf": false,
+            "ruo_notice_verified": null,
+            "metrics": {
+              "total_spots": 29,
+              "lane_count": 3
+            },
+            "error": ""
+          },
+          {
+            "id": "molbio_cytokine_array_nih_dot_blots",
+            "assay": "cytokine-array",
+            "dataset": "NIH ImageJ Dot_Blots.jpg",
+            "license": "Public Domain (NIH)",
+            "file": "nih_imagej/Dot_Blots.jpg",
+            "data_origin": "real_public_unmodified",
+            "pass": true,
+            "exit_code": 0,
+            "latency_ms": 83.37,
+            "panic": false,
+            "nan_or_inf": false,
+            "ruo_notice_verified": null,
+            "metrics": {
+              "grid_auto_detected": true,
+              "spot_count": 28,
+              "analyte_count": 16
+            },
+            "error": ""
+          }
+        ]
+      }
+    }
+  }
+}

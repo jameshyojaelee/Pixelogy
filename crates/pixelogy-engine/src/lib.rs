@@ -1,0 +1,39 @@
+//! `pixelogy-engine`: 100% pure-Rust, MIT-licensed, zero-unsafe scientific bio-imaging
+//! compute kernel compiling identically for native desktop/HPC and `wasm32-unknown-unknown`
+//! (0-bit drift via `ChaCha8Rng` + `libm` + exact integer & compensated summation).
+
+#![forbid(unsafe_code)]
+
+pub mod assays;
+pub mod biophysics;
+pub mod blot;
+pub mod cellbio;
+pub mod dag;
+pub mod deconv;
+pub mod em;
+pub mod error;
+pub mod fixtures;
+pub mod hcs;
+pub mod histogram;
+pub mod histology;
+pub mod integrity;
+pub mod kani_proofs;
+pub mod kinetics;
+pub mod manuscript_scanner;
+pub mod math;
+pub mod microbio;
+pub mod microscopy;
+pub mod molbio;
+pub mod objects3d;
+pub mod onnx;
+pub mod pathology;
+pub mod physiology;
+pub mod pixel_classifier;
+pub mod preclinical;
+pub mod provenance;
+pub mod skeleton;
+pub mod spatial;
+pub mod tracking;
+pub mod vesselness;
+
+pub use error::{EngineError, EngineResult};

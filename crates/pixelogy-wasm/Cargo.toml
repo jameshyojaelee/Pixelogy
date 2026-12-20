@@ -1,0 +1,23 @@
+[package]
+name = "pixelogy-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WebAssembly bindings (wasm-bindgen + SIMD128) for Pixelogy codecs and deterministic scientific engine"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pixelogy-codecs = { path = "../pixelogy-codecs" }
+pixelogy-engine = { path = "../pixelogy-engine" }
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen.workspace = true
+js-sys.workspace = true
+serde-wasm-bindgen.workspace = true
+
+[dev-dependencies]
+wasm-bindgen-test.workspace = true

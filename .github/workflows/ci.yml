@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: License, Rust, WASM, Typecheck & Full Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+
+      - name: Install cargo-deny and wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,wasm-pack
+
+      - name: Enforce permissive license policy (root Rust workspace)
+        run: cargo deny check licenses
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy with warnings denied (native & wasm32)
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p pixelogy-codecs -p pixelogy-engine -p pixelogy-wasm --target wasm32-unknown-unknown --lib -- -D warnings
+          cargo clippy -p pixelogy-wasm --target wasm32-unknown-unknown --test wasm -- -D warnings
+
+      - name: Run Rust native unit, codec, engine, export & HPC CLI tests
+        run: cargo test --workspace
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build WASM + all TypeScript packages + Web Studio
+        run: npm run build
+
+      - name: Verify @pixelogy/data npm tarball includes compiled WASM artifacts
+        run: |
+          npm pack --dry-run --workspace=@pixelogy/data 2>&1 | tee /tmp/data-pack.txt
+          grep -q "wasm/pixelogy_wasm_bg.wasm" /tmp/data-pack.txt
+          grep -q "wasm/pixelogy_wasm.js" /tmp/data-pack.txt
+
+      - name: Run headless WASM tests in Chrome
+        env:
+          WASM_BINDGEN_TEST_TIMEOUT: '120'
+        run: npm run test:wasm
+
+      - name: Run TypeScript typecheck across all packages and web
+        run: npm run typecheck
+
+      - name: Run full Vitest suite (schemas, 0-bit Native<->WASM parity, core, GPU, MCP, CLI)
+        run: npm test
+
+  verify-desktop:
+    name: Tauri v2 Desktop Shell (License, Clippy & Tests)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri v2 system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Check desktop license policy, formatting, Clippy & tests
+        run: |
+          mkdir -p apps/web/dist
+          cargo deny --manifest-path apps/desktop/src-tauri/Cargo.toml check licenses
+          cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
+          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml

@@ -1,0 +1,2906 @@
+use crate::error::DesktopError;
+use base64::Engine as _;
+use pixelogy_codecs::bridge::{detect_bioformats2raw, ExternalBridgeStatus};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_BRIDGE_PORT: u16 = 47851;
+pub const SIGCURVE_BRIDGE_PORT: u16 = 47841;
+pub const FLOWCYTO_BRIDGE_PORT: u16 = 47831;
+
+/// Maximum prompt size accepted by `run_personal_ai_cli` (1 MiB).
+const MAX_AI_PROMPT_BYTES: usize = 1024 * 1024;
+/// Maximum HTTP JSON request body accepted by loopback `/api/ai-cli` (2 MiB).
+const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum decoded export file size for `save_export_file` (256 MiB).
+const MAX_EXPORT_FILE_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum standard base64 encoded length for `MAX_EXPORT_FILE_BYTES`.
+const MAX_EXPORT_BASE64_LEN: usize = MAX_EXPORT_FILE_BYTES.div_ceil(3) * 4;
+/// Maximum captured stdout/stderr bytes per subprocess invocation (2 MiB).
+const MAX_CLI_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum concurrent worker connections handled by the loopback bridge listener.
+const MAX_BRIDGE_CONCURRENT_CONNS: usize = 16;
+/// Strict overall wall-clock deadline for reading a complete HTTP request (blocks Slowloris).
+const HTTP_READ_DEADLINE: Duration = Duration::from_secs(5);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
+const OLLAMA_LIST_TIMEOUT: Duration = Duration::from_secs(5);
+const AI_CLI_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivacyTier {
+    OpenLocalDefault,
+    MetricsOnlyRedaction,
+    AirgappedLocalOnly,
+}
+
+impl PrivacyTier {
+    pub fn strictness_rank(self) -> u8 {
+        match self {
+            Self::OpenLocalDefault => 0,
+            Self::MetricsOnlyRedaction => 1,
+            Self::AirgappedLocalOnly => 2,
+        }
+    }
+
+    /// Return the stricter of two privacy tiers so an IPC caller can escalate
+    /// privacy protection but can NEVER downgrade below server-enforced policy.
+    pub fn strictest(a: Self, b: Self) -> Self {
+        if a.strictness_rank() >= b.strictness_rank() {
+            a
+        } else {
+            b
+        }
+    }
+
+    /// Parse a privacy tier from environment variables (`PIXELOGY_PRIVACY_TIER`,
+    /// `PIXELOGY_PRIVACY_MODE`, `BIOIMG_PRIVACY_MODE`), taking the strictest value and
+    /// failing CLOSED to `MetricsOnlyRedaction` if any non-empty unrecognized value is supplied.
+    pub fn from_env_fail_closed() -> Self {
+        let mut strictest = Self::OpenLocalDefault;
+        for var in [
+            "PIXELOGY_PRIVACY_TIER",
+            "PIXELOGY_PRIVACY_MODE",
+            "BIOIMG_PRIVACY_MODE",
+        ] {
+            let Ok(val) = std::env::var(var) else {
+                continue;
+            };
+            let norm = val.trim().to_ascii_lowercase().replace('-', "_");
+            if norm.is_empty() {
+                continue;
+            }
+            let parsed = match norm.as_str() {
+                "open_local_default" | "open_local" | "open" => Self::OpenLocalDefault,
+                "metrics_only_redaction" | "metrics_only" | "metrics" => Self::MetricsOnlyRedaction,
+                "airgapped_local_only" | "airgapped_local" | "airgapped" | "airgap" => {
+                    Self::AirgappedLocalOnly
+                }
+                _ => Self::MetricsOnlyRedaction,
+            };
+            strictest = Self::strictest(strictest, parsed);
+        }
+        strictest
+    }
+}
+
+fn load_persisted_privacy_tier(runtime_dir: &Path) -> Option<PrivacyTier> {
+    let policy_path = runtime_dir.join("privacy-policy.json");
+    let meta = fs::symlink_metadata(&policy_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Some(PrivacyTier::MetricsOnlyRedaction);
+    }
+    let Ok(raw) = fs::read_to_string(&policy_path) else {
+        return Some(PrivacyTier::MetricsOnlyRedaction);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Some(PrivacyTier::MetricsOnlyRedaction);
+    };
+    let Some(tier_str) = val.get("tier").and_then(|v| v.as_str()) else {
+        return Some(PrivacyTier::MetricsOnlyRedaction);
+    };
+    let norm = tier_str.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "open_local_default" | "open_local" | "open" => Some(PrivacyTier::OpenLocalDefault),
+        "metrics_only_redaction" | "metrics_only" | "metrics" => {
+            Some(PrivacyTier::MetricsOnlyRedaction)
+        }
+        "airgapped_local_only" | "airgapped_local" | "airgapped" | "airgap" => {
+            Some(PrivacyTier::AirgappedLocalOnly)
+        }
+        _ => Some(PrivacyTier::MetricsOnlyRedaction),
+    }
+}
+
+fn persist_privacy_policy(runtime_dir: &Path, tier: PrivacyTier) -> Result<(), DesktopError> {
+    let policy_path = runtime_dir.join("privacy-policy.json");
+    if let Ok(meta) = fs::symlink_metadata(&policy_path) {
+        if meta.file_type().is_symlink() {
+            return Err(DesktopError::BadRequest(format!(
+                "Refusing to write symlinked privacy-policy.json at {}",
+                policy_path.display()
+            )));
+        }
+    }
+    let doc = serde_json::json!({
+        "tier": tier,
+        "telemetryEnabled": false,
+        "scrubPhiMetadata": tier != PrivacyTier::OpenLocalDefault,
+        "allowPixelBlocksToCloud": tier == PrivacyTier::OpenLocalDefault,
+        "allowExternalHandoffUrls": tier != PrivacyTier::AirgappedLocalOnly,
+    });
+    let json = serde_json::to_vec_pretty(&doc)?;
+    write_atomic_0600(&policy_path, &json)?;
+    Ok(())
+}
+
+/// Authoritative server-side Privacy Shield policy managed in Tauri `State`.
+/// Enforces startup `env_floor` + persisted `privacy-policy.json` monotonicity so IPC callers
+/// can escalate protection but can NEVER downgrade below the startup floor.
+#[derive(Debug, Clone)]
+pub struct PrivacyState {
+    tier: Arc<RwLock<PrivacyTier>>,
+    env_floor: PrivacyTier,
+    runtime_dir: Option<PathBuf>,
+}
+
+impl Default for PrivacyState {
+    fn default() -> Self {
+        Self::new(PrivacyTier::from_env_fail_closed())
+    }
+}
+
+impl PrivacyState {
+    pub fn new(initial: PrivacyTier) -> Self {
+        Self {
+            tier: Arc::new(RwLock::new(initial)),
+            env_floor: initial,
+            runtime_dir: None,
+        }
+    }
+
+    /// Attach a runtime directory, loading any persisted `~/.pixelogy/privacy-policy.json`
+    /// monotonically as both initial tier and startup floor.
+    pub fn with_runtime_dir(mut self, runtime_dir: PathBuf) -> Self {
+        if let Some(persisted) = load_persisted_privacy_tier(&runtime_dir) {
+            let effective = PrivacyTier::strictest(self.env_floor, persisted);
+            self.env_floor = effective;
+            if let Ok(mut guard) = self.tier.write() {
+                *guard = PrivacyTier::strictest(*guard, effective);
+            }
+        }
+        self.runtime_dir = Some(runtime_dir);
+        self
+    }
+
+    pub fn env_floor(&self) -> PrivacyTier {
+        self.env_floor
+    }
+
+    pub fn get(&self) -> Result<PrivacyTier, DesktopError> {
+        self.tier
+            .read()
+            .map(|g| *g)
+            .map_err(|_| DesktopError::ToolError("PrivacyState lock poisoned".to_string()))
+    }
+
+    pub fn set(&self, tier: PrivacyTier) -> Result<PrivacyTier, DesktopError> {
+        self.set_with_runtime_dir(tier, self.runtime_dir.as_deref())
+    }
+
+    pub fn set_with_runtime_dir(
+        &self,
+        tier: PrivacyTier,
+        runtime_dir: Option<&Path>,
+    ) -> Result<PrivacyTier, DesktopError> {
+        let mut guard = self
+            .tier
+            .write()
+            .map_err(|_| DesktopError::ToolError("PrivacyState lock poisoned".to_string()))?;
+        let previous = *guard;
+        if tier.strictness_rank() < self.env_floor.strictness_rank() {
+            if let Some(dir) = runtime_dir {
+                append_privacy_tier_audit(dir, previous, tier, "blocked_below_env_floor");
+            }
+            return Err(DesktopError::PrivacyBlocked {
+                code: "PRIVACY_DOWNGRADE_BLOCKED".to_string(),
+                message: format!(
+                    "Cannot downgrade privacy tier below startup floor ({:?} -> {:?} blocked; floor is {:?}).",
+                    previous, tier, self.env_floor
+                ),
+            });
+        }
+        if let Some(dir) = runtime_dir {
+            persist_privacy_policy(dir, tier)?;
+        }
+        *guard = tier;
+        drop(guard);
+
+        if let Some(dir) = runtime_dir {
+            let _ = sync_runtime_file_privacy_mode(dir, tier);
+            append_privacy_tier_audit(dir, previous, tier, "tier_updated");
+        }
+        Ok(tier)
+    }
+}
+
+fn sync_runtime_file_privacy_mode(
+    runtime_dir: &Path,
+    tier: PrivacyTier,
+) -> Result<(), DesktopError> {
+    let runtime_file = runtime_dir.join("desktop-runtime.json");
+    let Ok(raw) = fs::read_to_string(&runtime_file) else {
+        return Ok(());
+    };
+    let Ok(mut parsed) = serde_json::from_str::<DesktopRuntimeFile>(&raw) else {
+        return Ok(());
+    };
+    if parsed.pid == std::process::id() {
+        parsed.privacy_mode = tier;
+        let json = serde_json::to_vec_pretty(&parsed)?;
+        write_atomic_0600(&runtime_file, &json)?;
+    }
+    Ok(())
+}
+
+fn append_privacy_tier_audit(
+    audit_dir: &Path,
+    previous: PrivacyTier,
+    requested: PrivacyTier,
+    status: &str,
+) {
+    let _ = create_dir_0700(audit_dir);
+    let log_path = audit_dir.join("mcp-audit.jsonl");
+    if fs::symlink_metadata(&log_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let entry = serde_json::json!({
+        "ts_unix_s": ts,
+        "source": "desktop_privacy_state",
+        "previous_tier": previous,
+        "requested_tier": requested,
+        "status": status,
+    });
+    if let Ok(mut f) = open_file_0600_append(&log_path) {
+        let _ = writeln!(f, "{entry}");
+        let _ = set_file_mode_0600(&log_path);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BioSuitePorts {
+    pub pixelogy: u16,
+    pub sigcurve: u16,
+    pub flowcyto: u16,
+}
+
+fn default_bridge_mode() -> String {
+    "mcp_http".to_string()
+}
+
+/// On-disk `~/.pixelogy/desktop-runtime.json`.
+/// When only Desktop's local AI-CLI bridge is bound, `mcp_http_url` and `ws_url` are `None`
+/// and `bridge_mode` is `"desktop_ai_cli_only"` so clients do not send `/mcp` JSON-RPC calls to a 404.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopRuntimeFile {
+    pub version: u32,
+    pub app: String,
+    pub app_version: String,
+    pub pid: u32,
+    pub started_at: String,
+    #[serde(default)]
+    pub ws_url: Option<String>,
+    #[serde(default)]
+    pub mcp_http_url: Option<String>,
+    #[serde(default)]
+    pub http_base_url: Option<String>,
+    #[serde(default = "default_bridge_mode")]
+    pub bridge_mode: String,
+    pub handoff_token: String,
+    pub privacy_mode: PrivacyTier,
+    pub protocols: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesktopRuntimeInfo {
+    pub app: String,
+    pub identifier: String,
+    pub version: String,
+    pub pid: u32,
+    pub host: String,
+    pub port: u16,
+    pub bridge_mode: String,
+    pub ws_url: Option<String>,
+    pub mcp_url: Option<String>,
+    pub http_base_url: String,
+    pub token_path: String,
+    pub runtime_file: String,
+    pub protocol_scheme: String,
+    pub biosuite_ports: BioSuitePorts,
+    pub owned_runtime_file: bool,
+}
+
+/// Lifecycle guard for the bound loopback bridge server and `~/.pixelogy/desktop-runtime.json`.
+pub struct DesktopRuntimeHandle {
+    pub info: DesktopRuntimeInfo,
+    runtime_file_path: PathBuf,
+    owned_runtime_file: bool,
+    shutdown: Arc<AtomicBool>,
+    listener_port: Option<u16>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DesktopRuntimeHandle {
+    /// Gracefully stop the loopback bridge listener and remove `desktop-runtime.json`
+    /// ONLY when owned by this process and its PID still matches.
+    pub fn shutdown_and_cleanup(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(port) = self.listener_port.take() {
+            let _ = TcpStream::connect_timeout(
+                &SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_millis(50),
+            );
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        if self.owned_runtime_file {
+            if let Ok(raw) = fs::read_to_string(&self.runtime_file_path) {
+                if let Ok(parsed) = serde_json::from_str::<DesktopRuntimeFile>(&raw) {
+                    if parsed.pid == std::process::id() {
+                        let _ = fs::remove_file(&self.runtime_file_path);
+                    }
+                }
+            }
+            self.owned_runtime_file = false;
+        }
+    }
+}
+
+impl Drop for DesktopRuntimeHandle {
+    fn drop(&mut self) {
+        self.shutdown_and_cleanup();
+    }
+}
+
+/// Detected personal AI subscription CLI status with fast credential/reachability hint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalToolInfo {
+    pub tool: String,
+    pub available: bool,
+    pub resolved_path: Option<String>,
+    pub version: Option<String>,
+    /// Fast metadata-only hint indicating local auth/config presence or reachable Ollama models.
+    pub authenticated_hint: bool,
+    /// `"likely_signed_in"` | `"needs_login"` | `"unknown"`.
+    pub auth_hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalToolsReport {
+    pub bioformats2raw: ExternalBridgeStatus,
+    pub personal_ai_clis: Vec<ExternalToolInfo>,
+}
+
+fn default_request_privacy_tier() -> PrivacyTier {
+    PrivacyTier::OpenLocalDefault
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonalAiCliRequest {
+    /// Allowed tools: `"claude"`, `"codex"`, `"gemini"`, `"ollama"`.
+    #[serde(alias = "cli")]
+    pub tool: String,
+    /// Structured prompt text (never contains raw pixels under `metrics_only_redaction`).
+    pub prompt: String,
+    /// Optional scientific system prompt prepended safely on `stdin`.
+    #[serde(default, alias = "systemPrompt")]
+    pub system_prompt: Option<String>,
+    /// Optional model name (validated alphanumeric-leading identifier).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Requested privacy tier (combined monotonically with authoritative server `PrivacyState`).
+    #[serde(default = "default_request_privacy_tier", alias = "privacyTier")]
+    pub privacy_tier: PrivacyTier,
+    /// Explicit flag indicating whether image/pixel context is attached.
+    #[serde(default, alias = "hasImageAttachment")]
+    pub has_image_attachment: bool,
+    /// Optional local image path attached to the prompt (supported for local `ollama` vision).
+    #[serde(default, alias = "imagePath")]
+    pub image_path: Option<String>,
+    /// Optional timeout override in milliseconds (clamped `5_000..=120_000`).
+    #[serde(default, alias = "timeoutMs")]
+    pub timeout_ms: Option<u64>,
+    /// If true, validates privacy policy & command construction without executing the subprocess.
+    #[serde(default, alias = "dryRun")]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonalAiCliResponse {
+    pub tool: String,
+    pub resolved_binary: Option<String>,
+    pub args: Vec<String>,
+    pub privacy_tier: PrivacyTier,
+    pub executed: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    /// Wire-compatible alias of `stdout` read by `@pixelogy/core`'s `PixelogyAiClient`.
+    pub text: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveExportResponse {
+    pub path: String,
+    pub byte_len: usize,
+    pub sha256: String,
+}
+
+/// Resolve the default `~/.pixelogy` runtime directory without falling back to shared `/tmp/.pixelogy`.
+pub fn default_pixelogy_dir() -> Result<PathBuf, DesktopError> {
+    if let Some(home) = user_home_dir() {
+        return Ok(home.join(".pixelogy"));
+    }
+    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME")
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()))
+    {
+        return Ok(PathBuf::from(state_home).join("pixelogy"));
+    }
+    Err(DesktopError::ToolError(
+        "Unable to determine private user directory: HOME / USERPROFILE / XDG_STATE_HOME are unset"
+            .to_string(),
+    ))
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()))
+        .map(PathBuf::from)
+}
+
+#[cfg(unix)]
+fn set_file_mode_0600(path: &Path) -> Result<(), DesktopError> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_file_mode_0600(_path: &Path) -> Result<(), DesktopError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_dir_mode_0700(path: &Path) -> Result<(), DesktopError> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_dir_mode_0700(_path: &Path) -> Result<(), DesktopError> {
+    Ok(())
+}
+
+fn create_dir_0700(dir: &Path) -> Result<(), DesktopError> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    set_dir_mode_0700(dir)?;
+    Ok(())
+}
+
+fn open_file_0600_create_new(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn open_file_0600_append(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn generate_random_hex(byte_len: usize) -> Result<String, DesktopError> {
+    let mut raw = vec![0u8; byte_len];
+    getrandom::fill(&mut raw)
+        .map_err(|e| DesktopError::ToolError(format!("OS CSPRNG failed: {e}")))?;
+    Ok(pixelogy_engine::provenance::bytes_to_hex(&raw))
+}
+
+fn write_atomic_0600(path: &Path, content: &[u8]) -> Result<(), DesktopError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| DesktopError::BadRequest("Path missing parent directory".to_string()))?;
+    create_dir_0700(parent)?;
+
+    let nonce = generate_random_hex(12)?;
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("pixelogy"),
+        std::process::id(),
+        nonce
+    ));
+
+    let write_res: Result<(), DesktopError> = (|| {
+        let mut f = open_file_0600_create_new(&tmp)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    set_file_mode_0600(path)?;
+    Ok(())
+}
+
+/// Ensure `~/.pixelogy/mcp-token` exists with a 256-bit bearer token and `0600` Unix permissions,
+/// safe against concurrent first-launch races via write+sync to a `0600` temp file followed by
+/// atomic `fs::hard_link` publication (never exposing a 0-byte `mcp-token`).
+pub fn ensure_mcp_token(base_dir: &Path) -> Result<(PathBuf, String), DesktopError> {
+    create_dir_0700(base_dir)?;
+    let token_path = base_dir.join("mcp-token");
+
+    if let Ok(meta) = fs::symlink_metadata(&token_path) {
+        if meta.file_type().is_symlink() {
+            return Err(DesktopError::BadRequest(format!(
+                "Refusing to read or write symlinked mcp-token at {}",
+                token_path.display()
+            )));
+        }
+    }
+
+    if let Ok(existing) = fs::read_to_string(&token_path) {
+        let trimmed = existing.trim().to_string();
+        if trimmed.len() >= 32 {
+            set_file_mode_0600(&token_path)?;
+            return Ok((token_path, trimmed));
+        }
+    }
+
+    let token = generate_random_hex(32)?;
+    let payload = format!("{token}\n");
+    let nonce = generate_random_hex(12)?;
+    let tmp_path = base_dir.join(format!(".mcp-token.tmp.{}.{nonce}", std::process::id()));
+
+    let write_res: Result<(), DesktopError> = (|| {
+        let mut f = open_file_0600_create_new(&tmp_path)?;
+        f.write_all(payload.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    let link_res = fs::hard_link(&tmp_path, &token_path);
+    let _ = fs::remove_file(&tmp_path);
+
+    match link_res {
+        Ok(()) => {
+            set_file_mode_0600(&token_path)?;
+            Ok((token_path, token))
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            if let Ok(meta) = fs::symlink_metadata(&token_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(DesktopError::BadRequest(format!(
+                        "Refusing to use symlinked mcp-token at {}",
+                        token_path.display()
+                    )));
+                }
+            }
+            if let Ok(existing) = fs::read_to_string(&token_path) {
+                let trimmed = existing.trim().to_string();
+                if trimmed.len() >= 32 {
+                    set_file_mode_0600(&token_path)?;
+                    return Ok((token_path, trimmed));
+                }
+            }
+            write_atomic_0600(&token_path, payload.as_bytes())?;
+            Ok((token_path, token))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim();
+    if stem.is_empty() {
+        return false;
+    }
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Sanitize a suggested export filename so it cannot contain path separators, control chars,
+/// leading dots, Windows-invalid characters (`<>:"|?*`), or Windows reserved device names.
+pub fn sanitize_export_filename(suggested_name: &str) -> String {
+    let filtered: String = suggested_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("pixelogy-export.bin")
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
+        })
+        .collect();
+    let trimmed = filtered
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(['.', ' ']);
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || is_windows_reserved_device_name(trimmed)
+    {
+        "pixelogy-export.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Fast O(1) pre-decode length check on a base64 export payload so oversized strings are
+/// rejected BEFORE base64 decoding or opening any native Save As dialog.
+pub fn validate_export_base64_len(bytes_base64: &str) -> Result<(), DesktopError> {
+    if bytes_base64.trim().len() > MAX_EXPORT_BASE64_LEN {
+        return Err(DesktopError::BadRequest(
+            "Export payload exceeds 256 MiB safety limit".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn decode_export_base64_bounded(bytes_base64: &str) -> Result<Vec<u8>, DesktopError> {
+    validate_export_base64_len(bytes_base64)?;
+    let raw_bytes = base64::engine::general_purpose::STANDARD
+        .decode(bytes_base64.trim())
+        .map_err(|e| DesktopError::BadRequest(format!("Invalid base64 export payload: {e}")))?;
+    if raw_bytes.len() > MAX_EXPORT_FILE_BYTES {
+        return Err(DesktopError::BadRequest(
+            "Export payload exceeds 256 MiB safety limit".to_string(),
+        ));
+    }
+    Ok(raw_bytes)
+}
+
+/// Write a base64-encoded export payload atomically to an explicit path chosen by the user
+/// via the native OS Save As dialog (`rfd::AsyncFileDialog`).
+pub fn write_export_bytes_to_picked_path(
+    target_path: &Path,
+    bytes_base64: &str,
+) -> Result<SaveExportResponse, DesktopError> {
+    let raw_bytes = decode_export_base64_bounded(bytes_base64)?;
+    let parent = target_path.parent().ok_or_else(|| {
+        DesktopError::BadRequest("Selected save path missing parent directory".to_string())
+    })?;
+    fs::create_dir_all(parent)?;
+    let nonce = generate_random_hex(8)?;
+    let tmp = parent.join(format!(
+        ".pixelogy-export.tmp.{}.{nonce}",
+        std::process::id()
+    ));
+    let write_res: Result<(), DesktopError> = (|| {
+        let mut f = open_file_0600_create_new(&tmp)?;
+        f.write_all(&raw_bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, target_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    let sha256 = pixelogy_engine::provenance::hash_bytes_sha256(&raw_bytes);
+    Ok(SaveExportResponse {
+        path: target_path.to_string_lossy().to_string(),
+        byte_len: raw_bytes.len(),
+        sha256,
+    })
+}
+
+/// Resolve a friendly default directory for native OS Save As dialogs (`Documents`, `Downloads`, or `HOME`).
+pub fn default_export_dialog_dir() -> Option<PathBuf> {
+    let home = user_home_dir()?;
+    for sub in ["Documents", "Downloads"] {
+        let candidate = home.join(sub);
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    Some(home)
+}
+
+fn validate_ancestor_within_allowed_roots(
+    parent: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<(), DesktopError> {
+    // Reject any `..` traversal in the requested parent path before touching the filesystem.
+    if parent
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(DesktopError::BadRequest(
+            "destination_path must not contain '..' parent traversal".to_string(),
+        ));
+    }
+
+    let mut probe = parent;
+    loop {
+        if let Ok(meta) = fs::symlink_metadata(probe) {
+            if meta.file_type().is_symlink() && !probe.exists() {
+                return Err(DesktopError::BadRequest(
+                    "destination_path traverses a broken symbolic link".to_string(),
+                ));
+            }
+            if probe.exists() {
+                let canon_ancestor = fs::canonicalize(probe)?;
+                if !allowed_roots
+                    .iter()
+                    .any(|root| canon_ancestor.starts_with(root))
+                {
+                    return Err(DesktopError::BadRequest(
+                        "Refusing to write export outside user home directory or temp directory"
+                            .to_string(),
+                    ));
+                }
+                return Ok(());
+            }
+        }
+        let Some(next) = probe.parent() else {
+            return Err(DesktopError::BadRequest(
+                "Refusing to write export outside user home directory or temp directory"
+                    .to_string(),
+            ));
+        };
+        if next == probe || next.as_os_str().is_empty() {
+            return Err(DesktopError::BadRequest(
+                "Refusing to write export outside user home directory or temp directory"
+                    .to_string(),
+            ));
+        }
+        probe = next;
+    }
+}
+
+/// Safely save a base64-encoded publication/quantification export file atomically under
+/// `$HOME/Downloads`, `$HOME/Documents`, `$HOME/Desktop`, `$HOME`, or `temp_dir()`.
+pub fn save_export_file(
+    suggested_name: &str,
+    bytes_base64: &str,
+    destination_path: Option<&str>,
+) -> Result<SaveExportResponse, DesktopError> {
+    let raw_bytes = decode_export_base64_bounded(bytes_base64)?;
+    let safe_name = sanitize_export_filename(suggested_name);
+
+    let target_path = if let Some(dest) = destination_path.filter(|s| !s.trim().is_empty()) {
+        if dest.contains('\0') || dest.contains('\n') || dest.contains('\r') {
+            return Err(DesktopError::BadRequest(
+                "Invalid destination_path containing control characters".to_string(),
+            ));
+        }
+        let raw_candidate = PathBuf::from(dest.trim());
+        let candidate = if raw_candidate.is_absolute() {
+            raw_candidate
+        } else {
+            std::env::current_dir()?.join(raw_candidate)
+        };
+        let parent = candidate
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                DesktopError::BadRequest("destination_path missing parent directory".to_string())
+            })?;
+
+        let mut allowed_roots = Vec::new();
+        if let Some(home) = user_home_dir() {
+            if let Ok(ch) = fs::canonicalize(home) {
+                allowed_roots.push(ch);
+            }
+        }
+        if let Ok(ct) = fs::canonicalize(std::env::temp_dir()) {
+            allowed_roots.push(ct);
+        }
+
+        // Validate deepest existing canonical ancestor BEFORE creating any directory on disk.
+        validate_ancestor_within_allowed_roots(parent, &allowed_roots)?;
+
+        fs::create_dir_all(parent)?;
+        let canon_parent = fs::canonicalize(parent)?;
+        if !allowed_roots
+            .iter()
+            .any(|root| canon_parent.starts_with(root))
+        {
+            return Err(DesktopError::BadRequest(
+                "Refusing to write export outside user home directory or temp directory"
+                    .to_string(),
+            ));
+        }
+        let fname = candidate
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(sanitize_export_filename)
+            .unwrap_or(safe_name);
+        canon_parent.join(fname)
+    } else {
+        let home = user_home_dir().ok_or_else(|| {
+            DesktopError::ToolError("HOME/USERPROFILE unset for default Downloads save".to_string())
+        })?;
+        let downloads = home.join("Downloads");
+        fs::create_dir_all(&downloads)?;
+        downloads.join(&safe_name)
+    };
+
+    let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
+    let nonce = generate_random_hex(8)?;
+    let tmp = parent.join(format!(
+        ".pixelogy-export.tmp.{}.{nonce}",
+        std::process::id()
+    ));
+    let write_res: Result<(), DesktopError> = (|| {
+        let mut f = open_file_0600_create_new(&tmp)?;
+        f.write_all(&raw_bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, &target_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+
+    let sha256 = pixelogy_engine::provenance::hash_bytes_sha256(&raw_bytes);
+    Ok(SaveExportResponse {
+        path: target_path.to_string_lossy().to_string(),
+        byte_len: raw_bytes.len(),
+        sha256,
+    })
+}
+
+fn format_utc_iso8601(ts: SystemTime) -> String {
+    let secs = ts
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn parse_loopback_port_from_url(url: &str) -> Option<u16> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("ws://"))?;
+    let host_port = rest.split('/').next()?;
+    let (host, port_str) = host_port.rsplit_once(':')?;
+    if host != "127.0.0.1" && host != "localhost" {
+        return None;
+    }
+    port_str.parse::<u16>().ok()
+}
+
+/// Probe `GET http://127.0.0.1:<port>/health` to detect whether an existing Pixelogy
+/// MCP/desktop server is alive (requiring HTTP 200 and JSON `"ok": true` + `"app": "pixelogy"`).
+fn probe_loopback_health(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let req =
+        format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(512);
+    let _ = stream.take(4096).read_to_end(&mut buf);
+    let raw = String::from_utf8_lossy(&buf);
+    if !(raw.starts_with("HTTP/1.1 200") || raw.starts_with("HTTP/1.0 200")) {
+        return false;
+    }
+    let Some((_, body)) = raw.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return false;
+    };
+    val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+        && (val
+            .get("app")
+            .and_then(|v| v.as_str())
+            .is_some_and(|a| a.eq_ignore_ascii_case("pixelogy"))
+            || val
+                .get("service")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("pixelogy-mcp-http")))
+}
+
+/// Restrict loopback CORS `Origin`s strictly to Tauri/bioimg custom schemes and explicit
+/// BioSuite (Pixelogy/SigCurve/FlowCyto/bound bridge) or debug-only Vite dev ports.
+pub fn is_allowed_loopback_origin_for_port(origin: &str, bound_port: u16) -> bool {
+    let lower = origin.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "tauri://localhost"
+            | "http://tauri.localhost"
+            | "https://tauri.localhost"
+            | "bioimg://localhost"
+            | "http://bioimg.localhost"
+            | "https://bioimg.localhost"
+    ) {
+        return true;
+    }
+    for prefix in ["http://localhost:", "http://127.0.0.1:"] {
+        if let Some(port_part) = lower.strip_prefix(prefix) {
+            if let Ok(port) = port_part.parse::<u16>() {
+                if port == DEFAULT_BRIDGE_PORT
+                    || port == SIGCURVE_BRIDGE_PORT
+                    || port == FLOWCYTO_BRIDGE_PORT
+                    || port == bound_port
+                {
+                    return true;
+                }
+                #[cfg(debug_assertions)]
+                if port == 5173 || port == 4173 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn format_http_json_response(status_line: &str, body: &str, cors_origin: Option<&str>) -> String {
+    let mut headers = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nVary: Origin\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(origin) = cors_origin {
+        headers.push_str(&format!("Access-Control-Allow-Origin: {origin}\r\n"));
+    }
+    headers.push_str("\r\n");
+    headers.push_str(body);
+    headers
+}
+
+type ParsedHttpRequest = (String, Vec<(String, String)>, Vec<u8>);
+
+fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, &'static str> {
+    let deadline = Instant::now() + HTTP_READ_DEADLINE;
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("read_timeout");
+        }
+        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_secs(2))));
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err("empty"),
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+                if raw.len() > 32 * 1024 {
+                    return Err("headers_too_large");
+                }
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err("read_timeout");
+                }
+            }
+            Err(_) => return Err("read_error"),
+        }
+    }
+
+    let head_str = String::from_utf8_lossy(&raw[..header_end - 4]);
+    let mut lines = head_str.split("\r\n");
+    let request_line = lines.next().unwrap_or("").to_string();
+    if request_line.trim().is_empty() {
+        return Err("bad_request");
+    }
+    let mut headers = Vec::new();
+    let mut content_length = 0usize;
+    let mut seen_host = false;
+    let mut seen_origin = false;
+    let mut seen_auth = false;
+    let mut seen_content_length = false;
+
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err("bad_request");
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_string();
+        match key.as_str() {
+            "transfer-encoding" => return Err("unsupported_transfer_encoding"),
+            "host" => {
+                if seen_host {
+                    return Err("duplicate_header");
+                }
+                seen_host = true;
+            }
+            "origin" => {
+                if seen_origin {
+                    return Err("duplicate_header");
+                }
+                seen_origin = true;
+            }
+            "authorization" => {
+                if seen_auth {
+                    return Err("duplicate_header");
+                }
+                seen_auth = true;
+            }
+            "content-length" => {
+                if seen_content_length {
+                    return Err("duplicate_header");
+                }
+                seen_content_length = true;
+                content_length = val.parse::<usize>().map_err(|_| "bad_content_length")?;
+                if content_length > MAX_HTTP_BODY_BYTES {
+                    return Err("payload_too_large");
+                }
+            }
+            _ => {}
+        }
+        headers.push((key, val));
+    }
+
+    let mut body = raw[header_end..].to_vec();
+    if body.len() > MAX_HTTP_BODY_BYTES {
+        return Err("payload_too_large");
+    }
+    while body.len() < content_length {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("read_timeout");
+        }
+        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_secs(2))));
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err("incomplete_body"),
+            Ok(n) => {
+                body.extend_from_slice(&chunk[..n]);
+                if body.len() > MAX_HTTP_BODY_BYTES {
+                    return Err("payload_too_large");
+                }
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err("read_timeout");
+                }
+            }
+            Err(_) => return Err("read_error"),
+        }
+    }
+    body.truncate(content_length);
+    Ok((request_line, headers, body))
+}
+
+struct ActiveConnGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_bridge_conn(counter: &Arc<AtomicUsize>) -> Option<ActiveConnGuard> {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        if current >= MAX_BRIDGE_CONCURRENT_CONNS {
+            return None;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                return Some(ActiveConnGuard {
+                    counter: counter.clone(),
+                });
+            }
+            Err(next) => current = next,
+        }
+    }
+}
+
+fn handle_bridge_connection(
+    mut stream: TcpStream,
+    port: u16,
+    privacy_state: &PrivacyState,
+    bearer_token: &str,
+    audit_dir: &Path,
+) {
+    let expected_hosts = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let (request_line, headers, body) = match read_http_request(&mut stream) {
+        Ok(parsed) => parsed,
+        Err("payload_too_large") => {
+            let resp = format_http_json_response(
+                "413 Payload Too Large",
+                "{\"error\":\"request body exceeds 2 MiB limit\"}",
+                None,
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        }
+        Err("headers_too_large") => {
+            let resp = format_http_json_response(
+                "431 Request Header Fields Too Large",
+                "{\"error\":\"request headers exceed 32 KiB limit\"}",
+                None,
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        }
+        Err("read_timeout") => {
+            let resp = format_http_json_response(
+                "408 Request Timeout",
+                "{\"error\":\"request read timed out\"}",
+                None,
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        }
+        Err(
+            "bad_request"
+            | "bad_content_length"
+            | "duplicate_header"
+            | "unsupported_transfer_encoding"
+            | "incomplete_body",
+        ) => {
+            let resp = format_http_json_response(
+                "400 Bad Request",
+                "{\"error\":\"malformed or disallowed HTTP request headers\"}",
+                None,
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        }
+        Err(_) => return,
+    };
+
+    let header_val = |name: &str| -> Option<&str> {
+        headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+
+    let host_ok = header_val("host")
+        .is_some_and(|h| expected_hosts.iter().any(|exp| h.eq_ignore_ascii_case(exp)));
+    if !host_ok {
+        let resp = format_http_json_response("403 Forbidden", "{\"error\":\"invalid host\"}", None);
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    let origin = header_val("origin");
+    if let Some(orig) = origin {
+        if !is_allowed_loopback_origin_for_port(orig, port) {
+            let resp = format_http_json_response(
+                "403 Forbidden",
+                "{\"error\":\"origin not allowed\"}",
+                None,
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        }
+    }
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("");
+    let path_only = raw_target.split('?').next().unwrap_or(raw_target);
+
+    if method == "OPTIONS" {
+        let mut resp = String::from(
+            "HTTP/1.1 204 No Content\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n",
+        );
+        if let Some(orig) = origin {
+            resp.push_str(&format!("Access-Control-Allow-Origin: {orig}\r\n"));
+        }
+        resp.push_str("\r\n");
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    let live_tier = privacy_state
+        .get()
+        .unwrap_or(PrivacyTier::MetricsOnlyRedaction);
+
+    if method == "GET" && path_only == "/health" {
+        let body_json = serde_json::json!({
+            "ok": true,
+            "app": "pixelogy",
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": std::process::id(),
+            "privacyMode": live_tier,
+        })
+        .to_string();
+        let resp = format_http_json_response("200 OK", &body_json, origin);
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    // Protected local AI CLI endpoints require the 0600 bearer token
+    if path_only == "/api/ai-cli/status" || path_only == "/api/ai-cli" {
+        let auth_ok = header_val("authorization")
+            .and_then(|v| {
+                v.strip_prefix("Bearer ")
+                    .or_else(|| v.strip_prefix("bearer "))
+            })
+            .is_some_and(|tok| constant_time_eq(tok.trim().as_bytes(), bearer_token.as_bytes()));
+        if !auth_ok {
+            let resp = format_http_json_response(
+                "401 Unauthorized",
+                "{\"error\":\"missing or invalid bearer token\"}",
+                origin,
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        }
+
+        if method == "GET" && path_only == "/api/ai-cli/status" {
+            let report = detect_external_tools_for_tier(live_tier);
+            let detected_clis: Vec<serde_json::Value> = report
+                .personal_ai_clis
+                .iter()
+                .map(|t| {
+                    let is_local = t.tool == "ollama";
+                    let (allowed_under_privacy, blocked_reason) = match live_tier {
+                        PrivacyTier::AirgappedLocalOnly if !is_local => (
+                            false,
+                            serde_json::Value::String(format!(
+                                "Air-gapped local-only privacy mode blocks cloud CLI '{}'.",
+                                t.tool
+                            )),
+                        ),
+                        PrivacyTier::MetricsOnlyRedaction
+                            if !is_local && t.tool != "claude" =>
+                        {
+                            (
+                                false,
+                                serde_json::Value::String(format!(
+                                    "PRIVACY_CLOUD_CLI_TOOLS_BLOCKED: Metrics-only redaction blocks '{}' because it retains file-reading tools; only tool-free 'claude' or local 'ollama' is permitted.",
+                                    t.tool
+                                )),
+                            )
+                        }
+                        _ => (true, serde_json::Value::Null),
+                    };
+                    let visible_path = t.resolved_path.clone();
+                    serde_json::json!({
+                        "cli": t.tool,
+                        "installed": t.available,
+                        "version": t.version,
+                        "path": visible_path,
+                        "binaryPath": visible_path,
+                        "authenticatedHint": t.auth_hint,
+                        "allowedUnderCurrentPrivacy": allowed_under_privacy,
+                        "blockedReason": blocked_reason,
+                    })
+                })
+                .collect();
+            let body_json = serde_json::json!({
+                "ok": true,
+                "privacyTier": live_tier,
+                "bioformats2raw": report.bioformats2raw,
+                "tools": report.personal_ai_clis,
+                "detectedClis": detected_clis,
+            })
+            .to_string();
+            let resp = format_http_json_response("200 OK", &body_json, origin);
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        }
+
+        if method == "POST" && path_only == "/api/ai-cli" {
+            let parsed_value = serde_json::from_slice::<serde_json::Value>(&body);
+            let has_preview_b64 = parsed_value
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("imagePreviewBase64"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+
+            match serde_json::from_slice::<PersonalAiCliRequest>(&body) {
+                Ok(req) => {
+                    if has_preview_b64 {
+                        let effective = PrivacyTier::strictest(live_tier, req.privacy_tier);
+                        let tool_lower = req.tool.trim().to_ascii_lowercase();
+                        if effective == PrivacyTier::MetricsOnlyRedaction {
+                            append_audit_event(
+                                audit_dir,
+                                &tool_lower,
+                                effective,
+                                "blocked_pixel_redacted",
+                            );
+                            let body_json = serde_json::json!({
+                                "error": "Metrics-only redaction policy blocks imagePreviewBase64 payloads.",
+                                "code": "PRIVACY_PIXEL_REDACTED",
+                            })
+                            .to_string();
+                            let resp =
+                                format_http_json_response("403 Forbidden", &body_json, origin);
+                            let _ = stream.write_all(resp.as_bytes());
+                            return;
+                        }
+                        if effective == PrivacyTier::AirgappedLocalOnly && tool_lower != "ollama" {
+                            append_audit_event(
+                                audit_dir,
+                                &tool_lower,
+                                effective,
+                                "blocked_airgapped",
+                            );
+                            let body_json = serde_json::json!({
+                                "error": format!("Air-gapped local-only privacy mode blocks cloud CLI '{tool_lower}'."),
+                                "code": "PRIVACY_AIRGAPPED_BLOCKED",
+                            })
+                            .to_string();
+                            let resp =
+                                format_http_json_response("403 Forbidden", &body_json, origin);
+                            let _ = stream.write_all(resp.as_bytes());
+                            return;
+                        }
+                        let body_json = serde_json::json!({
+                            "error": "imagePreviewBase64 is not supported on POST /api/ai-cli; pass a local image_path with local ollama or use MCP render_preview_png.",
+                            "code": "UNSUPPORTED_IMAGE_PREVIEW_BASE64",
+                        })
+                        .to_string();
+                        let resp = format_http_json_response("400 Bad Request", &body_json, origin);
+                        let _ = stream.write_all(resp.as_bytes());
+                        return;
+                    }
+                    match run_personal_ai_cli_with_policy(&req, live_tier, Some(audit_dir)) {
+                        Ok(out) => {
+                            let body_json =
+                                serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_string());
+                            let resp = format_http_json_response("200 OK", &body_json, origin);
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        Err(DesktopError::PrivacyBlocked { code, message }) => {
+                            let body_json = serde_json::json!({
+                                "error": message,
+                                "code": code,
+                            })
+                            .to_string();
+                            let resp =
+                                format_http_json_response("403 Forbidden", &body_json, origin);
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        Err(DesktopError::BadRequest(msg)) => {
+                            let body_json = serde_json::json!({ "error": msg }).to_string();
+                            let resp =
+                                format_http_json_response("400 Bad Request", &body_json, origin);
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        Err(err) => {
+                            let body_json = serde_json::json!({
+                                "error": err.to_string()
+                            })
+                            .to_string();
+                            let resp =
+                                format_http_json_response("502 Bad Gateway", &body_json, origin);
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                    }
+                }
+                Err(e) => {
+                    let body_json = serde_json::json!({
+                        "error": format!("Invalid JSON body: {e}")
+                    })
+                    .to_string();
+                    let resp = format_http_json_response("400 Bad Request", &body_json, origin);
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+            return;
+        }
+    }
+
+    let resp = format_http_json_response("404 Not Found", "{\"error\":\"not found\"}", origin);
+    let _ = stream.write_all(resp.as_bytes());
+}
+
+fn spawn_loopback_bridge_listener(
+    listener: TcpListener,
+    port: u16,
+    privacy_state: PrivacyState,
+    bearer_token: String,
+    audit_dir: PathBuf,
+    shutdown: Arc<AtomicBool>,
+) -> Result<JoinHandle<()>, DesktopError> {
+    listener.set_nonblocking(true)?;
+    let active_conns = Arc::new(AtomicUsize::new(0));
+
+    let handle = thread::Builder::new()
+        .name(format!("pixelogy-bridge-{port}"))
+        .spawn(move || {
+            let bearer_token = Arc::new(bearer_token);
+            let audit_dir = Arc::new(audit_dir);
+            while !shutdown.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        if shutdown.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let Some(guard) = try_acquire_bridge_conn(&active_conns) else {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                            let resp = format_http_json_response(
+                                "503 Service Unavailable",
+                                "{\"error\":\"loopback bridge busy\"}",
+                                None,
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            continue;
+                        };
+                        let privacy_clone = privacy_state.clone();
+                        let token_clone = bearer_token.clone();
+                        let audit_clone = audit_dir.clone();
+                        let spawn_res = thread::Builder::new()
+                            .name(format!("pixelogy-bridge-conn-{port}"))
+                            .spawn(move || {
+                                let _guard = guard;
+                                handle_bridge_connection(
+                                    stream,
+                                    port,
+                                    &privacy_clone,
+                                    &token_clone,
+                                    &audit_clone,
+                                );
+                            });
+                        if spawn_res.is_err() {
+                            // `guard` was moved into closure and dropped on Err, releasing slot.
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .map_err(|e| {
+            DesktopError::ToolError(format!("Failed to spawn loopback bridge thread: {e}"))
+        })?;
+
+    Ok(handle)
+}
+
+/// Register desktop loopback runtime metadata (`~/.pixelogy/desktop-runtime.json`, `0600`)
+/// backed by a live `PrivacyState` and serving `/health`, `/api/ai-cli/status`, and `/api/ai-cli`.
+pub fn register_desktop_runtime_managed_with_privacy(
+    base_dir: &Path,
+    preferred_port: u16,
+    privacy_state: PrivacyState,
+) -> Result<DesktopRuntimeHandle, DesktopError> {
+    let (token_path, token) = ensure_mcp_token(base_dir)?;
+    let runtime_file = base_dir.join("desktop-runtime.json");
+
+    // Preserve any already-live MCP / desktop server instead of clobbering its runtime file
+    if let Ok(existing_raw) = fs::read_to_string(&runtime_file) {
+        if let Ok(existing) = serde_json::from_str::<DesktopRuntimeFile>(&existing_raw) {
+            let existing_port = existing
+                .mcp_http_url
+                .as_deref()
+                .and_then(parse_loopback_port_from_url)
+                .or_else(|| {
+                    existing
+                        .http_base_url
+                        .as_deref()
+                        .and_then(parse_loopback_port_from_url)
+                })
+                .or_else(|| {
+                    existing
+                        .ws_url
+                        .as_deref()
+                        .and_then(parse_loopback_port_from_url)
+                });
+            if let Some(existing_port) = existing_port {
+                if probe_loopback_health(existing_port) {
+                    let info = DesktopRuntimeInfo {
+                        app: existing.app,
+                        identifier: "org.pixelogy.desktop".to_string(),
+                        version: existing.app_version,
+                        pid: existing.pid,
+                        host: "127.0.0.1".to_string(),
+                        port: existing_port,
+                        bridge_mode: existing.bridge_mode,
+                        ws_url: existing.ws_url,
+                        mcp_url: existing.mcp_http_url,
+                        http_base_url: existing
+                            .http_base_url
+                            .unwrap_or_else(|| format!("http://127.0.0.1:{existing_port}")),
+                        token_path: token_path.to_string_lossy().to_string(),
+                        runtime_file: runtime_file.to_string_lossy().to_string(),
+                        protocol_scheme: crate::protocol::BIOIMG_SCHEME.to_string(),
+                        biosuite_ports: BioSuitePorts {
+                            pixelogy: existing_port,
+                            sigcurve: SIGCURVE_BRIDGE_PORT,
+                            flowcyto: FLOWCYTO_BRIDGE_PORT,
+                        },
+                        owned_runtime_file: false,
+                    };
+                    return Ok(DesktopRuntimeHandle {
+                        info,
+                        runtime_file_path: runtime_file,
+                        owned_runtime_file: false,
+                        shutdown: Arc::new(AtomicBool::new(true)),
+                        listener_port: None,
+                        thread: None,
+                    });
+                }
+            }
+        }
+    }
+
+    let listener = match TcpListener::bind(("127.0.0.1", preferred_port)) {
+        Ok(l) => l,
+        Err(_) => TcpListener::bind(("127.0.0.1", 0))?,
+    };
+    let port = listener.local_addr()?.port();
+    let privacy_mode = privacy_state
+        .get()
+        .unwrap_or(PrivacyTier::MetricsOnlyRedaction);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let thread = spawn_loopback_bridge_listener(
+        listener,
+        port,
+        privacy_state,
+        token.clone(),
+        base_dir.to_path_buf(),
+        shutdown.clone(),
+    )?;
+
+    let http_base_url = format!("http://127.0.0.1:{port}");
+    let bridge_mode = "desktop_ai_cli_only".to_string();
+    let schema_doc = DesktopRuntimeFile {
+        version: 1,
+        app: "pixelogy".to_string(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        pid: std::process::id(),
+        started_at: format_utc_iso8601(SystemTime::now()),
+        ws_url: None,
+        mcp_http_url: None,
+        http_base_url: Some(http_base_url.clone()),
+        bridge_mode: bridge_mode.clone(),
+        handoff_token: token,
+        privacy_mode,
+        protocols: vec![
+            crate::protocol::BIOIMG_SCHEME.to_string(),
+            "desktop-ai-cli-v1".to_string(),
+        ],
+    };
+    let json = serde_json::to_vec_pretty(&schema_doc)?;
+    write_atomic_0600(&runtime_file, &json)?;
+
+    let info = DesktopRuntimeInfo {
+        app: schema_doc.app,
+        identifier: "org.pixelogy.desktop".to_string(),
+        version: schema_doc.app_version,
+        pid: schema_doc.pid,
+        host: "127.0.0.1".to_string(),
+        port,
+        bridge_mode,
+        ws_url: None,
+        mcp_url: None,
+        http_base_url,
+        token_path: token_path.to_string_lossy().to_string(),
+        runtime_file: runtime_file.to_string_lossy().to_string(),
+        protocol_scheme: crate::protocol::BIOIMG_SCHEME.to_string(),
+        biosuite_ports: BioSuitePorts {
+            pixelogy: port,
+            sigcurve: SIGCURVE_BRIDGE_PORT,
+            flowcyto: FLOWCYTO_BRIDGE_PORT,
+        },
+        owned_runtime_file: true,
+    };
+
+    Ok(DesktopRuntimeHandle {
+        info,
+        runtime_file_path: runtime_file,
+        owned_runtime_file: true,
+        shutdown,
+        listener_port: Some(port),
+        thread: Some(thread),
+    })
+}
+
+/// Register desktop loopback runtime metadata with a fixed initial `PrivacyTier`.
+pub fn register_desktop_runtime_managed(
+    base_dir: &Path,
+    preferred_port: u16,
+    privacy_mode: PrivacyTier,
+) -> Result<DesktopRuntimeHandle, DesktopError> {
+    register_desktop_runtime_managed_with_privacy(
+        base_dir,
+        preferred_port,
+        PrivacyState::new(privacy_mode),
+    )
+}
+
+/// Convenience wrapper for callers that only need `DesktopRuntimeInfo` without managing a live
+/// server handle (writes schema-compliant `desktop-runtime.json` without leaving a background thread).
+pub fn register_desktop_runtime(
+    base_dir: &Path,
+    preferred_port: u16,
+) -> Result<DesktopRuntimeInfo, DesktopError> {
+    let mut handle =
+        register_desktop_runtime_managed(base_dir, preferred_port, PrivacyTier::OpenLocalDefault)?;
+    let info = handle.info.clone();
+    handle.owned_runtime_file = false;
+    handle.shutdown_and_cleanup();
+    Ok(info)
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// Curated deterministic search directories for macOS/Linux GUI `.app` launches where Finder
+/// only supplies `/usr/bin:/bin:/usr/sbin:/sbin` (never invokes a user shell).
+#[cfg(unix)]
+fn curated_gui_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = user_home_dir() {
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".claude/local"));
+        dirs.push(home.join(".npm-global/bin"));
+        dirs.push(home.join(".volta/bin"));
+        dirs.push(home.join(".bun/bin"));
+        // Pick latest sorted nvm node bin dir if present
+        let nvm_versions = home.join(".nvm/versions/node");
+        if let Ok(entries) = fs::read_dir(&nvm_versions) {
+            let mut versions: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            if let Some(latest) = versions.pop() {
+                dirs.push(latest);
+            }
+        }
+    }
+    dirs.push(PathBuf::from("/Applications/Ollama.app/Contents/Resources"));
+    dirs
+}
+
+pub fn find_on_path(exe_name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let pathext: Vec<String> = std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".EXE;.CMD;.BAT".to_string())
+        .split(';')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            #[cfg(windows)]
+            {
+                for ext in &pathext {
+                    let candidate = dir.join(format!("{exe_name}{ext}"));
+                    if is_executable_file(&candidate) {
+                        return Some(candidate);
+                    }
+                }
+            }
+            #[cfg(unix)]
+            {
+                let full = dir.join(exe_name);
+                if is_executable_file(&full) {
+                    return Some(full);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        for dir in curated_gui_search_dirs() {
+            let full = dir.join(exe_name);
+            if is_executable_file(&full) {
+                return Some(full);
+            }
+        }
+    }
+
+    None
+}
+
+/// On Windows, resolve npm `.cmd`/`.bat` shims directly to `node.exe <script.js>` to avoid
+/// `cmd.exe` `%ENV_VAR%` expansion and multiline-argument failures.
+#[cfg(windows)]
+fn resolve_command_for_spawn(bin: &Path) -> Result<(PathBuf, Vec<String>), DesktopError> {
+    let ext = bin
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "cmd" && ext != "bat" {
+        return Ok((bin.to_path_buf(), Vec::new()));
+    }
+    let shim = fs::read_to_string(bin).map_err(|e| {
+        DesktopError::ToolError(format!(
+            "Failed to inspect Windows shim {}: {e}",
+            bin.display()
+        ))
+    })?;
+    let bin_dir = bin.parent().unwrap_or_else(|| Path::new("."));
+    for line in shim.lines() {
+        for token in line.split('"') {
+            let trimmed = token.trim();
+            if let Some(rel) = trimmed
+                .strip_prefix("%dp0%\\")
+                .or_else(|| trimmed.strip_prefix("%~dp0\\"))
+                .or_else(|| trimmed.strip_prefix("%dp0%/"))
+                .or_else(|| trimmed.strip_prefix("%~dp0/"))
+            {
+                let lower = rel.to_ascii_lowercase();
+                if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs") {
+                    let script_path = bin_dir.join(rel);
+                    if script_path.is_file() {
+                        let node_bin = find_on_path("node").ok_or_else(|| {
+                            DesktopError::ToolError(
+                                "Node.js binary 'node.exe' not found on PATH to execute npm CLI directly"
+                                    .to_string(),
+                            )
+                        })?;
+                        return Ok((node_bin, vec![script_path.to_string_lossy().to_string()]));
+                    }
+                }
+            }
+        }
+    }
+    Err(DesktopError::ToolError(format!(
+        "Refusing to execute batch shim '{}' via cmd.exe; install a native executable or standard npm JS shim",
+        bin.display()
+    )))
+}
+
+#[cfg(not(windows))]
+fn resolve_command_for_spawn(bin: &Path) -> Result<(PathBuf, Vec<String>), DesktopError> {
+    Ok((bin.to_path_buf(), Vec::new()))
+}
+
+fn read_bounded_stream<R: Read + Send + 'static>(
+    mut stream: R,
+    max_bytes: usize,
+) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    let _ = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stream
+            .by_ref()
+            .take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut buf);
+        if buf.len() > max_bytes {
+            buf.truncate(max_bytes);
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+fn run_command_bounded(
+    cmd: &mut Command,
+    stdin_payload: Option<&[u8]>,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<(Option<i32>, String, String), DesktopError> {
+    cmd.stdin(if stdin_payload.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    if let Some(data) = stdin_payload {
+        let owned = data.to_vec();
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = thread::spawn(move || {
+                let _ = stdin.write_all(&owned);
+            });
+        }
+    }
+
+    let stdout_rx = child
+        .stdout
+        .take()
+        .map(|s| read_bounded_stream(s, max_output_bytes));
+    let stderr_rx = child
+        .stderr
+        .take()
+        .map(|s| read_bounded_stream(s, max_output_bytes));
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if start.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // Do NOT block indefinitely on `join()` — a surviving grandchild process may
+                // still hold stdout/stderr pipe descriptors open after the direct child is killed.
+                return Err(DesktopError::ToolError(format!(
+                    "Subprocess timed out after {}s",
+                    timeout.as_secs_f32()
+                )));
+            }
+            None => thread::sleep(Duration::from_millis(10)),
+        }
+    };
+
+    let pipe_grace = Duration::from_secs(2);
+    let stdout_bytes = stdout_rx
+        .and_then(|rx| rx.recv_timeout(pipe_grace).ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_rx
+        .and_then(|rx| rx.recv_timeout(pipe_grace).ok())
+        .unwrap_or_default();
+
+    Ok((
+        status.code(),
+        String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    ))
+}
+
+fn probe_ollama_reachable_with_models() -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], 11434));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    if stream
+        .write_all(b"GET /api/tags HTTP/1.1\r\nHost: 127.0.0.1:11434\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = vec![0u8; 4096];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    let resp = String::from_utf8_lossy(&buf[..n]);
+    (resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200"))
+        && resp.contains("\"models\"")
+}
+
+/// Fast local metadata-only authentication/readiness hint (never reads secrets!).
+fn detect_auth_hint(tool: &str) -> (bool, &'static str) {
+    let Some(home) = user_home_dir() else {
+        return (false, "unknown");
+    };
+    match tool {
+        "claude" => {
+            let signed_in = home.join(".claude.json").is_file()
+                || home.join(".claude/.credentials.json").is_file()
+                || home.join(".claude/settings.json").is_file()
+                || home.join(".claude").is_dir();
+            if signed_in {
+                (true, "likely_signed_in")
+            } else {
+                (false, "needs_login")
+            }
+        }
+        "codex" => {
+            let signed_in = home.join(".codex/auth.json").is_file()
+                || home.join(".codex/config.toml").is_file();
+            if signed_in {
+                (true, "likely_signed_in")
+            } else {
+                (false, "needs_login")
+            }
+        }
+        "gemini" => {
+            let signed_in = home.join(".gemini/oauth_creds.json").is_file()
+                || home.join(".gemini/google_accounts.json").is_file()
+                || home.join(".gemini/settings.json").is_file();
+            if signed_in {
+                (true, "likely_signed_in")
+            } else {
+                (false, "needs_login")
+            }
+        }
+        "ollama" => {
+            if probe_ollama_reachable_with_models() {
+                (true, "likely_signed_in")
+            } else {
+                (false, "needs_login")
+            }
+        }
+        _ => (false, "unknown"),
+    }
+}
+
+fn probe_cli_tool(name: &str) -> ExternalToolInfo {
+    let Some(bin) = find_on_path(name) else {
+        return ExternalToolInfo {
+            tool: name.to_string(),
+            available: false,
+            resolved_path: None,
+            version: None,
+            authenticated_hint: false,
+            auth_hint: "unknown".to_string(),
+        };
+    };
+
+    let version = resolve_command_for_spawn(&bin)
+        .ok()
+        .and_then(|(exe, pre_args)| {
+            let mut cmd = Command::new(&exe);
+            cmd.args(&pre_args).arg("--version");
+            run_command_bounded(&mut cmd, None, PROBE_TIMEOUT, 64 * 1024)
+                .ok()
+                .and_then(|(_code, stdout, stderr)| {
+                    let s = stdout.trim();
+                    if !s.is_empty() {
+                        Some(s.lines().next().unwrap_or(s).to_string())
+                    } else {
+                        let e = stderr.trim();
+                        (!e.is_empty()).then(|| e.lines().next().unwrap_or(e).to_string())
+                    }
+                })
+        });
+    let (authenticated_hint, auth_hint) = detect_auth_hint(name);
+
+    ExternalToolInfo {
+        tool: name.to_string(),
+        available: true,
+        resolved_path: Some(bin.to_string_lossy().to_string()),
+        version,
+        authenticated_hint,
+        auth_hint: auth_hint.to_string(),
+    }
+}
+
+/// Detect optional user-installed `bioformats2raw` and personal AI subscription CLIs
+/// (`claude`, `codex`, `gemini`, `ollama`).
+pub fn detect_external_tools() -> ExternalToolsReport {
+    let bioformats2raw = detect_bioformats2raw(None);
+    let personal_ai_clis = ["claude", "codex", "gemini", "ollama"]
+        .iter()
+        .map(|tool| probe_cli_tool(tool))
+        .collect();
+    ExternalToolsReport {
+        bioformats2raw,
+        personal_ai_clis,
+    }
+}
+
+/// Detect external tools while redacting local filesystem paths whenever `tier != OpenLocalDefault`.
+pub fn detect_external_tools_for_tier(tier: PrivacyTier) -> ExternalToolsReport {
+    let mut report = detect_external_tools();
+    if tier != PrivacyTier::OpenLocalDefault {
+        report.bioformats2raw.resolved_path = None;
+        for tool in &mut report.personal_ai_clis {
+            tool.resolved_path = None;
+        }
+    }
+    report
+}
+
+fn append_audit_event(audit_dir: &Path, tool: &str, privacy_tier: PrivacyTier, status: &str) {
+    let _ = create_dir_0700(audit_dir);
+    let log_path = audit_dir.join("mcp-audit.jsonl");
+    if fs::symlink_metadata(&log_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let entry = serde_json::json!({
+        "ts_unix_s": ts,
+        "source": "desktop_personal_ai_cli",
+        "tool": tool,
+        "privacy_tier": privacy_tier,
+        "status": status,
+    });
+    if let Ok(mut f) = open_file_0600_append(&log_path) {
+        let _ = writeln!(f, "{entry}");
+        let _ = set_file_mode_0600(&log_path);
+    }
+}
+
+/// Scrub embedded local filesystem paths (POSIX multi-segment paths, `~/...`, `file://...`,
+/// Windows drive and UNC paths) before sending prompts to cloud CLIs under `MetricsOnlyRedaction`.
+pub fn scrub_local_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    let is_path_delim = |b: u8| {
+        b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b'\'' | b'"' | b',' | b';' | b')' | b'}' | b']' | b'<' | b'>'
+            )
+    };
+
+    while i < len {
+        let prev_ok = i == 0
+            || is_path_delim(bytes[i - 1])
+            || matches!(bytes[i - 1], b'(' | b'[' | b'{' | b'=' | b':');
+
+        // 1. file:// URI
+        if prev_ok
+            && len - i >= 7
+            && text[i..]
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+        {
+            let mut end = i + 7;
+            while end < len && !is_path_delim(bytes[end]) {
+                end += 1;
+            }
+            out.push_str("[REDACTED_PATH]");
+            i = end;
+            continue;
+        }
+
+        // 2. ~/... home-relative path
+        if prev_ok && i + 2 < len && bytes[i] == b'~' && bytes[i + 1] == b'/' {
+            let mut end = i + 2;
+            while end < len && !is_path_delim(bytes[end]) {
+                end += 1;
+            }
+            out.push_str("[REDACTED_PATH]");
+            i = end;
+            continue;
+        }
+
+        // 3. Windows drive path (e.g. C:\Users\...) or UNC path (\\server\share\...)
+        if prev_ok
+            && ((i + 3 < len
+                && bytes[i].is_ascii_alphabetic()
+                && bytes[i + 1] == b':'
+                && bytes[i + 2] == b'\\')
+                || (i + 3 < len && bytes[i] == b'\\' && bytes[i + 1] == b'\\'))
+        {
+            let mut end = i + 2;
+            while end < len && !is_path_delim(bytes[end]) {
+                end += 1;
+            }
+            out.push_str("[REDACTED_PATH]");
+            i = end;
+            continue;
+        }
+
+        // 4. POSIX absolute multi-segment path (/seg1/seg2...)
+        if prev_ok && bytes[i] == b'/' && (i == 0 || bytes[i - 1] != b'/') {
+            let mut end = i + 1;
+            let mut slash_count = 0usize;
+            while end < len && !is_path_delim(bytes[end]) {
+                if bytes[end] == b'/' {
+                    slash_count += 1;
+                }
+                end += 1;
+            }
+            // Require at least 2 segments (e.g. /hospital/patient.tif or /Users/alice/blot.tif)
+            if slash_count >= 1 && end > i + 3 {
+                let candidate = &text[i..end];
+                if !candidate.starts_with("//") {
+                    out.push_str("[REDACTED_PATH]");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        // Advance one UTF-8 char
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+struct EphemeralSandboxDir {
+    path: PathBuf,
+}
+
+impl EphemeralSandboxDir {
+    fn create() -> Result<Self, DesktopError> {
+        let nonce = generate_random_hex(12)?;
+        let dir =
+            std::env::temp_dir().join(format!("pixelogy-cli-cwd-{}-{nonce}", std::process::id()));
+        create_dir_0700(&dir)?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EphemeralSandboxDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Validate AI model identifier against `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$` (blocks leading `-` flag injection).
+pub fn validate_model_name(raw: &str) -> Result<String, DesktopError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(DesktopError::BadRequest(
+            "AI model name must be 1..=128 characters".to_string(),
+        ));
+    }
+    let mut chars = trimmed.chars();
+    let first = chars.next().unwrap_or('\0');
+    if !first.is_ascii_alphanumeric() {
+        return Err(DesktopError::BadRequest(format!(
+            "Invalid AI model name '{trimmed}': must start with an ASCII letter or digit"
+        )));
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-')) {
+        return Err(DesktopError::BadRequest(format!(
+            "Invalid AI model name '{trimmed}': contains disallowed characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Detect embedded `data:image/...` URIs or large base64 image payloads in prompt text
+/// so `metrics_only_redaction` cannot be bypassed by pasting encoded pixels into the prompt.
+pub fn prompt_contains_embedded_pixels(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    if lower.contains("data:image/") || lower.contains("data:application/octet-stream;base64,") {
+        return true;
+    }
+    // Base64 magics (lowercased):
+    // - PNG (`\x89PNG\r\n\x1a\n`): `iVBORw0KGgo`
+    // - JPEG (`\xff\xd8\xff\xe*`): `/9j/4`
+    // - Classic TIFF LE (`II*\0`): `SUkqA` (`sukqaa`..`sukqad`)
+    // - Classic TIFF BE (`MM\0*`): `TU0AK` (`tu0akg`..`tu0akj`)
+    // - BigTIFF LE (`II+\0`): `SUkrA` (`sukraa`..`sukrad`)
+    // - BigTIFF BE (`MM\0+`): `TU0AKw`
+    // - GIF87a / GIF89a: `R0lGODdh` / `R0lGODlh`
+    // - WebP (`RIFF....WEBP`): `UklGR`
+    // - Zeiss CZI (`ZISRAWFILE`): `WklTUkFXRklM`
+    for magic in [
+        "ivborw0kgg",
+        "/9j/4",
+        "sukqa",
+        "tu0ak",
+        "sukra",
+        "tu0akw",
+        "r0lgoddh",
+        "r0lgodlh",
+        "uklgr",
+        "wkltukfxrklm",
+    ] {
+        if let Some(pos) = lower.find(magic) {
+            let b64_run = lower[pos..]
+                .chars()
+                .take_while(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '\n' | '\r')
+                })
+                .count();
+            if b64_run >= 64 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Unwrap Claude CLI `--output-format json` envelope (`{"type":"result","result":"..."}`)
+/// cleanly into the plain assistant text while returning non-JSON stdout unchanged.
+pub fn unwrap_claude_json_stdout(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(res) = val.get("result").and_then(|v| v.as_str()) {
+                return res.to_string();
+            }
+        }
+    }
+    raw.to_string()
+}
+
+fn has_supported_image_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "tif"
+            | "tiff"
+            | "btf"
+            | "svs"
+            | "qptiff"
+            | "czi"
+            | "gel"
+            | "nd2"
+            | "lif"
+            | "scn"
+            | "lsm"
+            | "oir"
+            | "vsi"
+            | "oib"
+            | "dcm"
+            | "nii"
+    )
+}
+
+fn has_recognized_image_header(head: &[u8]) -> bool {
+    // TIFF / BigTIFF (LE & BE)
+    if head.len() >= 4
+        && matches!(
+            &head[..4],
+            [b'I', b'I', 42, 0] | [b'M', b'M', 0, 42] | [b'I', b'I', 43, 0] | [b'M', b'M', 0, 43]
+        )
+    {
+        return true;
+    }
+    // PNG
+    if head.len() >= 8 && &head[..8] == b"\x89PNG\r\n\x1a\n" {
+        return true;
+    }
+    // JPEG
+    if head.len() >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF {
+        return true;
+    }
+    // GIF
+    if head.len() >= 6 && (&head[..6] == b"GIF87a" || &head[..6] == b"GIF89a") {
+        return true;
+    }
+    // WebP
+    if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        return true;
+    }
+    // BMP
+    if head.len() >= 2 && &head[..2] == b"BM" {
+        return true;
+    }
+    // Zeiss CZI
+    if head.len() >= 10 && &head[..10] == b"ZISRAWFILE" {
+        return true;
+    }
+    false
+}
+
+fn validate_local_image_path(raw: &str) -> Result<PathBuf, DesktopError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains('\0')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('"')
+    {
+        return Err(DesktopError::BadRequest(
+            "Invalid image_path: must be a single-line local image file path not starting with '-'"
+                .to_string(),
+        ));
+    }
+    let candidate = Path::new(trimmed);
+    let meta = fs::metadata(candidate).map_err(|e| {
+        DesktopError::BadRequest(format!("image_path '{trimmed}' is not accessible: {e}"))
+    })?;
+    if !meta.is_file() {
+        return Err(DesktopError::BadRequest(format!(
+            "image_path '{trimmed}' must point to a regular file"
+        )));
+    }
+    let canonical = fs::canonicalize(candidate)?;
+    let canon_str = canonical.to_string_lossy();
+    if canon_str.starts_with('-')
+        || canon_str.contains('\n')
+        || canon_str.contains('\r')
+        || canon_str.contains('"')
+    {
+        return Err(DesktopError::BadRequest(
+            "Canonical image_path contains disallowed characters".to_string(),
+        ));
+    }
+    if !has_supported_image_extension(&canonical) {
+        return Err(DesktopError::BadRequest(format!(
+            "image_path '{}' does not have a recognized bio-imaging or raster image extension",
+            canonical.display()
+        )));
+    }
+    let mut head = [0u8; 32];
+    let mut file = fs::File::open(&canonical)?;
+    let n = file.read(&mut head)?;
+    let header_ok = has_recognized_image_header(&head[..n])
+        || pixelogy_codecs::sniff_path(&canonical).is_ok_and(|res| {
+            !matches!(
+                res.format,
+                pixelogy_codecs::types::DetectedFormat::Unknown
+                    | pixelogy_codecs::types::DetectedFormat::ImageJRoi
+                    | pixelogy_codecs::types::DetectedFormat::ImageJRoiZip
+            )
+        });
+    if !header_ok {
+        return Err(DesktopError::BadRequest(format!(
+            "image_path '{}' does not have a valid image file header",
+            canonical.display()
+        )));
+    }
+    Ok(canonical)
+}
+
+/// Strictly validate an `OLLAMA_HOST` override so userinfo (`http://127.0.0.1:x@evil:11434`),
+/// paths, queries, or non-loopback hosts are rejected. Allows only `http://127.0.0.1[:port]`
+/// or `http://localhost[:port]` (or bare `127.0.0.1[:port]` / `localhost[:port]`) with a valid `u16` port.
+pub fn validate_loopback_ollama_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('@')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+
+    let without_scheme = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("http") {
+            return None;
+        }
+        rest
+    } else {
+        trimmed
+    };
+
+    let authority = without_scheme.strip_suffix('/').unwrap_or(without_scheme);
+    if authority.is_empty() || authority.contains('/') {
+        return None;
+    }
+
+    if let Some((host, port_str)) = authority.split_once(':') {
+        if port_str.contains(':') || port_str.is_empty() {
+            return None;
+        }
+        let host_lower = host.to_ascii_lowercase();
+        if host_lower != "127.0.0.1" && host_lower != "localhost" {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        Some(format!("http://{host_lower}:{port}"))
+    } else {
+        let host_lower = authority.to_ascii_lowercase();
+        if host_lower != "127.0.0.1" && host_lower != "localhost" {
+            return None;
+        }
+        Some(format!("http://{host_lower}:11434"))
+    }
+}
+
+fn resolve_loopback_ollama_host() -> String {
+    if let Ok(raw) = std::env::var("OLLAMA_HOST") {
+        if let Some(valid) = validate_loopback_ollama_host(&raw) {
+            return valid;
+        }
+    }
+    "http://127.0.0.1:11434".to_string()
+}
+
+fn verify_ollama_model_cached_locally(
+    ollama_bin: &Path,
+    model: &str,
+    ollama_host: &str,
+) -> Result<(), DesktopError> {
+    let (exe, pre_args) = resolve_command_for_spawn(ollama_bin)?;
+    let mut cmd = Command::new(&exe);
+    cmd.args(&pre_args)
+        .arg("list")
+        .env("OLLAMA_HOST", ollama_host);
+    let (code, stdout, stderr) =
+        run_command_bounded(&mut cmd, None, OLLAMA_LIST_TIMEOUT, 256 * 1024)?;
+    if code != Some(0) {
+        return Err(DesktopError::PrivacyBlocked {
+            code: "PRIVACY_AIRGAPPED_OLLAMA_UNAVAILABLE".to_string(),
+            message: format!(
+                "Cannot verify locally cached Ollama models under air-gapped policy: {}",
+                stderr.trim()
+            ),
+        });
+    }
+    let want_exact = model.to_ascii_lowercase();
+    let want_latest = if want_exact.contains(':') {
+        want_exact.clone()
+    } else {
+        format!("{want_exact}:latest")
+    };
+    let found = stdout.lines().skip(1).any(|line| {
+        let Some(col0) = line.split_whitespace().next() else {
+            return false;
+        };
+        let lower = col0.to_ascii_lowercase();
+        lower == want_exact || lower == want_latest
+    });
+    if !found {
+        return Err(DesktopError::PrivacyBlocked {
+            code: "PRIVACY_AIRGAPPED_MODEL_NOT_LOCAL".to_string(),
+            message: format!(
+                "Ollama model '{model}' is not installed locally; refusing to auto-pull over network in air-gapped mode."
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Safely invoke a user's personal AI CLI while enforcing the authoritative server-side
+/// `server_tier` monotonically combined with `req.privacy_tier` (`PrivacyTier::strictest`).
+pub fn run_personal_ai_cli_with_policy(
+    req: &PersonalAiCliRequest,
+    server_tier: PrivacyTier,
+    audit_dir: Option<&Path>,
+) -> Result<PersonalAiCliResponse, DesktopError> {
+    let tool = req.tool.trim().to_ascii_lowercase();
+    let is_local_tool = tool == "ollama";
+    if !matches!(tool.as_str(), "claude" | "codex" | "gemini" | "ollama") {
+        return Err(DesktopError::BadRequest(format!(
+            "Unsupported AI CLI tool '{tool}'. Allowed: claude, codex, gemini, ollama."
+        )));
+    }
+
+    if req.prompt.trim().is_empty() {
+        return Err(DesktopError::BadRequest(
+            "AI CLI prompt must not be empty".to_string(),
+        ));
+    }
+    if req.prompt.len() > MAX_AI_PROMPT_BYTES {
+        return Err(DesktopError::BadRequest(
+            "AI CLI prompt exceeds 1 MiB limit".to_string(),
+        ));
+    }
+    if req.prompt.contains('\0') {
+        return Err(DesktopError::BadRequest(
+            "AI CLI prompt must not contain NUL bytes".to_string(),
+        ));
+    }
+
+    let system_prompt = match &req.system_prompt {
+        Some(sp) if !sp.trim().is_empty() => {
+            if sp.len() > MAX_AI_PROMPT_BYTES {
+                return Err(DesktopError::BadRequest(
+                    "AI CLI system_prompt exceeds 1 MiB limit".to_string(),
+                ));
+            }
+            if sp.contains('\0') {
+                return Err(DesktopError::BadRequest(
+                    "AI CLI system_prompt must not contain NUL bytes".to_string(),
+                ));
+            }
+            Some(sp.as_str())
+        }
+        _ => None,
+    };
+
+    let validated_model = match &req.model {
+        Some(m) if !m.trim().is_empty() => Some(validate_model_name(m)?),
+        _ => None,
+    };
+
+    // Enforce monotonic strictest privacy tier (client can NEVER downgrade server policy)
+    let effective_tier = PrivacyTier::strictest(server_tier, req.privacy_tier);
+
+    match effective_tier {
+        PrivacyTier::AirgappedLocalOnly if !is_local_tool => {
+            if let Some(dir) = audit_dir {
+                append_audit_event(dir, &tool, effective_tier, "blocked_airgapped");
+            }
+            return Err(DesktopError::PrivacyBlocked {
+                code: "PRIVACY_AIRGAPPED_BLOCKED".to_string(),
+                message: format!(
+                    "Air-gapped local-only privacy mode blocks cloud CLI '{tool}'. Use local 'ollama' instead."
+                ),
+            });
+        }
+        PrivacyTier::MetricsOnlyRedaction
+            if req.has_image_attachment
+                || req.image_path.is_some()
+                || prompt_contains_embedded_pixels(&req.prompt)
+                || system_prompt.is_some_and(prompt_contains_embedded_pixels) =>
+        {
+            if let Some(dir) = audit_dir {
+                append_audit_event(dir, &tool, effective_tier, "blocked_pixel_redacted");
+            }
+            return Err(DesktopError::PrivacyBlocked {
+                code: "PRIVACY_PIXEL_REDACTED".to_string(),
+                message: format!(
+                    "Metrics-only redaction policy blocks raw pixels/images or embedded image payloads on '{tool}'."
+                ),
+            });
+        }
+        PrivacyTier::MetricsOnlyRedaction if !is_local_tool && tool != "claude" => {
+            if let Some(dir) = audit_dir {
+                append_audit_event(dir, &tool, effective_tier, "blocked_cloud_cli_tools");
+            }
+            return Err(DesktopError::PrivacyBlocked {
+                code: "PRIVACY_CLOUD_CLI_TOOLS_BLOCKED".to_string(),
+                message: format!(
+                    "Metrics-only redaction blocks cloud CLI '{tool}' because it retains file-reading tools; only tool-free 'claude' (--tools \"\") or local 'ollama' is permitted under metrics_only."
+                ),
+            });
+        }
+        _ => {}
+    }
+
+    // Validate optional local image attachment
+    let validated_image_path = if let Some(ref raw_path) = req.image_path {
+        if !is_local_tool {
+            return Err(DesktopError::BadRequest(format!(
+                "Cloud CLI '{tool}' runs in tool-restricted mode and does not accept direct local image_path attachments; use local 'ollama' for vision."
+            )));
+        }
+        Some(validate_local_image_path(raw_path)?)
+    } else {
+        None
+    };
+
+    // Under air-gapped or metrics-only mode, reject remote `:cloud` Ollama model tags appropriately.
+    let ollama_model = if is_local_tool {
+        let model = validated_model
+            .clone()
+            .unwrap_or_else(|| "qwen2.5vl:7b".to_string());
+        let lower = model.to_ascii_lowercase();
+        let is_cloud_tag = lower.ends_with(":cloud") || lower.contains("-cloud");
+        if effective_tier == PrivacyTier::AirgappedLocalOnly && is_cloud_tag {
+            if let Some(dir) = audit_dir {
+                append_audit_event(dir, &tool, effective_tier, "blocked_airgapped_cloud_tag");
+            }
+            return Err(DesktopError::PrivacyBlocked {
+                code: "PRIVACY_AIRGAPPED_BLOCKED".to_string(),
+                message: format!(
+                    "Ollama remote cloud model tag '{model}' is blocked in air-gapped mode."
+                ),
+            });
+        }
+        if effective_tier == PrivacyTier::MetricsOnlyRedaction && is_cloud_tag {
+            if let Some(dir) = audit_dir {
+                append_audit_event(dir, &tool, effective_tier, "blocked_cloud_tag");
+            }
+            return Err(DesktopError::PrivacyBlocked {
+                code: "PRIVACY_PIXEL_REDACTED".to_string(),
+                message: format!(
+                    "Metrics-only redaction policy blocks remote Ollama cloud model tag '{model}'."
+                ),
+            });
+        }
+        Some(model)
+    } else {
+        None
+    };
+
+    // Build hardened argv (NEVER placing raw user prompt or system_prompt in argv - delivered via stdin)
+    let args: Vec<String> = match tool.as_str() {
+        "claude" => {
+            let mut a = vec![
+                "-p".to_string(),
+                "--output-format".to_string(),
+                "json".to_string(),
+                "--tools".to_string(),
+                "".to_string(),
+                "--permission-mode".to_string(),
+                "plan".to_string(),
+            ];
+            if let Some(ref m) = validated_model {
+                a.push("--model".to_string());
+                a.push(m.clone());
+            }
+            a
+        }
+        "codex" => {
+            let mut a = vec![
+                "exec".to_string(),
+                "--sandbox".to_string(),
+                "read-only".to_string(),
+                "--skip-git-repo-check".to_string(),
+            ];
+            if let Some(ref m) = validated_model {
+                a.push("--model".to_string());
+                a.push(m.clone());
+            }
+            a.push("-".to_string());
+            a
+        }
+        "gemini" => {
+            let mut a = vec![
+                "--approval-mode".to_string(),
+                "plan".to_string(),
+                "-p".to_string(),
+                "".to_string(),
+            ];
+            if let Some(ref m) = validated_model {
+                a.push("--model".to_string());
+                a.push(m.clone());
+            }
+            a
+        }
+        "ollama" => vec![
+            "run".to_string(),
+            ollama_model
+                .clone()
+                .unwrap_or_else(|| "qwen2.5vl:7b".to_string()),
+        ],
+        _ => unreachable!(),
+    };
+
+    let should_scrub_paths = !is_local_tool && effective_tier == PrivacyTier::MetricsOnlyRedaction;
+    let mut stdin_prompt = String::new();
+    if let Some(sp) = system_prompt {
+        if should_scrub_paths {
+            stdin_prompt.push_str(&scrub_local_paths(sp.trim()));
+        } else {
+            stdin_prompt.push_str(sp.trim());
+        }
+        stdin_prompt.push_str("\n\n");
+    }
+    if should_scrub_paths {
+        stdin_prompt.push_str(&scrub_local_paths(&req.prompt));
+    } else {
+        stdin_prompt.push_str(&req.prompt);
+    }
+    stdin_prompt.push('\n');
+    if let Some(ref img_path) = validated_image_path {
+        let display = img_path.display().to_string();
+        if display.contains(' ') {
+            stdin_prompt.push('"');
+            stdin_prompt.push_str(&display);
+            stdin_prompt.push('"');
+        } else {
+            stdin_prompt.push_str(&display);
+        }
+        stdin_prompt.push('\n');
+    }
+
+    let resolved = find_on_path(&tool);
+    let visible_binary = |p: &Path| -> Option<String> {
+        if effective_tier == PrivacyTier::OpenLocalDefault {
+            Some(p.to_string_lossy().to_string())
+        } else {
+            None
+        }
+    };
+
+    if req.dry_run {
+        if let Some(dir) = audit_dir {
+            append_audit_event(dir, &tool, effective_tier, "dry_run_ok");
+        }
+        return Ok(PersonalAiCliResponse {
+            tool,
+            resolved_binary: resolved.as_deref().and_then(visible_binary),
+            args,
+            privacy_tier: effective_tier,
+            executed: false,
+            exit_code: None,
+            stdout: String::new(),
+            text: String::new(),
+            stderr: String::new(),
+        });
+    }
+
+    let bin = resolved.ok_or_else(|| {
+        DesktopError::ToolError(format!(
+            "Personal AI CLI '{tool}' was not found on PATH. Install and sign into '{tool}' first."
+        ))
+    })?;
+
+    // Pin OLLAMA_HOST strictly to loopback under BOTH AirgappedLocalOnly and MetricsOnlyRedaction
+    // so an inherited remote OLLAMA_HOST cannot exfiltrate raw images or data.
+    let ollama_host = if is_local_tool
+        && matches!(
+            effective_tier,
+            PrivacyTier::AirgappedLocalOnly | PrivacyTier::MetricsOnlyRedaction
+        ) {
+        let host = resolve_loopback_ollama_host();
+        if effective_tier == PrivacyTier::AirgappedLocalOnly {
+            verify_ollama_model_cached_locally(&bin, ollama_model.as_deref().unwrap_or(""), &host)?;
+        }
+        Some(host)
+    } else {
+        None
+    };
+
+    // Spawn ALL cloud CLI subprocesses inside a fresh empty 0700 temp directory (cleaned up on Drop)
+    // so they never inherit `/` or a workspace root with user files.
+    let _sandbox_cwd = if !is_local_tool {
+        Some(EphemeralSandboxDir::create()?)
+    } else {
+        None
+    };
+
+    let (exe, pre_args) = resolve_command_for_spawn(&bin)?;
+    let mut cmd = Command::new(&exe);
+    cmd.args(&pre_args).args(&args);
+    if let Some(ref cwd_guard) = _sandbox_cwd {
+        cmd.current_dir(cwd_guard.path());
+    }
+    if let Some(host) = ollama_host {
+        cmd.env("OLLAMA_HOST", host);
+    }
+
+    let timeout = req
+        .timeout_ms
+        .map(|ms| Duration::from_millis(ms.clamp(5_000, 120_000)))
+        .unwrap_or(AI_CLI_TIMEOUT);
+
+    let (exit_code, raw_stdout, stderr) = run_command_bounded(
+        &mut cmd,
+        Some(stdin_prompt.as_bytes()),
+        timeout,
+        MAX_CLI_OUTPUT_BYTES,
+    )?;
+
+    let stdout = if tool == "claude" {
+        unwrap_claude_json_stdout(&raw_stdout)
+    } else {
+        raw_stdout
+    };
+
+    let status_label = if exit_code == Some(0) {
+        "executed_ok"
+    } else {
+        "executed_error"
+    };
+    if let Some(dir) = audit_dir {
+        append_audit_event(dir, &tool, effective_tier, status_label);
+    }
+
+    Ok(PersonalAiCliResponse {
+        tool,
+        resolved_binary: visible_binary(&bin),
+        args,
+        privacy_tier: effective_tier,
+        executed: true,
+        exit_code,
+        text: stdout.clone(),
+        stdout,
+        stderr,
+    })
+}
+
+/// Convenience wrapper honoring `req.privacy_tier` directly for standalone Rust callers.
+/// Tauri IPC commands MUST call `run_personal_ai_cli_with_policy` with authoritative `PrivacyState`.
+pub fn run_personal_ai_cli(
+    req: &PersonalAiCliRequest,
+    audit_dir: Option<&Path>,
+) -> Result<PersonalAiCliResponse, DesktopError> {
+    run_personal_ai_cli_with_policy(req, req.privacy_tier, audit_dir)
+}

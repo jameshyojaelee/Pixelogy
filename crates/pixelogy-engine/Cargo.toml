@@ -1,0 +1,25 @@
+[package]
+name = "pixelogy-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Deterministic pure-Rust scientific bio-imaging compute engine for Pixelogy (native & WASM 0-bit parity)"
+
+[dependencies]
+pixelogy-codecs = { path = "../pixelogy-codecs" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+bytemuck.workspace = true
+sha2.workspace = true
+blake3.workspace = true
+rand_chacha.workspace = true
+libm.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tract-onnx = "0.23"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

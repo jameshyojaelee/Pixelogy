@@ -1,0 +1,88 @@
+# Pixelogy
+
+> One compact (`26.85 MiB` unsigned / ad-hoc signed macOS app, `< 35 MB`, 0 bundled model weights) deterministic `#![forbid(unsafe_code)]` MIT-licensed pure-Rust bio-imaging workbench running identical math (`0`-bit drift, zero Java/Conda/dongles) across Tauri v2 Desktop, WebGPU Browser WASM + SIMD128, zero-GUI static Linux/Slurm HPC CLI (`pixelogy-hpc`), and a 45-tool MCP server, featuring 100% local pre-submission manuscript error screening, compile-time Display ≠ Quantification integrity, macro-free AI recipes, and live Open BioSuite handoffs (`pStash` → Pixelogy → `SigCurve` & `FlowCyto`).
+
+## 4 Structural Moats
+1. **One Compact Rust Core Everywhere (`0`-Bit Drift):** Identical native/WASM/HPC math across **8 Studio modes & 35+ wet-lab assays** (`26.85 MiB` unsigned / ad-hoc signed macOS app), with zero JVM memory crashes, zero Conda/Qt breakage, and zero Windows dongles.
+2. **Structural Publication Integrity & 100% Local Error Screening:** Compile-time **Display ≠ Quantification firewall** (contrast/gamma never alter raw measurements), 1-click *Nature/Cell/PLOS* uncropped Source Data packs (with PLOS `"X"` marks & splice dividers), and a **local cross-folder Manuscript Integrity Scanner** catching rotated/flipped/cropped duplicates & blot splices (`5/5` fault-injection recall, `0/10` lossless TIFF FP; pass `--no-splice` for lossy JPEG/GIF) with zero cloud upload.
+3. **AI-Native Without Writing Macros (Zero Vendor Lock-In):** Every click records a deterministic `.pixelogy.recipe.json`, connects to existing **Claude**, **ChatGPT / Codex**, **Gemini**, or offline **Ollama** via **45 annotated MCP tools** behind a **3-tier Air-Gapped Privacy Shield**, and exports standalone **Python (`scikit-image`) & ImageJ `.ijm`** scripts.
+4. **Connected Open BioSuite Pipeline (Never Stops at a Dead CSV):** Live localhost bridges link `pStash` (expected digest bands → gel ladder) → **Pixelogy** → `SigCurve` (`:47841`, replicate-first SuperPlots & $K_d$/IC50 curves) and `FlowCyto` (`:47831` / `:47851`, single-cell spatial `.fcs` gating).
+
+## Easy to Switch (Zero Lock-In)
+- **Zero-install browser trial** or drag-and-drop `26.85 MiB` macOS desktop app (no Java, Python, or license servers).
+- **Existing Files & ROIs:** Clean-room native readers for TIFF/OME-TIFF/OME-Zarr/CZI/ND2/LIF/SCN/LSM/SVS/QPTIFF/GEL/LI-COR/DICOM/NIfTI/AVI + browser `.mp4`/`.webm` frame sampling + **bidirectional Fiji `.roi`/`.zip` and QuPath `.geojson`**.
+- **Collaborator-Safe Escape Hatches:** Built-in **Fiji Classic Keymap** preset + 1-click **Python (`scikit-image`) and Fiji `.ijm` export** (`pixelogy recipe transpile`).
+- **Start With One Wedge:** Western blot quantification + journal Source Data packs, local pre-submission duplication screening (`scan-manuscript`), or 1-click `SigCurve`/`FlowCyto` handoffs, then expand across all 8 Studio modes.
+
+## Non-Negotiable Guardrails
+- **License Purity:** 100% MIT / permissive dependencies (`cargo-deny` verified: `0` GPL, LGPL, AGPL, Commons Clause, or `CC-BY-NC` dependencies/datasets).
+- **Research Use Only (RUO):** All pathology (IHC, Ki-67, HER2, PD-L1, stereology), cytogenetics (FISH/micronucleus), and preclinical (IVIS, Micro-CT, 3D tumor volume) modules carry a permanent **Research Use Only (Not for Clinical Diagnosis)** notice.
+- **Display ≠ Quantification Firewall:** Raw pixel bytes remain immutable (SHA-256 / BLAKE3 hashed). Contrast, LUTs, gamma, and zoom never alter quantitative measurements.
+- **Human-in-the-Loop AI:** AI-generated lanes, ROIs, and masks are staged via `push_proposed_overlay` with `status: "proposed"` until explicitly accepted by the researcher. Never pool single cells across replicates as independent `n` (anti-pseudoreplication `INT-010`).
+
+## 8 Studio Modes (35+ Wet-Lab Assays)
+1. **Blot & Gel:** Western Blot (curved lanes, TPN, MW/Standard Curve, splice dividers), DNA/RNA Gel (`pStash` digest verification), EMSA ($K_d$), 2D-PAGE / DIGE Spot Matching, Cytokine / Proteome Array Profiler, TLC Plate ($R_f$).
+2. **Fluorescence & 3D:** Multi-channel Z-Stack & 3D MIP/Sum/Mean/StdDev, Coloc2 (Pearson $r$, Manders $tM_1/tM_2$, Costes $p$-value, Li ICQ), Richardson–Lucy 2D/3D Deconvolution, 3D Object Segmentation & Morphometry, FRAP ($M_f, t_{1/2}$), RNAscope / smFISH / DNA-FISH *(RUO)*, FLIM Phasor & Lifetime Decay, SMLM DBSCAN & FRC.
+3. **Spatial IF & AI:** Multiplex IF Hierarchical Gate Tree (`FlowCyto` live FCS 3.1/3.2 & `:47851` gate sync), Spatial Neighborhoods & Ripley's $K/L$, Interactive Brush-to-Train Random Forest Pixel Classifier, Bring-Your-Own Local ONNX (14 commercial-safe Tier A & Tier B templates: `InstanSeg 2D`, `Spotiflow 2D`, `StarDist 2D`, `CAREamics 2D`, `PanSeg 2D`, `nnU-Net v2 2D`, vanilla `Meta SAM 2`, `CellSeg3D`, `Spotiflow 3D`, `PanSeg 3D`, `Trackastra BYO`).
+4. **Histology & Pathology *(RUO)*:** Ruifrok–Johnston H-DAB / H&E / Custom Stain Eyedropper, Whole-Slide Pyramid Viewer (`bioimg://pyramid/`), IHC Scoring (Ki-67, HER2 0–3+, ER/PR Allred, PD-L1 TPS/CPS), Brightfield Stains (Masson's Trichrome, Picrosirius Red, Oil Red O, Alizarin Red, SA-$\beta$-gal), Cavalieri & Optical Fractionator Stereology.
+5. **Microbiology & Plates:** Clonogenic Colony & Scratch Wound, Kirby–Bauer Disk Diffusion, Viral Plaque / FFU (PFU/mL), Blue–White (X-Gal) & GFP Screening, 96-Well ELISPOT / FluoroSpot, Hemocytometer & Trypan Blue Viability, Transwell Invasion, Organoid Core–Shell Viability.
+6. **Live, Kinetics & Behavior:** $\Delta F/F_0$ & FRET, Miniscope Spatial Footprint Extraction, LAP Live-Cell Tracking, Cardiomyocyte / Cilia Beat Kinetics, Overhead Arena Behavior Tracking (Open Field, Plus/Water Maze, freezing, heatmaps), CASA Motility (VCL/VSL/VAP).
+7. **Morphology, EM & Bioeng:** Frangi 2D/3D Vesselness, Neurite Skeleton / Sholl & Dendritic Spine Typing, Comet Assay (% Tail DNA, Olive Tail Moment), Cell-Cycle & Micronucleus, 96/384-Well HCS QC, TEM/SEM Suite (Mitochondria, Myelin g-ratio, Vesicles/Nanoparticles, FFT d-spacing), Plant Root/Leaf, Microfluidic Droplets & Contact Angle.
+8. **Preclinical 3D & Integrity *(RUO)*:** Local Manuscript Integrity Scanner (cross-panel/cross-folder/intra-panel duplication across 0°/90°/180°/270°/flips/crops & 1D blot-splice seams), IVIS Photon Flux, Micro-CT Bone Morphometry (BV/TV, Tb.Th, BMD) & 3D Tumor Volume (DICOM/NIfTI), Sandboxed `@pixelogy/plugin-sdk`.
+
+## Clean-Room Pure-Rust Native Codecs (`crates/pixelogy-codecs`)
+- **Microscopy & Blots:** `.tif`/BigTIFF, OME-TIFF, OME-Zarr v0.4/v0.5, ImageJ TIFF/`.roi`/`.zip`, Zeiss `.czi` & `.lsm`, Aperio `.svs` (JPEG & JPEG2000), Akoya `.qptiff`, Cytiva `.gel`, LI-COR `.tif`/`.zip`, Nikon `.nd2`, Leica `.lif`, Bio-Rad `.scn`, Olympus `.oir`/`.vsi`/`.oib`, PNG/JPEG/GIF.
+- **Medical & Video:** NEMA DICOM PS3.10 (`.dcm`), NIfTI-1/2 (`.nii`/`.nii.gz`), RIFF/AVI (`.avi` `MJPG`/`BI_RGB`/`Y800`), plus browser `.mp4`/`.webm` frame sampling (`apps/web/src/lib/video.ts`).
+
+## MCP Server (45 Tools · 6 AI Hosts · 3-Tier Privacy Shield)
+- **Hosts:** `claude-code`, `claude-desktop`, `codex`, `antigravity`, `chatgpt`, `ollama` (`pixelogy install-agent --host all`).
+- **Privacy Tiers:**
+  - `open` (`open_local_default`): Zero telemetry; token-budgeted calibrated PNG previews allowed to user's chosen MCP host.
+  - `metrics_only` (`metrics_only_redaction`): Hard-blocks all pixel previews (`PRIVACY_PIXEL_REDACTED`) and scrubs PHI metadata tags; safe for cloud subscriptions on unpublished/clinical images.
+  - `airgapped` (`airgapped_local_only`): Blocks all non-loopback traffic and cloud CLIs; local vision only via loopback Ollama / LM Studio / vLLM; writes metadata-only audit log to `0600` `~/.pixelogy/mcp-audit.jsonl`.
+- **30 Core MCP Tools:** `sniff_format`, `inspect_image`, `list_fixtures`, `load_fixture`, `get_provenance`, `get_privacy_policy`, `get_biosuite_status`, `render_preview_png`, `set_display_lut`, `toggle_hilo`, `set_cvd_mode`, `detect_lanes`, `quantify_bands`, `calibrate_mw`, `normalize_blot`, `compute_colocalization`, `detect_puncta`, `segment_cells`, `compute_spatial_metrics`, `quantify_assay`, `run_reviewer2_audit`, `generate_methods_text`, `compose_figure`, `export_figure_package`, `apply_recipe`, `transpile_recipe`, `push_proposed_overlay`, `handoff_sigcurve`, `handoff_flowcyto`, `match_pstash_gel`.
+- **15 V2 MCP Tools:** `pixelogy_scan_manuscript`, `pixelogy_deconvolve`, `pixelogy_objects_3d`, `pixelogy_vesselness`, `pixelogy_classify_pixels`, `pixelogy_molbio_analyze`, `pixelogy_cellbio_analyze`, `pixelogy_microbio_analyze`, `pixelogy_pathology_analyze`, `pixelogy_em_analyze`, `pixelogy_physiology_analyze`, `pixelogy_preclinical_analyze`, `pixelogy_biophysics_analyze`, `pixelogy_models_list`, `pixelogy_models_inspect`.
+
+## CLI Commands (`pixelogy-hpc` & `@pixelogy/cli`)
+- **Zero-GUI Rust HPC CLI (`pixelogy-hpc`):**
+  - `pixelogy-hpc sniff <path> [--json]`
+  - `pixelogy-hpc fixtures list | generate <id> --out <dir>`
+  - `pixelogy-hpc quantify <input> --mode <mode> [--json]`
+  - `pixelogy-hpc audit <input> [--allow-flagged] [--json]` (exit `4` on integrity ERROR)
+  - `pixelogy-hpc batch --manifest <json> [--shard-index i --shard-count n] --out <dir> [--json]`
+  - `pixelogy-hpc export-figure <scene.json> --format <svg|pdf|tiff> --out <path>`
+  - `pixelogy-hpc scan-manuscript <files-or-dirs...> [--allow-flagged] [--min-ncc <f>] [--no-splice] [--no-intra-panel] [--json]` (exit `4` on detections)
+  - `pixelogy-hpc v2 <assay> ...`: 18 native engines (`deconv`, `objects3d`, `vesselness`, `classify-pixels`, `emsa`, `dige`, `cytokine-array`, `tlc`, `fish`, `comet`, `frap`, `microbio`, `pathology`, `em`, `physio`, `preclinical`, `biophysics`, `onnx-run`); `@pixelogy/cli v2` exposes 17 WASM engines (`onnx-run` is native `pixelogy-hpc`/desktop only).
+- **Node/TS CLI (`pixelogy`, linked from source via `npm link -w @pixelogy/cli -w @pixelogy/mcp-server`):**
+  - `pixelogy init-agent [dir] [--with-project-mcp] [--privacy open|metrics_only|airgapped]`
+  - `pixelogy install-agent [--host claude-code|claude-desktop|codex|antigravity|chatgpt|ollama|all] [--privacy ...] [--dry-run]`
+  - `pixelogy doctor [--json]` · `pixelogy mcp stdio|http [--port 47851] [--privacy ...]`
+  - `pixelogy models list|inspect <id> [--json]`
+  - `pixelogy scan-manuscript <files-or-dirs...> [--allow-flagged] [--no-splice] [--json]`
+  - `pixelogy v2 <assay> [--input <file> | --fixture <id>] [--assay <sub-assay>] [--params <json>] [--json]`
+  - `pixelogy plugin list [--dir <dir>] [--json]` · `pixelogy plugin validate <manifest|dir> [--json]` · `pixelogy plugin run <id|path> [--input <file> | --fixture <id>] [--params <json>] [--timeout-ms <ms>] [--json]`
+
+## Sandboxed Plugin SDK (`@pixelogy/plugin-sdk`)
+- Author plugins with `definePixelogyPlugin(manifest, execute)` receiving an immutable read-only `RawPlaneView` and returning non-destructive `PluginResult` overlays, tables, and metrics.
+- Runs in Worker + VM isolation with strict permissive SPDX allowlist (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Unlicense`, `CC0-1.0`, `0BSD`, `Zlib`), output-size limits, and execution timeouts.
+- Built-in reference plugins: `radial-intensity-profile` and `line-gradient-profile`.
+
+## Local Bring-Your-Own-ONNX Runtime (`~/.pixelogy/models/`)
+- Zero weights bundled or auto-downloaded in git or installers. Users supply their own commercial-safe MIT / BSD-3-Clause / Apache-2.0 `.onnx` weights plus manifest stored in `0700` `~/.pixelogy/models/` (`0600` files) and verified via manifest metadata lint + constant-time SHA-256 byte integrity checks before install and execution.
+- **Tier A (Built-In Pure-Rust `tract-onnx`):** `InstanSeg 2D` (H&E/IHC brightfield, DAPI, multiplex IF nuclei + whole-cell; Apache-2.0), `Spotiflow 2D` (subpixel smFISH/puncta; BSD-3-Clause), `StarDist 2D Fluo` (BSD-3-Clause), `CAREamics 2D` (`N2V`/`N2V2`/`CARE` denoising; BSD-3-Clause), `PanSeg 2D` (MIT), and `nnU-Net v2 2D` (Apache-2.0 BYO).
+- **Tier B (Opt-In Browser `onnxruntime-web` / Planned Native GPU `~/.pixelogy/runtimes/`):** Vanilla `Meta SAM 2` (`hvit_t`; Apache-2.0), `CellSeg3D WNet3D` (MIT), `Spotiflow 3D` (BSD-3-Clause), `PanSeg 3D` (MIT), and clean-room `Trackastra` BYO (BSD-3-Clause). Dynamic native GPU execution via `~/.pixelogy/runtimes/` is planned (currently dylib SHA-256 verification staging only).
+
+## Verified Metrics
+- **Public Datasets:** `1,088` V1 files + `82` V2 checks = **`1,170` total runs (`100.0%` pass, `0` crashes, `0` NaN/Inf)**; Broad `BBBC039v1` GT `r = 0.9491` (pure deterministic Rust); Manuscript Integrity Scanner `5/5` fault-injection recall & `0/10` lossless TIFF FP (`--no-splice` for lossy JPEG/GIF).
+- **Automated Gates:** `cargo-deny` `0` GPL/LGPL/NC, `0 px` overflow across all 8 modes at `1280×720` & `1440×900` Dark & Light, `< 35 MB` unsigned / ad-hoc signed macOS app (`26.85 MiB`; first launch: `xattr -cr /Applications/Pixelogy.app`).
+
+## Docs Index
+- [README.md](README.md): Concise overview, 8-mode workflow coverage table, verified benchmarks, and quick start.
+- [docs/USER_GUIDE.md](docs/USER_GUIDE.md): Complete workflows across all 8 Studio Modes, Integrity Scanner, Plugins, ONNX, MCP, and Privacy Shield.
+- [docs/PUBLIC_DATASET_VERIFICATION.md](docs/PUBLIC_DATASET_VERIFICATION.md): 1,088 V1 + 82 V2 public dataset verification report, citations, and DOIs.
+- [docs/BYO_ONNX_EXPORT_GUIDE.md](docs/BYO_ONNX_EXPORT_GUIDE.md): Export recipes for commercial-safe Tier A and Tier B ONNX models.
+- [CHANGELOG.md](CHANGELOG.md): Release history across `v0.2.0` and `v0.1.0`.
+- [NOTICE](NOTICE): Third-party software, font, ICC profile, and dataset attributions.
+
+## Legal & Trademark Notice
+All third-party product names are trademarks of their respective owners. Pixelogy is an independent open-source (MIT) project for research use only and is not affiliated with or endorsed by any commercial vendor.

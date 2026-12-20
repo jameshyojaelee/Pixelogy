@@ -1,0 +1,22 @@
+[package]
+name = "pixelogy-export"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust, zero-GPL publication figure exporter for Pixelogy (editable SVG, zero-JPEG FlateDecode PDF via krilla, PLOS-PACE 300/600 DPI flat LZW TIFF via resvg + tiny-skia + tiff)"
+
+[dependencies]
+pixelogy-codecs = { path = "../pixelogy-codecs" }
+pixelogy-engine = { path = "../pixelogy-engine" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tiff.workspace = true
+flate2.workspace = true
+krilla = { version = "0.8", default-features = false, features = ["raster-images", "simple-text"] }
+resvg = { version = "0.50", default-features = false, features = ["text"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+png = "0.18"
+base64 = "0.22"

@@ -1,0 +1,341 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  BIOSUITE_PORTS,
+  DesktopRuntimeFileSchema,
+  type DesktopRuntimeFile,
+  type PrivacyTier,
+} from '@pixelogy/data';
+import { resolvePixelogyHomeDir } from './privacy.js';
+import { MCP_SERVER_VERSION } from './types.js';
+
+export const DEFAULT_MCP_HOST = '127.0.0.1' as const;
+export const DEFAULT_MCP_PORT = BIOSUITE_PORTS.pixelogy; // 47851
+
+const ALLOWED_CUSTOM_SCHEME_ORIGINS = [
+  /^tauri:\/\/localhost$/i,
+  /^http:\/\/tauri\.localhost$/i,
+  /^https:\/\/tauri\.localhost$/i,
+  /^bioimg:\/\/localhost$/i,
+  /^http:\/\/bioimg\.localhost$/i,
+  /^https:\/\/bioimg\.localhost$/i,
+];
+
+const ALLOWED_STATIC_LOOPBACK_PORTS = new Set<number>([
+  BIOSUITE_PORTS.flowcyto, // 47831
+  BIOSUITE_PORTS.sigcurve, // 47841
+  BIOSUITE_PORTS.pixelogy, // 47851
+  5173, // Vite dev server
+  4173, // Vite preview server
+]);
+
+export function assertLoopbackBindHost(host: string): '127.0.0.1' {
+  if (host !== '127.0.0.1') {
+    throw new Error(
+      `Security violation: Pixelogy MCP HTTP server MUST bind strictly to 127.0.0.1 (got "${host}").`,
+    );
+  }
+  return '127.0.0.1';
+}
+
+export function isAllowedHostHeader(hostHeader: string | undefined, boundPort: number): boolean {
+  if (!hostHeader) {
+    return false;
+  }
+  const normalized = hostHeader.trim().toLowerCase();
+  const allowed = new Set([
+    `127.0.0.1:${boundPort}`,
+    `localhost:${boundPort}`,
+    `[::1]:${boundPort}`,
+  ]);
+  if (boundPort === 80) {
+    allowed.add('127.0.0.1');
+    allowed.add('localhost');
+    allowed.add('[::1]');
+  }
+  return allowed.has(normalized);
+}
+
+export function isAllowedOriginHeader(
+  originHeader: string | undefined,
+  boundPort?: number,
+): boolean {
+  if (originHeader === undefined) {
+    // Native CLI / curl / desktop clients legitimately omit Origin
+    return true;
+  }
+  const trimmed = originHeader.trim();
+  if (trimmed.length === 0 || trimmed.toLowerCase() === 'null') {
+    return false;
+  }
+  if (ALLOWED_CUSTOM_SCHEME_ORIGINS.some((pattern) => pattern.test(trimmed))) {
+    return true;
+  }
+  const loopbackMatch = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})$/i.exec(trimmed);
+  if (!loopbackMatch?.[1]) {
+    return false;
+  }
+  const port = Number.parseInt(loopbackMatch[1], 10);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    return false;
+  }
+  return ALLOWED_STATIC_LOOPBACK_PORTS.has(port) || (boundPort !== undefined && port === boundPort);
+}
+
+export function verifyBearerToken(authHeader: string | undefined, expectedToken: string): boolean {
+  if (!authHeader) {
+    return false;
+  }
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  if (!match?.[1]) {
+    return false;
+  }
+  const provided = match[1].trim();
+  const expectedBuf = Buffer.from(expectedToken, 'utf8');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  if (expectedBuf.length !== providedBuf.length) {
+    // Perform dummy comparison to keep timing uniform
+    crypto.timingSafeEqual(expectedBuf, expectedBuf);
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
+
+export function ensureMcpToken(pixelogyHomeDir?: string): { token: string; tokenPath: string } {
+  const homeDir = resolvePixelogyHomeDir(pixelogyHomeDir);
+  const tokenPath = path.join(homeDir, 'mcp-token');
+  fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
+  enforceOwnerOnlyDirMode(homeDir);
+
+  let existingLstat: fs.Stats | null = null;
+  try {
+    existingLstat = fs.lstatSync(tokenPath);
+  } catch {
+    existingLstat = null;
+  }
+
+  if (existingLstat) {
+    if (existingLstat.isSymbolicLink() || !existingLstat.isFile()) {
+      throw new Error(
+        `Security violation: MCP token path "${tokenPath}" must be a regular file (symlinks and special files are rejected).`,
+      );
+    }
+    const existing = fs.readFileSync(tokenPath, 'utf8').trim();
+    if (existing.length >= 32) {
+      enforceOwnerOnlyMode(tokenPath);
+      return { token: existing, tokenPath };
+    }
+  }
+
+  const token = crypto.randomBytes(32).toString('hex');
+  const tmpPath = `${tokenPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  const createFlags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0);
+  try {
+    const fd = fs.openSync(tmpPath, createFlags, 0o600);
+    try {
+      fs.writeFileSync(fd, `${token}\n`, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    try {
+      fs.linkSync(tmpPath, tokenPath);
+    } catch (linkErr) {
+      if ((linkErr as NodeJS.ErrnoException).code === 'EEXIST') {
+        const lstat = fs.lstatSync(tokenPath);
+        if (lstat.isSymbolicLink() || !lstat.isFile()) {
+          throw new Error(
+            `Security violation: MCP token path "${tokenPath}" must be a regular file (symlinks and special files are rejected).`,
+          );
+        }
+        const winner = fs.readFileSync(tokenPath, 'utf8').trim();
+        if (winner.length >= 32) {
+          enforceOwnerOnlyMode(tokenPath);
+          return { token: winner, tokenPath };
+        }
+        fs.renameSync(tmpPath, tokenPath);
+      } else {
+        throw linkErr;
+      }
+    }
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch {
+      // ignore cleanup error
+    }
+  }
+  enforceOwnerOnlyMode(tokenPath);
+  return { token, tokenPath };
+}
+
+export function writeDesktopRuntimeFile(params: {
+  pixelogyHomeDir?: string;
+  port: number;
+  token: string;
+  privacyMode: PrivacyTier;
+  pid?: number;
+}): { runtimePath: string; runtime: DesktopRuntimeFile } {
+  const homeDir = resolvePixelogyHomeDir(params.pixelogyHomeDir);
+  const runtimePath = path.join(homeDir, 'desktop-runtime.json');
+  fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
+  enforceOwnerOnlyDirMode(homeDir);
+
+  const runtime: DesktopRuntimeFile = DesktopRuntimeFileSchema.parse({
+    version: 1,
+    app: 'pixelogy',
+    appVersion: MCP_SERVER_VERSION,
+    pid: params.pid ?? process.pid,
+    startedAt: new Date().toISOString(),
+    wsUrl: `ws://127.0.0.1:${params.port}`,
+    mcpHttpUrl: `http://127.0.0.1:${params.port}/mcp`,
+    handoffToken: params.token,
+    privacyMode: params.privacyMode,
+    protocols: [
+      'sigcurve-handoff-v1',
+      'flowcyto-handoff-v1',
+      'flowcyto-gate-backsync-v1',
+      'pstash-gel-ladder-v1',
+      'bioimg-canvas-sync-v1',
+    ],
+  });
+
+  const tmpPath = `${runtimePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(runtime, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    fs.renameSync(tmpPath, runtimePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+  enforceOwnerOnlyMode(runtimePath);
+
+  return { runtimePath, runtime };
+}
+
+export function removeDesktopRuntimeFile(pixelogyHomeDir?: string, expectedPid = process.pid): void {
+  const homeDir = resolvePixelogyHomeDir(pixelogyHomeDir);
+  const runtimePath = path.join(homeDir, 'desktop-runtime.json');
+  if (!fs.existsSync(runtimePath)) {
+    return;
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(runtimePath, 'utf8')) as { pid?: number };
+    if (raw.pid === undefined || raw.pid === expectedPid) {
+      fs.unlinkSync(runtimePath);
+    }
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+export function enforceOwnerOnlyDirMode(dirPath: string): void {
+  if (process.platform === 'win32') {
+    return;
+  }
+  try {
+    fs.chmodSync(dirPath, 0o700);
+  } catch {
+    // Ignore on filesystems that don't support POSIX chmod
+  }
+}
+
+export function enforceOwnerOnlyMode(filePath: string): void {
+  if (process.platform === 'win32') {
+    return;
+  }
+  try {
+    fs.chmodSync(filePath, 0o600);
+  } catch {
+    // Ignore on filesystems that don't support POSIX chmod
+  }
+}
+
+/**
+ * Enforces `workspaceRoot` filesystem containment using `fs.realpathSync` so neither
+ * `..` traversal nor symlinks can escape the configured workspace root.
+ * When `workspaceRoot` is undefined, simply returns `path.resolve(filePath)`.
+ */
+export function assertWorkspacePathAllowed(filePath: string, workspaceRoot?: string): string {
+  const resolved = path.resolve(filePath);
+  if (!workspaceRoot) {
+    return resolved;
+  }
+  const normalizedRoot = path.resolve(workspaceRoot);
+  const realRoot = fs.existsSync(normalizedRoot)
+    ? fs.realpathSync(normalizedRoot)
+    : normalizedRoot;
+
+  // Check lexical containment relative to normalizedRoot or realRoot
+  const relLexRoot = path.relative(normalizedRoot, resolved);
+  const relLexReal = path.relative(realRoot, resolved);
+  const lexicallyInside =
+    (!relLexRoot.startsWith('..') && !path.isAbsolute(relLexRoot)) ||
+    (!relLexReal.startsWith('..') && !path.isAbsolute(relLexReal));
+  if (!lexicallyInside) {
+    throw new Error(
+      `WORKSPACE_BOUNDARY_VIOLATION: path "${filePath}" is outside configured workspaceRoot.`,
+    );
+  }
+
+  // Resolve realpath for existing target (following any symlinks) and enforce strict containment
+  if (fs.existsSync(resolved)) {
+    const realTarget = fs.realpathSync(resolved);
+    const relReal = path.relative(realRoot, realTarget);
+    if (relReal.startsWith('..') || path.isAbsolute(relReal)) {
+      throw new Error(
+        `WORKSPACE_BOUNDARY_VIOLATION: symlink target for "${filePath}" escapes configured workspaceRoot.`,
+      );
+    }
+    return realTarget;
+  }
+
+  // Target does not exist (or is a dangling symlink): verify lstat symlink target & nearest ancestor
+  try {
+    const lstat = fs.lstatSync(resolved);
+    if (lstat.isSymbolicLink()) {
+      const linkTarget = path.resolve(path.dirname(resolved), fs.readlinkSync(resolved));
+      const relLink = path.relative(realRoot, linkTarget);
+      if (relLink.startsWith('..') || path.isAbsolute(relLink)) {
+        throw new Error(
+          `WORKSPACE_BOUNDARY_VIOLATION: dangling symlink "${filePath}" escapes configured workspaceRoot.`,
+        );
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('WORKSPACE_BOUNDARY_VIOLATION:')) {
+      throw err;
+    }
+  }
+
+  let ancestor = path.dirname(resolved);
+  while (!fs.existsSync(ancestor)) {
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) break;
+    ancestor = parent;
+  }
+  if (fs.existsSync(ancestor)) {
+    const realAncestor = fs.realpathSync(ancestor);
+    const relAnc = path.relative(realRoot, realAncestor);
+    if (relAnc.startsWith('..') || path.isAbsolute(relAnc)) {
+      throw new Error(
+        `WORKSPACE_BOUNDARY_VIOLATION: parent path for "${filePath}" escapes configured workspaceRoot.`,
+      );
+    }
+  }
+  return resolved;
+}

@@ -1,0 +1,376 @@
+import { automaticColony, mergedMeasures, maskObjects, pairLabel } from '../lib/results'
+import { useMemo, useState } from 'react'
+import { Download, FileCode2, Send } from 'lucide-react'
+import { FlowCytoHandoffV1Schema, encodeZ1Handoff } from '@pixelogy/data'
+import {
+  buildSigCurveHandoff,
+  fitPchipLadderCalibration,
+  matchPStashGelLanes,
+  parsePStashGelLadder,
+  writeFcsBinary,
+} from '@pixelogy/core'
+import { bridges, ports } from './Shell'
+import type { Session, Studio } from '../studio'
+import { download, effectivePixelSize, modes } from '../lib/model'
+import { quantify } from '../lib/measure'
+
+function transfer(index: number, token: string, payload: unknown) {
+  return new Promise<void>((resolve, reject) => {
+    const socket = new WebSocket('ws://127.0.0.1:' + ports[index])
+    const timeout = setTimeout(() => socket.close(), 2500)
+    socket.onopen = () => socket.send(JSON.stringify({ type: 'suite_handoff', token, payload }))
+    socket.onmessage = (e) => {
+      try {
+        const reply = JSON.parse(e.data)
+        if (reply.type !== 'suite_handoff_ack') return
+        if (reply.ok === true) resolve()
+        socket.close()
+      } catch {
+        socket.close()
+      }
+    }
+    socket.onclose = () => {
+      clearTimeout(timeout)
+      reject(Error('No positive acknowledgement. Check the destination before retrying.'))
+    }
+  })
+}
+
+/**
+ * Lossless ISAC FCS 3.1 float32 binary writer powered by `@pixelogy/core`'s `writeFcsBinary`.
+ * Emits `$DATATYPE|F|`, `$PnB|32|`, `$PnE|0,0|`, and Open BioSuite spatial provenance keywords.
+ */
+export function fcs(
+  points: { id?: number; x: number; y: number; area: number }[],
+  size: number,
+  provenance?: { imageId: string; imageSha256: string; widthUm: number; heightUm: number },
+) {
+  if (!points.length) throw Error('Choose a nonempty subset of objects.')
+  const events = new Float32Array(points.length * 4)
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i]!
+    events[i * 4 + 0] = p.id ?? i + 1
+    events[i * 4 + 1] = p.x * size
+    events[i * 4 + 2] = p.y * size
+    events[i * 4 + 3] = p.area
+  }
+  const result = writeFcsBinary({
+    fcsVersion: '3.1',
+    delimiter: '|',
+    parameters: [
+      { shortName: 'CellID', displayName: 'Cell ID', range: Math.max(points.length + 1, 1024) },
+      { shortName: 'X_um', displayName: 'Centroid X (um)' },
+      { shortName: 'Y_um', displayName: 'Centroid Y (um)' },
+      { shortName: 'Area_px', displayName: 'Area (px)' },
+    ],
+    events,
+    provenance: provenance
+      ? {
+          imageId: provenance.imageId,
+          imageSha256: provenance.imageSha256,
+          pixelSizeUm: size,
+          widthUm: provenance.widthUm,
+          heightUm: provenance.heightUm,
+        }
+      : undefined,
+  })
+  return new Blob([result.bytes.slice().buffer])
+}
+
+export function Bridges({ u, v, status }: { u: Studio; v?: Session; status: string[] }) {
+  const i = u.bridge
+  const [rep, setRep] = useState(''),
+    [path, setPath] = useState(''),
+    [token, setToken] = useState(''),
+    [metric, choose] = useState('')
+  const q = useMemo(() => v && quantify(v.d, v.s, v.ch, v.scope), [v?.d, v?.s, v?.ch, v?.scope])
+  const d = v?.d
+  const effPx = d && v ? effectivePixelSize(d, v.s) : undefined
+  const seg = v?.wasmSnap?.segmentation
+  const automatic = v && automaticColony(v)
+  const points = useMemo(
+    () => (automatic ? [] : seg ? maskObjects(seg.nucleiLabels, seg.width) : (q?.points ?? [])),
+    [automatic, q, seg],
+  )
+  const entries = Object.entries(v && q ? mergedMeasures(v, q, true) : {}).filter(([, value]) =>
+    Number.isFinite(parseFloat(value)),
+  )
+  const chosen = entries.find(([name]) => name === metric) ?? entries[0]
+
+  function buildCurrentSigCurvePayload() {
+    if (!d || !chosen || !rep.trim()) return null
+    const [name, value] = chosen
+    const { payload } = buildSigCurveHandoff({
+      studyTitle: d.fixture != null ? `${d.name} (SuperPlot)` : `${d.name}`,
+      tableTitle: name,
+      yTitle: name,
+      yUnits: value.endsWith('%') ? '%' : undefined,
+      metricChannel: v?.wasmSnap?.colocalization ? pairLabel(d, v.s) : d.names[v!.ch],
+      handoffId: crypto.randomUUID(),
+      observations: [
+        {
+          condition: 'Image',
+          donor: rep.trim(),
+          biologicalReplicateId: rep.trim(),
+          sampleName: rep.trim(),
+          value: parseFloat(value),
+        },
+      ],
+    })
+    return payload
+  }
+
+  async function handoff(mode: 'json' | 'pzfx' | 'ws' | 'url') {
+    if (!d || !q || !v) return
+    try {
+      if (i === 0) {
+        const payload = buildCurrentSigCurvePayload()
+        if (!payload) return
+        if (mode === 'pzfx') {
+          download('pixelogy-superplot.pzfx', payload.pzfxXml ?? '')
+          u.notify('Saved GraphPad Prism .pzfx XML')
+          return
+        }
+        if (mode === 'url') {
+          if (u.privacy === 'Air-gapped') {
+            u.notify('External SigCurve URL hash blocked under Air-Gapped privacy shield.')
+            return
+          }
+          const compact = { ...payload }
+          delete compact.pzfxXml
+          const z1 = encodeZ1Handoff(compact)
+          window.open('https://jameshyojaelee.github.io/SigCurve/#handoff=' + z1, '_blank', 'noopener')
+          u.notify('Opened SigCurve z1. URL handoff')
+          return
+        }
+        if (mode === 'json') {
+          download(payload.protocol + '.json', JSON.stringify(payload, null, 2))
+          return
+        }
+        await transfer(0, token, payload)
+        u.notify('SigCurve acknowledged the SuperPlot handoff')
+      } else {
+        const bytes = d.planes[v.s.z][v.ch].slice().buffer
+        const hash =
+          d.sha256 ??
+          Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), (x) =>
+            x.toString(16).padStart(2, '0'),
+          ).join('')
+        const payload = FlowCytoHandoffV1Schema.parse({
+          protocol: 'flowcyto-handoff-v1',
+          sourceApp: 'Pixelogy',
+          sourceVersion: '0.2.0',
+          sentAt: new Date().toISOString(),
+          handoffId: crypto.randomUUID(),
+          studyTitle: d.fixture != null ? `${d.name} Spatial Cytometry` : d.name,
+          imageId: 'source-' + hash.slice(0, 12),
+          imageSha256: hash,
+          cellCount: points.length,
+          fcsPath: path,
+          spatialMeta: { widthUm: d.width * effPx!, heightUm: d.height * effPx! },
+        })
+        if (mode === 'json') {
+          download(payload.protocol + '.json', JSON.stringify(payload, null, 2))
+          return
+        }
+        await transfer(1, token, payload)
+        u.notify('FlowCyto acknowledged the spatial FCS handoff')
+      }
+    } catch (e) {
+      u.notify(e instanceof Error ? e.message : 'Handoff failed.')
+    }
+  }
+
+  const ready = i === 0 ? !!chosen && !!rep.trim() : !!path.trim() && !!effPx && !!points.length
+
+  // If pStash gel ladder is loaded on a gel with ladder calibration, compute live PCHIP diagnostics
+  const pstashSummary = useMemo(() => {
+    if (!v?.s.pstash || !d?.dna || !d.ladder || d.ladder.length < 2 || !v.wasmSnap?.blot) return null
+    try {
+      const cal = fitPchipLadderCalibration(
+        d.ladder.map(([bp, y]) => ({ migrationDist: y, sizeBp: Math.max(1, bp) })),
+      )
+      const observed = v.wasmSnap.blot.lanes.map(({ peaks }, idx) => ({
+        laneIndex: idx + 1,
+        peaks: peaks.map((pk) => ({ migrationDist: pk.center_y, snr: pk.snr })),
+      }))
+      return matchPStashGelLanes(v.s.pstash, cal, observed)
+    } catch {
+      return null
+    }
+  }, [v?.s.pstash, v?.wasmSnap?.blot, d])
+
+  return (
+    <div className="stack">
+      <div className="segment">
+        {bridges.map((name, j) => (
+          <button
+            className={i === j ? 'active' : ''}
+            key={j}
+            onClick={() => {
+              setToken('')
+              u.handoff(j)
+            }}
+          >
+            {name}
+          </button>
+        ))}
+      </div>
+      <div className="row">
+        <code>127.0.0.1:{ports[i]}</code>
+        <span className="tag">
+          <i className={'led ' + status[i]} />
+          {status[i] === 'on' ? 'Port reachable' : status[i]}
+        </span>
+      </div>
+      {i === 2 ? (
+        <div className="stack">
+          <p>
+            Import a <code>pstash-gel-ladder-v1</code> handoff JSON to fit a monotonic PCHIP migration curve
+            and automatically flag <strong>MATCH_OK</strong>, <strong>MISSING_BAND</strong>,{' '}
+            <strong>Likely Partial Digest</strong>, and <strong>NTC_CONTAMINATION</strong>.
+          </p>
+          {v?.d.mode === modes[0] ? (
+            <input
+              type="file"
+              aria-label="pStash JSON"
+              accept=".json"
+              onChange={async (e) => {
+                const file = e.target.files?.[0]
+                if (!file) return
+                try {
+                  const rawText = await file.text()
+                  const parsedRaw = JSON.parse(rawText) as { payload?: unknown }
+                  const pstash = parsePStashGelLadder(parsedRaw.payload ?? parsedRaw)
+                  v.change({ pstash })
+                  v.setTab('Analysis')
+                  u.setPanel(undefined)
+                  u.notify('Imported pStash ladder & expected digest bands')
+                } catch {
+                  u.notify('Invalid pstash-gel-ladder-v1 handoff.')
+                }
+              }}
+            />
+          ) : (
+            <button className="primary" onClick={() => u.load(1)}>
+              Open DNA gel example
+            </button>
+          )}
+          {pstashSummary && (
+            <div className="card stack">
+              <strong>PCHIP Digest Match · {pstashSummary.studyTitle}</strong>
+              {pstashSummary.laneResults.map((lr) => (
+                <div className="row" key={lr.laneIndex}>
+                  <span>
+                    L{lr.laneIndex} · {lr.label}
+                  </span>
+                  <span
+                    className={
+                      'tag ' +
+                      (lr.primaryStatus === 'MATCH_OK'
+                        ? 'green'
+                        : lr.primaryStatus === 'NTC_CONTAMINATION' || lr.primaryStatus === 'MISSING_BAND'
+                          ? 'danger'
+                          : 'amber')
+                    }
+                  >
+                    {lr.primaryStatus}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : !d ? (
+        <button className="primary" onClick={() => u.load(i === 1 ? 3 : 4)}>
+          Open synthetic example
+        </button>
+      ) : (
+        <>
+          {i === 0 ? (
+            <>
+              <h3>SuperPlot handoff</h3>
+              <small>
+                One image summary per biological replicate. Confirm the independent replicate before sending.
+                {v?.wasmSnap?.colocalization && ' ' + pairLabel(d, v.s)}
+              </small>
+              <input
+                placeholder="Biological replicate ID"
+                value={rep}
+                onChange={(e) => setRep(e.target.value)}
+              />
+              <select value={chosen?.[0] ?? ''} onChange={(e) => choose(e.target.value)}>
+                {entries.map(([name, value]) => (
+                  <option key={name} value={name}>
+                    {name} · {value}
+                  </option>
+                ))}
+              </select>
+            </>
+          ) : d.mode === modes[2] && effPx && points.length ? (
+            <>
+              <h3>FlowCyto · {points.length} candidate objects</h3>
+              <small>
+                Lossless ISAC FCS 3.1 <code>float32</code> via @pixelogy/core (<code>$DATATYPE/F/</code>,{' '}
+                <code>$PnB/32/</code>, <code>BIOIMG_BACKSYNC_PORT=47851</code>).
+              </small>
+              <button
+                className="secondary"
+                onClick={() =>
+                  download(
+                    'pixelogy.fcs',
+                    fcs(
+                      points,
+                      effPx!,
+                      d.sha256
+                        ? {
+                            imageId: 'source-' + d.sha256.slice(0, 12),
+                            imageSha256: d.sha256,
+                            widthUm: d.width * effPx!,
+                            heightUm: d.height * effPx!,
+                          }
+                        : undefined,
+                    ),
+                  )
+                }
+              >
+                <Download />
+                Save FCS 3.1
+              </button>
+              <input
+                value={path}
+                onChange={(e) => setPath(e.target.value)}
+                placeholder="Absolute path to saved FCS"
+              />
+            </>
+          ) : (
+            <p>Requires calibrated spatial data and a nonempty object mask.</p>
+          )}
+          <input
+            type="password"
+            autoComplete="off"
+            value={token}
+            onChange={(e) => setToken(e.target.value)}
+            placeholder={bridges[i] + ' token, if required'}
+          />
+          <div className="row">
+            <button className="secondary" disabled={!ready} onClick={() => handoff('json')}>
+              <Download />
+              JSON
+            </button>
+            {i === 0 && (
+              <button className="secondary" disabled={!ready} onClick={() => handoff('pzfx')}>
+                <FileCode2 />
+                .pzfx
+              </button>
+            )}
+            <button className="primary" disabled={!ready || status[i] !== 'on'} onClick={() => handoff('ws')}>
+              <Send />
+              Send to {bridges[i]}
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  )
+}

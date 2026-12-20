@@ -1,0 +1,157 @@
+import { createRoot } from 'react-dom/client'
+import { useEffect, useState } from 'react'
+import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'framer-motion'
+import { FolderOpen } from 'lucide-react'
+import { Footer, Header, Home, Navigation } from './components/Shell'
+import { Workbench } from './components/Workbench'
+import { Panels } from './components/Panels'
+import { useStudio, useSession, type Studio } from './studio'
+import { type Dataset } from './lib/model'
+import { useBridges } from './lib/bridges'
+import './style.css'
+import './workbench.css'
+import './panels.css'
+
+if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window && /Mac/i.test(navigator.userAgent)) {
+  const root = document.documentElement.classList
+  root.add('tauri-macos')
+  const syncFullscreen = () =>
+    root.toggle('tauri-fullscreen', innerHeight === screen.height && innerWidth === screen.width)
+  syncFullscreen()
+  window.addEventListener('resize', syncFullscreen)
+}
+
+const documentIds = new WeakMap<Dataset, number>()
+let nextDocumentId = 0
+function documentId(d: Dataset) {
+  if (!documentIds.has(d)) documentIds.set(d, ++nextDocumentId)
+  return documentIds.get(d)!
+}
+
+function DocumentView({ u, d, status }: { u: Studio; d: Dataset; status: string[] }) {
+  const v = useSession(u, d)
+  return (
+    <>
+      <div className="workspace">
+        <Navigation u={u} />
+        <Workbench v={v} />
+      </div>
+      <Footer
+        u={u}
+        status={status}
+        hud={
+          v.hud ||
+          (d.citation
+            ? `${d.engine} · ${v.backend} · ${d.citation}`
+            : `${d.engine} · ${v.backend}`)
+        }
+      />
+      <Panels u={u} v={v} status={status} />
+    </>
+  )
+}
+
+function App() {
+  const u = useStudio(),
+    status = useBridges(u.panel === 'Open BioSuite')
+  const reduced = useReducedMotion()
+  const { load, notify } = u
+  const [dragging, drag] = useState(false)
+  useEffect(() => {
+    const over = (e: DragEvent) => {
+      if (!e.dataTransfer?.types.includes('Files')) return
+      if (e.target instanceof Element && e.target.closest('.scanner-dropzone')) {
+        drag(false)
+        return
+      }
+      e.preventDefault()
+      drag(true)
+    }
+    const leave = (e: DragEvent) => {
+      if (!e.relatedTarget) drag(false)
+    }
+    const captureDrop = () => {
+      drag(false)
+    }
+    const drop = (e: DragEvent) => {
+      if (!e.dataTransfer?.types.includes('Files')) return
+      e.preventDefault()
+      drag(false)
+      const f = e.dataTransfer?.files
+      if (f?.length === 1) void load(f[0])
+      else notify('Drop one image or ROI at a time.')
+    }
+    const end = () => drag(false)
+    window.addEventListener('dragend', end)
+    window.addEventListener('dragover', over)
+    window.addEventListener('dragleave', leave)
+    window.addEventListener('drop', captureDrop, true)
+    window.addEventListener('drop', drop)
+    return () => {
+      window.removeEventListener('dragend', end)
+      window.removeEventListener('dragover', over)
+      window.removeEventListener('dragleave', leave)
+      window.removeEventListener('drop', captureDrop, true)
+      window.removeEventListener('drop', drop)
+    }
+  }, [load, notify])
+  return (
+    <MotionConfig reducedMotion="user" skipAnimations={!!reduced}>
+      <div
+        className={
+          'app ' + (u.light ? 'light ' : '') + (u.compact ? 'compact ' : '') + (u.data ? 'loaded' : '')
+        }
+      >
+        <Header u={u} />
+        {u.data ? (
+          <DocumentView u={u} key={documentId(u.data)} d={u.data} status={status} />
+        ) : (
+          <>
+            <div className="workspace">
+              <Navigation u={u} />
+              <Home u={u} />
+            </div>
+            <Footer u={u} status={status} />
+            <Panels u={u} status={status} />
+          </>
+        )}
+        <input
+          hidden
+          type="file"
+          ref={u.input}
+          accept=".tif,.tiff,.ome.tiff,.ome.tif,.czi,.gel,.qptiff,.svs,.nd2,.lif,.scn,.lsm,.oir,.vsi,.dcm,.nii,.nii.gz,.avi,.mp4,.webm,.mov,.ogv,.png,.jpg,.jpeg,.gif,.roi"
+          onChange={(e) => {
+            const file = e.target.files?.[0]
+            if (file) void u.load(file)
+            e.target.value = ''
+          }}
+        />
+        <AnimatePresence>
+          {dragging && (
+            <motion.div
+              className="drop"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+            >
+              <FolderOpen />
+              Drop your image or ROI
+            </motion.div>
+          )}
+          {(u.toast || u.busy) && (
+            <motion.div
+              className="toast"
+              role="status"
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 10 }}
+            >
+              {u.busy ? 'Opening locally…' : u.toast}
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+    </MotionConfig>
+  )
+}
+createRoot(document.getElementById('root')!).render(<App />)

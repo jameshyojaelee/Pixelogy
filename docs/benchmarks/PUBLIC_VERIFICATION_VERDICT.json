@@ -1,0 +1,702 @@
+{
+  "generated_at_utc": "2026-12-19T12:21:26.252307+00:00",
+  "cli_binary": "pixelogy-hpc",
+  "cli_version": "pixelogy-hpc 0.1.0",
+  "workers": 8,
+  "total_wall_seconds": 60.27,
+  "throughput_files_per_sec": 18.05,
+  "license_policy": "Strictly Public Domain / CC0 1.0 / CC-BY-4.0 / BSD-3-Clause only (ZERO CC-BY-NC or restricted datasets)",
+  "totals": {
+    "unique_files": 1088,
+    "total_mb": 662.39,
+    "sniff_ok": 1088,
+    "sniff_pass_rate_pct": 100.0,
+    "quant_ok": 1088,
+    "quant_pass_rate_pct": 100.0,
+    "audit_ok": 1088,
+    "audit_pass_rate_pct": 100.0,
+    "panics_or_crashes": 0,
+    "nan_or_inf_outputs": 0,
+    "format_breakdown": {
+      "tiff": 226,
+      "png": 736,
+      "jpeg": 14,
+      "image_j_tiff": 13,
+      "gif": 4,
+      "ome_tiff": 93,
+      "aperio_svs": 2
+    },
+    "mode_breakdown": {
+      "segment": 884,
+      "histology": 139,
+      "blot": 4,
+      "coloc": 56,
+      "colony": 4,
+      "spheroid": 1
+    }
+  },
+  "latency_ms": {
+    "sniff": {
+      "p50": 8.36,
+      "p95": 19.97,
+      "p99": 64.31
+    },
+    "quantify": {
+      "p50": 34.7,
+      "p95": 1496.18,
+      "p99": 4829.53
+    },
+    "audit": {
+      "p50": 18.93,
+      "p95": 1197.31,
+      "p99": 2607.02
+    }
+  },
+  "collections": {
+    "bbbc008": {
+      "name": "Broad BBBC008v1 (Human HT29 Colon-Cancer Multi-Channel Fluorescence)",
+      "license": "CC0 1.0",
+      "url": "https://data.broadinstitute.org/bbbc/BBBC008/BBBC008_v1_images.zip",
+      "modality": "Multi-Channel Fluorescence (DNA + Actin)",
+      "files": 24,
+      "total_mb": 6.67,
+      "sniff_ok": 24,
+      "quant_ok": 24,
+      "audit_ok": 24,
+      "quant_pass_rate_pct": 100.0,
+      "panics_or_crashes": 0,
+      "nan_or_inf_outputs": 0,
+      "formats": {
+        "tiff": 24
+      },
+      "modes": {
+        "segment": 24
+      },
+      "quant_ms_p50": 56.67,
+      "quant_ms_p95": 146.64,
+      "quant_ms_p99": 165.91
+    },
+    "bbbc038_test": {
+      "name": "Broad BBBC038v1 (2018 Data Science Bowl Nuclei \u2014 Stage 1 Test)",
+      "license": "CC0 1.0",
+      "url": "https://data.broadinstitute.org/bbbc/BBBC038/stage1_test.zip",
+      "modality": "Diverse Multi-Modal Microscopy",
+      "files": 65,
+      "total_mb": 9.07,
+      "sniff_ok": 65,
+      "quant_ok": 65,
+      "audit_ok": 65,
+      "quant_pass_rate_pct": 100.0,
+      "panics_or_crashes": 0,
+      "nan_or_inf_outputs": 0,
+      "formats": {
+        "png": 65
+      },
+      "modes": {
+        "segment": 53,
+        "histology": 12
+      },
+      "quant_ms_p50": 49.29,
+      "quant_ms_p95": 145.44,
+      "quant_ms_p99": 156.4
+    },
+    "bbbc038_train": {
+      "name": "Broad BBBC038v1 (2018 Data Science Bowl Nuclei \u2014 Stage 1 Train)",
+      "license": "CC0 1.0",
+      "url": "https://data.broadinstitute.org/bbbc/BBBC038/stage1_train.zip",
+      "modality": "Fluorescence DAPI + Brightfield H&E / Histology + Tissue (with GT masks)",
+      "files": 670,
+      "total_mb": 62.44,
+      "sniff_ok": 670,
+      "quant_ok": 670,
+      "audit_ok": 670,
+      "quant_pass_rate_pct": 100.0,
+      "panics_or_crashes": 0,
+      "nan_or_inf_outputs": 0,
+      "formats": {
+        "png": 670
+      },
+      "modes": {
+        "segment": 549,
+        "histology": 121
+      },
+      "quant_ms_p50": 23.38,
+      "quant_ms_p95": 91.51,
+      "quant_ms_p99": 300.03
+    },
+    "bbbc039": {
+      "name": "Broad BBBC039v1 (U2OS Hoechst 16-bit Fluorescence Nuclei + Masks)",
+      "license": "CC0 1.0",
+      "url": "https://data.broadinstitute.org/bbbc/BBBC039/images.zip",
+      "modality": "16-bit Fluorescence Microscopy (with 200 GT instance masks)",
+      "files": 200,
+      "total_mb": 138.54,
+      "sniff_ok": 200,
+      "quant_ok": 200,
+      "audit_ok": 200,
+      "quant_pass_rate_pct": 100.0,
+      "panics_or_crashes": 0,
+      "nan_or_inf_outputs": 0,
+      "formats": {
+        "tiff": 200
+      },
+      "modes": {
+        "segment": 200
+      },
+      "quant_ms_p50": 83.64,
+      "quant_ms_p95": 179.38,
+      "quant_ms_p99": 228.82
+    },
+    "nih_imagej": {
+      "name": "NIH ImageJ Official Sample Library (30+ Bio-Imaging Samples)",
+      "license": "Public Domain (NIH / US Gov)",
+      "url": "https://wsr.imagej.net/images/",
+      "modality": "Blots, Gels, 5D Confocal, Fluorescence, Colonies, Spheroids, Brightfield",
+      "files": 32,
+      "total_mb": 128.76,
+      "sniff_ok": 32,
+      "quant_ok": 32,
+      "audit_ok": 32,
+      "quant_pass_rate_pct": 100.0,
+      "panics_or_crashes": 0,
+      "nan_or_inf_outputs": 0,
+      "formats": {
+        "jpeg": 14,
+        "image_j_tiff": 13,
+        "gif": 4,
+        "tiff": 1
+      },
+      "modes": {
+        "blot": 4,
+        "coloc": 8,
+        "segment": 13,
+        "colony": 4,
+        "histology": 2,
+        "spheroid": 1
+      },
+      "quant_ms_p50": 68.53,
+      "quant_ms_p95": 1232.91,
+      "quant_ms_p99": 4130.85
+    },
+    "ome_tiff_2016_06": {
+      "name": "OME 2016-06 Official Sample OME-TIFFs (tubhiswt-4D/3D/2D + Artificial)",
+      "license": "CC-BY-4.0",
+      "url": "https://downloads.openmicroscopy.org/images/OME-TIFF/2016-06/",
+      "modality": "4D/5D Companion & Multi-Channel OME-TIFF Hyperstacks",
+      "files": 93,
+      "total_mb": 252.96,
+      "sniff_ok": 93,
+      "quant_ok": 93,
+      "audit_ok": 93,
+      "quant_pass_rate_pct": 100.0,
+      "panics_or_crashes": 0,
+      "nan_or_inf_outputs": 0,
+      "formats": {
+        "ome_tiff": 93
+      },
+      "modes": {
+        "coloc": 48,
+        "segment": 45
+      },
+      "quant_ms_p50": 1552.64,
+      "quant_ms_p95": 5190.34,
+      "quant_ms_p99": 5267.56
+    },
+    "openslide_aperio": {
+      "name": "OpenSlide Aperio .svs Digital Pathology Test Suite",
+      "license": "CC0 1.0",
+      "url": "https://openslide.cs.cmu.edu/download/openslide-testdata/Aperio/",
+      "modality": "Whole-Slide H&E Pathology (JPEG/RGB & JPEG2000 33003)",
+      "files": 2,
+      "total_mb": 62.74,
+      "sniff_ok": 2,
+      "quant_ok": 2,
+      "audit_ok": 2,
+      "quant_pass_rate_pct": 100.0,
+      "panics_or_crashes": 0,
+      "nan_or_inf_outputs": 0,
+      "formats": {
+        "aperio_svs": 2
+      },
+      "modes": {
+        "histology": 2
+      },
+      "quant_ms_p50": 5774.3,
+      "quant_ms_p95": 7831.96,
+      "quant_ms_p99": 8014.86
+    },
+    "skimage_ihc": {
+      "name": "scikit-image Immunohistochemistry (H-DAB Brightfield)",
+      "license": "CC0 / BSD-3-Clause",
+      "url": "https://raw.githubusercontent.com/scikit-image/scikit-image/v0.21.0/skimage/data/ihc.png",
+      "modality": "Brightfield H-DAB Immunohistochemistry",
+      "files": 2,
+      "total_mb": 1.21,
+      "sniff_ok": 2,
+      "quant_ok": 2,
+      "audit_ok": 2,
+      "quant_pass_rate_pct": 100.0,
+      "panics_or_crashes": 0,
+      "nan_or_inf_outputs": 0,
+      "formats": {
+        "png": 1,
+        "tiff": 1
+      },
+      "modes": {
+        "histology": 2
+      },
+      "quant_ms_p50": 74.04,
+      "quant_ms_p95": 76.97,
+      "quant_ms_p99": 77.23
+    }
+  },
+  "ground_truth_accuracy": {
+    "bbbc039_200_hoechst_16bit": {
+      "label": "BBBC039 (200 16-bit Hoechst TIFFs)",
+      "n": 197,
+      "gt_total_nuclei": 23617,
+      "pred_total_nuclei": 21436,
+      "pearson_r": 0.9491,
+      "r_squared": 0.9007,
+      "mae_nuclei": 11.13,
+      "signed_bias_nuclei": -11.07,
+      "median_rel_error_pct": 7.43,
+      "pct_within_15pct": 90.36,
+      "pct_within_25pct": 96.95,
+      "pct_within_50pct": 98.48,
+      "top_outliers": [
+        {
+          "rel": "bbbc039/images/images/IXMtest_E05_s2_w15CCE97F8-3F02-412E-8BF2-FC92972DDA1A.tif",
+          "gt": 180,
+          "pred": 52
+        },
+        {
+          "rel": "bbbc039/images/images/IXMtest_H06_s6_w1C3C98946-0210-4D6A-831E-5681452CCD1D.tif",
+          "gt": 154,
+          "pred": 47
+        },
+        {
+          "rel": "bbbc039/images/images/IXMtest_A12_s7_w1EAEEA614-51ED-43B3-A4FF-088730911E4C.tif",
+          "gt": 69,
+          "pred": 22
+        },
+        {
+          "rel": "bbbc039/images/images/IXMtest_I04_s9_w16A5CC270-8B92-42EE-AA4A-855776F7D46B.tif",
+          "gt": 163,
+          "pred": 121
+        },
+        {
+          "rel": "bbbc039/images/images/IXMtest_L01_s3_w1E7E0D198-5FB4-4E10-A27C-C46463DA9E06.tif",
+          "gt": 101,
+          "pred": 69
+        }
+      ]
+    },
+    "bbbc038_train_fluorescence": {
+      "label": "BBBC038 Train \u2014 Fluorescence Subset",
+      "n": 549,
+      "gt_total_nuclei": 23595,
+      "pred_total_nuclei": 20102,
+      "pearson_r": 0.9168,
+      "r_squared": 0.8405,
+      "mae_nuclei": 7.11,
+      "signed_bias_nuclei": -6.36,
+      "median_rel_error_pct": 8.51,
+      "pct_within_15pct": 70.13,
+      "pct_within_25pct": 85.97,
+      "pct_within_50pct": 97.45,
+      "top_outliers": [
+        {
+          "rel": "bbbc038_train/a102535b0e88374bea4a1cfd9ee7cb3822ff54f4ab2a9845d428ec22f9ee2288/images/a102535b0e88374bea4a1cfd9ee7cb3822ff54f4ab2a9845d428ec22f9ee2288.png",
+          "gt": 375,
+          "pred": 54
+        },
+        {
+          "rel": "bbbc038_train/0ea221716cf13710214dcd331a61cea48308c3940df1d28cfc7fd817c83714e1/images/0ea221716cf13710214dcd331a61cea48308c3940df1d28cfc7fd817c83714e1.png",
+          "gt": 369,
+          "pred": 199
+        },
+        {
+          "rel": "bbbc038_train/538b7673d507014d83af238876e03617396b70fe27f525f8205a4a96900fbb8e/images/538b7673d507014d83af238876e03617396b70fe27f525f8205a4a96900fbb8e.png",
+          "gt": 196,
+          "pred": 30
+        },
+        {
+          "rel": "bbbc038_train/f29fd9c52e04403cd2c7d43b6fe2479292e53b2f61969d25256d2d2aca7c6a81/images/f29fd9c52e04403cd2c7d43b6fe2479292e53b2f61969d25256d2d2aca7c6a81.png",
+          "gt": 199,
+          "pred": 77
+        },
+        {
+          "rel": "bbbc038_train/193ffaa5272d5c421ae02130a64d98ad120ec70e4ed97a72cdcd4801ce93b066/images/193ffaa5272d5c421ae02130a64d98ad120ec70e4ed97a72cdcd4801ce93b066.png",
+          "gt": 157,
+          "pred": 39
+        }
+      ]
+    },
+    "bbbc038_train_histology": {
+      "label": "BBBC038 Train \u2014 Brightfield Histology Subset",
+      "n": 121,
+      "gt_total_nuclei": 5866,
+      "pred_total_nuclei": 6977,
+      "pearson_r": 0.7132,
+      "r_squared": 0.5086,
+      "mae_nuclei": 23.83,
+      "signed_bias_nuclei": 9.18,
+      "median_rel_error_pct": 29.41,
+      "pct_within_15pct": 35.54,
+      "pct_within_25pct": 47.11,
+      "pct_within_50pct": 65.29,
+      "top_outliers": [
+        {
+          "rel": "bbbc038_train/4e07a653352b30bb95b60ebc6c57afbc7215716224af731c51ff8d430788cd40/images/4e07a653352b30bb95b60ebc6c57afbc7215716224af731c51ff8d430788cd40.png",
+          "gt": 136,
+          "pred": 319
+        },
+        {
+          "rel": "bbbc038_train/3594684b9ea0e16196f498815508f8d364d55fea2933a2e782122b6f00375d04/images/3594684b9ea0e16196f498815508f8d364d55fea2933a2e782122b6f00375d04.png",
+          "gt": 55,
+          "pred": 231
+        },
+        {
+          "rel": "bbbc038_train/1b44d22643830cd4f23c9deadb0bd499fb392fb2cd9526d81547d93077d983df/images/1b44d22643830cd4f23c9deadb0bd499fb392fb2cd9526d81547d93077d983df.png",
+          "gt": 96,
+          "pred": 262
+        },
+        {
+          "rel": "bbbc038_train/76a372bfd3fad3ea30cb163b560e52607a8281f5b042484c3a0fc6d0aa5a7450/images/76a372bfd3fad3ea30cb163b560e52607a8281f5b042484c3a0fc6d0aa5a7450.png",
+          "gt": 63,
+          "pred": 199
+        },
+        {
+          "rel": "bbbc038_train/2a1a294e21d76efd0399e4eb321b45f44f7510911acd92c988480195c5b4c812/images/2a1a294e21d76efd0399e4eb321b45f44f7510911acd92c988480195c5b4c812.png",
+          "gt": 57,
+          "pred": 173
+        }
+      ]
+    },
+    "bbbc038_train_all": {
+      "label": "BBBC038 Train \u2014 Combined (670)",
+      "n": 670,
+      "gt_total_nuclei": 29461,
+      "pred_total_nuclei": 27079,
+      "pearson_r": 0.8272,
+      "r_squared": 0.6842,
+      "mae_nuclei": 10.13,
+      "signed_bias_nuclei": -3.56,
+      "median_rel_error_pct": 10.0,
+      "pct_within_15pct": 63.88,
+      "pct_within_25pct": 78.96,
+      "pct_within_50pct": 91.64,
+      "top_outliers": [
+        {
+          "rel": "bbbc038_train/a102535b0e88374bea4a1cfd9ee7cb3822ff54f4ab2a9845d428ec22f9ee2288/images/a102535b0e88374bea4a1cfd9ee7cb3822ff54f4ab2a9845d428ec22f9ee2288.png",
+          "gt": 375,
+          "pred": 54
+        },
+        {
+          "rel": "bbbc038_train/4e07a653352b30bb95b60ebc6c57afbc7215716224af731c51ff8d430788cd40/images/4e07a653352b30bb95b60ebc6c57afbc7215716224af731c51ff8d430788cd40.png",
+          "gt": 136,
+          "pred": 319
+        },
+        {
+          "rel": "bbbc038_train/3594684b9ea0e16196f498815508f8d364d55fea2933a2e782122b6f00375d04/images/3594684b9ea0e16196f498815508f8d364d55fea2933a2e782122b6f00375d04.png",
+          "gt": 55,
+          "pred": 231
+        },
+        {
+          "rel": "bbbc038_train/0ea221716cf13710214dcd331a61cea48308c3940df1d28cfc7fd817c83714e1/images/0ea221716cf13710214dcd331a61cea48308c3940df1d28cfc7fd817c83714e1.png",
+          "gt": 369,
+          "pred": 199
+        },
+        {
+          "rel": "bbbc038_train/1b44d22643830cd4f23c9deadb0bd499fb392fb2cd9526d81547d93077d983df/images/1b44d22643830cd4f23c9deadb0bd499fb392fb2cd9526d81547d93077d983df.png",
+          "gt": 96,
+          "pred": 262
+        }
+      ]
+    }
+  },
+  "histology_od_summary": {
+    "n_images": 139,
+    "rmse_p50": 0.16,
+    "rmse_p95": 0.59,
+    "rmse_max": 1.5935
+  },
+  "web_studio_stratified_batch": {
+    "tested": 22,
+    "passed": 22,
+    "failed": 0,
+    "pass_rate_pct": 100.0,
+    "median_load_ms": 290.5,
+    "p95_load_ms": 2893.15,
+    "files": [
+      {
+        "collection": "bbbc038_train",
+        "rel": "bbbc038_train/00071198d059ba7f5914a526d124d28e6d010c92466da21d4a04cd5413362552/images/00071198d059ba7f5914a526d124d28e6d010c92466da21d4a04cd5413362552.png",
+        "path": "/tmp/pixelogy-public-benchmark/bbbc038_train/00071198d059ba7f5914a526d124d28e6d010c92466da21d4a04cd5413362552/images/00071198d059ba7f5914a526d124d28e6d010c92466da21d4a04cd5413362552.png",
+        "cli_mode": "segment",
+        "loaded": true,
+        "ms": 286,
+        "detectedMode": "Fluorescence",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "bbbc038_train",
+        "rel": "bbbc038_train/003cee89357d9fe13516167fd67b609a164651b21934585648c740d2c3d86dc1/images/003cee89357d9fe13516167fd67b609a164651b21934585648c740d2c3d86dc1.png",
+        "path": "/tmp/pixelogy-public-benchmark/bbbc038_train/003cee89357d9fe13516167fd67b609a164651b21934585648c740d2c3d86dc1/images/003cee89357d9fe13516167fd67b609a164651b21934585648c740d2c3d86dc1.png",
+        "cli_mode": "segment",
+        "loaded": true,
+        "ms": 284,
+        "detectedMode": "Fluorescence",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "bbbc038_train",
+        "rel": "bbbc038_train/0280fa8f60f6bcae0f97d93c28f60be194f9309ff610dc5845e60455b0f87c21/images/0280fa8f60f6bcae0f97d93c28f60be194f9309ff610dc5845e60455b0f87c21.png",
+        "path": "/tmp/pixelogy-public-benchmark/bbbc038_train/0280fa8f60f6bcae0f97d93c28f60be194f9309ff610dc5845e60455b0f87c21/images/0280fa8f60f6bcae0f97d93c28f60be194f9309ff610dc5845e60455b0f87c21.png",
+        "cli_mode": "segment",
+        "loaded": true,
+        "ms": 272,
+        "detectedMode": "Fluorescence",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "bbbc038_train",
+        "rel": "bbbc038_train/00ae65c1c6631ae6f2be1a449902976e6eb8483bf6b0740d00530220832c6d3e/images/00ae65c1c6631ae6f2be1a449902976e6eb8483bf6b0740d00530220832c6d3e.png",
+        "path": "/tmp/pixelogy-public-benchmark/bbbc038_train/00ae65c1c6631ae6f2be1a449902976e6eb8483bf6b0740d00530220832c6d3e/images/00ae65c1c6631ae6f2be1a449902976e6eb8483bf6b0740d00530220832c6d3e.png",
+        "cli_mode": "histology",
+        "loaded": true,
+        "ms": 291,
+        "detectedMode": "Histology",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "bbbc038_train",
+        "rel": "bbbc038_train/0121d6759c5adb290c8e828fc882f37dfaf3663ec885c663859948c154a443ed/images/0121d6759c5adb290c8e828fc882f37dfaf3663ec885c663859948c154a443ed.png",
+        "path": "/tmp/pixelogy-public-benchmark/bbbc038_train/0121d6759c5adb290c8e828fc882f37dfaf3663ec885c663859948c154a443ed/images/0121d6759c5adb290c8e828fc882f37dfaf3663ec885c663859948c154a443ed.png",
+        "cli_mode": "histology",
+        "loaded": true,
+        "ms": 303,
+        "detectedMode": "Histology",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "bbbc039",
+        "rel": "bbbc039/images/images/IXMtest_A02_s1_w1051DAA7C-7042-435F-99F0-1E847D9B42CB.tif",
+        "path": "/tmp/pixelogy-public-benchmark/bbbc039/images/images/IXMtest_A02_s1_w1051DAA7C-7042-435F-99F0-1E847D9B42CB.tif",
+        "cli_mode": "segment",
+        "loaded": true,
+        "ms": 321,
+        "detectedMode": "Fluorescence",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "bbbc039",
+        "rel": "bbbc039/images/images/IXMtest_A06_s6_w1B9577918-4973-4A87-BA73-A168AA755527.tif",
+        "path": "/tmp/pixelogy-public-benchmark/bbbc039/images/images/IXMtest_A06_s6_w1B9577918-4973-4A87-BA73-A168AA755527.tif",
+        "cli_mode": "segment",
+        "loaded": true,
+        "ms": 266,
+        "detectedMode": "Fluorescence",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "bbbc039",
+        "rel": "bbbc039/images/images/IXMtest_A09_s1_w1CE70AD49-290D-4312-82E6-CDC717F32637.tif",
+        "path": "/tmp/pixelogy-public-benchmark/bbbc039/images/images/IXMtest_A09_s1_w1CE70AD49-290D-4312-82E6-CDC717F32637.tif",
+        "cli_mode": "segment",
+        "loaded": true,
+        "ms": 269,
+        "detectedMode": "Fluorescence",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "bbbc008",
+        "rel": "bbbc008/images/human_ht29_colon_cancer_2_images/AS_09125_050116000001_A24f00d0_slice1_channel1.tif",
+        "path": "/tmp/pixelogy-public-benchmark/bbbc008/images/human_ht29_colon_cancer_2_images/AS_09125_050116000001_A24f00d0_slice1_channel1.tif",
+        "cli_mode": "segment",
+        "loaded": true,
+        "ms": 284,
+        "detectedMode": "Fluorescence",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "bbbc008",
+        "rel": "bbbc008/images/human_ht29_colon_cancer_2_images/AS_09125_050116000001_A24f00d0_slice1_channel3.tif",
+        "path": "/tmp/pixelogy-public-benchmark/bbbc008/images/human_ht29_colon_cancer_2_images/AS_09125_050116000001_A24f00d0_slice1_channel3.tif",
+        "cli_mode": "segment",
+        "loaded": true,
+        "ms": 296,
+        "detectedMode": "Fluorescence",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "ome_tiff_2016_06",
+        "rel": "ome_tiff_2016_06/tubhiswt-4D/tubhiswt-4D/tubhiswt_C0_TP0.ome.tif",
+        "path": "/tmp/pixelogy-public-benchmark/ome_tiff_2016_06/tubhiswt-4D/tubhiswt-4D/tubhiswt_C0_TP0.ome.tif",
+        "cli_mode": "coloc",
+        "loaded": true,
+        "ms": 348,
+        "detectedMode": "Fluorescence",
+        "engine": "Rust WASM \u00b7 partial companion (1/2 C, 1/43 T) \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "ome_tiff_2016_06",
+        "rel": "ome_tiff_2016_06/artificial/multi-channel-4D-series.ome.tif",
+        "path": "/tmp/pixelogy-public-benchmark/ome_tiff_2016_06/artificial/multi-channel-4D-series.ome.tif",
+        "cli_mode": "coloc",
+        "loaded": true,
+        "ms": 364,
+        "detectedMode": "Fluorescence",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "openslide_aperio",
+        "rel": "openslide_aperio/CMU-1-Small-Region.svs",
+        "path": "/tmp/pixelogy-public-benchmark/openslide_aperio/CMU-1-Small-Region.svs",
+        "cli_mode": "histology",
+        "loaded": true,
+        "ms": 3013,
+        "detectedMode": "Histology",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "openslide_aperio",
+        "rel": "openslide_aperio/JP2K-33003-1.svs",
+        "path": "/tmp/pixelogy-public-benchmark/openslide_aperio/JP2K-33003-1.svs",
+        "cli_mode": "histology",
+        "loaded": true,
+        "ms": 8335,
+        "detectedMode": "Histology",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "nih_imagej",
+        "rel": "nih_imagej/gel.gif",
+        "path": "/tmp/pixelogy-public-benchmark/nih_imagej/gel.gif",
+        "cli_mode": "blot",
+        "loaded": true,
+        "ms": 266,
+        "detectedMode": "Blot & Gel",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "nih_imagej",
+        "rel": "nih_imagej/Spindly-GFP/mitosis.tif",
+        "path": "/tmp/pixelogy-public-benchmark/nih_imagej/Spindly-GFP/mitosis.tif",
+        "cli_mode": "coloc",
+        "loaded": true,
+        "ms": 616,
+        "detectedMode": "Fluorescence",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "nih_imagej",
+        "rel": "nih_imagej/hela-cells/hela-cells.tif",
+        "path": "/tmp/pixelogy-public-benchmark/nih_imagej/hela-cells/hela-cells.tif",
+        "cli_mode": "coloc",
+        "loaded": true,
+        "ms": 326,
+        "detectedMode": "Fluorescence",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "nih_imagej",
+        "rel": "nih_imagej/FluorescentCells.jpg",
+        "path": "/tmp/pixelogy-public-benchmark/nih_imagej/FluorescentCells.jpg",
+        "cli_mode": "coloc",
+        "loaded": true,
+        "ms": 290,
+        "detectedMode": "Fluorescence",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "nih_imagej",
+        "rel": "nih_imagej/Cell_Colony.jpg",
+        "path": "/tmp/pixelogy-public-benchmark/nih_imagej/Cell_Colony.jpg",
+        "cli_mode": "colony",
+        "loaded": true,
+        "ms": 278,
+        "detectedMode": "Colony & Wound",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "nih_imagej",
+        "rel": "nih_imagej/blobs.gif",
+        "path": "/tmp/pixelogy-public-benchmark/nih_imagej/blobs.gif",
+        "cli_mode": "colony",
+        "loaded": true,
+        "ms": 281,
+        "detectedMode": "Fluorescence",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "nih_imagej",
+        "rel": "nih_imagej/embryos.jpg",
+        "path": "/tmp/pixelogy-public-benchmark/nih_imagej/embryos.jpg",
+        "cli_mode": "spheroid",
+        "loaded": true,
+        "ms": 472,
+        "detectedMode": "Histology",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      },
+      {
+        "collection": "skimage_ihc",
+        "rel": "skimage_ihc/ihc_hdab.png",
+        "path": "/tmp/pixelogy-public-benchmark/skimage_ihc/ihc_hdab.png",
+        "cli_mode": "histology",
+        "loaded": true,
+        "ms": 278,
+        "detectedMode": "Histology",
+        "engine": "Rust WASM \u00b7 webgpu",
+        "toast": "",
+        "pageErrors": []
+      }
+    ]
+  },
+  "failures_count": 0,
+  "failures": [],
+  "per_file_jsonl": "/tmp/pixelogy-public-benchmark/per_file_results.jsonl"
+}

@@ -1,0 +1,2218 @@
+#![forbid(unsafe_code)]
+
+pub mod v2_3d;
+pub mod v2_cellbio;
+pub mod v2_classifier;
+pub mod v2_em_physio;
+pub mod v2_integrity;
+pub mod v2_micro_path;
+pub mod v2_molbio;
+pub mod v2_onnx;
+pub mod v2_preclinical_biophys;
+
+use js_sys::{Float32Array, Int16Array, Uint16Array, Uint32Array, Uint8Array};
+use pixelogy_codecs::{decode_bytes, sniff_format, DecodedImage, ImagePlane, PixelBuffer};
+use pixelogy_engine::assays::{
+    quantify_clonogenic_plate, quantify_clonogenic_plate_with_mask, quantify_scratch_wound_series,
+    quantify_scratch_wound_series_with_masks, quantify_spheroid, quantify_spheroid_with_mask,
+    ColonyAssayParams, ColonyPlateReport, ScratchWoundParams, ScratchWoundSeriesReport,
+    SpheroidResult, WellSpec,
+};
+use pixelogy_engine::blot::{
+    deconvolve_lane_peaks, detect_blot_polarity, fit_standard_curve_linear, normalize_blot,
+    resolve_light_background, sliding_paraboloid_background, track_curved_lanes, BlotLaneInput,
+    DeconvolvedPeak, LaneTrackingParams, NormalizationMode, PeakDeconvParams, PolarityMode,
+    TrackedLane,
+};
+use pixelogy_engine::fixtures::{
+    generate_fixture, list_fixtures, FixtureDescriptor, GeneratedFixture,
+};
+use pixelogy_engine::hcs::{analyze_dna_cell_cycle, compute_hcs_plate_qc, HcsWellInput};
+use pixelogy_engine::histogram::{
+    auto_contrast_bounds, compute_histogram, detect_saturation, AutoContrastBounds, Histogram,
+    SaturationReport,
+};
+use pixelogy_engine::histology::{
+    analyze_histology_interleaved_rgb, analyze_histology_rgb, estimate_stain_vectors_from_rgb,
+    HistologyAnalysisResult, HistologyParams,
+};
+use pixelogy_engine::integrity::{
+    generate_methods_boilerplate, run_integrity_audit, IntegrityAuditInput, MethodsBoilerplateInput,
+};
+use pixelogy_engine::kinetics::{
+    analyze_df_f0_series, compute_ratiometric_plane, KineticsParams, RoiTraceInput,
+};
+use pixelogy_engine::microscopy::{
+    compute_colocalization, compute_cytofluorogram_2d, compute_nc_translocation, detect_puncta_dog,
+    detect_puncta_log, flat_field_correct, magic_wand_flood_fill, phase_cross_correlation_2d,
+    segment_nuclei_watershed, spectral_unmix_nnls, voronoi_cytoplasmic_rings, ColocalizationParams,
+    ColocalizationResult, MagicWandResult, NucleiWatershedParams, PunctaDetectParams,
+};
+use pixelogy_engine::onnx::{
+    blend_image_to_image_tiles, decode_boundary_watershed_2d, decode_instanseg_2d,
+    decode_spotiflow_2d, validate_model_manifest, ImageToImageTile, InstanSeg2DParams,
+    OnnxModelManifest,
+};
+use pixelogy_engine::provenance::{
+    hash_bytes_blake3, hash_bytes_sha256, hash_decoded_image, RawProvenance,
+};
+use pixelogy_engine::skeleton::{analyze_skeleton_sholl, SkeletonParams, SkeletonReport};
+use pixelogy_engine::spatial::{
+    compute_cross_nnd, compute_ripley_k_l, extract_cell_table, SpatialPoint,
+};
+use pixelogy_engine::tracking::{track_objects_lap, TrackedDetection, TrackingParams};
+use serde::{Deserialize, Serialize};
+use wasm_bindgen::prelude::*;
+
+fn to_js_err(err: impl std::fmt::Display) -> JsValue {
+    JsValue::from_str(&err.to_string())
+}
+
+fn validate_2d_len(width: usize, height: usize, actual_len: usize) -> Result<usize, JsValue> {
+    let expected = width
+        .checked_mul(height)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| JsValue::from_str(&format!("invalid 2D dimensions {width}x{height}")))?;
+    if actual_len != expected {
+        return Err(JsValue::from_str(&format!(
+            "buffer length {actual_len} does not match {width}x{height} ({expected})"
+        )));
+    }
+    Ok(expected)
+}
+
+fn deep_merge_json(base: &mut serde_json::Value, overlay: serde_json::Value) {
+    match (base, overlay) {
+        (serde_json::Value::Object(base_map), serde_json::Value::Object(overlay_map)) => {
+            for (k, v) in overlay_map {
+                match base_map.get_mut(&k) {
+                    Some(existing) => deep_merge_json(existing, v),
+                    None => {
+                        base_map.insert(k, v);
+                    }
+                }
+            }
+        }
+        (slot, value) => {
+            *slot = value;
+        }
+    }
+}
+
+fn parse_partial_params<T>(raw: Option<String>) -> Result<T, JsValue>
+where
+    T: Serialize + serde::de::DeserializeOwned + Default,
+{
+    let mut base = serde_json::to_value(T::default()).map_err(to_js_err)?;
+    if let Some(text) = raw {
+        if !text.trim().is_empty() {
+            let overlay: serde_json::Value = serde_json::from_str(&text).map_err(to_js_err)?;
+            deep_merge_json(&mut base, overlay);
+        }
+    }
+    serde_json::from_value(base).map_err(to_js_err)
+}
+
+fn plane_meta_value(index: usize, p: &ImagePlane) -> serde_json::Value {
+    serde_json::json!({
+        "index": index,
+        "c": p.c,
+        "z": p.z,
+        "t": p.t,
+        "width": p.width,
+        "height": p.height,
+        "samples_per_pixel": p.samples_per_pixel,
+        "source_pixel_type": p.source_pixel_type,
+        "effective_bit_depth": p.effective_bit_depth,
+        "dtype": p.pixels.dtype_name(),
+        "len": p.pixels.len(),
+        "label": p.label,
+    })
+}
+
+fn pixel_buffer_to_js_typed_array(buf: &PixelBuffer) -> JsValue {
+    match buf {
+        PixelBuffer::U8(v) => Uint8Array::from(v.as_slice()).into(),
+        PixelBuffer::U16(v) => Uint16Array::from(v.as_slice()).into(),
+        PixelBuffer::I16(v) => Int16Array::from(v.as_slice()).into(),
+        PixelBuffer::F32(v) => Float32Array::from(v.as_slice()).into(),
+    }
+}
+
+fn pixel_buffer_to_f64(buf: &PixelBuffer) -> Vec<f64> {
+    match buf {
+        PixelBuffer::U8(v) => v.iter().map(|&x| f64::from(x)).collect(),
+        PixelBuffer::U16(v) => v.iter().map(|&x| f64::from(x)).collect(),
+        PixelBuffer::I16(v) => v.iter().map(|&x| f64::from(x)).collect(),
+        PixelBuffer::F32(v) => v.iter().map(|&x| f64::from(x)).collect(),
+    }
+}
+
+fn compute_histogram_u8_rebinned(pixels: &[u8], num_bins: usize) -> Histogram {
+    let mut hist = compute_histogram(&PixelBuffer::U8(pixels.to_vec()), 256);
+    let nb = num_bins.clamp(2, 256);
+    if nb == 256 {
+        return hist;
+    }
+    if hist.count == 0 {
+        hist.bins = vec![0u64; nb];
+        hist.bin_edges = (0..=nb).map(|i| (i as f64) * 256.0 / (nb as f64)).collect();
+        return hist;
+    }
+    let mut bins = vec![0u64; nb];
+    let lo = hist.min;
+    let hi = if hist.max > hist.min {
+        hist.max
+    } else {
+        lo + 1.0
+    };
+    let span = hi - lo;
+    for (v, &c) in hist.bins.iter().enumerate() {
+        if c == 0 {
+            continue;
+        }
+        let frac = ((v as f64) - lo) / span;
+        let idx = ((frac * (nb as f64)).floor() as usize).min(nb - 1);
+        bins[idx] += c;
+    }
+    let edges: Vec<f64> = (0..=nb)
+        .map(|i| lo + span * (i as f64) / (nb as f64))
+        .collect();
+    hist.bins = bins;
+    hist.bin_edges = edges;
+    hist
+}
+
+fn plane_histogram_json(
+    img: &DecodedImage,
+    plane_index: usize,
+    num_bins: usize,
+) -> Result<String, JsValue> {
+    let p = img
+        .planes
+        .get(plane_index)
+        .ok_or_else(|| JsValue::from_str(&format!("plane index {plane_index} out of bounds")))?;
+    let bins = num_bins.max(2);
+    let hist = match &p.pixels {
+        PixelBuffer::U8(v) => compute_histogram_u8_rebinned(v, bins),
+        other => compute_histogram(other, bins),
+    };
+    serde_json::to_string(&hist).map_err(to_js_err)
+}
+
+fn plane_auto_contrast_json(
+    img: &DecodedImage,
+    plane_index: usize,
+    low_pct: f64,
+    high_pct: f64,
+) -> Result<String, JsValue> {
+    let p = img
+        .planes
+        .get(plane_index)
+        .ok_or_else(|| JsValue::from_str(&format!("plane index {plane_index} out of bounds")))?;
+    let bounds = auto_contrast_bounds(&p.pixels, low_pct, high_pct);
+    serde_json::to_string(&bounds).map_err(to_js_err)
+}
+
+fn extract_interleaved_sample(buf: &PixelBuffer, spp: usize, sample: usize) -> PixelBuffer {
+    match buf {
+        PixelBuffer::U8(v) => {
+            PixelBuffer::U8(v.chunks_exact(spp).map(|chunk| chunk[sample]).collect())
+        }
+        PixelBuffer::U16(v) => {
+            PixelBuffer::U16(v.chunks_exact(spp).map(|chunk| chunk[sample]).collect())
+        }
+        PixelBuffer::I16(v) => {
+            PixelBuffer::I16(v.chunks_exact(spp).map(|chunk| chunk[sample]).collect())
+        }
+        PixelBuffer::F32(v) => {
+            PixelBuffer::F32(v.chunks_exact(spp).map(|chunk| chunk[sample]).collect())
+        }
+    }
+}
+
+fn detect_plane_saturation(p: &ImagePlane) -> SaturationReport {
+    let w = p.width as usize;
+    let h = p.height as usize;
+    let spp = usize::from(p.samples_per_pixel.max(1));
+    let expected_multi = w.checked_mul(h).and_then(|n| n.checked_mul(spp));
+    if spp <= 1 || expected_multi != Some(p.pixels.len()) {
+        return detect_saturation(&p.pixels, w, h, p.effective_bit_depth);
+    }
+
+    let mut combined: Option<SaturationReport> = None;
+    for s in 0..spp {
+        let ch_buf = extract_interleaved_sample(&p.pixels, spp, s);
+        let mut rep = detect_saturation(&ch_buf, w, h, p.effective_bit_depth);
+        if !rep.flat_top_plateau_detected && rep.saturated_pixel_count == 0 {
+            rep.max_contiguous_plateau = 0;
+        }
+        combined = Some(match combined {
+            None => rep,
+            Some(mut acc) => {
+                acc.total_pixels = acc.total_pixels.saturating_add(rep.total_pixels);
+                acc.zero_pixel_count = acc.zero_pixel_count.saturating_add(rep.zero_pixel_count);
+                acc.near_saturated_count = acc
+                    .near_saturated_count
+                    .saturating_add(rep.near_saturated_count);
+                acc.saturated_pixel_count = acc
+                    .saturated_pixel_count
+                    .saturating_add(rep.saturated_pixel_count);
+                acc.saturated_fraction = if acc.total_pixels > 0 {
+                    (acc.saturated_pixel_count as f64) / (acc.total_pixels as f64)
+                } else {
+                    0.0
+                };
+                acc.max_value = acc.max_value.max(rep.max_value);
+                acc.detector_ceiling = acc.detector_ceiling.min(rep.detector_ceiling);
+                acc.inferred_effective_bit_depth = acc
+                    .inferred_effective_bit_depth
+                    .min(rep.inferred_effective_bit_depth);
+                acc.max_contiguous_plateau =
+                    acc.max_contiguous_plateau.max(rep.max_contiguous_plateau);
+                acc.flat_top_plateau_detected |= rep.flat_top_plateau_detected;
+                acc.severity = match (acc.severity, rep.severity) {
+                    (pixelogy_engine::histogram::SaturationSeverity::Saturated, _)
+                    | (_, pixelogy_engine::histogram::SaturationSeverity::Saturated) => {
+                        pixelogy_engine::histogram::SaturationSeverity::Saturated
+                    }
+                    (pixelogy_engine::histogram::SaturationSeverity::NearSaturated, _)
+                    | (_, pixelogy_engine::histogram::SaturationSeverity::NearSaturated) => {
+                        pixelogy_engine::histogram::SaturationSeverity::NearSaturated
+                    }
+                    _ => pixelogy_engine::histogram::SaturationSeverity::None,
+                };
+                acc
+            }
+        });
+    }
+    combined.unwrap_or_else(|| detect_saturation(&p.pixels, w, h, p.effective_bit_depth))
+}
+
+fn plane_saturation_json(img: &DecodedImage, plane_index: usize) -> Result<String, JsValue> {
+    let p = img
+        .planes
+        .get(plane_index)
+        .ok_or_else(|| JsValue::from_str(&format!("plane index {plane_index} out of bounds")))?;
+    let rep = detect_plane_saturation(p);
+    serde_json::to_string(&rep).map_err(to_js_err)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Base64 Decoded Image & Generated Fixture Handles
+// ---------------------------------------------------------------------------
+
+/// Zero-base64 handle to a decoded multi-plane scientific image in WASM memory.
+#[wasm_bindgen]
+pub struct WasmDecodedImage {
+    inner: DecodedImage,
+    provenance: RawProvenance,
+}
+
+#[wasm_bindgen]
+impl WasmDecodedImage {
+    /// JSON-serialized `DecodedImageSummary`.
+    pub fn summary_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.inner.summary()).map_err(to_js_err)
+    }
+
+    /// JSON-serialized `RawProvenance` (SHA-256 + BLAKE3 overall & per-plane hashes).
+    pub fn provenance_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.provenance).map_err(to_js_err)
+    }
+
+    /// Number of decoded 2D planes.
+    pub fn plane_count(&self) -> usize {
+        self.inner.planes.len()
+    }
+
+    /// Plane dimensions & coordinates metadata JSON for plane `index`.
+    pub fn plane_meta_json(&self, index: usize) -> Result<String, JsValue> {
+        let p = self
+            .inner
+            .planes
+            .get(index)
+            .ok_or_else(|| JsValue::from_str(&format!("plane index {index} out of bounds")))?;
+        serde_json::to_string(&plane_meta_value(index, p)).map_err(to_js_err)
+    }
+
+    /// Extract raw pixels of plane `index` as a native JS TypedArray (`Uint8Array`, `Uint16Array`,
+    /// `Int16Array`, or `Float32Array`) without base64 encoding.
+    pub fn plane_pixels(&self, index: usize) -> Result<JsValue, JsValue> {
+        let p = self
+            .inner
+            .planes
+            .get(index)
+            .ok_or_else(|| JsValue::from_str(&format!("plane index {index} out of bounds")))?;
+        Ok(pixel_buffer_to_js_typed_array(&p.pixels))
+    }
+
+    /// Extract canonical little-endian bytes for plane `index` (for WebGPU upload or hashing).
+    pub fn plane_le_bytes(&self, index: usize) -> Result<Uint8Array, JsValue> {
+        let p = self
+            .inner
+            .planes
+            .get(index)
+            .ok_or_else(|| JsValue::from_str(&format!("plane index {index} out of bounds")))?;
+        Ok(Uint8Array::from(p.pixels.to_le_bytes().as_slice()))
+    }
+
+    /// Compute exact histogram JSON for plane `plane_index`.
+    pub fn histogram_json(&self, plane_index: usize, num_bins: usize) -> Result<String, JsValue> {
+        plane_histogram_json(&self.inner, plane_index, num_bins)
+    }
+
+    /// Compute auto-contrast percentile bounds JSON for plane `plane_index`.
+    pub fn auto_contrast_json(
+        &self,
+        plane_index: usize,
+        low_pct: f64,
+        high_pct: f64,
+    ) -> Result<String, JsValue> {
+        plane_auto_contrast_json(&self.inner, plane_index, low_pct, high_pct)
+    }
+
+    /// Run HiLo saturation detection JSON for plane `plane_index`.
+    pub fn detect_saturation_json(&self, plane_index: usize) -> Result<String, JsValue> {
+        plane_saturation_json(&self.inner, plane_index)
+    }
+}
+
+/// Zero-base64 handle to a deterministically generated synthetic starter fixture.
+#[wasm_bindgen]
+pub struct WasmGeneratedFixture {
+    inner: GeneratedFixture,
+}
+
+#[wasm_bindgen]
+impl WasmGeneratedFixture {
+    pub fn descriptor_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.inner.descriptor).map_err(to_js_err)
+    }
+
+    pub fn summary_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.inner.image.summary()).map_err(to_js_err)
+    }
+
+    pub fn provenance_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.inner.provenance).map_err(to_js_err)
+    }
+
+    pub fn ground_truth_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.inner.ground_truth).map_err(to_js_err)
+    }
+
+    pub fn plane_count(&self) -> usize {
+        self.inner.image.planes.len()
+    }
+
+    pub fn plane_meta_json(&self, index: usize) -> Result<String, JsValue> {
+        let p = self
+            .inner
+            .image
+            .planes
+            .get(index)
+            .ok_or_else(|| JsValue::from_str(&format!("plane index {index} out of bounds")))?;
+        serde_json::to_string(&plane_meta_value(index, p)).map_err(to_js_err)
+    }
+
+    pub fn plane_pixels(&self, index: usize) -> Result<JsValue, JsValue> {
+        let p = self
+            .inner
+            .image
+            .planes
+            .get(index)
+            .ok_or_else(|| JsValue::from_str(&format!("plane index {index} out of bounds")))?;
+        Ok(pixel_buffer_to_js_typed_array(&p.pixels))
+    }
+
+    pub fn plane_le_bytes(&self, index: usize) -> Result<Uint8Array, JsValue> {
+        let p = self
+            .inner
+            .image
+            .planes
+            .get(index)
+            .ok_or_else(|| JsValue::from_str(&format!("plane index {index} out of bounds")))?;
+        Ok(Uint8Array::from(p.pixels.to_le_bytes().as_slice()))
+    }
+
+    pub fn companion_count(&self) -> usize {
+        self.inner.companion_images.len()
+    }
+
+    pub fn companion_summary_json(&self, companion_index: usize) -> Result<String, JsValue> {
+        let c = self
+            .inner
+            .companion_images
+            .get(companion_index)
+            .ok_or_else(|| {
+                JsValue::from_str(&format!("companion index {companion_index} out of bounds"))
+            })?;
+        serde_json::to_string(&c.summary()).map_err(to_js_err)
+    }
+
+    pub fn companion_provenance_json(&self, companion_index: usize) -> Result<String, JsValue> {
+        let p = self
+            .inner
+            .companion_provenances
+            .get(companion_index)
+            .ok_or_else(|| {
+                JsValue::from_str(&format!("companion index {companion_index} out of bounds"))
+            })?;
+        serde_json::to_string(p).map_err(to_js_err)
+    }
+
+    pub fn companion_plane_count(&self, companion_index: usize) -> Result<usize, JsValue> {
+        let c = self
+            .inner
+            .companion_images
+            .get(companion_index)
+            .ok_or_else(|| {
+                JsValue::from_str(&format!("companion index {companion_index} out of bounds"))
+            })?;
+        Ok(c.planes.len())
+    }
+
+    pub fn companion_plane_meta_json(
+        &self,
+        companion_index: usize,
+        plane_index: usize,
+    ) -> Result<String, JsValue> {
+        let c = self
+            .inner
+            .companion_images
+            .get(companion_index)
+            .ok_or_else(|| {
+                JsValue::from_str(&format!("companion index {companion_index} out of bounds"))
+            })?;
+        let p = c.planes.get(plane_index).ok_or_else(|| {
+            JsValue::from_str(&format!(
+                "companion plane index {plane_index} out of bounds"
+            ))
+        })?;
+        serde_json::to_string(&plane_meta_value(plane_index, p)).map_err(to_js_err)
+    }
+
+    pub fn companion_plane_pixels(
+        &self,
+        companion_index: usize,
+        plane_index: usize,
+    ) -> Result<JsValue, JsValue> {
+        let c = self
+            .inner
+            .companion_images
+            .get(companion_index)
+            .ok_or_else(|| {
+                JsValue::from_str(&format!("companion index {companion_index} out of bounds"))
+            })?;
+        let p = c.planes.get(plane_index).ok_or_else(|| {
+            JsValue::from_str(&format!(
+                "companion plane index {plane_index} out of bounds"
+            ))
+        })?;
+        Ok(pixel_buffer_to_js_typed_array(&p.pixels))
+    }
+
+    pub fn companion_plane_le_bytes(
+        &self,
+        companion_index: usize,
+        plane_index: usize,
+    ) -> Result<Uint8Array, JsValue> {
+        let c = self
+            .inner
+            .companion_images
+            .get(companion_index)
+            .ok_or_else(|| {
+                JsValue::from_str(&format!("companion index {companion_index} out of bounds"))
+            })?;
+        let p = c.planes.get(plane_index).ok_or_else(|| {
+            JsValue::from_str(&format!(
+                "companion plane index {plane_index} out of bounds"
+            ))
+        })?;
+        Ok(Uint8Array::from(p.pixels.to_le_bytes().as_slice()))
+    }
+
+    pub fn histogram_json(&self, plane_index: usize, num_bins: usize) -> Result<String, JsValue> {
+        plane_histogram_json(&self.inner.image, plane_index, num_bins)
+    }
+
+    pub fn auto_contrast_json(
+        &self,
+        plane_index: usize,
+        low_pct: f64,
+        high_pct: f64,
+    ) -> Result<String, JsValue> {
+        plane_auto_contrast_json(&self.inner.image, plane_index, low_pct, high_pct)
+    }
+
+    pub fn detect_saturation_json(&self, plane_index: usize) -> Result<String, JsValue> {
+        plane_saturation_json(&self.inner.image, plane_index)
+    }
+}
+
+/// Zero-base64 handle to nuclear watershed (+ optional Voronoi cytoplasmic ring) label masks.
+#[wasm_bindgen]
+pub struct WasmSegmentationResult {
+    width: usize,
+    height: usize,
+    object_count: u32,
+    nuclei_labels: Vec<u32>,
+    whole_cell_labels: Option<Vec<u32>>,
+    cytoplasm_ring_labels: Option<Vec<u32>>,
+}
+
+#[wasm_bindgen]
+impl WasmSegmentationResult {
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    pub fn object_count(&self) -> u32 {
+        self.object_count
+    }
+
+    pub fn nuclei_labels_u32(&self) -> Uint32Array {
+        Uint32Array::from(self.nuclei_labels.as_slice())
+    }
+
+    pub fn whole_cell_labels_u32(&self) -> Option<Uint32Array> {
+        self.whole_cell_labels
+            .as_ref()
+            .map(|v| Uint32Array::from(v.as_slice()))
+    }
+
+    pub fn cytoplasm_ring_labels_u32(&self) -> Option<Uint32Array> {
+        self.cytoplasm_ring_labels
+            .as_ref()
+            .map(|v| Uint32Array::from(v.as_slice()))
+    }
+
+    pub fn summary_json(&self) -> Result<String, JsValue> {
+        let mut le_bytes = Vec::with_capacity(self.nuclei_labels.len() * 4);
+        for &l in &self.nuclei_labels {
+            le_bytes.extend_from_slice(&l.to_le_bytes());
+        }
+        let summary = serde_json::json!({
+            "width": self.width,
+            "height": self.height,
+            "object_count": self.object_count,
+            "has_cytoplasm_rings": self.cytoplasm_ring_labels.is_some(),
+            "labels_sha256": hash_bytes_sha256(&le_bytes),
+        });
+        serde_json::to_string(&summary).map_err(to_js_err)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Codecs, Fixtures & Provenance Functions
+// ---------------------------------------------------------------------------
+
+/// Sniff format from magic bytes and optional filename hint, returning JSON `SniffResult`.
+#[wasm_bindgen]
+pub fn sniff_format_json(bytes: &[u8], filename_hint: Option<String>) -> Result<String, JsValue> {
+    let result = sniff_format(bytes, filename_hint.as_deref());
+    serde_json::to_string(&result).map_err(to_js_err)
+}
+
+/// Sniff format returning a direct JS object via `serde-wasm-bindgen`.
+#[wasm_bindgen]
+pub fn sniff_format_js(bytes: &[u8], filename_hint: Option<String>) -> Result<JsValue, JsValue> {
+    let result = sniff_format(bytes, filename_hint.as_deref());
+    serde_wasm_bindgen::to_value(&result).map_err(to_js_err)
+}
+
+/// Decode raw bytes of any supported Tier-1 format into a `WasmDecodedImage` handle.
+#[wasm_bindgen]
+pub fn decode_bytes_wasm(
+    bytes: &[u8],
+    filename_hint: Option<String>,
+) -> Result<WasmDecodedImage, JsValue> {
+    let inner = decode_bytes(bytes, filename_hint.as_deref()).map_err(to_js_err)?;
+    let provenance = hash_decoded_image(&inner);
+    Ok(WasmDecodedImage { inner, provenance })
+}
+
+/// List metadata descriptors for all 5 bundled deterministic starter fixtures as JSON.
+#[wasm_bindgen]
+pub fn list_fixtures_json() -> Result<String, JsValue> {
+    let fixtures = list_fixtures();
+    serde_json::to_string(&fixtures).map_err(to_js_err)
+}
+
+/// Generate any of the 5 deterministic starter fixtures by ID.
+#[wasm_bindgen]
+pub fn generate_fixture_wasm(id: &str) -> Result<WasmGeneratedFixture, JsValue> {
+    let inner = generate_fixture(id).map_err(to_js_err)?;
+    Ok(WasmGeneratedFixture { inner })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BytesProvenance {
+    pub sha256: String,
+    pub blake3: String,
+    pub byte_len: usize,
+}
+
+/// Compute dual SHA-256 and BLAKE3 provenance digests over arbitrary raw bytes.
+#[wasm_bindgen]
+pub fn compute_bytes_provenance_json(bytes: &[u8]) -> Result<String, JsValue> {
+    let prov = BytesProvenance {
+        sha256: hash_bytes_sha256(bytes),
+        blake3: hash_bytes_blake3(bytes),
+        byte_len: bytes.len(),
+    };
+    serde_json::to_string(&prov).map_err(to_js_err)
+}
+
+// ---------------------------------------------------------------------------
+// Histograms, Auto-Contrast & HiLo Saturation
+// ---------------------------------------------------------------------------
+
+#[wasm_bindgen]
+pub fn compute_histogram_u8_json(
+    pixels: &[u8],
+    num_bins: Option<usize>,
+) -> Result<String, JsValue> {
+    let hist = compute_histogram_u8_rebinned(pixels, num_bins.unwrap_or(256));
+    serde_json::to_string(&hist).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn compute_histogram_u16_json(pixels: &[u16], num_bins: usize) -> Result<String, JsValue> {
+    let buf = PixelBuffer::U16(pixels.to_vec());
+    serde_json::to_string(&compute_histogram(&buf, num_bins.max(2))).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn compute_histogram_f32_json(pixels: &[f32], num_bins: usize) -> Result<String, JsValue> {
+    let buf = PixelBuffer::F32(pixels.to_vec());
+    serde_json::to_string(&compute_histogram(&buf, num_bins.max(2))).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn detect_saturation_u8_json(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<String, JsValue> {
+    validate_2d_len(width, height, pixels.len())?;
+    let buf = PixelBuffer::U8(pixels.to_vec());
+    let rep = detect_saturation(&buf, width, height, 8);
+    serde_json::to_string(&rep).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn detect_saturation_u16_json(
+    pixels: &[u16],
+    width: usize,
+    height: usize,
+    declared_bit_depth: u8,
+) -> Result<String, JsValue> {
+    validate_2d_len(width, height, pixels.len())?;
+    let buf = PixelBuffer::U16(pixels.to_vec());
+    let rep = detect_saturation(&buf, width, height, declared_bit_depth);
+    serde_json::to_string(&rep).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn detect_saturation_i16_json(
+    pixels: &[i16],
+    width: usize,
+    height: usize,
+    declared_bit_depth: u8,
+) -> Result<String, JsValue> {
+    validate_2d_len(width, height, pixels.len())?;
+    let buf = PixelBuffer::I16(pixels.to_vec());
+    let rep = detect_saturation(&buf, width, height, declared_bit_depth);
+    serde_json::to_string(&rep).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn detect_saturation_f32_json(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    declared_bit_depth: u8,
+) -> Result<String, JsValue> {
+    validate_2d_len(width, height, pixels.len())?;
+    let buf = PixelBuffer::F32(pixels.to_vec());
+    let rep = detect_saturation(&buf, width, height, declared_bit_depth);
+    serde_json::to_string(&rep).map_err(to_js_err)
+}
+
+// ---------------------------------------------------------------------------
+// Western Blot Densitometry & Normalization
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlotDensitometryParams {
+    #[serde(default = "default_bg_radius")]
+    pub background_radius_px: f64,
+    #[serde(default)]
+    pub light_background: bool,
+    #[serde(default)]
+    pub polarity: Option<PolarityMode>,
+    #[serde(default = "default_true")]
+    pub presmooth: bool,
+    #[serde(default)]
+    pub lane_tracking: LaneTrackingParams,
+    #[serde(default)]
+    pub peak_deconv: PeakDeconvParams,
+}
+
+fn default_bg_radius() -> f64 {
+    50.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for BlotDensitometryParams {
+    fn default() -> Self {
+        Self {
+            background_radius_px: 50.0,
+            light_background: false,
+            polarity: None,
+            presmooth: true,
+            lane_tracking: LaneTrackingParams::default(),
+            peak_deconv: PeakDeconvParams::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LaneDensitometryOutput {
+    pub lane: TrackedLane,
+    pub peaks: Vec<DeconvolvedPeak>,
+    pub total_integrated_area: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BlotDensitometryReport {
+    pub width: usize,
+    pub height: usize,
+    pub background_radius_px: f64,
+    pub lane_count: usize,
+    pub lanes: Vec<LaneDensitometryOutput>,
+}
+
+/// Pure-Rust Western blot densitometry pipeline shared between native & WASM:
+/// sliding-paraboloid background subtraction -> Viterbi curved-lane tracking -> BIC-gated peak deconvolution.
+pub fn execute_blot_densitometry(
+    pixels: &[f64],
+    width: usize,
+    height: usize,
+    params: &BlotDensitometryParams,
+) -> Result<BlotDensitometryReport, String> {
+    let light_bg = match params.polarity {
+        Some(mode) => {
+            resolve_light_background(pixels, width, height, mode).map_err(|e| e.to_string())?
+        }
+        None => params.light_background,
+    };
+    let (corrected, _bg) = sliding_paraboloid_background(
+        pixels,
+        width,
+        height,
+        params.background_radius_px,
+        light_bg,
+        params.presmooth,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let tracked = track_curved_lanes(&corrected, width, height, &params.lane_tracking)
+        .map_err(|e| e.to_string())?;
+
+    let mut lanes = Vec::with_capacity(tracked.len());
+    for lane in tracked {
+        let peaks =
+            deconvolve_lane_peaks(&lane.profile, &params.peak_deconv).map_err(|e| e.to_string())?;
+        let total_integrated_area: f64 = peaks.iter().map(|p| p.area).sum();
+        lanes.push(LaneDensitometryOutput {
+            lane,
+            peaks,
+            total_integrated_area,
+        });
+    }
+
+    Ok(BlotDensitometryReport {
+        width,
+        height,
+        background_radius_px: params.background_radius_px,
+        lane_count: lanes.len(),
+        lanes,
+    })
+}
+
+#[wasm_bindgen]
+pub fn run_blot_densitometry_json(
+    pixels_f64: &[f64],
+    width: usize,
+    height: usize,
+    params_json: Option<String>,
+) -> Result<String, JsValue> {
+    validate_2d_len(width, height, pixels_f64.len())?;
+    let params: BlotDensitometryParams = parse_partial_params(params_json)?;
+    let report =
+        execute_blot_densitometry(pixels_f64, width, height, &params).map_err(to_js_err)?;
+    serde_json::to_string(&report).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn detect_blot_polarity_json(
+    pixels_f64: &[f64],
+    width: usize,
+    height: usize,
+) -> Result<String, JsValue> {
+    validate_2d_len(width, height, pixels_f64.len())?;
+    let report = detect_blot_polarity(pixels_f64, width, height).map_err(to_js_err)?;
+    serde_json::to_string(&report).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn run_blot_normalization_json(
+    lanes_json: &str,
+    mode_json: Option<String>,
+) -> Result<String, JsValue> {
+    let lanes: Vec<BlotLaneInput> = serde_json::from_str(lanes_json).map_err(to_js_err)?;
+    let mode: NormalizationMode = match mode_json {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).map_err(to_js_err)?,
+        _ => NormalizationMode::default(),
+    };
+    let report = normalize_blot(&lanes, mode).map_err(to_js_err)?;
+    serde_json::to_string(&report).map_err(to_js_err)
+}
+
+// ---------------------------------------------------------------------------
+// Reviewer #2 Integrity Auditor & Methods Boilerplate
+// ---------------------------------------------------------------------------
+
+#[wasm_bindgen]
+pub fn run_reviewer2_audit_json(input_json: &str) -> Result<String, JsValue> {
+    let input: IntegrityAuditInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    let report = run_integrity_audit(&input);
+    serde_json::to_string(&report).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn generate_methods_boilerplate_wasm(input_json: &str) -> Result<String, JsValue> {
+    let input: MethodsBoilerplateInput = serde_json::from_str(input_json).map_err(to_js_err)?;
+    Ok(generate_methods_boilerplate(&input))
+}
+
+// ---------------------------------------------------------------------------
+// Colocalization, Segmentation, Spatial Metrics & Assays
+// ---------------------------------------------------------------------------
+
+#[wasm_bindgen]
+pub fn run_colocalization_json(
+    channel_a: &[f64],
+    channel_b: &[f64],
+    width: usize,
+    height: usize,
+    params_json: Option<String>,
+    roi_mask: Option<Vec<u8>>,
+) -> Result<String, JsValue> {
+    let n = validate_2d_len(width, height, channel_a.len())?;
+    validate_2d_len(width, height, channel_b.len())?;
+    let mask_bool: Option<Vec<bool>> = match roi_mask {
+        Some(m) => {
+            if m.len() != n {
+                return Err(JsValue::from_str(&format!(
+                    "roi_mask length {} does not match {}x{} ({n})",
+                    m.len(),
+                    width,
+                    height
+                )));
+            }
+            Some(m.into_iter().map(|b| b != 0).collect())
+        }
+        None => None,
+    };
+    let params: ColocalizationParams = parse_partial_params(params_json)?;
+    let result = compute_colocalization(
+        channel_a,
+        channel_b,
+        width,
+        height,
+        mask_bool.as_deref(),
+        &params,
+    )
+    .map_err(to_js_err)?;
+    serde_json::to_string(&result).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn run_cytofluorogram_2d(
+    channel_a: &[f64],
+    channel_b: &[f64],
+    width: usize,
+    height: usize,
+    bins: usize,
+    roi_mask: Option<Vec<u8>>,
+    costes_overlay_json: Option<String>,
+) -> Result<String, JsValue> {
+    let n = validate_2d_len(width, height, channel_a.len())?;
+    validate_2d_len(width, height, channel_b.len())?;
+    let mask_bool: Option<Vec<bool>> = match roi_mask {
+        Some(m) => {
+            if m.len() != n {
+                return Err(JsValue::from_str(&format!(
+                    "roi_mask length {} does not match {}x{} ({n})",
+                    m.len(),
+                    width,
+                    height
+                )));
+            }
+            Some(m.into_iter().map(|b| b != 0).collect())
+        }
+        None => None,
+    };
+    let costes_overlay: Option<ColocalizationResult> = match costes_overlay_json {
+        Some(raw) if !raw.trim().is_empty() => Some(serde_json::from_str(&raw).map_err(to_js_err)?),
+        _ => None,
+    };
+    let result = compute_cytofluorogram_2d(
+        channel_a,
+        channel_b,
+        mask_bool.as_deref(),
+        bins.clamp(8, 256),
+        costes_overlay.as_ref(),
+    )
+    .map_err(to_js_err)?;
+    serde_json::to_string(&result).map_err(to_js_err)
+}
+
+/// Zero-base64 handle to Ruifrok & Johnston Beer-Lambert OD histology deconvolution & H-Score results.
+#[wasm_bindgen]
+pub struct WasmHistologyResult {
+    inner: HistologyAnalysisResult,
+}
+
+#[wasm_bindgen]
+impl WasmHistologyResult {
+    pub fn report_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.inner.report).map_err(to_js_err)
+    }
+
+    pub fn stain1_od_f32(&self) -> Float32Array {
+        Float32Array::from(self.inner.stain1_od.as_slice())
+    }
+
+    pub fn stain2_od_f32(&self) -> Float32Array {
+        Float32Array::from(self.inner.stain2_od.as_slice())
+    }
+
+    pub fn stain3_od_f32(&self) -> Float32Array {
+        Float32Array::from(self.inner.stain3_od.as_slice())
+    }
+
+    pub fn tissue_mask_u8(&self) -> Uint8Array {
+        Uint8Array::from(self.inner.tissue_mask.as_slice())
+    }
+
+    pub fn nuclei_labels_u32(&self) -> Uint32Array {
+        Uint32Array::from(self.inner.nuclei_labels.as_slice())
+    }
+
+    pub fn tier_mask_u8(&self) -> Uint8Array {
+        Uint8Array::from(self.inner.tier_mask.as_slice())
+    }
+}
+
+#[wasm_bindgen]
+pub fn run_histology_deconvolution(
+    r: &[f64],
+    g: &[f64],
+    b: &[f64],
+    width: usize,
+    height: usize,
+    params_json: Option<String>,
+) -> Result<WasmHistologyResult, JsValue> {
+    validate_2d_len(width, height, r.len())?;
+    validate_2d_len(width, height, g.len())?;
+    validate_2d_len(width, height, b.len())?;
+    let params: HistologyParams = parse_partial_params(params_json)?;
+    let inner = analyze_histology_rgb(r, g, b, width, height, &params).map_err(to_js_err)?;
+    Ok(WasmHistologyResult { inner })
+}
+
+#[wasm_bindgen]
+pub fn run_histology_deconvolution_interleaved(
+    rgb: &[f64],
+    samples_per_pixel: usize,
+    width: usize,
+    height: usize,
+    params_json: Option<String>,
+) -> Result<WasmHistologyResult, JsValue> {
+    let expected = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(samples_per_pixel))
+        .filter(|&n| n > 0 && samples_per_pixel >= 3)
+        .ok_or_else(|| {
+            JsValue::from_str(&format!(
+                "invalid interleaved RGB dimensions {width}x{height}x{samples_per_pixel}"
+            ))
+        })?;
+    if rgb.len() != expected {
+        return Err(JsValue::from_str(&format!(
+            "rgb buffer length {} does not match {width}x{height}x{samples_per_pixel} ({expected})",
+            rgb.len()
+        )));
+    }
+    let params: HistologyParams = parse_partial_params(params_json)?;
+    let inner = analyze_histology_interleaved_rgb(rgb, samples_per_pixel, width, height, &params)
+        .map_err(to_js_err)?;
+    Ok(WasmHistologyResult { inner })
+}
+
+#[wasm_bindgen]
+pub fn run_detect_puncta_json(
+    image: &[f64],
+    width: usize,
+    height: usize,
+    params_json: Option<String>,
+    use_dog: Option<bool>,
+) -> Result<String, JsValue> {
+    validate_2d_len(width, height, image.len())?;
+    let params: PunctaDetectParams = parse_partial_params(params_json)?;
+    let puncta = if use_dog.unwrap_or(false) {
+        detect_puncta_dog(image, width, height, &params)
+    } else {
+        detect_puncta_log(image, width, height, &params)
+    }
+    .map_err(to_js_err)?;
+    serde_json::to_string(&puncta).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn run_nc_translocation_json(
+    signal: &[f64],
+    nuc_labels: &[u32],
+    cyto_labels: &[u32],
+    local_bg: f64,
+) -> Result<String, JsValue> {
+    if signal.is_empty() || nuc_labels.len() != signal.len() || cyto_labels.len() != signal.len() {
+        return Err(JsValue::from_str(&format!(
+            "buffer lengths mismatch: signal={}, nuc_labels={}, cyto_labels={}",
+            signal.len(),
+            nuc_labels.len(),
+            cyto_labels.len()
+        )));
+    }
+    let cells =
+        compute_nc_translocation(signal, nuc_labels, cyto_labels, local_bg).map_err(to_js_err)?;
+    serde_json::to_string(&cells).map_err(to_js_err)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegmentationWasmParams {
+    #[serde(default)]
+    pub watershed: NucleiWatershedParams,
+    #[serde(default)]
+    pub compute_cytoplasm_rings: bool,
+    #[serde(default = "default_pixel_size")]
+    pub pixel_size_um: f64,
+    #[serde(default)]
+    pub ring_gap_um: f64,
+    #[serde(default = "default_ring_width")]
+    pub ring_width_um: f64,
+}
+
+fn default_pixel_size() -> f64 {
+    0.5
+}
+
+fn default_ring_width() -> f64 {
+    3.0
+}
+
+impl Default for SegmentationWasmParams {
+    fn default() -> Self {
+        Self {
+            watershed: NucleiWatershedParams::default(),
+            compute_cytoplasm_rings: false,
+            pixel_size_um: default_pixel_size(),
+            ring_gap_um: 0.0,
+            ring_width_um: default_ring_width(),
+        }
+    }
+}
+
+#[wasm_bindgen]
+pub fn run_segmentation_wasm(
+    image: &[f64],
+    width: usize,
+    height: usize,
+    params_json: Option<String>,
+) -> Result<WasmSegmentationResult, JsValue> {
+    validate_2d_len(width, height, image.len())?;
+    let params: SegmentationWasmParams = parse_partial_params(params_json)?;
+    let (nuclei_labels, object_count) =
+        segment_nuclei_watershed(image, width, height, &params.watershed).map_err(to_js_err)?;
+
+    let (whole_cell_labels, cytoplasm_ring_labels) = if params.compute_cytoplasm_rings {
+        let (whole, rings) = voronoi_cytoplasmic_rings(
+            &nuclei_labels,
+            width,
+            height,
+            params.pixel_size_um,
+            params.ring_gap_um,
+            params.ring_width_um,
+            None,
+        )
+        .map_err(to_js_err)?;
+        (Some(whole), Some(rings))
+    } else {
+        (None, None)
+    };
+
+    Ok(WasmSegmentationResult {
+        width,
+        height,
+        object_count,
+        nuclei_labels,
+        whole_cell_labels,
+        cytoplasm_ring_labels,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen]
+pub fn run_extract_cell_table_json(
+    nuc_labels: &[u32],
+    whole_cell_labels: Option<Vec<u32>>,
+    width: usize,
+    height: usize,
+    pixel_size_um: f64,
+    channel_names_json: &str,
+    flat_channels_f64: &[f64],
+    experiment_id: Option<String>,
+    biological_replicate_id: Option<String>,
+    technical_replicate_id: Option<String>,
+) -> Result<String, JsValue> {
+    let n = validate_2d_len(width, height, nuc_labels.len())?;
+    if let Some(ref wc) = whole_cell_labels {
+        validate_2d_len(width, height, wc.len())?;
+    }
+    let channel_names: Vec<String> = serde_json::from_str(channel_names_json).map_err(to_js_err)?;
+    let expected_ch_len = channel_names
+        .len()
+        .checked_mul(n)
+        .ok_or_else(|| JsValue::from_str("channel buffer size overflow"))?;
+    if flat_channels_f64.len() != expected_ch_len {
+        return Err(JsValue::from_str(&format!(
+            "flat_channels_f64 length {} does not match {} channels x {n}",
+            flat_channels_f64.len(),
+            channel_names.len()
+        )));
+    }
+    let ch_pairs: Vec<(&str, &[f64])> = channel_names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.as_str(), &flat_channels_f64[i * n..(i + 1) * n]))
+        .collect();
+    let records = extract_cell_table(
+        nuc_labels,
+        whole_cell_labels.as_deref(),
+        width,
+        height,
+        pixel_size_um,
+        &ch_pairs,
+        experiment_id.as_deref().unwrap_or("exp_1"),
+        biological_replicate_id.as_deref().unwrap_or("bio_rep_1"),
+        technical_replicate_id.as_deref().unwrap_or("tech_rep_1"),
+    )
+    .map_err(to_js_err)?;
+    serde_json::to_string(&records).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn run_cross_nnd_json(sources_json: &str, targets_json: &str) -> Result<String, JsValue> {
+    let sources: Vec<SpatialPoint> = serde_json::from_str(sources_json).map_err(to_js_err)?;
+    let targets: Vec<SpatialPoint> = serde_json::from_str(targets_json).map_err(to_js_err)?;
+    let summary = compute_cross_nnd(&sources, &targets).map_err(to_js_err)?;
+    serde_json::to_string(&summary).map_err(to_js_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen]
+pub fn run_spatial_ripley_json(
+    points_a_json: &str,
+    points_b_json: Option<String>,
+    tissue_mask: &[u8],
+    mask_width: usize,
+    mask_height: usize,
+    pixel_size_um: f64,
+    radii_um: &[f64],
+    n_permutations: usize,
+    seed: u64,
+    all_points_json: Option<String>,
+) -> Result<String, JsValue> {
+    validate_2d_len(mask_width, mask_height, tissue_mask.len())?;
+    let points_a: Vec<(f64, f64)> = serde_json::from_str(points_a_json).map_err(to_js_err)?;
+    let points_b: Option<Vec<(f64, f64)>> = match points_b_json {
+        Some(raw) if !raw.trim().is_empty() => Some(serde_json::from_str(&raw).map_err(to_js_err)?),
+        _ => None,
+    };
+    let all_points: Option<Vec<(f64, f64)>> = match all_points_json {
+        Some(raw) if !raw.trim().is_empty() => Some(serde_json::from_str(&raw).map_err(to_js_err)?),
+        _ => None,
+    };
+    let mask_bool: Vec<bool> = tissue_mask.iter().map(|&b| b != 0).collect();
+    let result = compute_ripley_k_l(
+        &points_a,
+        points_b.as_deref(),
+        &mask_bool,
+        mask_width,
+        mask_height,
+        pixel_size_um,
+        radii_um,
+        all_points.as_deref(),
+        n_permutations,
+        seed,
+    )
+    .map_err(to_js_err)?;
+    serde_json::to_string(&result).map_err(to_js_err)
+}
+
+/// Zero-base64 handle to clonogenic colony assay results + exact watershed label mask.
+#[wasm_bindgen]
+pub struct WasmColonyAssayResult {
+    width: usize,
+    height: usize,
+    report: ColonyPlateReport,
+    labels: Vec<u32>,
+}
+
+#[wasm_bindgen]
+impl WasmColonyAssayResult {
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    pub fn report_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.report).map_err(to_js_err)
+    }
+
+    pub fn labels_u32(&self) -> Uint32Array {
+        Uint32Array::from(self.labels.as_slice())
+    }
+}
+
+#[wasm_bindgen]
+pub fn run_colony_assay_with_mask(
+    image: &[f64],
+    width: usize,
+    height: usize,
+    wells_json: Option<String>,
+    params_json: Option<String>,
+) -> Result<WasmColonyAssayResult, JsValue> {
+    validate_2d_len(width, height, image.len())?;
+    let wells: Vec<WellSpec> = match wells_json {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).map_err(to_js_err)?,
+        _ => Vec::new(),
+    };
+    let params: ColonyAssayParams = parse_partial_params(params_json)?;
+    let (report, labels) =
+        quantify_clonogenic_plate_with_mask(image, width, height, &wells, &params)
+            .map_err(to_js_err)?;
+    Ok(WasmColonyAssayResult {
+        width,
+        height,
+        report,
+        labels,
+    })
+}
+
+/// Zero-base64 handle to spheroid morphometry + rim/necrotic-core label mask (`1=viable, 2=core`).
+#[wasm_bindgen]
+pub struct WasmSpheroidAssayResult {
+    width: usize,
+    height: usize,
+    report: SpheroidResult,
+    labels: Vec<u32>,
+}
+
+#[wasm_bindgen]
+impl WasmSpheroidAssayResult {
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    pub fn report_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.report).map_err(to_js_err)
+    }
+
+    pub fn labels_u32(&self) -> Uint32Array {
+        Uint32Array::from(self.labels.as_slice())
+    }
+}
+
+#[wasm_bindgen]
+pub fn run_spheroid_assay_with_mask(
+    brightfield: &[f64],
+    live_fluo: Option<Vec<f64>>,
+    dead_fluo: Option<Vec<f64>>,
+    width: usize,
+    height: usize,
+    pixel_size_um: f64,
+) -> Result<WasmSpheroidAssayResult, JsValue> {
+    validate_2d_len(width, height, brightfield.len())?;
+    if let Some(ref live) = live_fluo {
+        validate_2d_len(width, height, live.len())?;
+    }
+    if let Some(ref dead) = dead_fluo {
+        validate_2d_len(width, height, dead.len())?;
+    }
+    let (report, labels) = quantify_spheroid_with_mask(
+        brightfield,
+        live_fluo.as_deref(),
+        dead_fluo.as_deref(),
+        width,
+        height,
+        pixel_size_um,
+    )
+    .map_err(to_js_err)?;
+    Ok(WasmSpheroidAssayResult {
+        width,
+        height,
+        report,
+        labels,
+    })
+}
+
+/// Zero-base64 handle to time-lapse scratch-wound kinetics + per-frame wound gap masks.
+#[wasm_bindgen]
+pub struct WasmScratchWoundResult {
+    width: usize,
+    height: usize,
+    report: ScratchWoundSeriesReport,
+    frame_masks: Vec<Vec<u8>>,
+}
+
+#[wasm_bindgen]
+impl WasmScratchWoundResult {
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.frame_masks.len()
+    }
+
+    pub fn report_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.report).map_err(to_js_err)
+    }
+
+    pub fn frame_mask_u8(&self, frame_index: usize) -> Result<Uint8Array, JsValue> {
+        let mask = self.frame_masks.get(frame_index).ok_or_else(|| {
+            JsValue::from_str(&format!(
+                "wound frame mask index {frame_index} out of bounds"
+            ))
+        })?;
+        Ok(Uint8Array::from(mask.as_slice()))
+    }
+}
+
+#[wasm_bindgen]
+pub fn run_scratch_wound_with_masks(
+    flat_frames: &[f64],
+    frame_count: usize,
+    width: usize,
+    height: usize,
+    params_json: Option<String>,
+) -> Result<WasmScratchWoundResult, JsValue> {
+    let frame_len = width
+        .checked_mul(height)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| JsValue::from_str(&format!("invalid frame dimensions {width}x{height}")))?;
+    let total_expected = frame_count.checked_mul(frame_len).filter(|&n| n > 0);
+    if total_expected != Some(flat_frames.len()) {
+        return Err(JsValue::from_str(&format!(
+            "flat_frames length {} does not match {}x{}x{}",
+            flat_frames.len(),
+            frame_count,
+            width,
+            height
+        )));
+    }
+    let params: ScratchWoundParams = parse_partial_params(params_json)?;
+    let slices: Vec<&[f64]> = (0..frame_count)
+        .map(|i| &flat_frames[i * frame_len..(i + 1) * frame_len])
+        .collect();
+    let (report, frame_masks) =
+        quantify_scratch_wound_series_with_masks(&slices, width, height, &params)
+            .map_err(to_js_err)?;
+    Ok(WasmScratchWoundResult {
+        width,
+        height,
+        report,
+        frame_masks,
+    })
+}
+
+#[wasm_bindgen]
+pub fn run_colony_assay_json(
+    image: &[f64],
+    width: usize,
+    height: usize,
+    wells_json: &str,
+    params_json: Option<String>,
+) -> Result<String, JsValue> {
+    validate_2d_len(width, height, image.len())?;
+    let wells: Vec<WellSpec> = serde_json::from_str(wells_json).map_err(to_js_err)?;
+    let params: ColonyAssayParams = parse_partial_params(params_json)?;
+    let report =
+        quantify_clonogenic_plate(image, width, height, &wells, &params).map_err(to_js_err)?;
+    serde_json::to_string(&report).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn run_spheroid_assay_json(
+    brightfield: &[f64],
+    width: usize,
+    height: usize,
+    pixel_size_um: f64,
+) -> Result<String, JsValue> {
+    validate_2d_len(width, height, brightfield.len())?;
+    let report = quantify_spheroid(brightfield, None, None, width, height, pixel_size_um)
+        .map_err(to_js_err)?;
+    serde_json::to_string(&report).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn run_scratch_wound_assay_json(
+    flat_frames: &[f64],
+    frame_count: usize,
+    width: usize,
+    height: usize,
+    params_json: Option<String>,
+) -> Result<String, JsValue> {
+    let frame_len = width
+        .checked_mul(height)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| JsValue::from_str(&format!("invalid frame dimensions {width}x{height}")))?;
+    let total_expected = frame_count.checked_mul(frame_len).filter(|&n| n > 0);
+    if total_expected != Some(flat_frames.len()) {
+        return Err(JsValue::from_str(&format!(
+            "flat_frames length {} does not match {}x{}x{}",
+            flat_frames.len(),
+            frame_count,
+            width,
+            height
+        )));
+    }
+    let params: ScratchWoundParams = parse_partial_params(params_json)?;
+    let slices: Vec<&[f64]> = (0..frame_count)
+        .map(|i| &flat_frames[i * frame_len..(i + 1) * frame_len])
+        .collect();
+    let report =
+        quantify_scratch_wound_series(&slices, width, height, &params).map_err(to_js_err)?;
+    serde_json::to_string(&report).map_err(to_js_err)
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1 Track A: Drift, Flat-Field, Spectral Unmixing, Standard Curve,
+// Stain Vectors, Magic Wand, Tracking, Skeleton/Sholl, Kinetics/FRET, HCS/Cell-Cycle
+// ---------------------------------------------------------------------------
+
+/// Zero-base64 handle to Lawson-Hanson NNLS spectrally unmixed fluorophore planes.
+#[wasm_bindgen]
+pub struct WasmSpectralUnmixResult {
+    width: usize,
+    height: usize,
+    planes: Vec<Vec<f32>>,
+    condition_number: f64,
+    conditioning_warning: Option<String>,
+}
+
+#[wasm_bindgen]
+impl WasmSpectralUnmixResult {
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    pub fn channel_count(&self) -> usize {
+        self.planes.len()
+    }
+
+    pub fn condition_number(&self) -> f64 {
+        self.condition_number
+    }
+
+    pub fn conditioning_warning(&self) -> Option<String> {
+        self.conditioning_warning.clone()
+    }
+
+    pub fn channel_f32(&self, index: usize) -> Result<Float32Array, JsValue> {
+        let ch = self
+            .planes
+            .get(index)
+            .ok_or_else(|| JsValue::from_str(&format!("unmixed channel {index} out of bounds")))?;
+        Ok(Float32Array::from(ch.as_slice()))
+    }
+}
+
+/// Zero-base64 handle to magic-wand flood-fill mask & outer contour.
+#[wasm_bindgen]
+pub struct WasmMagicWandResult {
+    inner: MagicWandResult,
+}
+
+#[wasm_bindgen]
+impl WasmMagicWandResult {
+    pub fn mask_u8(&self) -> Uint8Array {
+        Uint8Array::from(self.inner.mask.as_slice())
+    }
+
+    pub fn meta_json(&self) -> Result<String, JsValue> {
+        let meta = serde_json::json!({
+            "width": self.inner.width,
+            "height": self.inner.height,
+            "area_px": self.inner.area_px,
+            "bbox": self.inner.bbox,
+            "contour": self.inner.contour,
+        });
+        serde_json::to_string(&meta).map_err(to_js_err)
+    }
+}
+
+/// Zero-base64 handle to skeletonization mask + topology & Sholl profile.
+#[wasm_bindgen]
+pub struct WasmSkeletonResult {
+    skeleton_mask: Vec<u8>,
+    report_json: String,
+}
+
+#[wasm_bindgen]
+impl WasmSkeletonResult {
+    pub fn skeleton_mask_u8(&self) -> Uint8Array {
+        Uint8Array::from(self.skeleton_mask.as_slice())
+    }
+
+    pub fn report_json(&self) -> String {
+        self.report_json.clone()
+    }
+}
+
+#[wasm_bindgen]
+pub fn run_drift_correct_2d_json(
+    ref_plane: &[f64],
+    moving_plane: &[f64],
+    width: usize,
+    height: usize,
+    upsample_factor: Option<usize>,
+    apply_hann_window: Option<bool>,
+) -> Result<String, JsValue> {
+    validate_2d_len(width, height, ref_plane.len())?;
+    validate_2d_len(width, height, moving_plane.len())?;
+    let res = phase_cross_correlation_2d(
+        ref_plane,
+        moving_plane,
+        width,
+        height,
+        upsample_factor.unwrap_or(10),
+        apply_hann_window.unwrap_or(true),
+    )
+    .map_err(to_js_err)?;
+    serde_json::to_string(&res).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn run_flat_field_correct_f32(
+    plane: &[f64],
+    dark: Option<Vec<f64>>,
+    flat: &[f64],
+    width: usize,
+    height: usize,
+    eps: Option<f64>,
+) -> Result<Float32Array, JsValue> {
+    validate_2d_len(width, height, plane.len())?;
+    validate_2d_len(width, height, flat.len())?;
+    if let Some(ref d) = dark {
+        validate_2d_len(width, height, d.len())?;
+    }
+    let out =
+        flat_field_correct(plane, flat, dark.as_deref(), eps.unwrap_or(1e-6)).map_err(to_js_err)?;
+    let f32s: Vec<f32> = out
+        .into_iter()
+        .map(|v| if v.is_finite() { v as f32 } else { 0.0 })
+        .collect();
+    Ok(Float32Array::from(f32s.as_slice()))
+}
+
+#[wasm_bindgen]
+pub fn run_spectral_unmix_wasm(
+    flat_planes: &[f64],
+    channel_count: usize,
+    mixing_matrix: &[f64],
+    num_fluorophores: usize,
+    width: usize,
+    height: usize,
+) -> Result<WasmSpectralUnmixResult, JsValue> {
+    let n = width
+        .checked_mul(height)
+        .filter(|&v| v > 0)
+        .ok_or_else(|| JsValue::from_str(&format!("invalid dimensions {width}x{height}")))?;
+    if channel_count == 0 || flat_planes.len() != channel_count.saturating_mul(n) {
+        return Err(JsValue::from_str(&format!(
+            "flat_planes length {} does not match {}x{}x{}",
+            flat_planes.len(),
+            channel_count,
+            width,
+            height
+        )));
+    }
+    let slices: Vec<&[f64]> = (0..channel_count)
+        .map(|c| &flat_planes[c * n..(c + 1) * n])
+        .collect();
+    let res =
+        spectral_unmix_nnls(&slices, mixing_matrix, num_fluorophores, None).map_err(to_js_err)?;
+    let planes: Vec<Vec<f32>> = res
+        .unmixed_channels
+        .into_iter()
+        .map(|ch| {
+            ch.into_iter()
+                .map(|v| if v.is_finite() { v as f32 } else { 0.0 })
+                .collect()
+        })
+        .collect();
+    Ok(WasmSpectralUnmixResult {
+        width,
+        height,
+        planes,
+        condition_number: res.condition_number,
+        conditioning_warning: res.conditioning_warning,
+    })
+}
+
+#[wasm_bindgen]
+pub fn run_standard_curve_json(xs: &[f64], ys: &[f64]) -> Result<String, JsValue> {
+    let res = fit_standard_curve_linear(xs, ys).map_err(to_js_err)?;
+    serde_json::to_string(&res).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn run_estimate_stain_vectors_json(
+    stain1_rgb: &[f64],
+    stain2_rgb: &[f64],
+    white_point_rgb: Option<Vec<f64>>,
+) -> Result<String, JsValue> {
+    if stain1_rgb.len() != 3 || stain2_rgb.len() != 3 {
+        return Err(JsValue::from_str(
+            "stain1_rgb and stain2_rgb must each have length 3",
+        ));
+    }
+    let wp = match white_point_rgb {
+        Some(v) => {
+            if v.len() != 3 {
+                return Err(JsValue::from_str("white_point_rgb must have length 3"));
+            }
+            Some([v[0], v[1], v[2]])
+        }
+        None => None,
+    };
+    let mat = estimate_stain_vectors_from_rgb(
+        [stain1_rgb[0], stain1_rgb[1], stain1_rgb[2]],
+        [stain2_rgb[0], stain2_rgb[1], stain2_rgb[2]],
+        wp,
+    )
+    .map_err(to_js_err)?;
+    serde_json::to_string(&mat).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn run_magic_wand_wasm(
+    plane: &[f64],
+    width: usize,
+    height: usize,
+    seed_x: usize,
+    seed_y: usize,
+    tolerance: f64,
+) -> Result<WasmMagicWandResult, JsValue> {
+    validate_2d_len(width, height, plane.len())?;
+    let inner = magic_wand_flood_fill(plane, width, height, seed_x, seed_y, tolerance)
+        .map_err(to_js_err)?;
+    Ok(WasmMagicWandResult { inner })
+}
+
+#[wasm_bindgen]
+pub fn run_track_objects_json(
+    frames_json: &str,
+    params_json: Option<String>,
+) -> Result<String, JsValue> {
+    let frames: Vec<Vec<TrackedDetection>> =
+        serde_json::from_str(frames_json).map_err(to_js_err)?;
+    let params: TrackingParams = parse_partial_params(params_json)?;
+    let report = track_objects_lap(&frames, &params).map_err(to_js_err)?;
+    serde_json::to_string(&report).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn run_skeleton_sholl_wasm(
+    plane: &[f64],
+    width: usize,
+    height: usize,
+    params_json: Option<String>,
+) -> Result<WasmSkeletonResult, JsValue> {
+    validate_2d_len(width, height, plane.len())?;
+    let params: SkeletonParams = parse_partial_params(params_json)?;
+    let rep: SkeletonReport =
+        analyze_skeleton_sholl(plane, width, height, &params).map_err(to_js_err)?;
+    let skeleton_mask = rep.skeleton_mask;
+    let summary = serde_json::json!({
+        "width": rep.width,
+        "height": rep.height,
+        "threshold_used": rep.threshold_used,
+        "skeleton_pixel_count": rep.skeleton_pixel_count,
+        "total_length_px": rep.total_length_px,
+        "total_length_um": rep.total_length_um,
+        "branch_points": rep.branch_points,
+        "endpoints": rep.endpoints,
+        "enclosed_loops_count": rep.enclosed_loops_count,
+        "seed_x_px": rep.seed_x_px,
+        "seed_y_px": rep.seed_y_px,
+        "sholl_profile": rep.sholl_profile,
+        "critical_radius_um": rep.critical_radius_um,
+        "max_intersections": rep.max_intersections,
+    });
+    let report_json = serde_json::to_string(&summary).map_err(to_js_err)?;
+    Ok(WasmSkeletonResult {
+        skeleton_mask,
+        report_json,
+    })
+}
+
+#[wasm_bindgen]
+pub fn run_kinetics_df_f0_json(
+    roi_traces_json: &str,
+    params_json: Option<String>,
+) -> Result<String, JsValue> {
+    let traces: Vec<RoiTraceInput> = serde_json::from_str(roi_traces_json).map_err(to_js_err)?;
+    let params: KineticsParams = parse_partial_params(params_json)?;
+    let report = analyze_df_f0_series(&traces, &params).map_err(to_js_err)?;
+    serde_json::to_string(&report).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn run_ratiometric_plane_f32(
+    numerator: &[f64],
+    denominator: &[f64],
+    denom_floor: f64,
+) -> Result<Float32Array, JsValue> {
+    if numerator.len() != denominator.len() || numerator.is_empty() {
+        return Err(JsValue::from_str(&format!(
+            "numerator ({}) and denominator ({}) must be non-empty and equal length",
+            numerator.len(),
+            denominator.len()
+        )));
+    }
+    let ratio = compute_ratiometric_plane(numerator, denominator, denom_floor);
+    Ok(Float32Array::from(ratio.as_slice()))
+}
+
+#[wasm_bindgen]
+pub fn run_cell_cycle_dna_json(
+    integrated_dapi: &[f64],
+    areas_px: &[f64],
+) -> Result<String, JsValue> {
+    let report = analyze_dna_cell_cycle(integrated_dapi, areas_px).map_err(to_js_err)?;
+    serde_json::to_string(&report).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn run_hcs_plate_qc_json(wells_json: &str) -> Result<String, JsValue> {
+    let wells: Vec<HcsWellInput> = serde_json::from_str(wells_json).map_err(to_js_err)?;
+    let report = compute_hcs_plate_qc(&wells).map_err(to_js_err)?;
+    serde_json::to_string(&report).map_err(to_js_err)
+}
+
+// ---------------------------------------------------------------------------
+// Tier A ONNX Manifest Firewall & Pure-Rust Decoders (0-Bit Native <-> WASM Parity)
+// ---------------------------------------------------------------------------
+
+/// Pure-Rust helper backing `validate_onnx_manifest_wasm` and `validate_onnx_model_manifest_json`.
+pub(crate) fn validate_onnx_manifest_str(manifest_json: &str) -> Result<String, String> {
+    let manifest: OnnxModelManifest =
+        serde_json::from_str(manifest_json).map_err(|e| e.to_string())?;
+    let report = validate_model_manifest(&manifest);
+    serde_json::to_string(&report).map_err(|e| e.to_string())
+}
+
+/// Validate an ONNX model manifest JSON against Pixelogy's strict permissive SPDX allowlist
+/// and non-commercial / copyleft dataset provenance firewall.
+#[wasm_bindgen]
+pub fn validate_onnx_manifest_wasm(manifest_json: &str) -> Result<String, JsValue> {
+    validate_onnx_manifest_str(manifest_json).map_err(to_js_err)
+}
+
+/// Pure-Rust InstanSeg 2D post-processor returning JSON `InstanSeg2DResult`.
+#[wasm_bindgen]
+pub fn decode_instanseg_2d_wasm(
+    seed_map: &[f32],
+    offset_y: &[f32],
+    offset_x: &[f32],
+    sigma_map: &[f32],
+    height: usize,
+    width: usize,
+    params_json: &str,
+) -> Result<String, JsValue> {
+    let params: InstanSeg2DParams = if params_json.trim().is_empty() {
+        InstanSeg2DParams::default()
+    } else {
+        parse_partial_params(Some(params_json.to_string()))?
+    };
+    let result = decode_instanseg_2d(
+        seed_map, offset_y, offset_x, sigma_map, height, width, &params,
+    )
+    .map_err(to_js_err)?;
+    serde_json::to_string(&result).map_err(to_js_err)
+}
+
+/// Pure-Rust Spotiflow 2D post-processor returning JSON `Spotiflow2DResult`.
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen]
+pub fn decode_spotiflow_2d_wasm(
+    prob_map: &[f32],
+    flow_s0: &[f32],
+    flow_s1: &[f32],
+    flow_s2: &[f32],
+    height: usize,
+    width: usize,
+    prob_thresh: f32,
+    min_distance_px: usize,
+) -> Result<String, JsValue> {
+    let result = decode_spotiflow_2d(
+        prob_map,
+        flow_s0,
+        flow_s1,
+        flow_s2,
+        height,
+        width,
+        prob_thresh,
+        min_distance_px,
+    )
+    .map_err(to_js_err)?;
+    serde_json::to_string(&result).map_err(to_js_err)
+}
+
+/// Deterministic 2D raised-cosine Hann-window tile blender for image-to-image restoration.
+#[wasm_bindgen]
+pub fn blend_image_to_image_tiles_wasm(
+    tiles_json: &str,
+    full_height: usize,
+    full_width: usize,
+) -> Result<Vec<f32>, JsValue> {
+    let tiles: Vec<ImageToImageTile> = serde_json::from_str(tiles_json).map_err(to_js_err)?;
+    blend_image_to_image_tiles(&tiles, full_height, full_width).map_err(to_js_err)
+}
+
+/// Pure-Rust Boundary-Watershed 2D post-processor returning JSON `BoundaryWatershed2DResult`.
+#[wasm_bindgen]
+pub fn decode_boundary_watershed_2d_wasm(
+    fg_prob: &[f32],
+    boundary_prob: &[f32],
+    height: usize,
+    width: usize,
+    fg_thresh: f32,
+    min_area_px: usize,
+) -> Result<String, JsValue> {
+    let result = decode_boundary_watershed_2d(
+        fg_prob,
+        boundary_prob,
+        height,
+        width,
+        fg_thresh,
+        min_area_px,
+    )
+    .map_err(to_js_err)?;
+    serde_json::to_string(&result).map_err(to_js_err)
+}
+
+// ---------------------------------------------------------------------------
+// 0-Bit Native <-> WASM Parity Digest (Shared Pure-Rust Kernel)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FixtureParityDigest {
+    pub descriptor: FixtureDescriptor,
+    pub provenance: RawProvenance,
+    pub companion_provenances: Vec<RawProvenance>,
+    pub plane0_histogram: Histogram,
+    pub plane0_auto_contrast: AutoContrastBounds,
+    pub plane0_saturation: SaturationReport,
+    pub quant_probe: serde_json::Value,
+}
+
+/// Deterministic parity probe executed identically in native Rust and WASM across
+/// all 5 synthetic fixtures to prove 0-bit drift in pixel generation, hashing,
+/// histograms, saturation, and quantitative algorithms.
+pub fn compute_fixture_parity_digest(id: &str) -> Result<FixtureParityDigest, String> {
+    let fx = generate_fixture(id).map_err(|e| e.to_string())?;
+    let p0 = fx
+        .image
+        .planes
+        .first()
+        .ok_or_else(|| "fixture generated zero planes".to_string())?;
+    let plane0_histogram = compute_histogram(&p0.pixels, 256);
+    let plane0_auto_contrast = auto_contrast_bounds(&p0.pixels, 0.1, 99.9);
+    let plane0_saturation = detect_saturation(
+        &p0.pixels,
+        p0.width as usize,
+        p0.height as usize,
+        p0.effective_bit_depth,
+    );
+
+    let quant_probe = match id {
+        "western_blot_dilution_v1" => {
+            let f64_p0 = pixel_buffer_to_f64(&p0.pixels);
+            let params = BlotDensitometryParams {
+                background_radius_px: 40.0,
+                lane_tracking: LaneTrackingParams {
+                    initial_centers_x: Some(vec![
+                        110.0, 224.0, 338.0, 452.0, 566.0, 680.0, 794.0, 908.0,
+                    ]),
+                    lane_width_px: 76.0,
+                    ..LaneTrackingParams::default()
+                },
+                ..BlotDensitometryParams::default()
+            };
+            let blot =
+                execute_blot_densitometry(&f64_p0, p0.width as usize, p0.height as usize, &params)?;
+            let lane_areas: Vec<f64> = blot.lanes.iter().map(|l| l.total_integrated_area).collect();
+            serde_json::json!({
+                "kind": "blot_densitometry",
+                "lane_count": blot.lane_count,
+                "lane_areas": lane_areas,
+            })
+        }
+        "dna_gel_digest_v1" => {
+            let f64_p0 = pixel_buffer_to_f64(&p0.pixels);
+            let params = BlotDensitometryParams {
+                background_radius_px: 35.0,
+                lane_tracking: LaneTrackingParams {
+                    lane_width_px: 64.0,
+                    ..LaneTrackingParams::default()
+                },
+                ..BlotDensitometryParams::default()
+            };
+            let gel =
+                execute_blot_densitometry(&f64_p0, p0.width as usize, p0.height as usize, &params)?;
+            let peak_counts: Vec<usize> = gel.lanes.iter().map(|l| l.peaks.len()).collect();
+            serde_json::json!({
+                "kind": "dna_gel_lanes",
+                "lane_count": gel.lane_count,
+                "peak_counts": peak_counts,
+            })
+        }
+        "confocal_4ch_3d_v1" => {
+            // Mid-Z (z=8) GFP (c=1) vs mCherry (c=2) colocalization
+            let gfp = fx
+                .image
+                .planes
+                .iter()
+                .find(|p| p.c == 1 && p.z == 8)
+                .ok_or_else(|| "missing confocal c=1 z=8 plane".to_string())?;
+            let mcherry = fx
+                .image
+                .planes
+                .iter()
+                .find(|p| p.c == 2 && p.z == 8)
+                .ok_or_else(|| "missing confocal c=2 z=8 plane".to_string())?;
+            let a = pixel_buffer_to_f64(&gfp.pixels);
+            let b = pixel_buffer_to_f64(&mcherry.pixels);
+            let params = ColocalizationParams {
+                n_permutations: 25,
+                seed: 42,
+                ..ColocalizationParams::default()
+            };
+            let coloc = compute_colocalization(
+                &a,
+                &b,
+                gfp.width as usize,
+                gfp.height as usize,
+                None,
+                &params,
+            )
+            .map_err(|e| e.to_string())?;
+            serde_json::to_value(&coloc).map_err(|e| e.to_string())?
+        }
+        "multiplex_12plex_roi_v1" => {
+            // DAPI (c=0) nuclear watershed segmentation
+            let dapi = pixel_buffer_to_f64(&p0.pixels);
+            let (labels, count) = segment_nuclei_watershed(
+                &dapi,
+                p0.width as usize,
+                p0.height as usize,
+                &NucleiWatershedParams::default(),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut le = Vec::with_capacity(labels.len() * 4);
+            for &l in &labels {
+                le.extend_from_slice(&l.to_le_bytes());
+            }
+            serde_json::json!({
+                "kind": "multiplex_watershed",
+                "object_count": count,
+                "labels_sha256": hash_bytes_sha256(&le),
+            })
+        }
+        "assays_colony_wound_v1" => {
+            let frames_owned: Vec<Vec<f64>> = fx
+                .image
+                .planes
+                .iter()
+                .map(|p| pixel_buffer_to_f64(&p.pixels))
+                .collect();
+            let frame_refs: Vec<&[f64]> = frames_owned.iter().map(Vec::as_slice).collect();
+            let wound = quantify_scratch_wound_series(
+                &frame_refs,
+                p0.width as usize,
+                p0.height as usize,
+                &ScratchWoundParams::default(),
+            )
+            .map_err(|e| e.to_string())?;
+            serde_json::to_value(&wound).map_err(|e| e.to_string())?
+        }
+        _ => serde_json::Value::Null,
+    };
+
+    Ok(FixtureParityDigest {
+        descriptor: fx.descriptor,
+        provenance: fx.provenance,
+        companion_provenances: fx.companion_provenances,
+        plane0_histogram,
+        plane0_auto_contrast,
+        plane0_saturation,
+        quant_probe,
+    })
+}
+
+/// WASM entrypoint returning the exact JSON `FixtureParityDigest` for any of the 5 fixtures.
+#[wasm_bindgen]
+pub fn compute_fixture_parity_digest_json(id: &str) -> Result<String, JsValue> {
+    let digest = compute_fixture_parity_digest(id).map_err(to_js_err)?;
+    serde_json::to_string(&digest).map_err(to_js_err)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod native_tests {
+    use super::*;
+
+    #[test]
+    fn native_all_five_fixture_parity_digests_are_deterministic() {
+        let fixtures = list_fixtures();
+        assert_eq!(fixtures.len(), 5);
+        for desc in &fixtures {
+            let d1 = compute_fixture_parity_digest(&desc.id).expect("digest 1");
+            let d2 = compute_fixture_parity_digest(&desc.id).expect("digest 2");
+            assert_eq!(d1, d2, "non-deterministic digest for {}", desc.id);
+            assert_eq!(d1.provenance.sha256.len(), 64);
+            assert_eq!(d1.provenance.blake3.len(), 64);
+        }
+    }
+
+    #[test]
+    fn segmentation_params_default_uses_positive_calibration() {
+        let d = SegmentationWasmParams::default();
+        assert!((d.pixel_size_um - 0.5).abs() < 1e-12);
+        assert!((d.ring_width_um - 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rgb_multi_sample_plane_detects_flat_top_saturation_plateau() {
+        let mut rgb = vec![100u16; 16 * 16 * 3];
+        // 3x3 flat-top plateau at an arbitrary non-standard ADC ceiling (50000) on R channel only
+        for y in 4..7 {
+            for x in 4..7 {
+                rgb[(y * 16 + x) * 3] = 50000;
+            }
+        }
+        let plane = ImagePlane {
+            c: 0,
+            z: 0,
+            t: 0,
+            width: 16,
+            height: 16,
+            samples_per_pixel: 3,
+            source_pixel_type: pixelogy_codecs::PixelType::U16,
+            effective_bit_depth: 16,
+            pixels: PixelBuffer::U16(rgb),
+            label: None,
+        };
+        let rep = detect_plane_saturation(&plane);
+        assert!(rep.flat_top_plateau_detected);
+        assert_eq!(rep.max_contiguous_plateau, 9);
+        assert_eq!(rep.saturated_pixel_count, 9);
+    }
+
+    #[test]
+    fn wasm_manifest_validation_accepts_null_expected_sha256_template_and_blocks_placeholders() {
+        let template_json = serde_json::json!({
+            "id": "instanseg-2d-fluo-template",
+            "name": "InstanSeg 2D Template",
+            "version": "1.0.0",
+            "license": "Apache License 2.0",
+            "spdxId": "Apache-2.0",
+            "commercialSafe": true,
+            "expectedSha256": null,
+            "sizeMb": 15.8,
+            "tasks": ["nuclei_segmentation_fluo"],
+            "trainingDatasets": ["CPDMI 2023 (CC-BY-4.0)"],
+            "citation": "Goldsborough et al. 2024",
+            "sourceUrl": "https://github.com/instanseg/instanseg"
+        })
+        .to_string();
+
+        let out = validate_onnx_manifest_str(&template_json)
+            .expect("null expectedSha256 catalog template must deserialize cleanly");
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid report JSON");
+        assert_eq!(parsed["valid"], serde_json::Value::Bool(true));
+        assert!(parsed["reasons"].as_array().unwrap().is_empty());
+
+        // Placeholder SHA-256 must be rejected.
+        let placeholder_json = serde_json::json!({
+            "id": "instanseg-placeholder",
+            "name": "InstanSeg Placeholder",
+            "version": "1.0.0",
+            "license": "Apache License 2.0",
+            "spdxId": "Apache-2.0",
+            "commercialSafe": true,
+            "expectedSha256": "4b9c3e2f7a1d8056c2e4198b0f7d3a5e6c9120ab4f8e7d6c5b4a3928171605f4",
+            "sizeMb": 15.8,
+            "tasks": ["nuclei_segmentation_fluo"],
+            "trainingDatasets": ["CPDMI 2023 (CC-BY-4.0)"]
+        })
+        .to_string();
+        let ph_out = validate_onnx_manifest_str(&placeholder_json).expect("returns JSON report");
+        let ph_parsed: serde_json::Value = serde_json::from_str(&ph_out).unwrap();
+        assert_eq!(ph_parsed["valid"], serde_json::Value::Bool(false));
+
+        // Verify-bytes MUST still reject expectedSha256: null!
+        let m: OnnxModelManifest = serde_json::from_str(&template_json).unwrap();
+        assert!(pixelogy_engine::onnx::verify_model_manifest_and_bytes(&m, b"dummy").is_err());
+    }
+}

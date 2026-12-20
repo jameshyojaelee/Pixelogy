@@ -1,0 +1,95 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'apps/web/**'
+      - 'assets/**'
+      - 'packages/pixelogy-data/**'
+      - 'packages/pixelogy-gpu/**'
+      - 'packages/pixelogy-core/**'
+      - 'packages/plugin-sdk/**'
+      - 'packages/mcp-server/**'
+      - 'packages/cli/**'
+      - 'crates/pixelogy-codecs/**'
+      - 'crates/pixelogy-engine/**'
+      - 'crates/pixelogy-wasm/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Pixelogy Web Studio (WASM + WebGPU)
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@wasm-pack
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build WASM + TypeScript packages + Web Studio
+        run: npm run build
+
+      - name: Prepare Pages artifact
+        run: |
+          test -f apps/web/dist/index.html
+          test -f apps/web/dist/download/index.html
+          test -f apps/web/dist/wasm/pixelogy_wasm.js
+          test -n "$(find apps/web/dist/assets -name 'pixelogy_wasm_bg-*.wasm' -print -quit)"
+          touch apps/web/dist/.nojekyll
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: apps/web/dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

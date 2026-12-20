@@ -1,0 +1,43 @@
+[workspace]
+
+[package]
+name = "pixelogy-desktop"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+repository = "https://github.com/jameshyojaelee/Pixelogy"
+description = "Tauri v2 local-first desktop shell for Pixelogy with zero-JSON bioimg:// binary streaming and :47851 Open BioSuite runtime bridge"
+
+[lib]
+name = "pixelogy_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+pixelogy-codecs = { path = "../../../crates/pixelogy-codecs" }
+pixelogy-engine = { path = "../../../crates/pixelogy-engine" }
+tauri = { version = "2", features = [] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+http = "1"
+getrandom = "0.4"
+base64 = "0.22"
+sha2 = "0.11"
+tokio = { version = "1", features = ["sync"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = "0.15"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+opt-level = "z"

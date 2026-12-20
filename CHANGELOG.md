@@ -1,0 +1,48 @@
+# Changelog
+
+All notable changes to **Pixelogy** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pixelogy adheres to strict MIT / permissive licensing (`0%` GPL/LGPL/non-commercial dependencies) and deterministic `#![forbid(unsafe_code)]` Rust math across Desktop, WASM, and HPC CLI.
+
+---
+
+## [0.2.0] - 2026-12-20: Pixelogy V2
+
+### Clean-Room Vendor, Medical & Video Codecs
+- **Pure-Rust Vendor Microscopy & Blot Decoders (`crates/pixelogy-codecs`):** Added clean-room decoders and magic-byte routing for Nikon `.nd2`, Leica `.lif`, Bio-Rad `.scn`, Zeiss `.lsm` (`CZ-LSMINFO` tag `34412`), and Olympus `.oir` / `.vsi` / `.oib`.
+- **Medical & Video Formats:** Added pure-Rust NEMA DICOM PS3.10 (`.dcm`), NIfTI-1 / NIfTI-2 (`.nii` / `.nii.gz`), and RIFF/AVI (`.avi` `MJPG` / `BI_RGB` / `Y800`) decoders, plus a browser frame-sampling video loader (`apps/web/src/lib/video.ts`) for `.mp4` and `.webm`.
+
+### 3D Compute Engines, Interactive Pixel Classifier & Local BYO-ONNX
+- **3D Deconvolution, Morphometry & Vesselness (`crates/pixelogy-engine`):** Added pure-Rust 2D/3D Richardson–Lucy deconvolution (`deconv.rs`, Gaussian/Gibson–Lanni PSF + TV regularization), 3D connected-components/watershed morphometry (`objects3d.rs`, volume $\mu\text{m}^3$, surface area, sphericity), and multi-scale 2D/3D Frangi vesselness/tubeness (`vesselness.rs`).
+- **Interactive Brush-to-Train Random Forest Pixel Classifier (`pixel_classifier.rs`):** Added deterministic `ChaCha8Rng` multi-scale feature extraction (Gaussian, LoG, Hessian eigenvalues, Sobel gradient, local std), OOB accuracy reporting, probability maps, and reusable saved model transfer.
+- **Local Bring-Your-Own-ONNX Runtime (0 Bundled Weights):** Integrated MIT/Apache `tract-onnx` inference and a desktop model manager (`~/.pixelogy/models/`) with pure-Rust Tier A decoders (`InstanSeg 2D`, `Spotiflow 2D`, `StarDist 2D`, `CAREamics 2D` Hann-blended denoising, `PanSeg 2D` / `nnU-Net v2 2D` boundary watershed), Tier B opt-in browser `onnxruntime-web` / planned native GPU templates (`Meta SAM 2`, `CellSeg3D WNet3D`, `Spotiflow 3D`, `PanSeg 3D`, `Trackastra BYO`), and mandatory manifest metadata lint + constant-time SHA-256 byte integrity checks.
+
+### Local Manuscript Integrity Scanner & Molecular / Cell Biology Engines
+- **Local Manuscript Integrity Scanner (`manuscript_scanner.rs`):** Added cross-panel, cross-folder, and intra-panel duplication detection across $0^\circ/90^\circ/180^\circ/270^\circ$ rotations, horizontal/vertical flips, and partial crops via multi-scale perceptual hashing + NCC, plus 1D vertical/horizontal blot-splice seam detection.
+- **Molecular Biology Suite (`molbio.rs`):** Added EMSA / Gel-Shift (bound/unbound fraction + Hill $K_d$), 2D-PAGE / DIGE cross-gel spot matching, Cytokine / Proteome Array Profiler (tilted-grid auto-registration & normalization), and TLC plate quantifier ($R_f$ & integrated area).
+- **Cell Biology Suite (`cellbio.rs`):** Added RNAscope / smFISH / DNA-FISH *(RUO)* dots-per-cell & dual-probe ratio/break-apart analysis, Comet Assay (% Tail DNA, Tail Length, Olive Tail Moment), and FRAP double-normalized nonlinear recovery fitting ($M_f, t_{1/2}$).
+
+### Microbiology, Pathology (RUO), EM, Physiology & Preclinical / Biophysics
+- **Microbiology & Plates (`microbio.rs`):** Added Kirby–Bauer disk diffusion, viral plaque / FFU (PFU/mL), Blue–White (X-Gal) & GFP colony screening, 96-well ELISPOT / FluoroSpot, hemocytometer & Trypan Blue viability, Transwell invasion (pore rejection), and organoid core–shell radial viability.
+- **Histology, IHC & Stereology *(RUO)* (`pathology.rs`):** Added IHC scoring (Ki-67, HER2 0–3+, ER/PR Allred, PD-L1 TPS/CPS), 5 brightfield stain presets (Masson's Trichrome, Picrosirius Red, Oil Red O, Alizarin Red, SA-$\beta$-gal), and Cavalieri + Optical Fractionator stereology with permanent RUO notices.
+- **EM, Physiology & Bioengineering (`em.rs`, `physiology.rs`):** Added TEM/SEM mitochondria, myelin g-ratio, vesicle/nanoparticle sizing, and 2D FFT radial $d$-spacing; cardiomyocyte/cilia beat kinetics, overhead arena behavior tracking, CASA motility (VCL/VSL/VAP), dendritic spine typing, miniscope spatial footprints, plant root/leaf morphology, and microfluidic droplet CV% / contact angle.
+- **Preclinical 3D *(RUO)* & Biophysics (`preclinical.rs`, `biophysics.rs`):** Added IVIS bioluminescence/fluorescence photon flux, Micro-CT bone morphometry (BV/TV, Tb.Th, Tb.Sp, Tb.N, BMD) & 3D tumor volume *(RUO)*, plus FLIM phasor/lifetime decay and SMLM DBSCAN clustering & Fourier Ring Correlation (FRC).
+
+### Sandboxed Plugin SDK, 8-Mode Studio UI & CLI / MCP Parity
+- **Sandboxed `@pixelogy/plugin-sdk`:** Shipped Worker + VM sandboxed JS/WASM plugin runtime (`definePixelogyPlugin`), immutable read-only `RawPlaneView`, permissive SPDX allowlist enforcement, non-destructive overlays/tables, 2 built-in reference plugins (`radial-intensity-profile`, `line-gradient-profile`), and `pixelogy plugin list|validate|run`.
+- **8-Mode Studio Workbench (`apps/web`):** Reorganized Studio into 8 clean Studio Modes with an Assay Sub-Picker, interactive brush-painting classifier canvas, manuscript integrity multi-panel viewer, stereology/arena/V2 inspector drawers, and permanent RUO notices on clinical/preclinical views.
+- **Full CLI & MCP Parity:** Exposed `pixelogy-hpc scan-manuscript`, `pixelogy-hpc models`, and `pixelogy-hpc v2` (18 native engines; 17 in `@pixelogy/cli` Node/WASM), mirrored V2 commands in `@pixelogy/cli` (`scan-manuscript`, `v2`, `plugin`, `models`), and expanded `@pixelogy/mcp-server` from 30 to **45 MCP tools** (including `pixelogy_models_list` and `pixelogy_models_inspect`) while preserving the 3-Tier Air-Gapped Privacy Shield.
+
+### Public Dataset Verification, Security Hardening & Packaging
+- **Public Dataset Verification (`docs/PUBLIC_DATASET_VERIFICATION.md`):** Verified **82 / 82** V2 checks PASS (`100.0%`) on strictly permissive public datasets (Public Domain, CC0 1.0, CC-BY-4.0, BSD-3, MIT) alongside **1,088** V1 files (**1,170 total runs · `100.0%` pass · `0` crashes · `0` NaN/Inf**; `22/22` RUO verified; `5/5` fault-injection recall & `0/10` lossless TIFF FP on real-image manuscript scans).
+- **Automated Quality Gates & Packaging:** Hardened codecs, scientific engines, desktop IPC/CSP security, plugin sandboxes, and npm WASM bundling; prepared release-ready static `musl` Linux `pixelogy-hpc` and cross-platform macOS Universal (unsigned / ad-hoc signed), Windows, and Linux installers under the `< 35 MB` budget.
+
+---
+
+## [0.1.0]: Initial Release
+
+- **Deterministic Pure-Rust Core Engine:** `#![forbid(unsafe_code)]`, `ChaCha8Rng` + `libm` math across Tauri v2 Desktop, Browser WASM + SIMD128, and zero-GUI Linux/Slurm `pixelogy-hpc`.
+- **16-Bit WebGPU Studio:** Pre-interpolation HiLo saturation clipping, 40-plex tile atlases, Dark Studio & Light Print themes, and immutable SHA-256 / BLAKE3 raw layers with compile-time Display→Quant firewall.
+- **Core Workflows & Formats:** Western blot densitometry (Viterbi curved lanes, TPN, MW PCHIP, non-removable splice dividers), DNA/RNA gel matching, 4D confocal Coloc2/puncta/nuclei segmentation, Multiplex IF spatial statistics, Beer–Lambert H&E / H-DAB deconvolution, clonogenic colony / spheroid / scratch-wound assays, and native decoders for TIFF/BigTIFF, OME-TIFF, OME-Zarr v0.4/v0.5, ImageJ/`.roi`/`.zip`, `.czi`, `.svs`, `.qptiff`, `.gel`, and LI-COR.
+- **AI Copilot, Integrity & Open BioSuite:** 11-rule Integrity Auditor (`INT-001`–`INT-011`), 30 MCP tools, 6 AI host installers (`claude-code`, `claude-desktop`, `codex`, `antigravity`, `chatgpt`, `ollama`), 3-Tier Air-Gapped Privacy Shield, standalone Python / Fiji `.ijm` transpilation, and live bridges to `SigCurve`, `FlowCyto`, and `pStash`.
+- **V1 Public Benchmark:** 1,088 / 1,088 real permissive public bio-imaging files (`662.39 MB`) verified (`100.0%` pass, `0` crashes, `0` NaN/Inf, Broad `BBBC039v1` ground-truth Pearson $r = 0.9491$).

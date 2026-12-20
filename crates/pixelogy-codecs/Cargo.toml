@@ -1,0 +1,37 @@
+[package]
+name = "pixelogy-codecs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust, zero-GPL Tier-1 bio-imaging codecs for Pixelogy (TIFF/BigTIFF, OME-TIFF, OME-Zarr v0.4/v0.5, ImageJ/.roi, Cytiva .gel, LI-COR, Akoya .qptiff, Aperio .svs, clean-room .czi)"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+bytemuck.workspace = true
+weezl.workspace = true
+miniz_oxide.workspace = true
+flate2.workspace = true
+ruzstd.workspace = true
+zune-jpeg.workspace = true
+hayro-jpeg2000.workspace = true
+png = "0.18"
+gif = "0.14"
+half.workspace = true
+quick-xml.workspace = true
+zip.workspace = true
+ome_zarr_metadata.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+zarrs = { version = "0.23", default-features = false, features = ["filesystem", "blosc", "crc32c", "gzip", "sharding", "transpose", "zstd", "zlib"] }
+zarrs_storage = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+zarrs = { version = "0.23", default-features = false, features = ["gzip", "sharding", "zlib"] }
+zarrs_storage = "0.4"
+
+[dev-dependencies]
+tiff.workspace = true

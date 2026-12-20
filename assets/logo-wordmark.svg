@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="722" height="176" viewBox="0 0 722 176" role="img" aria-label="Pixelogy">
+  <defs>
+    <linearGradient id="pxw-porcelain" x1="0" y1="0" x2=".35" y2="1">
+      <stop stop-color="#FEFEFC"/>
+      <stop offset="1" stop-color="#EBF2F6"/>
+    </linearGradient>
+    <linearGradient id="pxw-aperture" gradientUnits="userSpaceOnUse" x1="112" y1="112" x2="400" y2="400">
+      <stop stop-color="#1D4ED8"/>
+      <stop offset=".5" stop-color="#0E7490"/>
+      <stop offset="1" stop-color="#0D9488"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(8 14) scale(0.289)">
+    <path fill="url(#pxw-porcelain)" stroke="#CFDDE6" stroke-width="5"
+          d="M180 10H332C404 10 438 18 466 46S502 108 502 180V332C502 404 494 438 466 466S404 502 332 502H180C108 502 74 494 46 466S10 404 10 332V180C10 108 18 74 46 46S108 10 180 10Z"/>
+    <path fill="none" stroke="#89A5B8" stroke-width="10" stroke-linecap="round" d="M78 256H434M256 78V434"/>
+    <g fill="#173652">
+      <rect x="112" y="112" width="84" height="84" rx="18"/>
+      <rect x="316" y="112" width="84" height="84" rx="18"/>
+      <rect x="112" y="316" width="84" height="84" rx="18"/>
+      <rect x="316" y="316" width="84" height="84" rx="18"/>
+    </g>
+    <g fill="url(#pxw-aperture)">
+      <rect x="214" y="112" width="84" height="84" rx="18"/>
+      <rect x="112" y="214" width="84" height="84" rx="18"/>
+      <rect x="316" y="214" width="84" height="84" rx="18"/>
+      <rect x="214" y="316" width="84" height="84" rx="18"/>
+    </g>
+    <rect x="210" y="210" width="92" height="92" rx="22" fill="#173652" stroke="#FFFFFF" stroke-width="10"/>
+    <rect x="233" y="233" width="46" height="46" rx="11" fill="#F59E0B"/>
+  </g>
+  <g id="pxw-type" fill="#173652" fill-rule="evenodd" transform="translate(174 25)">
+    <path transform="translate(0)" d="M0 0H38C60 0 73 13 73 33S60 66 38 66H18V100H0ZM18 16V50H37C49 50 55 44 55 33S49 16 37 16Z"/>
+    <path transform="translate(83)" d="M0 26H17V100H0ZM-1 3Q-1 -3 5 -3H12Q18 -3 18 3V10Q18 16 12 16H5Q-1 16 -1 10Z"/>
+    <path transform="translate(109)" d="M0 26H20L36 50L52 26H72L47 62L73 100H53L36 74L19 100H-1L25 62Z"/>
+    <path transform="translate(182)" d="M73 68H17C18 80 26 87 38 87C47 87 53 84 57 77L71 84C65 96 53 102 37 102C15 102 0 86 0 63C0 41 16 24 37 24C59 24 73 40 73 62ZM17 56H56C55 45 48 38 37 38C27 38 19 45 17 56Z"/>
+    <path transform="translate(265)" d="M0 0H17V100H0Z"/>
+    <path transform="translate(293)" d="M0 63C0 41 17 24 39 24S78 41 78 63S61 102 39 102S0 85 0 63ZM17.5 63C17.5 77 26 86.5 39 86.5S60.5 77 60.5 63S52 39.5 39 39.5S17.5 49 17.5 63Z"/>
+    <path transform="translate(379)" d="M60 26H77V94C77 118 62 132 38 132C21 132 8 125 2 112L17 105C21 113 28 117 38 117C52 117 60 109 60 95V88C55 96 46 100 35 100C15 100 0 84 0 62S15 24 35 24C46 24 55 28 60 36ZM17.5 62C17.5 75 26 85 39 85S60.5 75 60.5 62S52 39 39 39S17.5 49 17.5 62Z"/>
+    <path transform="translate(464)" d="M0 26H19L40 79L59 26H78L46 108C39 126 31 132 16 132H5L12 117H15C23 117 27 114 30 106L32 100Z"/>
+  </g>
+</svg>

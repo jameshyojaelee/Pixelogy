@@ -1,0 +1,43 @@
+{
+  "name": "@pixelogy/cli",
+  "version": "0.2.0",
+  "description": "Deterministic bio-imaging CLI, Reviewer #2 auditor, recipe transpiler, and 6-host AI agent installer for Pixelogy",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jameshyojaelee/Pixelogy.git",
+    "directory": "packages/cli"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "pixelogy": "./dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run test"
+  },
+  "dependencies": {
+    "@pixelogy/core": "0.2.0",
+    "@pixelogy/data": "0.2.0",
+    "@pixelogy/mcp-server": "0.2.0",
+    "@pixelogy/plugin-sdk": "0.2.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

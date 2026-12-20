@@ -1,0 +1,43 @@
+{
+  "name": "@pixelogy/data",
+  "version": "0.2.0",
+  "description": "Zod schemas, journal presets, Open BioSuite wire contracts, and WASM bridge for Pixelogy",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jameshyojaelee/Pixelogy.git",
+    "directory": "packages/pixelogy-data"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./schemas/*": {
+      "types": "./dist/schemas/*.d.ts",
+      "default": "./dist/schemas/*.js"
+    },
+    "./wasm": {
+      "types": "./wasm/pixelogy_wasm.d.ts",
+      "default": "./wasm/pixelogy_wasm.js"
+    }
+  },
+  "files": [
+    "dist",
+    "wasm"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "fflate": "^0.8.2",
+    "zod": "^3.24.2"
+  }
+}

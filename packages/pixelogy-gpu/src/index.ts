@@ -1,0 +1,273 @@
+import { validateCamera } from './camera.js';
+import { canvasRenderer, softwareFrame } from './canvas2d-renderer.js';
+import { dimensions, frame, type Scene } from './scene.js';
+import type { Backend } from './textures.js';
+import type { GpuBackendKind, Surface, TileRenderer } from './types.js';
+import { webgl2Renderer } from './webgl2-renderer.js';
+import { webgpuRenderer } from './webgpu-renderer.js';
+
+export type * from './types.js';
+export { SpringCameraController } from './camera.js';
+export { projectStack, extractOrthoSlice } from './projection.js';
+export {
+  LUT_NAMES,
+  evaluateLutRgb,
+  srgbToLinear,
+  linearToSrgb,
+  simulateCvdLinearRgb,
+  simulateCvdSrgb,
+} from './luts.js';
+
+// Isolate canvas context types. A WebGPU canvas cannot later acquire a WebGL2
+// or 2D context. Prefer an off-DOM HTMLCanvasElement over OffscreenCanvas+bitmaprenderer
+// because macOS WebKit/WKWebView mis-scales transferFromImageBitmap on Retina displays
+// and can keep stale WebGPU swapchain dimensions on resized OffscreenCanvas surfaces.
+function surface(dest: Surface): Surface {
+  if (typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, dest.width);
+    canvas.height = Math.max(1, dest.height);
+    return canvas;
+  }
+  if (typeof OffscreenCanvas !== 'undefined') {
+    return new OffscreenCanvas(Math.max(1, dest.width), Math.max(1, dest.height));
+  }
+  return dest;
+}
+function present(dest: Surface, source: Surface) {
+  const ctx = dest.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
+  if (ctx) {
+    ctx.clearRect(0, 0, dest.width, dest.height);
+    ctx.drawImage(source, 0, 0, dest.width, dest.height);
+    return;
+  }
+  if ('transferToImageBitmap' in source) {
+    const sink = dest.getContext('bitmaprenderer') as ImageBitmapRenderingContext | null;
+    if (sink) {
+      sink.transferFromImageBitmap(source.transferToImageBitmap());
+      return;
+    }
+  }
+  throw new Error('Presentation canvas is bound to an incompatible context');
+}
+
+export function createTileRenderer(preferred: 'auto' | GpuBackendKind = 'auto'): TileRenderer {
+  const scene: Scene = { planes: new Map(), channels: new Map(), overlays: {} };
+  let backend: GpuBackendKind = 'canvas2d-fallback';
+  let reason: string | undefined;
+  let dest: Surface | undefined, stage: Surface | undefined, driver: Backend | undefined;
+  let generation = 0;
+
+  function fallback(error: unknown) {
+    reason = error instanceof Error ? error.message : String(error);
+    const prev = driver;
+    driver = undefined;
+    stage = undefined;
+    prev?.dispose();
+    if (!dest) return;
+    if (backend === 'webgpu') {
+      try {
+        const nextStage = surface(dest);
+        driver = webgl2Renderer(nextStage);
+        stage = nextStage;
+        backend = 'webgl2';
+        return;
+      } catch (e) {
+        reason += ' / ' + String(e);
+      }
+    }
+    backend = 'canvas2d-fallback';
+    const nextStage = surface(dest);
+    driver = canvasRenderer(nextStage);
+    stage = nextStage;
+  }
+  function render() {
+    if (!dest || !driver || !stage) return dest ? undefined : renderer.renderToPixels();
+    if (!dest.width || !dest.height) return;
+    const f = frame(scene, dest.width, dest.height);
+    for (;;) {
+      if (stage.width !== f.width) stage.width = f.width;
+      if (stage.height !== f.height) stage.height = f.height;
+      try {
+        driver.draw(f);
+        if (dest !== stage) present(dest, stage);
+        return;
+      } catch (error) {
+        if (backend === 'canvas2d-fallback') throw error;
+        fallback(error);
+      }
+    }
+  }
+
+  const renderer: TileRenderer = {
+    get backend() {
+      return backend;
+    },
+    get fallbackReason() {
+      return reason;
+    },
+    async init(canvas) {
+      const id = ++generation;
+      driver?.dispose();
+      driver = stage = undefined;
+      dest = canvas;
+      reason = undefined;
+      backend = 'canvas2d-fallback';
+      if (!canvas) return;
+      if (
+        preferred === 'canvas2d-fallback' ||
+        (typeof OffscreenCanvas === 'undefined' && typeof document === 'undefined')
+      ) {
+        stage = canvas;
+        driver = canvasRenderer(canvas);
+        return;
+      }
+      stage = surface(canvas);
+      try {
+        if (preferred === 'webgl2') {
+          backend = 'webgl2';
+          driver = webgl2Renderer(stage);
+        } else {
+          backend = 'webgpu';
+          const gpu = await webgpuRenderer(stage, (message) => {
+            if (generation !== id || backend !== 'webgpu') return;
+            try {
+              fallback(message);
+              render();
+            } catch {
+              // Scene may be transiently invalid while the GPU resets; next explicit render will draw.
+            }
+          });
+          if (generation !== id || backend !== 'webgpu') gpu.dispose();
+          else driver = gpu;
+        }
+      } catch (error) {
+        if (id === generation) fallback(error);
+      }
+    },
+    uploadPlane(input) {
+      const { width, height, data, channel } = input;
+      dimensions(width, height);
+      if (
+        !Number.isSafeInteger(channel) ||
+        channel < 0 ||
+        data.length !== width * height ||
+        !(data instanceof Uint16Array || data instanceof Float32Array)
+      )
+        throw new RangeError('Invalid channel, dimensions or pixel type');
+      const first = scene.planes.values().next().value;
+      if (first && (first.width !== width || first.height !== height))
+        throw new RangeError('Planes must be co-registered. Clear before switching image dimensions.');
+      scene.planes.set(channel, { ...input });
+    },
+    replacePlanes(inputs) {
+      let expectedWidth: number | undefined;
+      let expectedHeight: number | undefined;
+      for (const input of inputs) {
+        const { width, height, data, channel } = input;
+        dimensions(width, height);
+        if (
+          !Number.isSafeInteger(channel) ||
+          channel < 0 ||
+          data.length !== width * height ||
+          !(data instanceof Uint16Array || data instanceof Float32Array)
+        )
+          throw new RangeError('Invalid channel, dimensions or pixel type');
+        if (expectedWidth === undefined) {
+          expectedWidth = width;
+          expectedHeight = height;
+        } else if (expectedWidth !== width || expectedHeight !== height) {
+          throw new RangeError('Planes must be co-registered. Clear before switching image dimensions.');
+        }
+      }
+      const prevFirst = scene.planes.values().next().value;
+      const prevPlanes = new Map(scene.planes);
+      const dimsChanged =
+        expectedWidth === undefined ||
+        (prevFirst !== undefined && (prevFirst.width !== expectedWidth || prevFirst.height !== expectedHeight));
+      let layoutChanged = dimsChanged || prevPlanes.size !== inputs.length;
+      if (!layoutChanged) {
+        for (const input of inputs) {
+          const prev = prevPlanes.get(input.channel);
+          if (!prev || (prev.data instanceof Uint16Array) !== (input.data instanceof Uint16Array)) {
+            layoutChanged = true;
+            break;
+          }
+        }
+      }
+      scene.planes.clear();
+      for (const input of inputs) scene.planes.set(input.channel, { ...input });
+      if (dimsChanged) {
+        scene.channels.clear();
+        if (scene.overlays.labels && expectedWidth !== undefined && expectedHeight !== undefined) {
+          if (scene.overlays.labels.length !== expectedWidth * expectedHeight) {
+            scene.overlays = { ...scene.overlays, labels: undefined };
+          }
+        } else if (expectedWidth === undefined) {
+          scene.overlays = { ...scene.overlays, labels: undefined };
+        }
+      } else {
+        for (const ch of [...scene.channels.keys()]) {
+          const next = scene.planes.get(ch);
+          const prev = prevPlanes.get(ch);
+          if (!next || (prev && (prev.data instanceof Uint16Array) !== (next.data instanceof Uint16Array))) {
+            scene.channels.delete(ch);
+          }
+        }
+      }
+      if (layoutChanged) driver?.clear?.();
+    },
+    setChannels(channels) {
+      scene.channels = new Map(channels.map((c) => [c.channel, { ...c }]));
+    },
+    setCamera(camera) {
+      validateCamera(camera);
+      scene.camera = { ...camera };
+    },
+    setOverlays(overlays) {
+      scene.overlays = { ...overlays };
+    },
+    render,
+    renderToPixels(width, height) {
+      const first = scene.planes.values().next().value;
+      return softwareFrame(
+        frame(
+          scene,
+          width ?? (dest?.width || first?.width || 1),
+          height ?? (dest?.height || first?.height || 1),
+        ),
+      );
+    },
+    readPixel(x, y) {
+      const first = scene.planes.values().next().value;
+      if (
+        !first ||
+        !Number.isInteger(x) ||
+        !Number.isInteger(y) ||
+        x < 0 ||
+        y < 0 ||
+        x >= first.width ||
+        y >= first.height
+      )
+        return null;
+      const values: Record<number, number> = {};
+      for (const [id, p] of scene.planes) values[id] = p.data[y * p.width + x]!;
+      return { x, y, values };
+    },
+    clear() {
+      scene.planes.clear();
+      scene.channels.clear();
+      scene.camera = undefined;
+      scene.overlays = {};
+      driver?.clear?.();
+    },
+    dispose() {
+      ++generation;
+      driver?.dispose();
+      driver = stage = dest = undefined;
+      renderer.clear();
+      backend = 'canvas2d-fallback';
+    },
+  };
+  return renderer;
+}

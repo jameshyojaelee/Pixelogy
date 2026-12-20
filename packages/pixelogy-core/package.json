@@ -1,0 +1,64 @@
+{
+  "name": "@pixelogy/core",
+  "version": "0.2.0",
+  "description": "Core command bus, undo/redo, figure composer, Python/IJM transpiler, 3-way Open BioSuite bridges, and privacy-shielded AI client for Pixelogy",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jameshyojaelee/Pixelogy.git",
+    "directory": "packages/pixelogy-core"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./commands": {
+      "types": "./dist/commands.d.ts",
+      "default": "./dist/commands.js"
+    },
+    "./figure-composer": {
+      "types": "./dist/figure-composer.d.ts",
+      "default": "./dist/figure-composer.js"
+    },
+    "./transpiler": {
+      "types": "./dist/transpiler.d.ts",
+      "default": "./dist/transpiler.js"
+    },
+    "./bridges/sigcurve": {
+      "types": "./dist/bridges/sigcurve.d.ts",
+      "default": "./dist/bridges/sigcurve.js"
+    },
+    "./bridges/flowcyto": {
+      "types": "./dist/bridges/flowcyto.d.ts",
+      "default": "./dist/bridges/flowcyto.js"
+    },
+    "./bridges/pstash": {
+      "types": "./dist/bridges/pstash.d.ts",
+      "default": "./dist/bridges/pstash.js"
+    },
+    "./ai/client": {
+      "types": "./dist/ai/client.d.ts",
+      "default": "./dist/ai/client.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run test"
+  },
+  "dependencies": {
+    "@pixelogy/data": "0.2.0",
+    "fflate": "^0.8.2",
+    "zod": "^3.24.2"
+  }
+}

@@ -1,0 +1,189 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Pixelogy",
+  "version": "0.2.0",
+  "identifier": "org.pixelogy.desktop",
+  "build": {
+    "frontendDist": "../../web/dist",
+    "devUrl": "http://localhost:5173"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "macOSPrivateApi": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Pixelogy",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1280,
+        "minHeight": 720,
+        "resizable": true,
+        "center": true,
+        "dragDropEnabled": false,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' bioimg: http://bioimg.localhost https://bioimg.localhost; img-src 'self' data: blob: bioimg: http://bioimg.localhost https://bioimg.localhost; media-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost bioimg: http://bioimg.localhost https://bioimg.localhost http://127.0.0.1:47851 ws://127.0.0.1:47851 http://localhost:47851 http://127.0.0.1:47841 ws://127.0.0.1:47841 http://127.0.0.1:47831 ws://127.0.0.1:47831 http://127.0.0.1:11434 http://localhost:11434 http://127.0.0.1:1234 http://localhost:1234 http://127.0.0.1:8000 http://localhost:8000 https://api.anthropic.com https://api.openai.com https://generativelanguage.googleapis.com https://openrouter.ai https://api.github.com; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; font-src 'self' data:; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "Education",
+    "shortDescription": "Compact (< 35 MB) MIT Rust bio-imaging workbench with 0-bit Desktop/Web/HPC parity, local manuscript error screening, 45 MCP AI tools, and Open BioSuite sync",
+    "longDescription": "Pixelogy is an MIT-licensed, compact (< 35 MB) pure-Rust scientific bio-imaging workbench running identical math across Desktop, WebGPU Browser, and Slurm HPC with 0-bit drift and zero Java, Conda, or license dongles. It enforces a compile-time Display-vs-Quantification firewall with 100% local pre-submission manuscript duplication and blot-splice screening, records macro-free reproducible recipes connected to 45 MCP tools behind a 3-tier Air-Gapped Privacy Shield with Python and Fiji export, and bridges live with pStash, SigCurve, and FlowCyto across 8 Studio modes and 35+ wet-lab assays (Research Use Only).",
+    "copyright": "MIT License - Open BioSuite",
+    "resources": {
+      "../../../NOTICE": "NOTICE"
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    },
+    "windows": {
+      "wix": {
+        "language": "en-US"
+      },
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
+    "fileAssociations": [
+      {
+        "ext": ["tif", "tiff", "btf"],
+        "name": "Bio-Imaging TIFF / OME-TIFF",
+        "description": "Scientific TIFF, BigTIFF, ImageJ hyperstack, or OME-TIFF microscopy image",
+        "mimeType": "image/tiff",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["svs"],
+        "name": "Aperio Whole-Slide Image",
+        "description": "Aperio SVS pathology whole-slide pyramid",
+        "mimeType": "image/tiff",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["qptiff"],
+        "name": "Akoya Multiplex QPTIFF",
+        "description": "Akoya / PerkinElmer multiplex QPTIFF slide",
+        "mimeType": "image/tiff",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["czi"],
+        "name": "Zeiss CZI Microscopy Container",
+        "description": "Zeiss ZISRAW CZI microscopy image",
+        "mimeType": "application/octet-stream",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["gel"],
+        "name": "Cytiva Molecular Dynamics Gel",
+        "description": "Cytiva / Molecular Dynamics square-root encoded gel image",
+        "mimeType": "image/tiff",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["png"],
+        "name": "PNG Raster Image",
+        "description": "Portable Network Graphics gel, histology, or assay image",
+        "mimeType": "image/png",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["jpg", "jpeg"],
+        "name": "JPEG Raster Image",
+        "description": "JPEG gel, histology, or assay image",
+        "mimeType": "image/jpeg",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["gif"],
+        "name": "GIF Raster Image",
+        "description": "GIF microscopy or assay image",
+        "mimeType": "image/gif",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["nd2"],
+        "name": "Nikon ND2 Microscopy Container",
+        "description": "Nikon NIS-Elements ND2 microscopy image",
+        "mimeType": "application/octet-stream",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["lif"],
+        "name": "Leica LIF Microscopy Container",
+        "description": "Leica LAS X LIF microscopy image series",
+        "mimeType": "application/octet-stream",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["scn"],
+        "name": "Leica / Bio-Rad SCN Image",
+        "description": "Leica SCN whole-slide or Bio-Rad ChemiDoc SCN container",
+        "mimeType": "application/octet-stream",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["lsm"],
+        "name": "Zeiss Confocal LSM Image",
+        "description": "Zeiss Confocal LSM TIFF stack",
+        "mimeType": "image/tiff",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["oir", "vsi", "oib"],
+        "name": "Olympus / Evident Microscopy Image",
+        "description": "Olympus/Evident OIR, VSI, or OIB microscopy container",
+        "mimeType": "application/octet-stream",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["dcm"],
+        "name": "DICOM Medical Image",
+        "description": "DICOM scientific or preclinical imaging file",
+        "mimeType": "application/dicom",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["nii"],
+        "name": "NIfTI-1 Volume",
+        "description": "NIfTI-1 3D/4D scientific volume",
+        "mimeType": "application/octet-stream",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["avi"],
+        "name": "AVI Microscopy Stack",
+        "description": "Uncompressed AVI microscopy time-series stack",
+        "mimeType": "video/x-msvideo",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["roi"],
+        "name": "ImageJ ROI",
+        "description": "ImageJ/Fiji binary ROI definition",
+        "mimeType": "application/octet-stream",
+        "role": "Editor"
+      },
+      {
+        "ext": ["pixelogy"],
+        "name": "Pixelogy Workspace",
+        "description": "Pixelogy reproducible bio-imaging workspace and provenance bundle",
+        "mimeType": "application/vnd.pixelogy.workspace+json",
+        "role": "Editor"
+      }
+    ]
+  }
+}

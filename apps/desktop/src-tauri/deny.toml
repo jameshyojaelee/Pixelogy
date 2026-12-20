@@ -1,0 +1,51 @@
+# Standalone license & dependency audit policy for Pixelogy's Tauri v2 desktop shell.
+# Root scientific crates (`pixelogy-codecs`, `pixelogy-engine`, `pixelogy-wasm`) remain
+# 100% pure permissive under `/deny.toml` (zero MPL-2.0). This desktop-only policy permits
+# ONLY the five audited upstream `tauri` / `wry` / `dirs` transitive MPL-2.0 crates
+# (file-level weak license, MPL-2.0 §3.3 Larger Work compatible with MIT) while strictly
+# forbidding all GPL, AGPL, LGPL, and non-commercial licenses.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+]
+exceptions = [
+    # Transitive upstream dependencies of Tauri v2 (`tauri-utils` -> `dom_query` & `dirs` -> `dirs-sys`).
+    # MPL-2.0 is file-level only and compatible with MIT Larger Works (§3.3); zero GPL/LGPL present.
+    { allow = ["MPL-2.0"], crate = "cssparser" },
+    { allow = ["MPL-2.0"], crate = "cssparser-macros" },
+    { allow = ["MPL-2.0"], crate = "dtoa-short" },
+    { allow = ["MPL-2.0"], crate = "selectors" },
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { name = "openslide" },
+    { name = "openslide-rs" },
+    { name = "libczi" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

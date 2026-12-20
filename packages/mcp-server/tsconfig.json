@@ -1,0 +1,15 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "outDir": "dist",
+    "paths": {
+      "@pixelogy/data": [
+        "../pixelogy-data/dist/index.d.ts",
+        "../pixelogy-data/src/index.ts"
+      ]
+    }
+  },
+  "include": ["src/**/*", "test/**/*"],
+  "exclude": ["dist"]
+}

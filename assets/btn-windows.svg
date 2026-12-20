@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="164" height="36" viewBox="0 0 164 36" role="img" aria-labelledby="pixelogy-win">
+  <title id="pixelogy-win">Download Pixelogy for Windows x64</title>
+  <defs>
+    <linearGradient id="win-bg" x1="0" y1="0" x2="1" y2="0.4">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#13263A"/>
+    </linearGradient>
+    <linearGradient id="win-accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.75" y="0.75" width="162.5" height="34.5" rx="17.25" fill="url(#win-bg)" stroke="#2C5278" stroke-width="1.2"/>
+  <circle cx="151" cy="18" r="2.2" fill="#F59E0B"/>
+  <!-- 4-pane window grid glyph -->
+  <g fill="url(#win-accent)">
+    <rect x="13.5" y="11" width="5.5" height="5.5" rx="1"/>
+    <rect x="20.5" y="11" width="5.5" height="5.5" rx="1"/>
+    <rect x="13.5" y="18" width="5.5" height="5.5" rx="1"/>
+    <rect x="20.5" y="18" width="5.5" height="5.5" rx="1"/>
+  </g>
+  <text x="35" y="16.5" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" letter-spacing="-0.2">Windows</text>
+  <text x="35" y="27.5" fill="#94C5E8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8.8" font-weight="500">x64 .exe / .msi</text>
+</svg>

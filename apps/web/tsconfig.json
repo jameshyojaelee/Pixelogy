@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": ["vite/client", "node"],
+    "paths": {
+      "@pixelogy/gpu": ["../../packages/pixelogy-gpu/src/index.ts"],
+      "@pixelogy/core": ["../../packages/pixelogy-core/src/index.ts"],
+      "@pixelogy/data": ["../../packages/pixelogy-data/src/index.ts"]
+    }
+  },
+  "include": ["src", "vite.config.ts", "tests", "playwright.config.ts"]
+}

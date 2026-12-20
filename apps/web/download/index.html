@@ -1,0 +1,1166 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <script>
+      if (/\/download$/.test(location.pathname)) {
+        location.replace(location.pathname + '/' + location.search + location.hash);
+      }
+    </script>
+    <title>Download Pixelogy: MIT Scientific Bio-Imaging Workbench</title>
+    <meta
+      name="description"
+      content="Download Pixelogy Desktop for macOS (Apple Silicon & Intel), Windows x64, Linux (x64 & ARM64), static Slurm HPC CLI, or launch the zero-install WebGPU Studio."
+    />
+    <link rel="icon" type="image/svg+xml" href="../pixelogy-icon.svg" />
+    <style>
+      :root {
+        color-scheme: dark;
+        --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+        --font-mono: 'SF Mono', ui-monospace, 'Cascadia Mono', Menlo, Consolas, monospace;
+        --bg: #07090e;
+        --grid: rgba(148, 163, 184, 0.048);
+        --panel: rgba(15, 20, 31, 0.82);
+        --surface: rgba(18, 24, 38, 0.92);
+        --line: rgba(148, 163, 184, 0.11);
+        --edge: rgba(148, 163, 184, 0.18);
+        --soft: rgba(148, 163, 184, 0.30);
+        --ink: #f8fafc;
+        --text: #cbd5e1;
+        --mute: #94a3b8;
+        --inverse: #ffffff;
+        --accent-a: #1648ac;
+        --accent-b: #076d69;
+        --accent: #38bdf8;
+        --teal: #2dd4bf;
+        --amber: #f59e0b;
+        --pill-bg: rgba(20, 184, 166, 0.12);
+        --pill-line: rgba(45, 212, 191, 0.34);
+        --pill-ink: #5eead4;
+        --glow-a: rgba(56, 189, 248, 0.11);
+        --glow-b: rgba(245, 158, 11, 0.07);
+        --shadow: 0 2px 4px rgba(0, 0, 0, 0.45), 0 24px 56px -20px rgba(0, 0, 0, 0.78);
+      }
+      :root[data-theme='light'] {
+        color-scheme: light;
+        --bg: #f7f7f4;
+        --grid: rgba(15, 23, 42, 0.04);
+        --panel: #f8fafc;
+        --surface: #ffffff;
+        --line: rgba(15, 23, 42, 0.08);
+        --edge: rgba(15, 23, 42, 0.13);
+        --soft: rgba(15, 23, 42, 0.24);
+        --ink: #0f172a;
+        --text: #334155;
+        --mute: #475569;
+        --inverse: #ffffff;
+        --accent-a: #1648ac;
+        --accent-b: #076d69;
+        --accent: #1d4ed8;
+        --teal: #0f766e;
+        --amber: #b45309;
+        --pill-bg: rgba(15, 118, 110, 0.09);
+        --pill-line: rgba(15, 118, 110, 0.28);
+        --pill-ink: #0f766e;
+        --glow-a: rgba(29, 78, 216, 0.06);
+        --glow-b: rgba(245, 158, 11, 0.05);
+        --shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 18px 42px -18px rgba(15, 23, 42, 0.14);
+      }
+      @media (prefers-color-scheme: light) {
+        :root:not([data-theme='dark']) {
+          color-scheme: light;
+          --bg: #f7f7f4;
+          --grid: rgba(15, 23, 42, 0.04);
+          --panel: #f8fafc;
+          --surface: #ffffff;
+          --line: rgba(15, 23, 42, 0.08);
+          --edge: rgba(15, 23, 42, 0.13);
+          --soft: rgba(15, 23, 42, 0.24);
+          --ink: #0f172a;
+          --text: #334155;
+          --mute: #64748b;
+          --inverse: #ffffff;
+          --accent-a: #1648ac;
+          --accent-b: #076d69;
+          --accent: #1d4ed8;
+          --teal: #0f766e;
+          --amber: #b45309;
+          --pill-bg: rgba(15, 118, 110, 0.09);
+          --pill-line: rgba(15, 118, 110, 0.28);
+          --pill-ink: #0f766e;
+          --glow-a: rgba(29, 78, 216, 0.06);
+          --glow-b: rgba(245, 158, 11, 0.05);
+          --shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 18px 42px -18px rgba(15, 23, 42, 0.14);
+        }
+      }
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+        font-variant-numeric: lining-nums tabular-nums;
+      }
+      body {
+        font-family: var(--font-sans);
+        background-color: var(--bg);
+        background-image:
+          radial-gradient(640px 380px at 18% 8%, var(--glow-a), transparent 70%),
+          radial-gradient(540px 360px at 84% 12%, var(--glow-b), transparent 70%),
+          linear-gradient(to right, var(--grid) 1px, transparent 1px),
+          linear-gradient(to bottom, var(--grid) 1px, transparent 1px);
+        background-size: auto, auto, 40px 40px, 40px 40px;
+        color: var(--text);
+        line-height: 1.5;
+        -webkit-font-smoothing: antialiased;
+        min-height: 100dvh;
+        display: flex;
+        flex-direction: column;
+      }
+      a {
+        color: inherit;
+        text-decoration: none;
+      }
+      button {
+        font: inherit;
+      }
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      .topbar {
+        max-width: 920px;
+        width: 100%;
+        margin: 0 auto;
+        padding: 20px 24px 8px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        font-weight: 700;
+        font-size: 16px;
+        letter-spacing: -0.02em;
+        color: var(--ink);
+      }
+      .brand img {
+        width: 30px;
+        height: 30px;
+        display: block;
+      }
+      .top-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .nav-btn {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--text);
+        padding: 7px 12px;
+        border-radius: 6px;
+        border: 1px solid var(--edge);
+        background: var(--surface);
+        cursor: pointer;
+        transition: border-color 0.14s, color 0.14s;
+      }
+      .nav-btn:hover {
+        color: var(--ink);
+        border-color: var(--soft);
+      }
+      main {
+        max-width: 860px;
+        width: 100%;
+        margin: 18px auto 44px;
+        padding: 0 20px;
+        flex: 1;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--edge);
+        border-radius: 16px;
+        box-shadow: var(--shadow);
+        backdrop-filter: blur(12px);
+        padding: 36px 38px 34px;
+      }
+      .hero-head {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        text-align: center;
+      }
+      .detected-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--pill-ink);
+        background: var(--pill-bg);
+        border: 1px solid var(--pill-line);
+        padding: 4px 12px;
+        border-radius: 999px;
+        margin-bottom: 14px;
+      }
+      .detected-badge i {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--amber);
+        box-shadow: 0 0 8px rgba(245, 158, 11, 0.65);
+        display: inline-block;
+      }
+      h1 {
+        font-size: clamp(26px, 4vw, 34px);
+        font-weight: 700;
+        letter-spacing: -0.03em;
+        color: var(--ink);
+        line-height: 1.15;
+        margin-bottom: 10px;
+      }
+      .lead {
+        font-size: 15px;
+        color: var(--mute);
+        max-width: 600px;
+        margin-bottom: 24px;
+      }
+      .os-tabs {
+        display: inline-flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        max-width: 100%;
+        padding: 4px;
+        border-radius: 999px;
+        background: var(--panel);
+        border: 1px solid var(--edge);
+        gap: 4px;
+        margin-bottom: 24px;
+      }
+      .os-tab {
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--mute);
+        font-size: 13px;
+        font-weight: 600;
+        padding: 7px 15px;
+        border-radius: 999px;
+        cursor: pointer;
+        transition: background 0.14s, color 0.14s, border-color 0.14s;
+      }
+      .os-tab:hover {
+        color: var(--ink);
+      }
+      .os-tab.active {
+        background: var(--surface);
+        color: var(--ink);
+        border-color: var(--pill-line);
+      }
+      .cta-box {
+        width: 100%;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        padding: 28px 24px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        text-align: center;
+        margin-bottom: 24px;
+      }
+      .primary-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        max-width: 100%;
+        gap: 10px;
+        background: linear-gradient(110deg, var(--accent-a), var(--accent-b));
+        border: 1px solid rgba(94, 234, 212, 0.35);
+        color: var(--inverse);
+        font-weight: 700;
+        font-size: 15.5px;
+        letter-spacing: -0.01em;
+        padding: 13px 26px;
+        border-radius: 999px;
+        box-shadow: 0 8px 24px -10px rgba(13, 148, 136, 0.55);
+        transition: filter 0.14s, transform 0.12s;
+      }
+      .primary-btn:hover {
+        filter: brightness(1.08);
+        transform: translateY(-1px);
+      }
+      .primary-meta {
+        margin-top: 11px;
+        font-size: 13px;
+        color: var(--mute);
+      }
+      .primary-meta strong {
+        color: var(--ink);
+        font-weight: 600;
+        font-family: var(--font-mono);
+        font-size: 12.5px;
+      }
+      .alt-links {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 8px;
+        margin-top: 14px;
+      }
+      .alt-chip {
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--text);
+        background: var(--surface);
+        border: 1px solid var(--edge);
+        padding: 6px 12px;
+        border-radius: 6px;
+        cursor: pointer;
+        transition: border-color 0.14s, color 0.14s;
+      }
+      .alt-chip:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      .secondary-row {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 10px;
+        margin-top: 18px;
+        padding-top: 16px;
+        border-top: 1px solid var(--line);
+        width: 100%;
+      }
+      .web-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        max-width: 100%;
+        gap: 8px;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--ink);
+        background: var(--surface);
+        border: 1px solid var(--soft);
+        padding: 8px 16px;
+        border-radius: 6px;
+        transition: border-color 0.14s, color 0.14s;
+      }
+      .web-btn:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      .steps-title {
+        font-size: 12px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        color: var(--mute);
+        margin-bottom: 12px;
+      }
+      .steps {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 12px;
+        margin-bottom: 22px;
+      }
+      .step {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 14px 15px;
+      }
+      .step-num {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 22px;
+        height: 22px;
+        border-radius: 999px;
+        background: var(--pill-bg);
+        color: var(--pill-ink);
+        font-size: 12px;
+        font-weight: 700;
+        margin-bottom: 8px;
+      }
+      .step h3 {
+        font-size: 13.5px;
+        font-weight: 650;
+        color: var(--ink);
+        margin-bottom: 4px;
+      }
+      .step p {
+        font-size: 12.5px;
+        color: var(--mute);
+        line-height: 1.45;
+      }
+      .step code,
+      .privacy code {
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        padding: 1px 5px;
+        border-radius: 4px;
+        color: var(--ink);
+        overflow-wrap: anywhere;
+        word-break: break-word;
+      }
+      .all-files {
+        margin-bottom: 18px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--panel);
+        padding: 12px 15px;
+      }
+      .all-files summary {
+        cursor: pointer;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--ink);
+        list-style: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .all-files summary::-webkit-details-marker {
+        display: none;
+      }
+      .file-table {
+        width: 100%;
+        border-collapse: collapse;
+        margin-top: 12px;
+        font-size: 12.5px;
+      }
+      .file-table th,
+      .file-table td {
+        text-align: left;
+        padding: 7px 8px;
+        border-top: 1px solid var(--line);
+      }
+      .file-table th {
+        color: var(--mute);
+        font-weight: 600;
+        font-size: 11.5px;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+      }
+      .file-table a {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--accent);
+        text-decoration: underline;
+        text-underline-offset: 2px;
+      }
+      .privacy {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        font-size: 13px;
+        color: var(--mute);
+        padding: 11px 16px;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+      }
+      .privacy svg {
+        flex-shrink: 0;
+      }
+      .ruo-note {
+        margin-top: 12px;
+        text-align: center;
+        font-size: 12px;
+        color: var(--mute);
+      }
+      .ruo-note strong {
+        color: var(--amber);
+      }
+      footer {
+        max-width: 860px;
+        width: 100%;
+        margin: 0 auto 28px;
+        padding: 0 20px;
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 12.5px;
+        color: var(--mute);
+      }
+      footer a {
+        text-decoration: underline;
+        text-underline-offset: 3px;
+      }
+      footer a:hover {
+        color: var(--ink);
+      }
+      @media (max-width: 680px) {
+        .topbar {
+          padding: 16px 14px 8px;
+          gap: 10px;
+        }
+        main {
+          padding: 0 12px;
+        }
+        .card {
+          padding: 22px 14px;
+          min-width: 0;
+        }
+        .cta-box {
+          padding: 20px 14px;
+        }
+        .os-tabs {
+          border-radius: 16px;
+        }
+        .steps {
+          grid-template-columns: 1fr;
+        }
+        .step {
+          min-width: 0;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        * {
+          transition: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="../">
+        <img src="../pixelogy-icon.svg" alt="Pixelogy" />
+        <span>Pixelogy</span>
+      </a>
+      <div class="top-actions">
+        <button type="button" class="nav-btn" id="theme-toggle" aria-label="Toggle Dark Studio and Light Print theme">
+          Theme
+        </button>
+        <a class="nav-btn" href="../">Launch Web Studio &rarr;</a>
+      </div>
+    </header>
+
+    <main>
+      <section class="card">
+        <div class="hero-head">
+          <div class="detected-badge" id="detected-badge">
+            <i aria-hidden="true"></i>
+            <span id="detected-text">Detecting your platform...</span>
+          </div>
+          <h1>Download Pixelogy</h1>
+          <p class="lead">
+            Compact (<span id="mac-size-hint">&lt; 35 MB macOS</span>) MIT-licensed pure-Rust scientific bio-imaging workbench for
+            blots, 16-bit 3D confocal, multiplex IF, histology, and local manuscript error screening.
+            Zero Java, zero Conda, zero accounts, zero telemetry.
+          </p>
+
+          <div class="os-tabs" role="tablist" aria-label="Operating system and architecture">
+            <button type="button" class="os-tab" role="tab" data-os="mac" id="tab-mac">macOS</button>
+            <button type="button" class="os-tab" role="tab" data-os="windows" id="tab-windows">Windows x64</button>
+            <button type="button" class="os-tab" role="tab" data-os="linux-x64" id="tab-linux-x64">Linux x64</button>
+            <button type="button" class="os-tab" role="tab" data-os="linux-arm64" id="tab-linux-arm64">Linux ARM64</button>
+            <button type="button" class="os-tab" role="tab" data-os="hpc" id="tab-hpc">HPC Cluster (Linux)</button>
+          </div>
+        </div>
+
+        <div class="cta-box">
+          <a
+            class="primary-btn"
+            id="primary-btn"
+            href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/Pixelogy-macOS.dmg"
+          >
+            <svg
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 3v12m-5-5 5 5 5-5" />
+              <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+            </svg>
+            <span id="primary-label">Download Pixelogy for macOS</span>
+          </a>
+          <p class="primary-meta" id="primary-meta">
+            <strong>Pixelogy-macOS.dmg</strong> · Universal binary for Apple Silicon (M1-M4) &amp; Intel Macs
+          </p>
+          <div class="alt-links" id="alt-links"></div>
+          <div class="secondary-row">
+            <a class="web-btn" href="../">Launch Pixelogy Web Studio (No install required) &rarr;</a>
+            <a
+              class="web-btn"
+              href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/SHA256SUMS.txt"
+            >
+              SHA256SUMS.txt
+            </a>
+          </div>
+        </div>
+
+        <div class="steps-title" id="steps-heading">How to install on macOS (3 quick steps)</div>
+        <div class="steps" id="steps-grid"></div>
+
+        <details class="all-files">
+          <summary>
+            <span>All Direct Installers, Static HPC CLI &amp; Checksums (macOS, Windows, Linux x64/ARM64)</span>
+            <span aria-hidden="true">&#9662;</span>
+          </summary>
+          <div style="overflow-x:auto">
+          <table class="file-table">
+            <thead>
+              <tr>
+                <th>Platform</th>
+                <th>Format</th>
+                <th>Direct Download</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>macOS (Apple Silicon &amp; Intel)</td>
+                <td>Universal DMG</td>
+                <td>
+                  <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/Pixelogy-macOS.dmg">
+                    Pixelogy-macOS.dmg
+                  </a>
+                </td>
+              </tr>
+              <tr>
+                <td>Windows 10 / 11 (x64)</td>
+                <td>NSIS Setup Installer</td>
+                <td>
+                  <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/Pixelogy-Windows-Setup.exe">
+                    Pixelogy-Windows-Setup.exe
+                  </a>
+                </td>
+              </tr>
+              <tr>
+                <td>Windows 10 / 11 (x64)</td>
+                <td>Enterprise WiX MSI</td>
+                <td>
+                  <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/Pixelogy-Windows.msi">
+                    Pixelogy-Windows.msi
+                  </a>
+                </td>
+              </tr>
+              <tr>
+                <td>Linux x64 (Ubuntu / Debian)</td>
+                <td>DEB Package</td>
+                <td>
+                  <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/Pixelogy-Linux-x64.deb">
+                    Pixelogy-Linux-x64.deb
+                  </a>
+                </td>
+              </tr>
+              <tr>
+                <td>Linux x64 (Portable)</td>
+                <td>AppImage</td>
+                <td>
+                  <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/Pixelogy-Linux-x64.AppImage">
+                    Pixelogy-Linux-x64.AppImage
+                  </a>
+                </td>
+              </tr>
+              <tr>
+                <td>Linux x64 (Fedora / RHEL)</td>
+                <td>RPM Package</td>
+                <td>
+                  <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/Pixelogy-Linux-x64.rpm">
+                    Pixelogy-Linux-x64.rpm
+                  </a>
+                </td>
+              </tr>
+              <tr>
+                <td>Linux ARM64 (Ubuntu / Debian)</td>
+                <td>DEB Package</td>
+                <td>
+                  <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/Pixelogy-Linux-arm64.deb">
+                    Pixelogy-Linux-arm64.deb
+                  </a>
+                </td>
+              </tr>
+              <tr>
+                <td>Linux ARM64 (Fedora / RHEL)</td>
+                <td>RPM Package</td>
+                <td>
+                  <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/Pixelogy-Linux-arm64.rpm">
+                    Pixelogy-Linux-arm64.rpm
+                  </a>
+                </td>
+              </tr>
+              <tr>
+                <td>HPC Cluster (Slurm / Linux x64)</td>
+                <td>Zero-GUI Static musl Tarball</td>
+                <td>
+                  <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/pixelogy-hpc-linux-x64.tar.gz">
+                    pixelogy-hpc-linux-x64.tar.gz
+                  </a>
+                </td>
+              </tr>
+              <tr>
+                <td>Verification</td>
+                <td>SHA-256 Manifest</td>
+                <td>
+                  <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/SHA256SUMS.txt">
+                    SHA256SUMS.txt
+                  </a>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          </div>
+        </details>
+
+        <div class="privacy">
+          <svg
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="4" y="11" width="16" height="10" rx="2" />
+            <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+          </svg>
+          <span>
+            100% Local-First Privacy: open <code>.tif</code>, <code>.ome.tif</code>, <code>.zarr</code>, <code>.czi</code>,
+            <code>.nd2</code>, <code>.lif</code>, <code>.scn</code>, <code>.lsm</code>, <code>.svs</code>, <code>.qptiff</code>,
+            <code>.gel</code>, <code>.dcm</code>, and <code>.nii.gz</code> directly on your machine with zero cloud uploads.
+          </span>
+        </div>
+        <p class="ruo-note">
+          <strong>Research Use Only:</strong> Pixelogy is not intended for clinical diagnosis. Zero bundled model weights; 0% GPL/LGPL/non-commercial dependencies.
+        </p>
+      </section>
+    </main>
+
+    <footer>
+      <span id="release-status">Latest release on GitHub · MIT Open Source</span>
+      <span>
+        <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a> ·
+        <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest">Release notes</a> ·
+        <a href="https://github.com/jameshyojaelee/Pixelogy/blob/main/NOTICE">Third-Party Notices</a> ·
+        <a href="https://github.com/jameshyojaelee/Pixelogy">GitHub Repository</a>
+      </span>
+    </footer>
+
+    <script type="module">
+      const REPO = 'jameshyojaelee/Pixelogy';
+      const LATEST_DL = `https://github.com/${REPO}/releases/latest/download/`;
+      const TRUSTED_DOWNLOAD_RE = /^https:\/\/github\.com\/jameshyojaelee\/Pixelogy\/releases\/download\//;
+
+      const CONFIGS = {
+        mac: {
+          detectedLabel: 'macOS detected (Apple Silicon & Intel)',
+          buttonLabel: 'Download Pixelogy for macOS',
+          file: 'Pixelogy-macOS.dmg',
+          matcher: (n) => n === 'Pixelogy-macOS.dmg' || n.endsWith('_universal.dmg'),
+          meta: 'Universal binary for Apple Silicon (M1-M4) & Intel Macs (macOS 11+)',
+          alts: [],
+          stepsTitle: 'How to install on macOS (3 quick steps)',
+          steps: [
+            {
+              title: 'Open the DMG',
+              body: 'Double-click <code>Pixelogy-macOS.dmg</code> in your Downloads folder.',
+            },
+            {
+              title: 'Drag to Applications',
+              body: 'Drag the <strong>Pixelogy</strong> icon onto the <strong>Applications</strong> folder.',
+            },
+            {
+              title: 'First launch (unsigned MIT build)',
+              body: 'Unsigned MIT build (macOS 11+): open <strong>System Settings &rarr; Privacy &amp; Security &rarr; Open Anyway</strong>, or clear quarantine in Terminal with <code>xattr -cr /Applications/Pixelogy.app</code>.',
+            },
+          ],
+        },
+        windows: {
+          detectedLabel: 'Windows x64 detected',
+          buttonLabel: 'Download Pixelogy for Windows',
+          file: 'Pixelogy-Windows-Setup.exe',
+          matcher: (n) => n === 'Pixelogy-Windows-Setup.exe' || n.endsWith('_x64-setup.exe'),
+          meta: 'Standard Windows 10 / 11 64-bit installer (.exe)',
+          alts: [
+            {
+              label: 'Enterprise MSI (.msi)',
+              file: 'Pixelogy-Windows.msi',
+              matcher: (n) =>
+                n === 'Pixelogy-Windows.msi' ||
+                n.endsWith('_x64_en-US.msi') ||
+                n.endsWith('_x64.msi'),
+            },
+          ],
+          stepsTitle: 'How to install on Windows (3 quick steps)',
+          steps: [
+            {
+              title: 'Run the setup',
+              body: 'Double-click <code>Pixelogy-Windows-Setup.exe</code> in your Downloads folder.',
+            },
+            {
+              title: 'SmartScreen check',
+              body: 'If Windows SmartScreen appears, click <strong>More info</strong> and then <strong>Run anyway</strong>.',
+            },
+            {
+              title: 'Open any microscopy file',
+              body: 'Drop <code>.tif</code>, <code>.czi</code>, <code>.nd2</code>, <code>.svs</code>, <code>.gel</code>, or <code>.dcm</code> files into <strong>Pixelogy</strong> and export publication packs via native <strong>Save As...</strong>.',
+            },
+          ],
+        },
+        'linux-x64': {
+          detectedLabel: 'Linux x64 detected',
+          buttonLabel: 'Download for Ubuntu / Debian (.deb)',
+          file: 'Pixelogy-Linux-x64.deb',
+          matcher: (n) => n === 'Pixelogy-Linux-x64.deb' || n.endsWith('_amd64.deb'),
+          meta: 'Ubuntu / Debian x86_64 package (AppImage, RPM & Static HPC below)',
+          alts: [
+            {
+              label: 'Portable AppImage (x64)',
+              file: 'Pixelogy-Linux-x64.AppImage',
+              matcher: (n) => n === 'Pixelogy-Linux-x64.AppImage' || n.endsWith('_amd64.AppImage'),
+            },
+            {
+              label: 'Fedora / RHEL (.rpm x64)',
+              file: 'Pixelogy-Linux-x64.rpm',
+              matcher: (n) => n === 'Pixelogy-Linux-x64.rpm' || n.endsWith('.x86_64.rpm'),
+            },
+            {
+              label: 'Switch to Linux ARM64',
+              switchOs: 'linux-arm64',
+            },
+            {
+              label: 'Static HPC CLI',
+              switchOs: 'hpc',
+            },
+          ],
+          stepsTitle: 'How to run on Linux x64',
+          steps: [
+            {
+              title: 'Ubuntu / Debian',
+              body: 'Install with <code>sudo apt install ./Pixelogy-Linux-x64.deb</code>.',
+            },
+            {
+              title: 'Portable AppImage',
+              body: 'Run <code>chmod +x Pixelogy-Linux-x64.AppImage &amp;&amp; ./Pixelogy-Linux-x64.AppImage</code>. Without FUSE2, pass <code>--appimage-extract-and-run</code> or install <code>libfuse2t64</code>.',
+            },
+            {
+              title: 'Headless Slurm HPC',
+              body: 'Need zero-GUI batch processing on clusters? Switch to the <strong>HPC Cluster</strong> tab for the static musl binary.',
+            },
+          ],
+        },
+        'linux-arm64': {
+          detectedLabel: 'Linux ARM64 detected',
+          buttonLabel: 'Download for ARM64 Debian / Ubuntu (.deb)',
+          file: 'Pixelogy-Linux-arm64.deb',
+          matcher: (n) => n === 'Pixelogy-Linux-arm64.deb' || n.endsWith('_arm64.deb'),
+          meta: 'Ubuntu / Debian aarch64 package (RPM & x64 options below)',
+          alts: [
+            {
+              label: 'Fedora / RHEL (.rpm ARM64)',
+              file: 'Pixelogy-Linux-arm64.rpm',
+              matcher: (n) => n === 'Pixelogy-Linux-arm64.rpm' || n.endsWith('.aarch64.rpm'),
+            },
+            {
+              label: 'Switch to Linux x64',
+              switchOs: 'linux-x64',
+            },
+          ],
+          stepsTitle: 'How to run on Linux ARM64',
+          steps: [
+            {
+              title: 'Debian / Ubuntu ARM64',
+              body: 'Install with <code>sudo apt install ./Pixelogy-Linux-arm64.deb</code>.',
+            },
+            {
+              title: 'Fedora / RHEL ARM64',
+              body: 'Install with <code>sudo dnf install ./Pixelogy-Linux-arm64.rpm</code>.',
+            },
+            {
+              title: 'Wayland & X11 ready',
+              body: 'Runs natively with WebKitGTK 4.1 and zero Java or Python dependencies.',
+            },
+          ],
+        },
+        hpc: {
+          detectedLabel: 'Static Linux HPC CLI (Zero-GUI)',
+          buttonLabel: 'Download Static Linux HPC CLI (.tar.gz)',
+          file: 'pixelogy-hpc-linux-x64.tar.gz',
+          matcher: (n) => n === 'pixelogy-hpc-linux-x64.tar.gz',
+          meta: '100% statically linked musl x86_64 binary for Slurm / PBS / CentOS / Rocky / Ubuntu clusters',
+          alts: [
+            {
+              label: 'Linux x64 Desktop (.deb)',
+              switchOs: 'linux-x64',
+            },
+          ],
+          stepsTitle: 'How to run on Slurm / HPC (3 quick steps)',
+          steps: [
+            {
+              title: 'Extract anywhere (no root)',
+              body: 'Run <code>tar -xzf pixelogy-hpc-linux-x64.tar.gz &amp;&amp; ./pixelogy-hpc --version</code>. Zero glibc or module dependencies.',
+            },
+            {
+              title: 'Scan manuscript figures locally',
+              body: 'Run <code>./pixelogy-hpc scan-manuscript ./figures/ --json</code> (exits <code>4</code> on flagged duplicates or blot splices).',
+            },
+            {
+              title: 'Shard Slurm arrays',
+              body: 'Use <code>./pixelogy-hpc batch --manifest jobs.json --shard-index $SLURM_ARRAY_TASK_ID --shard-count 16 --out ./results</code>.',
+            },
+          ],
+        },
+      };
+
+      function readHashOS() {
+        const hash = window.location.hash.replace('#', '').toLowerCase();
+        if (hash === 'mac' || hash === 'macos') return 'mac';
+        if (hash === 'win' || hash === 'windows') return 'windows';
+        if (hash === 'linux-arm64' || hash === 'arm64') return 'linux-arm64';
+        if (hash === 'linux' || hash === 'linux-x64') return 'linux-x64';
+        if (hash === 'hpc' || hash === 'slurm') return 'hpc';
+        return null;
+      }
+
+      function detectHardwareOS() {
+        const platform = (
+          (navigator.userAgentData && navigator.userAgentData.platform) ||
+          navigator.platform ||
+          ''
+        ).toLowerCase();
+        const ua = (navigator.userAgent || '').toLowerCase();
+
+        if (
+          ua.includes('android') ||
+          platform.includes('android') ||
+          ua.includes('cros') ||
+          platform.includes('cros') ||
+          ua.includes('iphone') ||
+          ua.includes('ipad') ||
+          ua.includes('ipod')
+        ) {
+          return 'unknown';
+        }
+        if (platform.includes('win') || ua.includes('windows')) return 'windows';
+        if (platform.includes('mac') || ua.includes('macintosh') || ua.includes('mac os x')) {
+          return 'mac';
+        }
+        if (platform.includes('linux') || ua.includes('linux')) {
+          if (
+            platform.includes('arm') ||
+            platform.includes('aarch64') ||
+            ua.includes('aarch64') ||
+            ua.includes('arm64')
+          ) {
+            return 'linux-arm64';
+          }
+          return 'linux-x64';
+        }
+        return 'unknown';
+      }
+
+      let detectedHardwareOS = detectHardwareOS();
+      const initialHashOS = readHashOS();
+      let activeOS = initialHashOS || (detectedHardwareOS === 'unknown' ? 'mac' : detectedHardwareOS);
+      let userSelectedTab = Boolean(initialHashOS);
+      let releaseData = null;
+
+      function fmtMb(bytes) {
+        return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+      }
+
+      function safeDownloadUrl(rawUrl, fallbackFile) {
+        if (typeof rawUrl === 'string' && TRUSTED_DOWNLOAD_RE.test(rawUrl)) {
+          return rawUrl;
+        }
+        return `${LATEST_DL}${fallbackFile}`;
+      }
+
+      function resolveAsset(matcher, fallbackFile) {
+        if (releaseData && Array.isArray(releaseData.assets)) {
+          const exact = releaseData.assets.find((a) => a && typeof a.name === 'string' && a.name === fallbackFile);
+          const match =
+            exact ||
+            releaseData.assets.find((a) => a && typeof a.name === 'string' && matcher(a.name));
+          if (match) {
+            return {
+              url: safeDownloadUrl(match.browser_download_url, fallbackFile),
+              name: match.name,
+              size: typeof match.size === 'number' && match.size > 0 ? match.size : null,
+            };
+          }
+        }
+        return { url: `${LATEST_DL}${fallbackFile}`, name: fallbackFile, size: null };
+      }
+
+      function render() {
+        const cfg = CONFIGS[activeOS] || CONFIGS.mac;
+        const detectedLabel =
+          detectedHardwareOS === 'unknown'
+            ? 'Choose your platform'
+            : (CONFIGS[detectedHardwareOS] ? CONFIGS[detectedHardwareOS].detectedLabel : 'Choose your platform');
+        const tagText =
+          releaseData && typeof releaseData.tag_name === 'string' ? ` · ${releaseData.tag_name}` : '';
+
+        document.getElementById('detected-text').textContent = detectedLabel + tagText;
+
+        const macSizeEl = document.getElementById('mac-size-hint');
+        if (macSizeEl) {
+          const macAsset = resolveAsset(CONFIGS.mac.matcher, CONFIGS.mac.file);
+          macSizeEl.textContent = macAsset.size ? `${fmtMb(macAsset.size)} macOS` : '< 35 MB macOS';
+        }
+
+        document.querySelectorAll('.os-tab').forEach((btn) => {
+          const isActive = btn.dataset.os === activeOS;
+          btn.classList.toggle('active', isActive);
+          btn.setAttribute('aria-selected', String(isActive));
+        });
+
+        const primary = resolveAsset(cfg.matcher, cfg.file);
+        document.getElementById('primary-btn').href = primary.url;
+        document.getElementById('primary-label').textContent = cfg.buttonLabel;
+
+        const metaEl = document.getElementById('primary-meta');
+        metaEl.textContent = '';
+        const strongName = document.createElement('strong');
+        strongName.textContent = primary.name;
+        metaEl.appendChild(strongName);
+        const sizeSuffix = primary.size ? ` (${fmtMb(primary.size)})` : '';
+        metaEl.appendChild(document.createTextNode(`${sizeSuffix} · ${cfg.meta}`));
+
+        const altContainer = document.getElementById('alt-links');
+        altContainer.textContent = '';
+        cfg.alts.forEach((alt) => {
+          if (alt.switchOs) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'alt-chip';
+            btn.textContent = alt.label;
+            btn.addEventListener('click', () => {
+              userSelectedTab = true;
+              activeOS = alt.switchOs;
+              history.replaceState(null, '', `#${activeOS}`);
+              render();
+            });
+            altContainer.appendChild(btn);
+            return;
+          }
+          const item = resolveAsset(alt.matcher, alt.file);
+          const a = document.createElement('a');
+          a.className = 'alt-chip';
+          a.href = item.url;
+          a.textContent = alt.label + (item.size ? ` · ${fmtMb(item.size)}` : '');
+          altContainer.appendChild(a);
+        });
+
+        document.getElementById('steps-heading').textContent = cfg.stepsTitle;
+        const stepsGrid = document.getElementById('steps-grid');
+        stepsGrid.innerHTML = '';
+        cfg.steps.forEach((st, i) => {
+          const card = document.createElement('div');
+          card.className = 'step';
+          card.innerHTML =
+            `<span class="step-num">${i + 1}</span>` +
+            `<h3>${st.title}</h3>` +
+            `<p>${st.body}</p>`;
+          stepsGrid.appendChild(card);
+        });
+      }
+
+      const themeBtn = document.getElementById('theme-toggle');
+      const rootEl = document.documentElement;
+      function getEffectiveTheme() {
+        const explicit = rootEl.getAttribute('data-theme');
+        if (explicit === 'light' || explicit === 'dark') return explicit;
+        return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+          ? 'dark'
+          : 'light';
+      }
+      function updateThemeButton() {
+        const current = getEffectiveTheme();
+        themeBtn.textContent = current === 'dark' ? 'Light Print' : 'Dark Studio';
+      }
+      try {
+        const saved = localStorage.getItem('pixelogy:download-theme');
+        if (saved === 'light' || saved === 'dark') {
+          rootEl.setAttribute('data-theme', saved);
+        }
+      } catch {
+        // ignore storage errors
+      }
+      updateThemeButton();
+      themeBtn.addEventListener('click', () => {
+        const next = getEffectiveTheme() === 'dark' ? 'light' : 'dark';
+        rootEl.setAttribute('data-theme', next);
+        try {
+          localStorage.setItem('pixelogy:download-theme', next);
+        } catch {
+          // ignore
+        }
+        updateThemeButton();
+      });
+
+      document.querySelectorAll('.os-tab').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          userSelectedTab = true;
+          activeOS = btn.dataset.os;
+          history.replaceState(null, '', `#${activeOS}`);
+          render();
+        });
+      });
+
+      window.addEventListener('hashchange', () => {
+        const hashOS = readHashOS();
+        if (hashOS) {
+          userSelectedTab = true;
+          activeOS = hashOS;
+          render();
+        }
+      });
+
+      if (
+        detectedHardwareOS === 'linux-x64' &&
+        navigator.userAgentData &&
+        typeof navigator.userAgentData.getHighEntropyValues === 'function'
+      ) {
+        navigator.userAgentData
+          .getHighEntropyValues(['architecture'])
+          .then((hints) => {
+            if (hints && typeof hints.architecture === 'string' && hints.architecture.toLowerCase().includes('arm')) {
+              detectedHardwareOS = 'linux-arm64';
+              if (!userSelectedTab) {
+                activeOS = 'linux-arm64';
+              }
+              render();
+            }
+          })
+          .catch(() => {});
+      }
+
+      render();
+
+      fetch(`https://api.github.com/repos/${REPO}/releases/latest`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((json) => {
+          if (json && typeof json.tag_name === 'string') {
+            releaseData = json;
+            document.getElementById('release-status').textContent =
+              `Latest version: ${json.tag_name} · MIT Open Source`;
+            render();
+          }
+        })
+        .catch(() => {});
+    </script>
+  </body>
+</html>

@@ -1,0 +1,45 @@
+{
+  "name": "pixelogy",
+  "version": "0.2.0",
+  "private": true,
+  "description": "MIT-licensed compact (< 35 MB) Rust bio-imaging workbench for Desktop, Browser, and Slurm HPC (0-bit drift): Display != Quantification integrity, 100% local manuscript error screening, macro-free AI recipes with 45 MCP tools, and live Open BioSuite handoffs (pStash, SigCurve, FlowCyto).",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jameshyojaelee/Pixelogy.git"
+  },
+  "homepage": "https://github.com/jameshyojaelee/Pixelogy#readme",
+  "bugs": {
+    "url": "https://github.com/jameshyojaelee/Pixelogy/issues"
+  },
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev -w @pixelogy/web",
+    "build:wasm": "wasm-pack build crates/pixelogy-wasm --target web --out-dir ../../packages/pixelogy-data/wasm --out-name pixelogy_wasm && rm -f packages/pixelogy-data/wasm/.gitignore",
+    "build:packages": "npm run build -w @pixelogy/data && npm run build -w @pixelogy/gpu && npm run build -w @pixelogy/core && npm run build -w @pixelogy/plugin-sdk && npm run build -w @pixelogy/mcp-server && npm run build -w @pixelogy/cli",
+    "build:web": "npm run build -w @pixelogy/web",
+    "build": "npm run build:wasm && npm run build:packages && npm run build:web",
+    "typecheck": "npm run typecheck -w @pixelogy/data && npm run typecheck -w @pixelogy/gpu && npm run typecheck -w @pixelogy/core && npm run typecheck -w @pixelogy/plugin-sdk && npm run typecheck -w @pixelogy/mcp-server && npm run typecheck -w @pixelogy/cli && npm run typecheck -w @pixelogy/web",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:ui": "npm run test:ui -w @pixelogy/web",
+    "test:rust": "cargo test --workspace",
+    "test:desktop": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml",
+    "test:wasm": "wasm-pack test --headless --chrome --release crates/pixelogy-wasm",
+    "lint:licenses": "cargo deny check licenses && cargo deny --manifest-path apps/desktop/src-tauri/Cargo.toml check licenses",
+    "clean:rust": "bash scripts/clean-target.sh"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

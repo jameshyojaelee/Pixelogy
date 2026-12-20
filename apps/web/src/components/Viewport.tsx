@@ -1,0 +1,1214 @@
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointer,
+} from 'react'
+import {
+  extractOrthoSlice,
+  createTileRenderer,
+  SpringCameraController,
+  type ChannelRenderConfig,
+  type RenderOverlayState,
+  type ViewportCamera,
+  type TileRenderer,
+} from '@pixelogy/gpu'
+import { Box, Maximize, Minus, Plus, Scan } from 'lucide-react'
+import { motion, useReducedMotion } from 'framer-motion'
+import {
+  clamp,
+  effectivePixelSize,
+  modes,
+  project,
+  type Roi,
+  type Dataset,
+  type Stage,
+  type Samples,
+} from '../lib/model'
+import {
+  hitRoi,
+  isPolygonRoi,
+  magicWandRegion,
+  polygonBounds,
+  simplifyPolylineRdp,
+} from '../lib/measure'
+import type { Session } from '../studio'
+import { ScientificOverlay } from './ScientificOverlay'
+import { BRUSH_CLASS_PALETTE } from './PixelClassifierPanel'
+import { IconButton } from './Shell'
+import { Volume3D } from './Volume3D'
+
+export interface ViewportProps {
+  v: Session
+  labels?: Uint32Array
+  onPickStainRgb?: (slot: 0 | 1, rgb: [number, number, number]) => void
+  onUpdateStage?: (patch: Partial<Stage>) => void
+  onAddBandPeak?: (laneIdx: number, y: number) => void
+  onRemoveBandPeak?: (laneIdx: number, y: number) => void
+  onNudgeLane?: (laneIdx: number, dx: number) => void
+}
+
+type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'p1' | 'p2'
+
+function upload(r: TileRenderer, width: number, height: number, images: Samples[]) {
+  r.replacePlanes(images.map((data, channel) => ({ channel, width, height, data })))
+}
+function display(
+  r: TileRenderer,
+  d: Dataset,
+  s: Stage,
+  labels?: Uint32Array,
+  stainOd?: Float32Array,
+  isFloatPlane = false,
+) {
+  if (stainOd) {
+    let maxOd = 0.25
+    for (let i = 0; i < stainOd.length; i += 4) {
+      const v = stainOd[i]!
+      if (Number.isFinite(v) && v > maxOd) maxOd = v
+    }
+    r.setChannels([
+      {
+        channel: 0,
+        visible: true,
+        lut: 'grays-inverted',
+        displayMin: 0,
+        displayMax: Math.min(2.5, Math.max(0.4, maxOd)),
+        gamma: 1,
+        detectorFloor: 0,
+        detectorCeiling: 3.4e38,
+        hiLo: false,
+      },
+    ])
+    r.setOverlays({
+      hiLo: false,
+      cvd: s.cvd ? 'deuteranopia' : 'none',
+      blendMode: 'additive',
+      labels: s.mask ? labels : undefined,
+      contours: s.mask,
+    })
+    return
+  }
+  const sum = s.projection === 'Sum' ? d.planes.length : 1
+  const validDetector = !isFloatPlane && Number.isFinite(d.ceiling) && s.projection === 'Slice'
+  const channels: ChannelRenderConfig[] = s.channels.map((c, channel) => ({
+    channel,
+    visible: c.visible,
+    lut: c.lut.toLowerCase() as ChannelRenderConfig['lut'],
+    displayMin: c.min * sum,
+    displayMax: Math.max(c.max, c.min + Math.max(1, Math.abs(c.min)) * 0.000001) * sum,
+    gamma: c.gamma,
+    detectorFloor: 0,
+    detectorCeiling: validDetector ? d.ceiling : 3.4e38,
+    hiLo: validDetector && s.hilo,
+  }))
+  const overlay: RenderOverlayState = {
+    hiLo: validDetector && s.hilo,
+    cvd: s.cvd ? 'deuteranopia' : 'none',
+    blendMode: 'additive',
+    labels: s.mask ? labels : undefined,
+    contours: s.mask,
+  }
+  r.setChannels(channels)
+  r.setOverlays(overlay)
+}
+
+// Re-render directly from native planes. The source image never depends on a screenshot or camera.
+export function stainPlane(v: Session) {
+  if (v.split || v.d.mode !== modes[3] || v.s.stainView === 'RGB') return undefined
+  const stains = v.wasmSnap?.histology ?? v.wasmSnap?.pixelFallback
+  return v.s.stainView === 'primary' ? stains?.stain1Od : stains?.stain2Od
+}
+export async function preview(
+  d: Dataset,
+  s: Stage,
+  size: number,
+  annotated = false,
+  excluded: Roi[] = [],
+  od?: Float32Array,
+) {
+  const r = createTileRenderer()
+  await r.init()
+  try {
+    const activePlanes = od ? [od] : project(d, s.z, s.projection)
+    const isFloatPlane = activePlanes.some((p) => p instanceof Float32Array)
+    upload(r, d.width, d.height, activePlanes)
+    display(r, d, { ...s, hilo: annotated, mask: false, cvd: false }, undefined, od, isFloatPlane)
+    const scale = Math.min(1, (size - (annotated ? 36 : 0)) / Math.max(d.width, d.height))
+    const w = Math.max(1, Math.round(d.width * scale)),
+      h = Math.max(1, Math.round(d.height * scale))
+    r.setCamera({ zoom: scale, panX: 0, panY: 0 })
+    const pixels = r.renderToPixels(w, h)
+    const canvas = document.createElement('canvas')
+    canvas.width = w
+    canvas.height = h + (annotated ? 36 : 0) + (excluded.length ? 24 : 0)
+    const g = canvas.getContext('2d')!
+    g.fillStyle = '#111214'
+    g.fillRect(0, 0, w, canvas.height)
+    const offset = excluded.length ? 24 : 0
+    g.putImageData(new ImageData(new Uint8ClampedArray(pixels), w, h), 0, offset)
+    g.fillStyle = 'white'
+    g.font = 'bold 16px sans-serif'
+    g.textAlign = 'center'
+    for (const lane of excluded) g.fillText('X', (lane.x + lane.w / 2) * scale, 18)
+    if (annotated) {
+      g.translate(0, offset)
+      g.strokeStyle = '#ffbd44'
+      for (const roi of s.rois) {
+        if (roi.hidden) continue
+        const x = roi.x * scale,
+          y = roi.y * scale,
+          rw = roi.w * scale,
+          rh = roi.h * scale
+        g.beginPath()
+        if (isPolygonRoi(roi) && roi.points) {
+          g.moveTo(roi.points[0]![0] * scale, roi.points[0]![1] * scale)
+          for (let pi = 1; pi < roi.points.length; pi++) {
+            g.lineTo(roi.points[pi]![0] * scale, roi.points[pi]![1] * scale)
+          }
+          g.closePath()
+        } else if (roi.kind === 'Oval') g.ellipse(x + rw / 2, y + rh / 2, rw / 2, rh / 2, 0, 0, 2 * Math.PI)
+        else if (roi.kind === 'Line') {
+          g.moveTo(x, y)
+          g.lineTo(x + rw, y + rh)
+        } else g.rect(x, y, rw, rh)
+        g.stroke()
+      }
+      const ch = s.channels.find((c) => c.visible) ?? s.channels[0]
+      g.textAlign = 'left'
+      g.font = '11px monospace'
+      g.fillText(
+        'XY 0,0 → ' +
+          d.width +
+          ',' +
+          d.height +
+          ' · ' +
+          (od ? s.stain + ' OD' : ch.lut + ' ' + ch.min + '…' + ch.max),
+        6,
+        h + 14,
+      )
+      const length = Math.min(100, Math.floor((w * 0.25) / scale))
+      g.fillRect(6, h + 25, length * scale, 2)
+      const pxSize = effectivePixelSize(d, s)
+      g.fillText(
+        pxSize ? (length * pxSize).toFixed(2) + ' µm' : length + ' px',
+        12 + length * scale,
+        h + 30,
+      )
+    }
+    return canvas.toDataURL('image/png')
+  } finally {
+    r.dispose()
+  }
+}
+
+function Orthogonal({ d, s, axis }: { d: Dataset; s: Stage; axis: 'XZ' | 'YZ' }) {
+  const ref = useRef<HTMLCanvasElement>(null)
+  useEffect(() => {
+    let disposed = false
+    const r = createTileRenderer(),
+      w = axis === 'XZ' ? d.width : d.height,
+      h = d.planes.length
+    void r.init().then(() => {
+      if (disposed) return
+      const planes = d.names.map((_, ch) =>
+        extractOrthoSlice(
+          d.planes.map((slice) => slice[ch]),
+          d.width,
+          d.height,
+          axis === 'XZ' ? 'xz' : 'yz',
+          Math.floor((axis === 'XZ' ? d.height : d.width) / 2),
+        ),
+      )
+      const isFloatPlane = planes.some((p) => p instanceof Float32Array)
+      upload(r, w, h, planes)
+      display(r, d, { ...s, projection: 'Slice', mask: false }, undefined, undefined, isFloatPlane)
+      ref
+        .current!.getContext('2d')!
+        .putImageData(new ImageData(new Uint8ClampedArray(r.renderToPixels(w, h)), w, h), 0, 0)
+    })
+    return () => {
+      disposed = true
+      r.dispose()
+    }
+  }, [axis, d, s])
+  return (
+    <div>
+      <canvas ref={ref} width={axis === 'XZ' ? d.width : d.height} height={d.planes.length} />
+      <span>{axis} · center</span>
+    </div>
+  )
+}
+
+function SplitGrid({
+  d,
+  s,
+  planes,
+  hover,
+  view,
+}: {
+  d: Dataset
+  s: Stage
+  planes: Samples[]
+  hover: { x: number; y: number } | null
+  view: ViewportCamera
+}) {
+  const tiles = useMemo(() => [...s.channels.flatMap((c, i) => (c.visible ? [i] : [])), -1], [s.channels])
+  const columns = Math.ceil(Math.sqrt(tiles.length))
+  const refs = useRef(new Map<number, HTMLCanvasElement>())
+  const [renderer, setRenderer] = useState<TileRenderer>()
+  useEffect(() => {
+    let disposed = false
+    const r = createTileRenderer()
+    void r.init().then(() => {
+      if (disposed) r.dispose()
+      else setRenderer(r)
+    })
+    return () => {
+      disposed = true
+      r.dispose()
+    }
+  }, [])
+  useLayoutEffect(() => {
+    if (renderer) upload(renderer, d.width, d.height, planes)
+  }, [renderer, planes, d.width, d.height])
+  useLayoutEffect(() => {
+    if (!renderer) return
+    const scale = window.devicePixelRatio || 1
+    renderer.setCamera({ zoom: view.zoom * scale, panX: view.panX * scale, panY: view.panY * scale })
+    const isFloatPlane = planes.some((p) => p instanceof Float32Array)
+    for (const idx of tiles) {
+      const canvas = refs.current.get(idx)
+      if (!canvas) continue
+      const width = (canvas.width = Math.max(1, Math.round(canvas.clientWidth * scale)))
+      const height = (canvas.height = Math.max(1, Math.round(canvas.clientHeight * scale)))
+      display(
+        renderer,
+        d,
+        idx === -1 ? s : { ...s, channels: s.channels.map((c, j) => ({ ...c, visible: j === idx })) },
+        undefined,
+        undefined,
+        isFloatPlane,
+      )
+      const pixels = renderer.renderToPixels(width, height)
+      canvas.getContext('2d')?.putImageData(new ImageData(new Uint8ClampedArray(pixels), width, height), 0, 0)
+    }
+  }, [view, renderer, s, d, tiles, planes])
+  return (
+    <div
+      className="split-grid"
+      style={{ gridTemplateColumns: 'repeat(' + columns + ',minmax(0,1fr))', gridAutoRows: 'minmax(0,1fr)' }}
+    >
+      {tiles.map((idx) => (
+        <div className="split-tile" key={idx}>
+          <canvas
+            ref={(el) => {
+              if (el) refs.current.set(idx, el)
+              else refs.current.delete(idx)
+            }}
+          />
+          {hover && (
+            <div
+              className="crosshair"
+              style={{
+                left: view.panX + (hover.x + 0.5) * view.zoom,
+                top: view.panY + (hover.y + 0.5) * view.zoom,
+              }}
+            />
+          )}
+          <span className="split-label">
+            {idx === -1 ? 'Merge' : d.names[idx]}
+            {hover && idx >= 0 ? ' · ' + planes[idx][hover.y * d.width + hover.x] : ''}
+          </span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function applyResize(r: Roi, handle: ResizeHandle, x: number, y: number, width: number, height: number): Roi {
+  if (r.kind === 'Line') {
+    const x2 = r.x + r.w
+    const y2 = r.y + r.h
+    if (handle === 'p1') {
+      const nx = clamp(x, 0, width - 1)
+      const ny = clamp(y, 0, height - 1)
+      return { ...r, x: nx, y: ny, w: x2 - nx, h: y2 - ny }
+    }
+    const nx2 = clamp(x, 0, width - 1)
+    const ny2 = clamp(y, 0, height - 1)
+    return { ...r, w: nx2 - r.x, h: ny2 - r.y }
+  }
+  let x0 = r.x,
+    y0 = r.y,
+    x1 = r.x + r.w,
+    y1 = r.y + r.h
+  if (handle.includes('w')) x0 = clamp(x, 0, x1 - 2)
+  if (handle.includes('e')) x1 = clamp(x + 1, x0 + 2, width)
+  if (handle.includes('n')) y0 = clamp(y, 0, y1 - 2)
+  if (handle.includes('s')) y1 = clamp(y + 1, y0 + 2, height)
+  return { ...r, x: x0, y: y0, w: Math.max(2, x1 - x0), h: Math.max(2, y1 - y0) }
+}
+
+const HANDLE_CURSORS: Record<ResizeHandle, string> = {
+  nw: 'nwse-resize',
+  se: 'nwse-resize',
+  ne: 'nesw-resize',
+  sw: 'nesw-resize',
+  n: 'ns-resize',
+  s: 'ns-resize',
+  e: 'ew-resize',
+  w: 'ew-resize',
+  p1: 'move',
+  p2: 'move',
+}
+
+function roiPathD(r: Roi, panX: number, panY: number, zoom: number): string {
+  const ring = (pts: readonly [number, number][]) =>
+    pts
+      .map(([px, py], idx) => `${idx === 0 ? 'M' : 'L'}${(panX + px * zoom).toFixed(1)},${(panY + py * zoom).toFixed(1)}`)
+      .join(' ') + ' Z'
+  const parts = [ring(r.points ?? [])]
+  if (r.subtractPoints) {
+    for (const hole of r.subtractPoints) {
+      if (hole.length >= 3) parts.push(ring(hole))
+    }
+  }
+  return parts.join(' ')
+}
+
+function translatePolygonRoi(r: Roi, dx: number, dy: number, width: number, height: number): Roi {
+  const clampDx = clamp(dx, -r.x, width - (r.x + r.w))
+  const clampDy = clamp(dy, -r.y, height - (r.y + r.h))
+  const shift = (pts: [number, number][]): [number, number][] =>
+    pts.map(([px, py]) => [px + clampDx, py + clampDy])
+  const nextPts = r.points ? shift(r.points) : undefined
+  const nextHoles = r.subtractPoints ? r.subtractPoints.map(shift) : undefined
+  return {
+    ...r,
+    x: r.x + clampDx,
+    y: r.y + clampDy,
+    points: nextPts,
+    subtractPoints: nextHoles,
+  }
+}
+
+export function Viewport({
+  v,
+  labels,
+  onPickStainRgb,
+  onUpdateStage,
+  onAddBandPeak,
+  onRemoveBandPeak,
+  onNudgeLane,
+}: ViewportProps) {
+  const { d, s } = v
+  const ref = useRef<HTMLCanvasElement>(null)
+  const viewport = useRef<HTMLDivElement>(null)
+  const [renderer, setRenderer] = useState<TileRenderer>()
+  const [view, setView] = useState<ViewportCamera>({ panX: 0, panY: 0, zoom: 1 })
+  const [draft, setDraft] = useState<Roi>()
+  const [polyDraft, setPolyDraft] = useState<[number, number][]>([])
+  const [hoverPt, setHoverPt] = useState<{ x: number; y: number } | null>(null)
+  const drag = useRef<{
+    x: number
+    y: number
+    roi?: Roi
+    index?: number
+    pan?: boolean
+    lastClientX?: number
+    lastClientY?: number
+    handle?: ResizeHandle
+    vertex?: number
+    freehand?: [number, number][]
+    brush?: { lastX: number; lastY: number }
+    laneNudge?: { laneIdx: number; startX: number; baseDx: number }
+  } | null>(null)
+  const reduced = useReducedMotion()
+  const ctrl = useMemo(() => new SpringCameraController(undefined, !!reduced), [reduced])
+  const planes = useMemo(() => project(d, s.z, s.projection), [d, s.z, s.projection])
+  const isFloatPlane = useMemo(() => planes.some((p) => p instanceof Float32Array), [planes])
+  const tileCount = v.split ? s.channels.filter((c) => c.visible).length + 1 : 0
+  const stainOd = stainPlane(v)
+  const frame = useRef(0),
+    space = useRef(false)
+  const backendRef = useRef<string>('')
+  const syncBackend = (r: TileRenderer) => {
+    if (backendRef.current !== r.backend) {
+      backendRef.current = r.backend
+      v.setBackend(r.backend)
+    }
+  }
+  const dpi = () => window.devicePixelRatio || 1
+  const pixSize = effectivePixelSize(d, s)
+
+  const patchStage = (patch: Partial<Stage>) => {
+    if (onUpdateStage) onUpdateStage(patch)
+    else v.change(patch)
+  }
+
+  // Clear open polygon draft on tool switch or Escape
+  useEffect(() => {
+    setPolyDraft([])
+  }, [v.tool, d])
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (polyDraft.length > 0) setPolyDraft([])
+        if (s.stainPickSlot != null) patchStage({ stainPickSlot: null })
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [polyDraft.length, s.stainPickSlot])
+  useEffect(() => {
+    const r = createTileRenderer()
+    let disposed = false
+    void r
+      .init(ref.current!)
+      .then(() => {
+        if (disposed) {
+          r.dispose()
+          return
+        }
+        setRenderer(r)
+        syncBackend(r)
+      })
+      .catch((err) => {
+        if (!disposed) v.u.notify('Renderer failed: ' + String(err))
+      })
+    return () => {
+      disposed = true
+      setRenderer(undefined)
+      r.clear()
+      r.dispose()
+    }
+  }, [])
+  useLayoutEffect(() => {
+    if (!renderer) return
+    if (stainOd) upload(renderer, d.width, d.height, [stainOd])
+    else upload(renderer, d.width, d.height, planes)
+  }, [renderer, d.width, d.height, planes, stainOd])
+  useLayoutEffect(() => {
+    if (!renderer) return
+    const el = ref.current
+    if (!v.split) {
+      if (!el || el.clientWidth < 2 || el.clientHeight < 2) return
+      const bw = Math.max(1, Math.round(el.clientWidth * dpi()))
+      const bh = Math.max(1, Math.round(el.clientHeight * dpi()))
+      if (el.width !== bw) el.width = bw
+      if (el.height !== bh) el.height = bh
+    }
+    display(renderer, d, v.colonies ? { ...s, mask: false } : s, labels, stainOd, isFloatPlane)
+    renderer.setCamera(ctrl.camera)
+    if (!v.split) {
+      renderer.render()
+      syncBackend(renderer)
+    }
+  }, [renderer, s, labels, ctrl, d, stainOd, isFloatPlane, v.split, v.colonies])
+  useEffect(() => {
+    const surface = viewport.current!
+    const el = ref.current!
+    const tile = surface.querySelector<HTMLCanvasElement>('.split-tile canvas') ?? el
+    if (!renderer) return
+    let last = performance.now()
+    const viewSize = () => {
+      const active = tileCount ? (surface.querySelector<HTMLCanvasElement>('.split-tile canvas') ?? tile) : el
+      const scale = dpi()
+      const w =
+        active.clientWidth >= 2 ? Math.max(1, Math.round(active.clientWidth * scale)) : Math.max(1, active.width)
+      const h =
+        active.clientHeight >= 2
+          ? Math.max(1, Math.round(active.clientHeight * scale))
+          : Math.max(1, active.height)
+      return { w, h }
+    }
+    function paint(t = performance.now()) {
+      cancelAnimationFrame(frame.current)
+      const c = ctrl.step(Math.max(0.001, Math.min(0.04, (t - last) / 1000)))
+      last = t
+      renderer!.setCamera(c)
+      if (!tileCount) {
+        renderer!.render()
+        syncBackend(renderer!)
+      }
+      setView({ zoom: c.zoom / dpi(), panX: c.panX / dpi(), panY: c.panY / dpi() })
+      if (ctrl.moving) frame.current = requestAnimationFrame(paint)
+    }
+    function fit(animate: boolean) {
+      const { w, h } = viewSize()
+      ctrl.focusOnROI(
+        { x: 0, y: 0, width: d.width, height: d.height },
+        w,
+        h,
+        Math.min((tileCount ? 14 : 56) * dpi(), w / 5, h / 5),
+        animate,
+      )
+      paint()
+    }
+    v.camera.current = (action) => {
+      const { w, h } = viewSize()
+      if (typeof action !== 'string') {
+        const rx = Math.min(action.x, action.x + action.w)
+        const ry = Math.min(action.y, action.y + action.h)
+        ctrl.focusOnROI(
+          { x: rx, y: ry, width: Math.max(8, Math.abs(action.w)), height: Math.max(8, Math.abs(action.h)) },
+          w,
+          h,
+          Math.min(48 * dpi(), w / 4, h / 4),
+          true,
+        )
+        paint()
+        return
+      }
+      if (action === 'fit') return fit(true)
+      if (action === 'native') ctrl.nativeZoom(w, h)
+      else
+        ctrl.zoomAt(
+          w / 2,
+          h / 2,
+          clamp(ctrl.target.zoom * (action === '+' ? 1.25 : 0.8), 0.005, 128),
+        )
+      paint()
+    }
+    function wheel(e: WheelEvent) {
+      if ((e.target as Element | null)?.closest('.volume3d')) return
+      e.preventDefault()
+      const b = (
+        (e.target as Element).closest('.split-tile')?.querySelector('canvas') ?? el
+      ).getBoundingClientRect()
+      ctrl.zoomAt(
+        (e.clientX - b.left) * dpi(),
+        (e.clientY - b.top) * dpi(),
+        clamp(ctrl.target.zoom * Math.exp(-e.deltaY * 0.002), 0.005, 128),
+      )
+      paint()
+    }
+    let fitted = false
+    const syncAndPaint = () => {
+      const active = tileCount ? (surface.querySelector<HTMLCanvasElement>('.split-tile canvas') ?? tile) : el
+      const cw = active.clientWidth
+      const ch = active.clientHeight
+      if (cw < 2 || ch < 2) return
+      if (!tileCount) {
+        const bw = Math.max(1, Math.round(cw * dpi()))
+        const bh = Math.max(1, Math.round(ch * dpi()))
+        if (el.width !== bw) el.width = bw
+        if (el.height !== bh) el.height = bh
+      }
+      if (!fitted) {
+        fitted = true
+        fit(false)
+      } else {
+        paint()
+      }
+    }
+    syncAndPaint()
+    let currentDpr = dpi()
+    let dprMql: MediaQueryList | null = null
+    const onDprChange = () => {
+      const nextDpr = dpi()
+      if (nextDpr !== currentDpr && nextDpr > 0) {
+        const ratio = nextDpr / currentDpr
+        currentDpr = nextDpr
+        ctrl.rescale(ratio)
+        syncAndPaint()
+      }
+      watchDpr()
+    }
+    const watchDpr = () => {
+      if (dprMql) {
+        dprMql.removeEventListener('change', onDprChange)
+        dprMql = null
+      }
+      if (typeof window.matchMedia === 'function') {
+        dprMql = window.matchMedia(`(resolution: ${currentDpr}dppx)`)
+        dprMql.addEventListener('change', onDprChange)
+      }
+    }
+    watchDpr()
+    const ro = new ResizeObserver(syncAndPaint)
+    const key = (e: KeyboardEvent) => {
+      if (e.code === 'Space') space.current = e.type === 'keydown'
+    }
+    const blur = () => {
+      space.current = false
+    }
+    const move = (e: PointerEvent) => {
+      const cur = drag.current
+      if (cur?.pan && surface.hasPointerCapture(e.pointerId)) {
+        const dx = (e.clientX - (cur.lastClientX ?? e.clientX)) * dpi()
+        const dy = (e.clientY - (cur.lastClientY ?? e.clientY)) * dpi()
+        cur.lastClientX = e.clientX
+        cur.lastClientY = e.clientY
+        if (dx !== 0 || dy !== 0) {
+          ctrl.panBy(dx, dy, false)
+          paint()
+        }
+      }
+    }
+    ro.observe(tile)
+    surface.addEventListener('wheel', wheel, { passive: false })
+    surface.addEventListener('pointermove', move)
+    window.addEventListener('blur', blur)
+    window.addEventListener('keydown', key)
+    window.addEventListener('keyup', key)
+    return () => {
+      if (dprMql) dprMql.removeEventListener('change', onDprChange)
+      ro.disconnect()
+      cancelAnimationFrame(frame.current)
+      surface.removeEventListener('wheel', wheel)
+      surface.removeEventListener('pointermove', move)
+      window.removeEventListener('blur', blur)
+      window.removeEventListener('keydown', key)
+      window.removeEventListener('keyup', key)
+    }
+  }, [renderer, ctrl, d.width, d.height, tileCount])
+
+  function formatPixelHud(x: number, y: number) {
+    const offset = y * d.width + x
+    const activeVal = d.planes[s.z][v.ch][offset]
+    const fmtVal = (val: number) => String(val)
+    const phys = pixSize
+      ? (() => {
+          const ux = x * pixSize
+          const uy = y * pixSize
+          return ux >= 1000 || uy >= 1000
+            ? ` · ${(ux / 1000).toFixed(2)}, ${(uy / 1000).toFixed(2)} mm`
+            : ` · ${ux.toFixed(2)}, ${uy.toFixed(2)} µm`
+        })()
+      : ' · px'
+    const extras = s.channels
+      .map((cfg, idx) => ({ cfg, idx }))
+      .filter(({ cfg, idx }) => cfg.visible && idx !== v.ch && planes[idx])
+      .map(({ idx }) => `${d.names[idx]} ${fmtVal(d.planes[s.z][idx][offset])}`)
+      .join(' · ')
+    const projTag = (d.timepoints?.length ?? 1) > 1 ? ' T ' + (s.t + 1) : ''
+    const primary = `${d.names[v.ch]} ${fmtVal(activeVal)} raw`
+    return `X ${x} Y ${y}${phys} Z ${s.z + 1}${projTag}   ·   ${primary}${extras ? '   ·   ' + extras : ''}`
+  }
+
+  function commitPolygon(pts: [number, number][]) {
+    if (pts.length < 3) {
+      setPolyDraft([])
+      return
+    }
+    const bounds = polygonBounds(pts, d.width, d.height)
+    const nextRoi: Roi = { kind: 'Polygon', ...bounds, points: pts }
+    const rs = [...s.rois, nextRoi]
+    v.rois(rs)
+    v.select(rs.length - 1)
+    setPolyDraft([])
+  }
+
+  function sampleStainRgb(cx: number, cy: number): [number, number, number] {
+    const slice = d.planes[s.z] ?? d.planes[0]!
+    const scale = Number.isFinite(d.ceiling) && d.ceiling > 0 ? 255 / d.ceiling : 1
+    const sums = [0, 0, 0]
+    let n = 0
+    for (let dy = -1; dy <= 1; dy++) {
+      const ny = clamp(cy + dy, 0, d.height - 1)
+      for (let dx = -1; dx <= 1; dx++) {
+        const nx = clamp(cx + dx, 0, d.width - 1)
+        const off = ny * d.width + nx
+        for (let c = 0; c < 3; c++) {
+          const chPlane = slice[c] ?? slice[0]!
+          sums[c] += chPlane[off]! * scale
+        }
+        n++
+      }
+    }
+    return [
+      Math.round(clamp(sums[0]! / n, 0, 255)),
+      Math.round(clamp(sums[1]! / n, 0, 255)),
+      Math.round(clamp(sums[2]! / n, 0, 255)),
+    ]
+  }
+
+  function pointer(e: ReactPointer<HTMLDivElement>) {
+    const el = e.currentTarget
+    if ((e.target as Element).closest('.camera,.volume3d')) {
+      setHoverPt(null)
+      v.setHud('')
+      return
+    }
+    const tile = (e.target as Element).closest('.split-tile')?.querySelector('canvas')
+    const b = (tile ?? el).getBoundingClientRect()
+    const p = ctrl.screenToImage((e.clientX - b.left) * dpi(), (e.clientY - b.top) * dpi())
+    const x = clamp(Math.floor(p.x), 0, d.width - 1),
+      y = clamp(Math.floor(p.y), 0, d.height - 1)
+    const inside = (!v.split || !!tile) && x === Math.floor(p.x) && y === Math.floor(p.y)
+    if (e.type === 'pointerdown') {
+      if (v.split) {
+        el.setPointerCapture(e.pointerId)
+        drag.current = { x, y, pan: true, lastClientX: e.clientX, lastClientY: e.clientY }
+        return
+      }
+      // 1. Histology Custom Stain Eyedropper mode
+      if (s.stainPickSlot != null && inside && e.button === 0) {
+        const slot = s.stainPickSlot
+        const rgb = sampleStainRgb(x, y)
+        onPickStainRgb?.(slot, rgb)
+        window.dispatchEvent(new CustomEvent('pixelogy-pick-stain', { detail: { slot, rgb } }))
+        patchStage({ stainPickSlot: null })
+        v.u.notify(`Sampled Stain ${slot + 1} RGB(${rgb.join(', ')})`)
+        return
+      }
+      // 2. Blot Lane Nudge header handle
+      const laneAttr = (e.target as Element).getAttribute('data-lane-nudge')
+      if (laneAttr != null && e.button === 0) {
+        const laneIdx = Number(laneAttr)
+        const baseDx = s.laneAdjustments?.[laneIdx]?.dx ?? 0
+        el.setPointerCapture(e.pointerId)
+        drag.current = { x, y, laneNudge: { laneIdx, startX: x, baseDx } }
+        return
+      }
+      // 3. Blot Alt+Click manual peak add / Alt+Shift+Click peak remove
+      if (d.mode === modes[0] && s.laneOverlay && e.altKey && inside && e.button === 0) {
+        const lanes = v.wasmSnap?.blot?.lanes ?? []
+        const laneIdx = lanes.findIndex((ln, idx) => {
+          const adjDx = s.laneAdjustments?.[idx]?.dx ?? 0
+          const half = Math.max(8, ln.lane.lane_width_px / 2)
+          const cx = ln.lane.initial_center_x + adjDx
+          return Math.abs(p.x - cx) <= half
+        })
+        if (laneIdx >= 0) {
+          const cur = s.laneAdjustments?.[laneIdx] ?? { dx: 0, addedPeaks: [], removedPeaks: [] }
+          if (e.shiftKey) {
+            if (onRemoveBandPeak) onRemoveBandPeak(laneIdx, y)
+            else {
+              patchStage({
+                laneAdjustments: {
+                  ...(s.laneAdjustments ?? {}),
+                  [laneIdx]: {
+                    ...cur,
+                    addedPeaks: cur.addedPeaks.filter((py) => Math.abs(py - y) > 10),
+                    removedPeaks: [...cur.removedPeaks, y],
+                  },
+                },
+              })
+            }
+            v.u.notify(`Removed band near y=${y} in Lane ${laneIdx + 1}`)
+          } else {
+            if (onAddBandPeak) onAddBandPeak(laneIdx, y)
+            else {
+              patchStage({
+                laneAdjustments: {
+                  ...(s.laneAdjustments ?? {}),
+                  [laneIdx]: {
+                    ...cur,
+                    addedPeaks: [...cur.addedPeaks, y],
+                  },
+                },
+              })
+            }
+            v.u.notify(`Added manual band at y=${y} in Lane ${laneIdx + 1}`)
+          }
+          return
+        }
+      }
+      // 4. Polygon vertex handle drag
+      const vertAttr = (e.target as Element).getAttribute('data-vertex')
+      if (vertAttr != null && v.selected >= 0 && s.rois[v.selected]?.points) {
+        el.setPointerCapture(e.pointerId)
+        drag.current = { x, y, roi: s.rois[v.selected], index: v.selected, vertex: Number(vertAttr) }
+        return
+      }
+      // 5. Box / Line resize handle drag
+      const handleAttr = (e.target as Element).getAttribute('data-handle') as ResizeHandle | null
+      if (handleAttr && v.selected >= 0 && s.rois[v.selected]) {
+        el.setPointerCapture(e.pointerId)
+        drag.current = { x, y, roi: s.rois[v.selected], index: v.selected, handle: handleAttr }
+        return
+      }
+      if (!inside && !space.current && e.button !== 1 && v.tool !== 'Pan' && v.tool !== 'Select') return
+
+      // 6. Brush Pixel Classifier painting stroke
+      if (v.tool === 'Brush' && !space.current && e.button === 0 && inside) {
+        el.setPointerCapture(e.pointerId)
+        v.brush.paintSegment(p.x, p.y, p.x, p.y)
+        drag.current = { x, y, brush: { lastX: p.x, lastY: p.y } }
+        return
+      }
+
+      // 6b. Magic Wand single-click flood-fill ROI
+      if (v.tool === 'Wand' && !space.current && e.button === 0 && inside) {
+        const wandRoi = magicWandRegion(planes[v.ch]!, d.width, d.height, x, y, s.wandTolerance)
+        if (wandRoi) {
+          const rs = [...s.rois, wandRoi]
+          v.rois(rs)
+          v.select(rs.length - 1)
+          v.u.notify(`Magic Wand selected ${wandRoi.name}`)
+        } else {
+          v.u.notify('Magic Wand found no contiguous region at this seed.')
+        }
+        return
+      }
+
+      // 7. Polygon vertex-by-vertex click drawing
+      if (v.tool === 'Polygon' && !space.current && e.button === 0 && inside) {
+        const pt: [number, number] = [p.x, p.y]
+        if (polyDraft.length >= 3) {
+          const first = polyDraft[0]!
+          const screenDist = Math.hypot((pt[0] - first[0]) * view.zoom, (pt[1] - first[1]) * view.zoom)
+          if (screenDist <= 9 || e.detail >= 2) {
+            commitPolygon(polyDraft)
+            return
+          }
+        }
+        setPolyDraft((prev) => [...prev, pt])
+        return
+      }
+
+      el.setPointerCapture(e.pointerId)
+      const index = s.rois.findLastIndex((r) => hitRoi(r, p.x, p.y, (4 * dpi()) / ctrl.camera.zoom))
+      const pan = space.current || e.button === 1 || v.tool === 'Pan' || (v.tool === 'Select' && index === -1)
+      if (v.tool === 'Select' && !space.current) {
+        v.select(index)
+        if (v.gate && e.button === 0) {
+          const id = inside ? v.wasmSnap?.segmentation?.wholeCellLabels?.[y * d.width + x] : 0
+          v.inspect(id ?? 0)
+          if (id) v.setTab('Analysis')
+        }
+      }
+      drag.current = pan
+        ? { x, y, pan, lastClientX: e.clientX, lastClientY: e.clientY }
+        : v.tool === 'Select'
+          ? { x, y, roi: s.rois[index], index }
+          : v.tool === 'Freehand'
+            ? { x, y, freehand: [[p.x, p.y]] }
+            : { x, y }
+    } else if (e.type === 'pointermove') {
+      setHoverPt(inside ? { x, y } : null)
+      v.setHud(inside ? formatPixelHud(x, y) : '')
+      const start = drag.current
+      if (!start || start.pan) return
+      if (start.brush) {
+        v.brush.paintSegment(start.brush.lastX, start.brush.lastY, p.x, p.y)
+        start.brush.lastX = p.x
+        start.brush.lastY = p.y
+        return
+      }
+      if (start.laneNudge) {
+        const nextDx = clamp(start.laneNudge.baseDx + (x - start.laneNudge.startX), -80, 80)
+        const li = start.laneNudge.laneIdx
+        if (onNudgeLane) onNudgeLane(li, nextDx)
+        else {
+          const cur = s.laneAdjustments?.[li] ?? { dx: 0, addedPeaks: [], removedPeaks: [] }
+          patchStage({
+            laneAdjustments: {
+              ...(s.laneAdjustments ?? {}),
+              [li]: { ...cur, dx: nextDx },
+            },
+          })
+        }
+        return
+      }
+      if (start.freehand) {
+        const last = start.freehand[start.freehand.length - 1]!
+        if (Math.hypot(p.x - last[0], p.y - last[1]) >= 1.5) {
+          start.freehand.push([clamp(p.x, 0, d.width - 1), clamp(p.y, 0, d.height - 1)])
+          const bounds = polygonBounds(start.freehand, d.width, d.height)
+          setDraft({ kind: 'Freehand', ...bounds, points: [...start.freehand] })
+        }
+        return
+      }
+      const r = start.roi
+      if (r && start.vertex != null && r.points) {
+        const nextPts = r.points.map((pt, vi) =>
+          vi === start.vertex ? ([clamp(p.x, 0, d.width - 1), clamp(p.y, 0, d.height - 1)] as [number, number]) : pt,
+        )
+        const bounds = polygonBounds(nextPts, d.width, d.height)
+        setDraft({ ...r, ...bounds, points: nextPts })
+      } else if (r && start.handle) {
+        setDraft(applyResize(r, start.handle, x, y, d.width, d.height))
+      } else if (r && isPolygonRoi(r)) {
+        setDraft(translatePolygonRoi(r, x - start.x, y - start.y, d.width, d.height))
+      } else if (r)
+        setDraft({
+          ...r,
+          x: clamp(
+            r.x + x - start.x,
+            Math.max(0, -r.w),
+            d.width - (r.kind === 'Line' ? 1 + Math.max(0, r.w) : r.w),
+          ),
+          y: clamp(
+            r.y + y - start.y,
+            Math.max(0, -r.h),
+            d.height - (r.kind === 'Line' ? 1 + Math.max(0, r.h) : r.h),
+          ),
+        })
+      else if (v.tool === 'Line')
+        setDraft({ kind: 'Line', x: start.x, y: start.y, w: x - start.x, h: y - start.y })
+      else
+        setDraft({
+          kind: v.tool as Roi['kind'],
+          x: Math.min(x, start.x),
+          y: Math.min(y, start.y),
+          w: Math.abs(x - start.x) + 1,
+          h: Math.abs(y - start.y) + 1,
+        })
+    } else {
+      if (e.type === 'pointerup' && drag.current?.freehand) {
+        const simplified = simplifyPolylineRdp(drag.current.freehand, 1.5)
+        if (simplified.length >= 3) {
+          const bounds = polygonBounds(simplified, d.width, d.height)
+          const nextRoi: Roi = { kind: 'Freehand', ...bounds, points: simplified }
+          const rs = [...s.rois, nextRoi]
+          v.rois(rs)
+          v.select(rs.length - 1)
+        }
+      } else if (e.type === 'pointerup' && draft) {
+        const index = drag.current?.index ?? s.rois.length
+        const rs = [...s.rois]
+        rs[index] = draft
+        v.rois(rs)
+        v.select(index)
+      }
+      drag.current = null
+      setDraft(undefined)
+    }
+  }
+  const { panX, panY, zoom } = view
+  function shape(r: Roi, index: number, className: string, showHandles = false) {
+    if (r.hidden) return null
+    const x = panX + r.x * zoom,
+      y = panY + r.y * zoom,
+      w = r.w * zoom,
+      h = r.h * zoom
+    const strokeStyle = r.color ? { stroke: r.color } : undefined
+    if (isPolygonRoi(r) && r.points) {
+      const showVertices = showHandles && r.points.length <= 48
+      return (
+        <g key={className + index} className={className + ' roi-poly'} style={strokeStyle}>
+          <path d={roiPathD(r, panX, panY, zoom)} fillRule="evenodd" />
+          {showVertices &&
+            r.points.map(([px, py], vi) => (
+              <circle
+                key={vi}
+                className="roi-vertex"
+                data-vertex={vi}
+                cx={panX + px * zoom}
+                cy={panY + py * zoom}
+                r={3.5}
+                style={{ pointerEvents: 'all', cursor: 'move' }}
+              />
+            ))}
+        </g>
+      )
+    }
+    const handlePts: Array<[ResizeHandle, number, number]> =
+      showHandles && r.kind === 'Line'
+        ? [
+            ['p1', x, y],
+            ['p2', x + w, y + h],
+          ]
+        : showHandles
+          ? [
+              ['nw', x, y],
+              ['n', x + w / 2, y],
+              ['ne', x + w, y],
+              ['e', x + w, y + h / 2],
+              ['se', x + w, y + h],
+              ['s', x + w / 2, y + h],
+              ['sw', x, y + h],
+              ['w', x, y + h / 2],
+            ]
+          : []
+    return (
+      <g key={className + index} className={className} style={strokeStyle}>
+        {r.kind === 'Line' ? (
+          <line x1={x} x2={x + w} y1={y} y2={y + h} />
+        ) : r.kind === 'Oval' ? (
+          <ellipse cx={x + w / 2} cy={y + h / 2} rx={w / 2} ry={h / 2} />
+        ) : (
+          <rect x={x} y={y} width={w} height={h} />
+        )}
+        {handlePts.map(([name, hx, hy]) => (
+          <circle
+            key={name}
+            className="roi-handle"
+            data-handle={name}
+            cx={hx}
+            cy={hy}
+            r={3.5}
+            style={{ pointerEvents: 'all', cursor: HANDLE_CURSORS[name] }}
+          />
+        ))}
+      </g>
+    )
+  }
+  const bar = pixSize ? 10 ** Math.floor(Math.log10((130 * pixSize) / zoom)) : 0
+  const blotLanes = d.mode === modes[0] && s.laneOverlay && !v.split ? (v.wasmSnap?.blot?.lanes ?? []) : []
+  return (
+    <div className="image-space">
+      <div
+        className={'viewport' + (s.stainPickSlot != null ? ' eyedropper-active' : '')}
+        ref={viewport}
+        onPointerDown={pointer}
+        onPointerMove={pointer}
+        onPointerUp={pointer}
+        onPointerCancel={pointer}
+        onDoubleClick={() => {
+          if (v.tool === 'Polygon' && polyDraft.length >= 3) commitPolygon(polyDraft)
+        }}
+        onPointerLeave={() => {
+          setHoverPt(null)
+          v.setHud('')
+        }}
+      >
+        <canvas
+          ref={ref}
+          aria-label="Scientific image"
+          className={'sensor ' + v.tool}
+          style={{
+            visibility:
+              (v.split && d.names.length > 1) || (s.volume3d && d.planes.length > 1) ? 'hidden' : 'visible',
+            clipPath: `inset(${panY}px calc(100% - ${panX + d.width * zoom}px) calc(100% - ${panY + d.height * zoom}px) ${panX}px)`,
+          }}
+        />
+        {s.volume3d && d.planes.length > 1 ? (
+          <Volume3D d={d} s={s} onClose={() => patchStage({ volume3d: false })} />
+        ) : v.split && d.names.length > 1 ? (
+          <SplitGrid view={view} d={d} s={s} planes={planes} hover={hoverPt} />
+        ) : (
+          <>
+            {s.projection === 'Slice' && <ScientificOverlay v={v} view={view} />}
+            <svg className="overlay">
+              {s.rois.map((r, i) => {
+                if (draft && drag.current?.index === i) return null
+                const isChosen = i === v.selected
+                return shape(r, i, isChosen ? 'chosen' : r.kind, isChosen)
+              })}
+              {v.pending.map((r, i) => shape(r, i, 'proposed'))}
+              {draft && shape(draft, 0, 'chosen', true)}
+              {polyDraft.length > 0 && (
+                <g className="chosen roi-poly">
+                  <polyline
+                    fill="none"
+                    points={[
+                      ...polyDraft,
+                      ...(hoverPt ? [[hoverPt.x, hoverPt.y] as [number, number]] : []),
+                    ]
+                      .map(([px, py]) => `${(panX + px * zoom).toFixed(1)},${(panY + py * zoom).toFixed(1)}`)
+                      .join(' ')}
+                  />
+                  {polyDraft.map(([px, py], vi) => (
+                    <circle
+                      key={vi}
+                      className="roi-vertex"
+                      cx={panX + px * zoom}
+                      cy={panY + py * zoom}
+                      r={vi === 0 ? 4.5 : 3}
+                    />
+                  ))}
+                </g>
+              )}
+              {blotLanes.length > 0 &&
+                v.tool === 'Select' &&
+                blotLanes.map((ln, li) => {
+                  const adjDx = s.laneAdjustments?.[li]?.dx ?? 0
+                  const cx = panX + (ln.lane.initial_center_x + adjDx) * zoom
+                  const topY = Math.max(10, panY + 6)
+                  return (
+                    <circle
+                      key={'lane-nudge-' + li}
+                      className="lane-nudge-handle"
+                      data-lane-nudge={li}
+                      cx={cx}
+                      cy={topY}
+                      r={5}
+                      style={{ pointerEvents: 'all', cursor: 'ew-resize' }}
+                    />
+                  )
+                })}
+              {v.tool === 'Brush' && hoverPt && (
+                <circle
+                  cx={panX + (hoverPt.x + 0.5) * zoom}
+                  cy={panY + (hoverPt.y + 0.5) * zoom}
+                  r={Math.max(3, v.brush.radius * zoom)}
+                  fill="none"
+                  stroke={
+                    v.brush.activeClass === 0
+                      ? '#f8fafc'
+                      : BRUSH_CLASS_PALETTE[v.brush.activeClass].hex
+                  }
+                  strokeWidth={1.6}
+                  strokeDasharray="3 2"
+                />
+              )}
+            </svg>
+          </>
+        )}
+        {s.stainPickSlot != null && (
+          <div className="eyedropper-banner">
+            Click specimen to sample Stain {s.stainPickSlot + 1} · Esc to cancel
+          </div>
+        )}
+        <div className="image-label">
+          {s.volume3d && d.planes.length > 1 ? '3D MIP · ' : ''}
+          {v.ortho ? 'XY · ' : ''}
+          {v.split && d.names.length > 1 ? 'Split · ' : ''}
+          {stainOd
+            ? (v.wasmSnap?.histology?.report.stain_names[s.stainView === 'primary' ? 0 : 1] ?? 'Stain') +
+              ' OD · '
+            : ''}
+          {d.width} × {d.height} · {d.sourceDtype}
+        </div>
+        {!!bar && !v.split && !s.volume3d && (
+          <div className="scalebar">
+            <i style={{ width: (bar / pixSize!) * zoom }} />
+            {bar >= 1000 ? `${bar / 1000} mm` : `${bar} µm`}
+          </div>
+        )}
+        <motion.div className="camera" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}>
+          <IconButton label="Zoom out" icon={Minus} click={() => v.camera.current('-')} />
+          <button title="Native pixels" onClick={() => v.camera.current('native')}>
+            {Math.round(zoom * dpi() * 100)}%
+          </button>
+          <IconButton label="Zoom in" icon={Plus} click={() => v.camera.current('+')} />
+          <IconButton label="Fit to view" icon={Maximize} click={() => v.camera.current('fit')} />
+          {d.names.length > 1 && (
+            <div className="view-choice">
+              <button aria-pressed={!v.split} onClick={() => v.setSplit(false)}>
+                Composite
+              </button>
+              <button
+                aria-label="Split channels (⇧S)"
+                aria-pressed={v.split}
+                title="Split channels (⇧S)"
+                onClick={() => v.setSplit(!v.split)}
+              >
+                Split
+              </button>
+            </div>
+          )}
+          {d.planes.length > 1 && (
+            <>
+              <IconButton
+                label="Orthogonal XY/XZ/YZ"
+                icon={Scan}
+                active={v.ortho}
+                click={() => v.setOrtho(!v.ortho)}
+              />
+              <IconButton
+                label="3D Volume MIP"
+                icon={Box}
+                active={!!s.volume3d}
+                click={() => patchStage({ volume3d: !s.volume3d })}
+              />
+            </>
+          )}
+        </motion.div>
+      </div>
+      {v.ortho && (
+        <div className="ortho">
+          <Orthogonal d={d} s={s} axis="XZ" />
+          <Orthogonal d={d} s={s} axis="YZ" />
+        </div>
+      )}
+    </div>
+  )
+}

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="pixelogy-title pixelogy-desc">
+  <title id="pixelogy-title">Pixelogy</title>
+  <desc id="pixelogy-desc">A precision 3x3 optical sensor aperture in deep slate, scientific cobalt, and ocean teal on a porcelain badge, centered on a calibrated amber focal pixel.</desc>
+  <defs>
+    <linearGradient id="porcelain" x1="0" y1="0" x2=".35" y2="1">
+      <stop stop-color="#FEFEFC"/>
+      <stop offset="1" stop-color="#EBF2F6"/>
+    </linearGradient>
+    <linearGradient id="aperture" gradientUnits="userSpaceOnUse" x1="112" y1="112" x2="400" y2="400">
+      <stop stop-color="#1D4ED8"/>
+      <stop offset=".5" stop-color="#0E7490"/>
+      <stop offset="1" stop-color="#0D9488"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#porcelain)" stroke="#CFDDE6" stroke-width="4"
+        d="M180 10H332C404 10 438 18 466 46S502 108 502 180V332C502 404 494 438 466 466S404 502 332 502H180C108 502 74 494 46 466S10 404 10 332V180C10 108 18 74 46 46S108 10 180 10Z"/>
+  <path fill="none" stroke="#89A5B8" stroke-width="10" stroke-linecap="round" d="M78 256H434M256 78V434"/>
+  <g fill="#173652">
+    <rect x="112" y="112" width="84" height="84" rx="18"/>
+    <rect x="316" y="112" width="84" height="84" rx="18"/>
+    <rect x="112" y="316" width="84" height="84" rx="18"/>
+    <rect x="316" y="316" width="84" height="84" rx="18"/>
+  </g>
+  <g fill="url(#aperture)">
+    <rect x="214" y="112" width="84" height="84" rx="18"/>
+    <rect x="112" y="214" width="84" height="84" rx="18"/>
+    <rect x="316" y="214" width="84" height="84" rx="18"/>
+    <rect x="214" y="316" width="84" height="84" rx="18"/>
+  </g>
+  <rect x="210" y="210" width="92" height="92" rx="22" fill="#173652" stroke="#FFFFFF" stroke-width="10"/>
+  <rect x="233" y="233" width="46" height="46" rx="11" fill="#F59E0B"/>
+</svg>
