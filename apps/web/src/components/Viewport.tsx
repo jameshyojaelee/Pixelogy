@@ -62,6 +62,7 @@ function display(
   labels?: Uint32Array,
   stainOd?: Float32Array,
   isFloatPlane = false,
+  showTransparency = false,
 ) {
   if (stainOd) {
     let maxOd = 0.25
@@ -108,6 +109,7 @@ function display(
     hiLo: validDetector && s.hilo,
     cvd: s.cvd ? 'deuteranopia' : 'none',
     blendMode: 'additive',
+    sourceAlpha: showTransparency ? d.pngDisplayAlpha : undefined,
     labels: s.mask ? labels : undefined,
     contours: s.mask,
   }
@@ -291,6 +293,7 @@ function SplitGrid({
         undefined,
         undefined,
         isFloatPlane,
+        true,
       )
       const pixels = renderer.renderToPixels(width, height)
       canvas.getContext('2d')?.putImageData(new ImageData(new Uint8ClampedArray(pixels), width, height), 0, 0)
@@ -501,7 +504,7 @@ export function Viewport({
       if (el.width !== bw) el.width = bw
       if (el.height !== bh) el.height = bh
     }
-    display(renderer, d, v.colonies ? { ...s, mask: false } : s, labels, stainOd, isFloatPlane)
+    display(renderer, d, v.colonies ? { ...s, mask: false } : s, labels, stainOd, isFloatPlane, true)
     renderer.setCamera(ctrl.camera)
     if (!v.split) {
       renderer.render()

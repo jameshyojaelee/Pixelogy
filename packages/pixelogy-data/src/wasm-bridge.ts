@@ -159,6 +159,7 @@ export interface DecodedImageResult {
   summary: DecodedImageSummary;
   provenance: RawProvenance;
   planes: DecodedPlane[];
+  pngDisplayAlpha?: Uint8Array;
 }
 
 export interface FixtureDescriptor {
@@ -964,6 +965,7 @@ interface WasmDecodedImageHandle {
   plane_meta_json(index: number): string;
   plane_pixels(index: number): unknown;
   plane_le_bytes(index: number): Uint8Array;
+  png_display_alpha(): Uint8Array;
   free(): void;
 }
 
@@ -1059,6 +1061,7 @@ interface PixelogyWasmModule {
   default: (moduleOrPath?: unknown) => Promise<unknown>;
   sniff_format_json(bytes: Uint8Array, filename_hint?: string): string;
   decode_bytes_wasm(bytes: Uint8Array, filename_hint?: string): WasmDecodedImageHandle;
+  decode_bytes_for_display_wasm(bytes: Uint8Array, filename_hint?: string): WasmDecodedImageHandle;
   list_fixtures_json(): string;
   generate_fixture_wasm(id: string): WasmGeneratedFixtureHandle;
   compute_bytes_provenance_json(bytes: Uint8Array): string;
@@ -1412,10 +1415,12 @@ export async function sniffFormatWasm(
 export async function decodeBytesWasm(
   bytes: Uint8Array,
   filenameHint?: string,
-  options?: { includeLeBytes?: boolean },
+  options?: { includeLeBytes?: boolean; includePngDisplayAlpha?: boolean },
 ): Promise<DecodedImageResult> {
   const mod = await ensureWasm();
-  const handle = mod.decode_bytes_wasm(bytes, filenameHint);
+  const handle = options?.includePngDisplayAlpha
+    ? mod.decode_bytes_for_display_wasm(bytes, filenameHint)
+    : mod.decode_bytes_wasm(bytes, filenameHint);
   try {
     const summary = JSON.parse(handle.summary_json()) as DecodedImageSummary;
     const provenance = JSON.parse(handle.provenance_json()) as RawProvenance;
@@ -1430,7 +1435,10 @@ export async function decodeBytesWasm(
       }
       planes.push(plane);
     }
-    return { summary, provenance, planes };
+    const pngDisplayAlpha = options?.includePngDisplayAlpha ? handle.png_display_alpha() : undefined;
+    return pngDisplayAlpha?.length
+      ? { summary, provenance, planes, pngDisplayAlpha }
+      : { summary, provenance, planes };
   } finally {
     handle.free();
   }

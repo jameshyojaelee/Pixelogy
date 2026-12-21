@@ -42,6 +42,14 @@ fn standard_channels(spp: usize, prefix: &str) -> Vec<ChannelMeta> {
 /// Decode a PNG image (8-bit or 16-bit grayscale/indexed/RGB/RGBA), preserving 16-bit precision
 /// and reading optional `pHYs` metric calibration chunks.
 pub fn decode_png(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> {
+    decode_png_with_alpha(bytes, name, None)
+}
+
+pub(crate) fn decode_png_with_alpha(
+    bytes: &[u8],
+    name: &str,
+    display_alpha: Option<&mut Vec<u8>>,
+) -> Result<DecodedImage, CodecError> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     // Expand palette/sub-byte pixels while preserving 16-bit depth faithfully
     decoder.set_transformations(png::Transformations::EXPAND);
@@ -74,6 +82,29 @@ pub fn decode_png(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         png::BitDepth::Sixteen => (PixelType::U16, 16u8, true),
         _ => (PixelType::U8, 8u8, false),
     };
+
+    if let Some(alpha) = display_alpha {
+        // EXPAND also decodes PNG tRNS into these layouts.
+        let samples = match frame_info.color_type {
+            png::ColorType::GrayscaleAlpha => 2,
+            png::ColorType::Rgba => 4,
+            _ => 0,
+        };
+        if samples != 0 {
+            if is_16bit {
+                let offset = (samples - 1) * 2;
+                alpha.extend(data.chunks_exact(samples * 2).map(|p| {
+                    let value = u16::from_be_bytes([p[offset], p[offset + 1]]);
+                    ((u32::from(value) + 128) / 257) as u8
+                }));
+            } else {
+                alpha.extend(data.chunks_exact(samples).map(|p| p[samples - 1]));
+            }
+            if alpha.iter().all(|&value| value == u8::MAX) {
+                *alpha = Vec::new();
+            }
+        }
+    }
 
     let mut metadata = BTreeMap::new();
     let (spp, pixels): (u16, PixelBuffer) = match (frame_info.color_type, is_16bit) {

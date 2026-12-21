@@ -55,6 +55,8 @@ export interface RenderOverlayState {
   hiLo?: boolean;
   cvd?: CvdMode;
   blendMode?: BlendMode;
+  /** Immutable row-major display opacity. Fully opaque is 255. */
+  sourceAlpha?: Uint8Array;
   /** Immutable row-major cell IDs. Replace the array on change. Zero is background. */
   labels?: Uint32Array;
   contours?: boolean;

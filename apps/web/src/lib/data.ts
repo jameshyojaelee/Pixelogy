@@ -263,13 +263,13 @@ function decodedToDataset(decoded: DecodedImageResult, name: string): Dataset {
   const white = Number.isFinite(ceiling) ? ceiling : 1
   const dtHours = cal?.time_increment_s && cal.time_increment_s > 0 ? cal.time_increment_s / 3600 : undefined
   const classified = classify(name, names.length, rgb, luminance / white)
-  // Keep native RGB balance. High-depth fluorescence may supply narrower acquisition windows.
-  const brightfieldRgb = rgb && (classified.mode === modes[3] || ceiling === 255)
+  // Keep PNG graphics and native RGB balance. Fluorescence may supply narrower acquisition windows.
+  const fullDisplayRange = !!decoded.pngDisplayAlpha || (rgb && (classified.mode === modes[3] || ceiling === 255))
   const midZ = Math.floor(planes.length / 2)
-  const displayMins = brightfieldRgb
+  const displayMins = fullDisplayRange
     ? names.map(() => 0)
     : channelIndices.map((ci) => metadata.channels[ci]?.display_min ?? 0)
-  const windows = brightfieldRgb
+  const windows = fullDisplayRange
     ? names.map(() => white)
     : channelIndices.map((ci, i) => {
         const min = displayMins[i] ?? 0
@@ -293,6 +293,7 @@ function decodedToDataset(decoded: DecodedImageResult, name: string): Dataset {
           : 'u' + metadata.effective_bit_depth,
     ...classified,
     planes,
+    ...(decoded.pngDisplayAlpha && { pngDisplayAlpha: decoded.pngDisplayAlpha }),
     names,
     ceiling,
     pixelSize,
@@ -567,7 +568,7 @@ export async function openSource(file: File): Promise<Dataset> {
   const bytes = await file.arrayBuffer()
   const ready = await ensureWasmReady()
   if (ready) {
-    const decoded = await decodeBytesWasm(new Uint8Array(bytes), file.name)
+    const decoded = await decodeBytesWasm(new Uint8Array(bytes), file.name, { includePngDisplayAlpha: true })
     return decodedToDataset(decoded, file.name)
   }
   const d = basicTiff(bytes, file.name)

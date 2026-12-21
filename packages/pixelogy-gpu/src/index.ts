@@ -56,6 +56,7 @@ export function createTileRenderer(preferred: 'auto' | GpuBackendKind = 'auto'):
   let backend: GpuBackendKind = 'canvas2d-fallback';
   let reason: string | undefined;
   let dest: Surface | undefined, stage: Surface | undefined, driver: Backend | undefined;
+  let alphaDriver: Backend | undefined;
   let generation = 0;
 
   function fallback(error: unknown) {
@@ -85,6 +86,11 @@ export function createTileRenderer(preferred: 'auto' | GpuBackendKind = 'auto'):
     if (!dest || !driver || !stage) return dest ? undefined : renderer.renderToPixels();
     if (!dest.width || !dest.height) return;
     const f = frame(scene, dest.width, dest.height);
+    if (f.overlays.sourceAlpha && stage !== dest) {
+      alphaDriver ??= canvasRenderer(dest);
+      alphaDriver.draw(f);
+      return;
+    }
     for (;;) {
       if (stage.width !== f.width) stage.width = f.width;
       if (stage.height !== f.height) stage.height = f.height;
@@ -101,7 +107,7 @@ export function createTileRenderer(preferred: 'auto' | GpuBackendKind = 'auto'):
 
   const renderer: TileRenderer = {
     get backend() {
-      return backend;
+      return scene.overlays.sourceAlpha ? 'canvas2d-fallback' : backend;
     },
     get fallbackReason() {
       return reason;
@@ -109,6 +115,8 @@ export function createTileRenderer(preferred: 'auto' | GpuBackendKind = 'auto'):
     async init(canvas) {
       const id = ++generation;
       driver?.dispose();
+      alphaDriver?.dispose();
+      alphaDriver = undefined;
       driver = stage = undefined;
       dest = canvas;
       reason = undefined;
@@ -199,6 +207,7 @@ export function createTileRenderer(preferred: 'auto' | GpuBackendKind = 'auto'):
       for (const input of inputs) scene.planes.set(input.channel, { ...input });
       if (dimsChanged) {
         scene.channels.clear();
+        scene.overlays = { ...scene.overlays, sourceAlpha: undefined };
         if (scene.overlays.labels && expectedWidth !== undefined && expectedHeight !== undefined) {
           if (scene.overlays.labels.length !== expectedWidth * expectedHeight) {
             scene.overlays = { ...scene.overlays, labels: undefined };
@@ -264,6 +273,8 @@ export function createTileRenderer(preferred: 'auto' | GpuBackendKind = 'auto'):
     dispose() {
       ++generation;
       driver?.dispose();
+      alphaDriver?.dispose();
+      alphaDriver = undefined;
       driver = stage = dest = undefined;
       renderer.clear();
       backend = 'canvas2d-fallback';

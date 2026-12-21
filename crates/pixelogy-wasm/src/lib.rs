@@ -11,7 +11,9 @@ pub mod v2_onnx;
 pub mod v2_preclinical_biophys;
 
 use js_sys::{Float32Array, Int16Array, Uint16Array, Uint32Array, Uint8Array};
-use pixelogy_codecs::{decode_bytes, sniff_format, DecodedImage, ImagePlane, PixelBuffer};
+use pixelogy_codecs::{
+    decode_bytes, decode_bytes_with_png_alpha, sniff_format, DecodedImage, ImagePlane, PixelBuffer,
+};
 use pixelogy_engine::assays::{
     quantify_clonogenic_plate, quantify_clonogenic_plate_with_mask, quantify_scratch_wound_series,
     quantify_scratch_wound_series_with_masks, quantify_spheroid, quantify_spheroid_with_mask,
@@ -307,6 +309,7 @@ fn plane_saturation_json(img: &DecodedImage, plane_index: usize) -> Result<Strin
 pub struct WasmDecodedImage {
     inner: DecodedImage,
     provenance: RawProvenance,
+    png_alpha: Vec<u8>,
 }
 
 #[wasm_bindgen]
@@ -324,6 +327,11 @@ impl WasmDecodedImage {
     /// Number of decoded 2D planes.
     pub fn plane_count(&self) -> usize {
         self.inner.planes.len()
+    }
+
+    /// Display opacity, separate from the raw planes and their provenance.
+    pub fn png_display_alpha(&self) -> Uint8Array {
+        Uint8Array::from(self.png_alpha.as_slice())
     }
 
     /// Plane dimensions & coordinates metadata JSON for plane `index`.
@@ -634,7 +642,27 @@ pub fn decode_bytes_wasm(
 ) -> Result<WasmDecodedImage, JsValue> {
     let inner = decode_bytes(bytes, filename_hint.as_deref()).map_err(to_js_err)?;
     let provenance = hash_decoded_image(&inner);
-    Ok(WasmDecodedImage { inner, provenance })
+    Ok(WasmDecodedImage {
+        inner,
+        provenance,
+        png_alpha: Vec::new(),
+    })
+}
+
+/// Decode image bytes with a separate display mask for transparent PNGs.
+#[wasm_bindgen]
+pub fn decode_bytes_for_display_wasm(
+    bytes: &[u8],
+    filename_hint: Option<String>,
+) -> Result<WasmDecodedImage, JsValue> {
+    let (inner, png_alpha) =
+        decode_bytes_with_png_alpha(bytes, filename_hint.as_deref()).map_err(to_js_err)?;
+    let provenance = hash_decoded_image(&inner);
+    Ok(WasmDecodedImage {
+        inner,
+        provenance,
+        png_alpha,
+    })
 }
 
 /// List metadata descriptors for all 5 bundled deterministic starter fixtures as JSON.

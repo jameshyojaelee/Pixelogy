@@ -163,6 +163,7 @@ export interface Dataset {
   height: number
   names: string[]
   planes: Samples[][] // [z][channel][y*width+x]. All display operations use separate buffers.
+  pngDisplayAlpha?: Uint8Array
   ceiling: number
   sourceDtype: string
   rgb?: boolean
