@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
 
 test.describe('Pixelogy Guide Book (/guide/)', () => {
-  test('renders all 9 chapters, diagrams, offline figures, search, and dual themes with 0px overflow', async ({
+  test('renders all 9 chapters, 6-box cheat sheet, FAQ, offline figures, live <mark> search, and dual themes with 0px overflow', async ({
     page,
   }) => {
     const errors: string[] = []
@@ -10,6 +10,8 @@ test.describe('Pixelogy Guide Book (/guide/)', () => {
     await page.goto('/guide/')
     await expect(page.getByRole('heading', { name: 'Pixelogy User Guide Book' })).toBeVisible()
     await expect(page.locator('section.chapter')).toHaveCount(9)
+    await expect(page.locator('#lab-cheat-sheet .cheat-box')).toHaveCount(6)
+    await expect(page.locator('.faq-list details')).toHaveCount(6)
 
     // Verify all 3 bundled offline WebP screenshots/charts loaded cleanly
     const imageStatuses = await page.locator('figure.figure img').evaluateAll((imgs) =>
@@ -40,17 +42,23 @@ test.describe('Pixelogy Guide Book (/guide/)', () => {
       }
     }
 
-    // Verify instant search modal (Cmd/Ctrl+K) finds INT-001 and InstanSeg
+    // Verify inline live search filters chapters, creates <mark.px-mark> highlights, and resets cleanly
     await page.setViewportSize({ width: 1440, height: 900 })
-    await page.locator('#search-trigger').click()
-    const input = page.locator('#search-input')
-    await expect(input).toBeVisible()
-    await input.fill('INT-001')
-    await expect(page.locator('#search-results .search-hit').first()).toContainText(/Integrity|INT-001/i)
-    await input.fill('InstanSeg')
-    await expect(page.locator('#search-results .search-hit').first()).toContainText(/ONNX|Spatial/i)
-    await page.locator('#search-results .search-hit').first().click()
-    await expect(page.locator('#search-backdrop')).toBeHidden()
+    const searchInput = page.locator('#guide-search')
+    await searchInput.fill('InstanSeg')
+    await expect(page.locator('#guide-search-bar')).toHaveClass(/visible/)
+    await expect(page.locator('#guide-search-summary')).toContainText('InstanSeg')
+    expect(await page.locator('mark.px-mark').count()).toBeGreaterThan(0)
+    expect(await page.locator('section.chapter.search-hidden').count()).toBeGreaterThan(0)
+    await page.locator('#guide-search-reset').click()
+    await expect(page.locator('#guide-search-bar')).not.toHaveClass(/visible/)
+    expect(await page.locator('mark.px-mark').count()).toBe(0)
+    expect(await page.locator('section.chapter.search-hidden').count()).toBe(0)
+
+    // Verify FAQ accordion opens cleanly
+    const firstFaq = page.locator('.faq-list details').first()
+    await firstFaq.locator('summary').click()
+    await expect(firstFaq).toHaveAttribute('open', '')
 
     // Verify mobile sidebar drawer opens and closes cleanly
     await page.setViewportSize({ width: 375, height: 812 })

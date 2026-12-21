@@ -5,14 +5,6 @@ if (/\/guide$/.test(window.location.pathname)) {
   )
 }
 
-interface SearchEntry {
-  id: string
-  title: string
-  chapterTitle: string
-  text: string
-  searchBlob: string
-}
-
 function initTheme(): void {
   const root = document.documentElement
   const btn = document.getElementById('theme-toggle')
@@ -58,7 +50,7 @@ function initTheme(): void {
   })
 }
 
-function initMobileDrawer(): { close: () => void } {
+function initMobileDrawer(): { close: () => void; isOpen: () => boolean } {
   const sidebar = document.getElementById('guide-sidebar')
   const menuBtn = document.getElementById('menu-toggle')
   const backdrop = document.getElementById('drawer-backdrop')
@@ -71,8 +63,7 @@ function initMobileDrawer(): { close: () => void } {
   }
 
   menuBtn?.addEventListener('click', () => {
-    const isOpen = sidebar?.classList.contains('open') ?? false
-    setOpen(!isOpen)
+    setOpen(!(sidebar?.classList.contains('open') ?? false))
   })
 
   backdrop?.addEventListener('click', () => setOpen(false))
@@ -81,11 +72,10 @@ function initMobileDrawer(): { close: () => void } {
     link.addEventListener('click', () => setOpen(false))
   })
 
-  window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') setOpen(false)
-  })
-
-  return { close: () => setOpen(false) }
+  return {
+    close: () => setOpen(false),
+    isOpen: () => sidebar?.classList.contains('open') ?? false,
+  }
 }
 
 function initCopyButtons(): void {
@@ -94,17 +84,20 @@ function initCopyButtons(): void {
       const pre = btn.closest('.code-block')?.querySelector('pre')
       const text = pre?.textContent?.trim() ?? ''
       if (!text) return
-      try {
-        await navigator.clipboard.writeText(text)
-        const prev = btn.textContent
-        btn.textContent = 'Copied'
+      const markCopied = () => {
+        const prev = btn.dataset.origLabel ?? btn.textContent ?? 'Copy'
+        btn.dataset.origLabel = prev
+        btn.textContent = 'Copied!'
         btn.classList.add('copied')
         window.setTimeout(() => {
           btn.textContent = prev
           btn.classList.remove('copied')
         }, 1600)
+      }
+      try {
+        await navigator.clipboard.writeText(text)
+        markCopied()
       } catch {
-        // Fallback selection copy for restricted contexts.
         const ta = document.createElement('textarea')
         ta.value = text
         ta.setAttribute('readonly', '')
@@ -114,38 +107,33 @@ function initCopyButtons(): void {
         ta.select()
         document.execCommand('copy')
         ta.remove()
-        const prev = btn.textContent
-        btn.textContent = 'Copied'
-        btn.classList.add('copied')
-        window.setTimeout(() => {
-          btn.textContent = prev
-          btn.classList.remove('copied')
-        }, 1600)
+        markCopied()
       }
     })
   })
 }
 
 function initPrintButtons(): void {
-  const printAll = document.getElementById('print-guide-btn')
-  const printFullBottom = document.getElementById('print-full-handbook')
-  const printSheet = document.getElementById('print-cheatsheet-btn')
-
   const triggerPrint = (cheatsheetOnly: boolean) => {
     document.body.classList.toggle('print-cheatsheet-only', cheatsheetOnly)
+    const cleanup = () => {
+      document.body.classList.remove('print-cheatsheet-only')
+      window.removeEventListener('afterprint', cleanup)
+    }
+    window.addEventListener('afterprint', cleanup)
     window.print()
+    window.setTimeout(cleanup, 1200)
   }
 
-  window.addEventListener('afterprint', () => {
-    document.body.classList.remove('print-cheatsheet-only')
+  document.querySelectorAll<HTMLButtonElement>('[data-action="print-full"]').forEach((btn) => {
+    btn.addEventListener('click', () => triggerPrint(false))
   })
-
-  printAll?.addEventListener('click', () => triggerPrint(false))
-  printFullBottom?.addEventListener('click', () => triggerPrint(false))
-  printSheet?.addEventListener('click', () => triggerPrint(true))
+  document.querySelectorAll<HTMLButtonElement>('[data-action="print-cheatsheet"]').forEach((btn) => {
+    btn.addEventListener('click', () => triggerPrint(true))
+  })
 }
 
-function buildTocAndScrollSpy(): void {
+function buildTocAndScrollSpy(): () => void {
   const tocList = document.getElementById('toc-list')
   const sidebarLinks = Array.from(
     document.querySelectorAll<HTMLAnchorElement>('.sidebar-link[href^="#"]'),
@@ -184,9 +172,12 @@ function buildTocAndScrollSpy(): void {
   }
 
   const updateFromScroll = () => {
-    const offset = 110
-    let activeChapterEl = chapters[0]
-    for (const ch of chapters) {
+    const visibleChapters = chapters.filter((ch) => !ch.classList.contains('search-hidden'))
+    if (visibleChapters.length === 0) return
+
+    const offset = 112
+    let activeChapterEl = visibleChapters[0]
+    for (const ch of visibleChapters) {
       if (ch.getBoundingClientRect().top <= offset) {
         activeChapterEl = ch
       }
@@ -227,198 +218,213 @@ function buildTocAndScrollSpy(): void {
   )
 
   updateFromScroll()
+  return updateFromScroll
 }
 
-function buildSearchIndex(): SearchEntry[] {
-  const entries: SearchEntry[] = []
+function initInlineSearch(
+  drawer: { close: () => void; isOpen: () => boolean },
+  refreshScrollSpy: () => void,
+): void {
+  const input = document.getElementById('guide-search') as HTMLInputElement | null
+  const wrap = document.getElementById('guide-search-wrap')
+  const clearBtn = document.getElementById('guide-search-clear')
+  const bar = document.getElementById('guide-search-bar')
+  const summary = document.getElementById('guide-search-summary')
+  const chips = document.getElementById('guide-search-chips')
+  const resetBtn = document.getElementById('guide-search-reset')
   const chapters = Array.from(document.querySelectorAll<HTMLElement>('section.chapter[id]'))
 
-  for (const ch of chapters) {
-    const chapterTitle = ch.querySelector('h2')?.textContent?.trim() ?? ch.id
-    const keywords = ch.dataset.keywords ?? ''
-    const leadText = ch.querySelector('p')?.textContent?.trim() ?? ''
-    const fullChapterText = (ch.textContent ?? '').replace(/\s+/g, ' ').trim()
+  const clearMarks = () => {
+    document.querySelectorAll('mark.px-mark').forEach((mark) => {
+      const parent = mark.parentNode
+      if (!parent) return
+      parent.replaceChild(document.createTextNode(mark.textContent ?? ''), mark)
+      parent.normalize()
+    })
+  }
 
-    entries.push({
-      id: ch.id,
-      title: chapterTitle,
-      chapterTitle: ch.querySelector('.chapter-kicker')?.textContent?.trim() ?? 'Chapter',
-      text: leadText.slice(0, 180),
-      searchBlob: `${chapterTitle} ${keywords} ${fullChapterText}`.toLowerCase(),
+  const highlightElement = (el: HTMLElement, terms: string[]): number => {
+    if (terms.length === 0) return 0
+    let count = 0
+    const escaped = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    const regex = new RegExp(`(${escaped.join('|')})`, 'gi')
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT
+        const parentTag = node.parentNode?.nodeName
+        if (
+          parentTag === 'SCRIPT' ||
+          parentTag === 'STYLE' ||
+          parentTag === 'BUTTON' ||
+          parentTag === 'MARK' ||
+          parentTag === 'TEXT'
+        ) {
+          return NodeFilter.FILTER_REJECT
+        }
+        return regex.test(node.nodeValue) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT
+      },
     })
 
-    const subHeadings = Array.from(ch.querySelectorAll<HTMLElement>('h3[id]'))
-    for (const h3 of subHeadings) {
-      const title = h3.textContent?.trim() ?? ''
-      let snippet = ''
-      let sibling = h3.nextElementSibling
-      let collected = ''
-      while (sibling && sibling.tagName !== 'H3' && collected.length < 480) {
-        const piece = (sibling.textContent ?? '').replace(/\s+/g, ' ').trim()
-        if (!snippet && piece) snippet = piece
-        collected += ` ${piece}`
-        sibling = sibling.nextElementSibling
+    const nodes: Text[] = []
+    let current = walker.nextNode()
+    while (current) {
+      nodes.push(current as Text)
+      current = walker.nextNode()
+    }
+
+    for (const textNode of nodes) {
+      const val = textNode.nodeValue ?? ''
+      regex.lastIndex = 0
+      const frag = document.createDocumentFragment()
+      let lastIdx = 0
+      let match = regex.exec(val)
+      while (match !== null) {
+        if (match.index > lastIdx) {
+          frag.appendChild(document.createTextNode(val.slice(lastIdx, match.index)))
+        }
+        const mark = document.createElement('mark')
+        mark.className = 'px-mark'
+        mark.textContent = match[0]
+        frag.appendChild(mark)
+        count += 1
+        lastIdx = match.index + match[0].length
+        if (match.index === regex.lastIndex) regex.lastIndex += 1
+        match = regex.exec(val)
       }
-      entries.push({
-        id: h3.id,
-        title,
-        chapterTitle,
-        text: snippet.slice(0, 180),
-        searchBlob: `${title} ${chapterTitle} ${keywords} ${collected}`.toLowerCase(),
+      if (lastIdx < val.length) {
+        frag.appendChild(document.createTextNode(val.slice(lastIdx)))
+      }
+      textNode.parentNode?.replaceChild(frag, textNode)
+    }
+    return count
+  }
+
+  const runSearch = (rawQuery: string) => {
+    clearMarks()
+    const q = rawQuery.trim()
+    wrap?.classList.toggle('has-query', q.length > 0)
+
+    if (!q) {
+      chapters.forEach((ch) => {
+        ch.classList.remove('search-hidden')
+        ch.querySelectorAll('.sub-block').forEach((sb) => sb.classList.remove('search-dimmed'))
       })
-    }
-  }
-  return entries
-}
-
-function initSearch(closeDrawer: () => void): void {
-  const trigger = document.getElementById('search-trigger')
-  const backdrop = document.getElementById('search-backdrop')
-  const input = document.getElementById('search-input') as HTMLInputElement | null
-  const resultsEl = document.getElementById('search-results')
-  const entries = buildSearchIndex()
-
-  let filtered: SearchEntry[] = entries.slice(0, 8)
-  let selectedIdx = 0
-
-  const close = () => {
-    if (!backdrop) return
-    backdrop.hidden = true
-  }
-
-  const navigateTo = (id: string) => {
-    close()
-    closeDrawer()
-    const target = document.getElementById(id)
-    if (target) {
-      history.replaceState(null, '', `#${id}`)
-      target.scrollIntoView({ behavior: 'smooth', block: 'start' })
-    }
-  }
-
-  const renderResults = () => {
-    if (!resultsEl) return
-    resultsEl.textContent = ''
-    if (filtered.length === 0) {
-      const empty = document.createElement('div')
-      empty.className = 'search-empty'
-      empty.textContent = 'No matching chapters, assays, rules, or CLI commands.'
-      resultsEl.appendChild(empty)
+      bar?.classList.remove('visible')
+      refreshScrollSpy()
       return
     }
 
-    filtered.forEach((entry, idx) => {
-      const btn = document.createElement('button')
-      btn.type = 'button'
-      btn.className = idx === selectedIdx ? 'search-hit selected' : 'search-hit'
-      btn.addEventListener('mouseenter', () => {
-        selectedIdx = idx
-        resultsEl.querySelectorAll('.search-hit').forEach((el, i) => {
-          el.classList.toggle('selected', i === selectedIdx)
-        })
-      })
-      btn.addEventListener('click', () => navigateTo(entry.id))
-
-      const titleRow = document.createElement('div')
-      titleRow.className = 'search-hit-title'
-
-      const titleSpan = document.createElement('span')
-      titleSpan.textContent = entry.title
-      const chapSpan = document.createElement('span')
-      chapSpan.className = 'search-hit-chapter'
-      chapSpan.textContent = entry.chapterTitle
-
-      titleRow.appendChild(titleSpan)
-      titleRow.appendChild(chapSpan)
-      btn.appendChild(titleRow)
-
-      if (entry.text) {
-        const snippet = document.createElement('div')
-        snippet.className = 'search-hit-snippet'
-        snippet.textContent = entry.text
-        btn.appendChild(snippet)
-      }
-      resultsEl.appendChild(btn)
-    })
-  }
-
-  const open = () => {
-    if (!backdrop || !input) return
-    backdrop.hidden = false
-    input.value = ''
-    filtered = entries.filter((e) => e.chapterTitle.startsWith('Chapter')).slice(0, 9)
-    selectedIdx = 0
-    renderResults()
-    window.setTimeout(() => input.focus(), 0)
-  }
-
-  trigger?.addEventListener('click', open)
-
-  backdrop?.addEventListener('click', (e) => {
-    if (e.target === backdrop) close()
-  })
-
-  input?.addEventListener('input', () => {
-    const tokens = input.value
-      .trim()
+    const terms = q
       .toLowerCase()
       .split(/\s+/)
-      .filter(Boolean)
-    if (tokens.length === 0) {
-      filtered = entries.filter((e) => e.chapterTitle.startsWith('Chapter')).slice(0, 9)
-    } else {
-      filtered = entries
-        .filter((e) => tokens.every((tok) => e.searchBlob.includes(tok)))
-        .sort((a, b) => {
-          const aTitle = tokens.every((tok) => a.title.toLowerCase().includes(tok)) ? 1 : 0
-          const bTitle = tokens.every((tok) => b.title.toLowerCase().includes(tok)) ? 1 : 0
-          return bTitle - aTitle
-        })
-        .slice(0, 12)
-    }
-    selectedIdx = 0
-    renderResults()
-  })
+      .filter((t) => t.length > 0)
 
-  input?.addEventListener('keydown', (e) => {
-    if (e.key === 'ArrowDown' && filtered.length > 0) {
-      e.preventDefault()
-      selectedIdx = (selectedIdx + 1) % filtered.length
-      renderResults()
-    } else if (e.key === 'ArrowUp' && filtered.length > 0) {
-      e.preventDefault()
-      selectedIdx = (selectedIdx - 1 + filtered.length) % filtered.length
-      renderResults()
-    } else if (e.key === 'Enter' && filtered[selectedIdx]) {
-      e.preventDefault()
-      navigateTo(filtered[selectedIdx].id)
-    } else if (e.key === 'Escape') {
-      e.preventDefault()
-      close()
+    const matchedChapters: Array<{
+      id: string
+      num: string
+      title: string
+      firstSubId?: string
+      firstSubTitle?: string
+    }> = []
+    let totalHighlights = 0
+
+    for (const ch of chapters) {
+      const searchable = `${ch.textContent ?? ''} ${ch.dataset.keywords ?? ''}`.toLowerCase()
+      const matched = terms.every((t) => searchable.includes(t))
+      ch.classList.toggle('search-hidden', !matched)
+      if (!matched) continue
+
+      let firstSubId: string | undefined
+      let firstSubTitle: string | undefined
+      ch.querySelectorAll<HTMLElement>('.sub-block').forEach((sb) => {
+        const sbText = (sb.textContent ?? '').toLowerCase()
+        const sbMatch = terms.every((t) => sbText.includes(t))
+        sb.classList.toggle('search-dimmed', !sbMatch)
+        if (sbMatch && !firstSubId) {
+          const h3 = sb.querySelector<HTMLElement>('h3[id]')
+          if (h3) {
+            firstSubId = h3.id
+            firstSubTitle = h3.textContent?.trim()
+          }
+        }
+      })
+
+      totalHighlights += highlightElement(ch, terms)
+      const h2 = ch.querySelector('h2')
+      matchedChapters.push({
+        id: ch.id,
+        num: ch.dataset.chapterNum ?? '',
+        title: h2?.textContent?.trim() ?? ch.id,
+        firstSubId,
+        firstSubTitle,
+      })
     }
-  })
+
+    if (bar && summary && chips) {
+      bar.classList.add('visible')
+      chips.textContent = ''
+      if (matchedChapters.length === 0) {
+        summary.textContent = `No chapters, assays, rules, or commands match "${q}".`
+      } else {
+        const hitCount = Math.max(totalHighlights, matchedChapters.length)
+        summary.textContent = `Found ${hitCount} match${hitCount === 1 ? '' : 'es'} across ${matchedChapters.length} chapter${matchedChapters.length === 1 ? '' : 's'} for "${q}":`
+        for (const hit of matchedChapters) {
+          const a = document.createElement('a')
+          a.className = 'search-chip'
+          a.href = `#${hit.firstSubId ?? hit.id}`
+          a.textContent = `${hit.num}. ${hit.title}${hit.firstSubTitle ? ` \u2192 ${hit.firstSubTitle}` : ''}`
+          chips.appendChild(a)
+        }
+      }
+    }
+
+    refreshScrollSpy()
+  }
+
+  const resetSearch = () => {
+    if (input) {
+      input.value = ''
+      input.focus()
+    }
+    runSearch('')
+  }
+
+  input?.addEventListener('input', () => runSearch(input.value))
+  clearBtn?.addEventListener('click', resetSearch)
+  resetBtn?.addEventListener('click', resetSearch)
 
   window.addEventListener('keydown', (e) => {
-    const tag = (e.target as HTMLElement | null)?.tagName
-    const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-      e.preventDefault()
-      if (backdrop?.hidden) open()
-      else close()
-    } else if (!inInput && e.key === '/' && backdrop?.hidden) {
-      e.preventDefault()
-      open()
-    } else if (e.key === 'Escape' && backdrop && !backdrop.hidden) {
-      close()
+    const target = e.target as HTMLElement | null
+    const inEditable =
+      target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.isContentEditable
+
+    if (e.key === 'Escape') {
+      if (drawer.isOpen()) {
+        drawer.close()
+        return
+      }
+      if (input && input.value) {
+        resetSearch()
+        input.blur()
+      }
+      return
+    }
+
+    if ((!inEditable && e.key === '/') || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k')) {
+      if (input) {
+        e.preventDefault()
+        input.focus()
+        input.select()
+      }
     }
   })
 }
 
 document.addEventListener('DOMContentLoaded', () => {
   initTheme()
-  const { close } = initMobileDrawer()
+  const drawer = initMobileDrawer()
   initCopyButtons()
   initPrintButtons()
-  buildTocAndScrollSpy()
-  initSearch(close)
+  const refreshScrollSpy = buildTocAndScrollSpy()
+  initInlineSearch(drawer, refreshScrollSpy)
 })
