@@ -76,6 +76,21 @@ describe('display color', () => {
     r.dispose();
   });
 
+  it('outlines detected regions over transparent pixels without revealing the pixels inside', () => {
+    const r = createTileRenderer();
+    r.uploadPlane({ channel: 0, width: 5, height: 5, data: new Uint16Array(25).fill(65535) });
+    const labels = new Uint32Array(25);
+    for (const y of [1, 2, 3]) for (const x of [1, 2, 3]) labels[y * 5 + x] = 7;
+    r.setOverlays({ sourceAlpha: new Uint8Array(25), labels, hiLo: true });
+    const pixels = r.renderToPixels();
+    const at = (x: number, y: number) => [...pixels.slice((y * 5 + x) * 4, (y * 5 + x) * 4 + 4)];
+    expect(at(1, 1)).toEqual([0, 255, 255, 255]);
+    expect(at(2, 2)).toEqual([0, 0, 0, 0]);
+    expect(at(0, 0)).toEqual([0, 0, 0, 0]);
+    r.setOverlays({ sourceAlpha: new Uint8Array(25), labels, contours: false });
+    expect(Math.max(...r.renderToPixels())).toBe(0);
+  });
+
   it('samples 13 complete normalized sRGB tables at the published indices', () => {
     expect(new Set(LUT_NAMES).size).toBe(13);
     for (const name of LUT_NAMES)

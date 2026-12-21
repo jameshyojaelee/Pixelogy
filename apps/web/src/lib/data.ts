@@ -50,6 +50,7 @@ import {
   modes,
   realSamples,
   stats,
+  visibleSamples,
   type ColonyWellSpec,
   type Dataset,
   type ExtraMode,
@@ -263,8 +264,9 @@ function decodedToDataset(decoded: DecodedImageResult, name: string): Dataset {
   const white = Number.isFinite(ceiling) ? ceiling : 1
   const dtHours = cal?.time_increment_s && cal.time_increment_s > 0 ? cal.time_increment_s / 3600 : undefined
   const classified = classify(name, names.length, rgb, luminance / white)
-  // Keep PNG graphics and native RGB balance. Fluorescence may supply narrower acquisition windows.
-  const fullDisplayRange = !!decoded.pngDisplayAlpha || (rgb && (classified.mode === modes[3] || ceiling === 255))
+  // Keep native RGB balance. High-depth fluorescence may supply narrower acquisition windows.
+  const fullDisplayRange =
+    rgb && (!!decoded.pngDisplayAlpha || classified.mode === modes[3] || ceiling === 255)
   const midZ = Math.floor(planes.length / 2)
   const displayMins = fullDisplayRange
     ? names.map(() => 0)
@@ -276,7 +278,7 @@ function decodedToDataset(decoded: DecodedImageResult, name: string): Dataset {
         const explicit = metadata.channels[ci]?.display_max
         if (explicit != null && explicit > min) return explicit
         if (classified.mode === modes[1] || classified.mode === modes[2]) {
-          return autoContrastMax(planes[midZ]![i]!, min, ceiling)
+          return autoContrastMax(visibleSamples(planes[midZ]![i]!, decoded.pngDisplayAlpha), min, ceiling)
         }
         return white
       })

@@ -52,8 +52,11 @@ export function softwareFrame(f: Frame, out = new Uint8ClampedArray(4 * f.width 
       const w10 = alpha ? v * (1 - u) * alpha[i10]! : 0;
       const w11 = alpha ? v * u * alpha[i11]! : 0;
       const coverage = w00 + w01 + w10 + w11;
+      const id = o.labels?.[nearest] ?? 0;
+      const contour = !!id && o.contours !== false && edge(o.labels!, id, x, y, w, h);
       if (alpha) {
-        out[k + 3] = coverage;
+        // Outlines stay visible where a detected region covers transparent pixels.
+        out[k + 3] = contour ? 255 : coverage;
         if (out[k + 3] === 0) continue;
       }
       let flag = 0;
@@ -85,14 +88,13 @@ export function softwareFrame(f: Frame, out = new Uint8ClampedArray(4 * f.width 
         }
       }
       for (let n = 0; n < 3; ++n) acc[n] = clamp(acc[n]!);
-      const id = o.labels?.[nearest] ?? 0;
-      if (id && o.labels) {
+      if (id) {
         const gate = o.gateLut?.[id] ?? 0;
         if (gate) {
           const alpha = gates[gate * 4 + 3]!;
           for (let n = 0; n < 3; ++n) acc[n] = acc[n]! * (1 - alpha) + gates[gate * 4 + n]! * alpha;
         }
-        if (o.contours !== false && edge(o.labels, id, x, y, w, h)) {
+        if (contour) {
           acc[0] = 0;
           acc[1] = 1;
           acc[2] = 1;

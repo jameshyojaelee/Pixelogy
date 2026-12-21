@@ -42,6 +42,7 @@ Pixelogy organizes 35+ wet-lab assays into **8 clean Studio Modes** with automat
 ### Native Clean-Room Formats & Browser Video
 Drop files directly into Desktop or Web Studio with zero JVM and zero GPL/LGPL codecs required:
 - **Microscopy & Blots:** `.tif`/BigTIFF, OME-TIFF, OME-Zarr v0.4/v0.5, ImageJ TIFF/`.roi`/`.zip`, Zeiss `.czi` & `.lsm`, Nikon `.nd2`, Leica `.lif`, Bio-Rad `.scn`, Olympus `.oir`/`.vsi`/`.oib`, Aperio `.svs` (JPEG & JPEG2000), Akoya `.qptiff`, Cytiva `.gel`, LI-COR `.tif`/`.zip`, PNG/JPEG/GIF.
+  - *PNG transparency is display only.* Transparent pixels stay transparent in the viewer and in saved figure previews. Measurements, the pixel readout and the histogram still use the stored value of every pixel, including hidden ones.
 - **Medical & Video:** DICOM `.dcm`, NIfTI `.nii`/`.nii.gz`, RIFF `.avi` (`MJPG`/`BI_RGB`/`Y800`), plus browser-decoded `.mp4`/`.webm` frame sampling.
 
 ### 5 Deterministic 16-Bit Starter Fixtures

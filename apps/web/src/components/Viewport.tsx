@@ -64,9 +64,11 @@ function display(
   isFloatPlane = false,
   showTransparency = false,
 ) {
+  const sourceAlpha = showTransparency ? d.pngDisplayAlpha : undefined
   if (stainOd) {
     let maxOd = 0.25
     for (let i = 0; i < stainOd.length; i += 4) {
+      if (sourceAlpha && !sourceAlpha[i]) continue
       const v = stainOd[i]!
       if (Number.isFinite(v) && v > maxOd) maxOd = v
     }
@@ -87,6 +89,7 @@ function display(
       hiLo: false,
       cvd: s.cvd ? 'deuteranopia' : 'none',
       blendMode: 'additive',
+      sourceAlpha,
       labels: s.mask ? labels : undefined,
       contours: s.mask,
     })
@@ -109,7 +112,7 @@ function display(
     hiLo: validDetector && s.hilo,
     cvd: s.cvd ? 'deuteranopia' : 'none',
     blendMode: 'additive',
-    sourceAlpha: showTransparency ? d.pngDisplayAlpha : undefined,
+    sourceAlpha,
     labels: s.mask ? labels : undefined,
     contours: s.mask,
   }
@@ -137,7 +140,7 @@ export async function preview(
     const activePlanes = od ? [od] : project(d, s.z, s.projection)
     const isFloatPlane = activePlanes.some((p) => p instanceof Float32Array)
     upload(r, d.width, d.height, activePlanes)
-    display(r, d, { ...s, hilo: annotated, mask: false, cvd: false }, undefined, od, isFloatPlane)
+    display(r, d, { ...s, hilo: annotated, mask: false, cvd: false }, undefined, od, isFloatPlane, true)
     const scale = Math.min(1, (size - (annotated ? 36 : 0)) / Math.max(d.width, d.height))
     const w = Math.max(1, Math.round(d.width * scale)),
       h = Math.max(1, Math.round(d.height * scale))
@@ -1160,6 +1163,11 @@ export function Viewport({
             : ''}
           {d.width} × {d.height} · {d.sourceDtype}
         </div>
+        {d.pngDisplayAlpha && (
+          <div className="opacity-note">
+            Transparency is display only. Measurements use stored pixel values.
+          </div>
+        )}
         {!!bar && !v.split && !s.volume3d && (
           <div className="scalebar">
             <i style={{ width: (bar / pixSize!) * zoom }} />
