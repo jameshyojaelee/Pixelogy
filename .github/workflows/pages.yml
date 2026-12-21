@@ -68,6 +68,7 @@ jobs:
         run: |
           test -f apps/web/dist/index.html
           test -f apps/web/dist/download/index.html
+          test -f apps/web/dist/guide/index.html
           test -f apps/web/dist/wasm/pixelogy_wasm.js
           test -n "$(find apps/web/dist/assets -name 'pixelogy_wasm_bg-*.wasm' -print -quit)"
           touch apps/web/dist/.nojekyll

@@ -275,6 +275,51 @@ pub mod commands {
             .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
     }
 
+    pub(crate) fn sanitize_guide_chapter(raw: Option<&str>) -> Option<String> {
+        let trimmed = raw?.trim().trim_start_matches('#');
+        if trimmed.is_empty() || trimmed.len() > 48 {
+            return None;
+        }
+        if trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
+    }
+
+    #[tauri::command]
+    pub fn open_guide_window(
+        app: tauri::AppHandle,
+        chapter: Option<String>,
+    ) -> Result<(), DesktopError> {
+        use tauri::Manager;
+        let safe_chapter = sanitize_guide_chapter(chapter.as_deref());
+        let rel_path = match &safe_chapter {
+            Some(ch) => format!("guide/index.html#{ch}"),
+            None => "guide/index.html".to_string(),
+        };
+        if let Some(existing) = app.get_webview_window("guide") {
+            let _ = existing.unminimize();
+            let _ = existing.show();
+            let _ = existing.set_focus();
+            if let Some(ch) = safe_chapter {
+                let _ = existing.eval(format!("window.location.hash = '#{ch}';"));
+            }
+            return Ok(());
+        }
+        tauri::WebviewWindowBuilder::new(&app, "guide", tauri::WebviewUrl::App(rel_path.into()))
+            .title("Pixelogy Guide Book")
+            .inner_size(1280.0, 860.0)
+            .min_inner_size(900.0, 640.0)
+            .center()
+            .build()
+            .map_err(|e| DesktopError::ToolError(format!("Failed to open guide window: {e}")))?;
+        Ok(())
+    }
+
     #[tauri::command]
     pub async fn run_onnx_segmentation(
         request: OnnxSegmentationRequest,
@@ -479,6 +524,7 @@ pub fn run() {
             commands::install_onnx_model_from_file,
             commands::remove_onnx_model,
             commands::run_onnx_segmentation,
+            commands::open_guide_window,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Pixelogy desktop application");
@@ -500,4 +546,25 @@ pub fn run() {
             runtime_handle.shutdown_and_cleanup();
         }
     });
+}
+
+#[cfg(test)]
+mod guide_window_tests {
+    use super::commands::sanitize_guide_chapter;
+
+    #[test]
+    fn sanitize_guide_chapter_allows_clean_slugs_and_rejects_traversal_or_scripts() {
+        assert_eq!(
+            sanitize_guide_chapter(Some("blot-gel")),
+            Some("blot-gel".to_string())
+        );
+        assert_eq!(
+            sanitize_guide_chapter(Some("#integrity-rules")),
+            Some("integrity-rules".to_string())
+        );
+        assert_eq!(sanitize_guide_chapter(Some("")), None);
+        assert_eq!(sanitize_guide_chapter(Some("../secret")), None);
+        assert_eq!(sanitize_guide_chapter(Some("foo';alert(1)//")), None);
+        assert_eq!(sanitize_guide_chapter(Some("UPPERCASE")), None);
+    }
 }

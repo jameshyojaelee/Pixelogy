@@ -38,6 +38,7 @@ export default defineConfig({
       input: {
         main: resolve('index.html'),
         download: resolve('download/index.html'),
+        guide: resolve('guide/index.html'),
       },
       output: {
         manualChunks(id) {

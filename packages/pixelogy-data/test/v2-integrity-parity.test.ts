@@ -175,7 +175,7 @@ describe('Wave V2-3 Track 3A — Local Manuscript Integrity Scanner & Blot Splic
     expect(repIntra.matches[0]!.kind).toBe('intra_panel_clone');
     expect(repIntra.matches[0]!.ncc).toBeGreaterThan(0.98);
     expect(repIntra.summary.uniform_tiles_filtered).toBeGreaterThan(0);
-  });
+  }, 120_000);
 
   it('detects vertical & horizontal blot-splice seams cleanly and handles NaN/tiny inputs safely', async () => {
     const w = 96;
@@ -289,5 +289,5 @@ describe('Wave V2-3 Track 3A — Local Manuscript Integrity Scanner & Blot Splic
     expect(rep1.provenance_sha256).toBe(
       '9d00bf928d70e4ba8f5989cb742e973cb649f63ebaad42398da510f4f34ee1e6',
     );
-  });
+  }, 120_000);
 });

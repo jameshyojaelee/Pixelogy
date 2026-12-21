@@ -14,7 +14,8 @@ import {
   X,
 } from 'lucide-react'
 import type { Session, Studio } from '../studio'
-import { allStudioModes, fixtures, modes, realSamples } from '../lib/model'
+import { allStudioModes, extraModes, fixtures, modes, realSamples } from '../lib/model'
+import { invokeOpenGuideWindow, isTauriDesktop } from '../lib/desktop-bridge'
 import { toPrivacyTier } from '../lib/ai'
 import {
   PIXELOGY_APP_VERSION,
@@ -62,6 +63,22 @@ function keymap({ u, v }: Props): [string, string, () => void][] {
     )
   return actions
 }
+function guideChapterForContext(mode?: string, guideIndex = 0): string {
+  if (mode === modes[0]) return 'blot-gel'
+  if (mode === modes[1]) return 'fluorescence-3d'
+  if (mode === modes[2]) return 'spatial-ai'
+  if (mode === modes[3] || mode === modes[4] || mode === extraModes[0] || mode === extraModes[1]) {
+    return 'pathology-micro-live'
+  }
+  if (mode === extraModes[2]) return 'integrity-preclinical'
+  const byGuide = ['blot-gel', 'display-firewall', 'western-blot-playbook', 'fluorescence-3d']
+  return byGuide[guideIndex] ?? 'quickstart'
+}
+function openGuideInDesktopIfAvailable(e: React.MouseEvent<HTMLAnchorElement>, chapter: string) {
+  if (!isTauriDesktop()) return
+  e.preventDefault()
+  void invokeOpenGuideWindow(chapter)
+}
 function Shortcuts(props: Props) {
   const { u } = props
   return (
@@ -70,6 +87,15 @@ function Shortcuts(props: Props) {
         Fiji Classic Keymap
       </Toggle>
       <small>Use Ctrl in place of ⌘ on Windows and Linux. Select a command to run it.</small>
+      <a
+        className="update-action-secondary"
+        href="./guide/#cheatsheet"
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={(e) => openGuideInDesktopIfAvailable(e, 'cheatsheet')}
+      >
+        <BookOpen size={12} /> Printable 1-page cheat sheet (PDF) <ExternalLink size={11} />
+      </a>
       {keymap(props)
         .filter(([, k]) => k)
         .map(([name, key, act]) => (
@@ -260,6 +286,21 @@ function Guidelines(props: Props) {
           <Toggle on={u.fiji} change={u.setFiji}>
             Fiji Classic Keymap
           </Toggle>
+          {(() => {
+            const chapter = guideChapterForContext(v?.d.mode, i)
+            return (
+              <a
+                className="update-action-secondary"
+                href={`./guide/#${chapter}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="open-full-guide-link"
+                onClick={(e) => openGuideInDesktopIfAvailable(e, chapter)}
+              >
+                <BookOpen size={12} /> Open full Guide Book <ExternalLink size={11} />
+              </a>
+            )
+          })()}
         </>
       )}
     </div>
@@ -439,7 +480,7 @@ export function Panels(props: Props) {
     function trap(e: KeyboardEvent) {
       if (e.key !== 'Tab' || !dialog) return
       const items = dialog.querySelectorAll<HTMLElement>(
-        'button:enabled, input:enabled, select:enabled, summary',
+        'a[href], button:enabled, input:enabled, select:enabled, summary',
       )
       const first = items[0],
         last = items[items.length - 1]

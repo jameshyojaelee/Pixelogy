@@ -22,7 +22,7 @@
     <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/pixelogy-hpc-linux-x64.tar.gz"><img src="assets/btn-hpc.svg" alt="Download Static Linux HPC CLI" height="34" /></a>
   </p>
   <p>
-    <sub><a href="https://jameshyojaelee.github.io/Pixelogy/download/"><strong>All OS installers &amp; install guides</strong></a> · <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a> · <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest">All releases</a></sub>
+    <sub><a href="https://jameshyojaelee.github.io/Pixelogy/download/"><strong>All OS installers &amp; install guides</strong></a> · <a href="https://jameshyojaelee.github.io/Pixelogy/guide/"><strong>Interactive Guide Book</strong></a> · <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a> · <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest">All releases</a></sub>
   </p>
 
   <p>
@@ -140,7 +140,7 @@ npm run test:rust && npm run test:desktop && npm run test:ui  # 272 workspace + 
 
 ## Documentation
 
-- [**User Guide**](docs/USER_GUIDE.md): Workflows across all 8 Studio Modes, Local Manuscript Integrity Scanner, Brush-to-Train Classifier, Opt-In Local ONNX, Sandboxed Plugins, Personal AI (45 MCP tools), and 3-Tier Privacy Shield.
+- [**Interactive Guide Book (Web & Offline)**](https://jameshyojaelee.github.io/Pixelogy/guide/): Searchable 9-chapter bench handbook with diagrams, screenshots, 11-rule integrity reference, BYO-ONNX recipes, and a printable 1-page lab cheat sheet (also available in Markdown at [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)).
 - [**Public Dataset Verification**](docs/PUBLIC_DATASET_VERIFICATION.md): Full 1,088 V1 + 82 V2 benchmark audit, accuracy proofs, latencies, and citations.
 - [**BYO-ONNX Export Guide**](docs/BYO_ONNX_EXPORT_GUIDE.md): Copy-paste recipes to export commercial-safe Apache-2.0 / BSD-3 / MIT models (InstanSeg 2D, Spotiflow 2D, CAREamics N2V2, PanSeg 2D, Meta SAM 2, CellSeg3D).
 - [**Changelog**](CHANGELOG.md) · [**`llms.txt`**](llms.txt) · [**`NOTICE`**](NOTICE)

@@ -38,6 +38,8 @@ export const invokeGetPrivacyTier = () => invoke<PrivacyTier>('get_privacy_tier'
 export const invokeSetPrivacyTier = (tier: PrivacyTier) => invoke<PrivacyTier>('set_privacy_tier', { tier })
 export const invokeGetDesktopRuntimeInfo = () =>
   invoke<{ version: string; mcp_url: string; ws_url: string }>('get_desktop_runtime_info')
+export const invokeOpenGuideWindow = (chapter?: string) =>
+  invoke<void>('open_guide_window', { chapter: chapter ?? null })
 export async function invokeSaveExportFile(
   name: string,
   bytes: Uint8Array,
