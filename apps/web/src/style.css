@@ -983,6 +983,8 @@ body.osi-mobile-host {
   height: 100dvh;
   max-width: 100vw;
   overflow: hidden;
+  /* Bound the column to the screen: an auto column grows to the footer's nowrap status text. */
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr) auto;
   padding-left: env(safe-area-inset-left, 0px);
   padding-right: env(safe-area-inset-right, 0px);
@@ -992,6 +994,10 @@ body.osi-mobile-host {
   padding-bottom: max(4px, env(safe-area-inset-bottom, 0px));
   min-height: calc(28px + env(safe-area-inset-bottom, 0px));
   height: auto;
+}
+
+.app.osi-mobile footer button {
+  flex: none;
 }
 
 .osi-mobile-bar {
@@ -1016,6 +1022,14 @@ body.osi-mobile-host {
   align-items: center;
   gap: 6px;
   min-width: 0;
+}
+
+.osi-bar-right,
+.osi-hub-btn,
+.osi-bar-action,
+.osi-bar-icon,
+.osi-ruo-badge {
+  flex: none;
 }
 
 .osi-hub-btn,
@@ -1138,6 +1152,9 @@ body.osi-mobile-host {
   }
   .app.osi-mobile .workspace.osi-nav-open > nav {
     transform: translateX(0);
+    visibility: visible !important;
+    display: flex !important;
+    opacity: 1 !important;
   }
   .app.osi-mobile .osi-inspector-toggle,
   .app.osi-mobile .osi-close-inspector {
@@ -1145,6 +1162,8 @@ body.osi-mobile-host {
   }
   .app.osi-mobile .bench {
     grid-template-columns: minmax(0, 1fr) !important;
+    /* The inspector is a fixed drawer here, so it needs no row; 48px fits 44px touch targets. */
+    grid-template-rows: 48px minmax(0, 1fr);
   }
   .app.osi-mobile .bench > aside {
     position: fixed;
@@ -1188,6 +1207,16 @@ body.osi-mobile-host {
   .osi-bar-action span {
     font-size: 11px;
   }
+  .app.osi-mobile .quant > .bar {
+    gap: 4px;
+    overflow-x: auto;
+  }
+  .app.osi-mobile .quant > .bar > :not(small) {
+    flex: none;
+  }
+  .app.osi-mobile .quant > .bar button {
+    padding-inline: 5px;
+  }
   .app.osi-mobile .quant-body {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1208,5 +1237,23 @@ body.osi-mobile-host {
   }
   .app.osi-mobile .samples {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* Narrow iPhone (< 430px): icon-only actions so the left and right bar groups cannot meet */
+@media (max-width: 429px) {
+  .osi-bar-left,
+  .osi-bar-right {
+    gap: 5px;
+  }
+  .osi-hub-btn {
+    padding-inline: 8px;
+  }
+  .osi-bar-action {
+    padding-inline: 6px;
+  }
+  .osi-bar-action span,
+  .app.osi-mobile .quant-action-label {
+    display: none;
   }
 }

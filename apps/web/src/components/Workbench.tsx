@@ -1855,13 +1855,17 @@ function Quant({
             </button>
           </div>
         )}
-        <button className="ml-auto" onClick={() => u.setPanel('Recipe inspector')}>
+        <button
+          className="ml-auto"
+          aria-label="Recipe"
+          onClick={() => u.setPanel('Recipe inspector')}
+        >
           <CodeXml />
-          Recipe
+          <span className="quant-action-label">Recipe</span>
         </button>
-        <button onClick={save}>
+        <button aria-label="TSV" onClick={save}>
           <Download />
-          TSV
+          <span className="quant-action-label">TSV</span>
         </button>
       </div>
       {u.quant && (

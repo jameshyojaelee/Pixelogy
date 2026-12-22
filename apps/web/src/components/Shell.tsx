@@ -514,7 +514,9 @@ export function Footer({ u, hud, status }: { u: Studio; hud?: string; status: st
     <footer>
       <div className="flex gap-2 items-center truncate" title={hud}>
         <i className="led on" />
-        {hud || (mobileHost ? 'Local iOS workspace · RUO' : 'Local workspace')}
+        <span className="truncate">
+          {hud || (mobileHost ? 'Local iOS workspace · RUO' : 'Local workspace')}
+        </span>
       </div>
       {!hud && !mobileHost && (
         <div className="flex gap-1 items-center opacity-80">

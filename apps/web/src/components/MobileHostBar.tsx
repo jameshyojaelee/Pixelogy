@@ -77,9 +77,11 @@ export function MobileHostBar({
         <span
           className="osi-ruo-badge"
           data-testid="osi-ruo-badge"
+          role="note"
           title="Research Use Only. Not intended for clinical diagnostic procedures."
+          aria-label="Research Use Only. Not intended for clinical diagnostic procedures."
         >
-          RUO · Research Use Only
+          RUO<span className="osi-hide-xs">{'\u00a0· Research Use Only'}</span>
         </span>
       </div>
 
