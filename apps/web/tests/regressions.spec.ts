@@ -22,6 +22,27 @@ test.afterEach(({ page }) => {
   errors.delete(page)
 })
 
+test('transparent PNG keeps hidden colors out of the viewport', async ({ page }) => {
+  // Three stripes: transparent red, half-transparent green, opaque blue.
+  const buffer = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAABgAAAAICAYAAADjoT9jAAAAH0lEQVR4nGP4z8DAgA8DiQa8mOH/f7x41IJRCwa/BQDv/h8QFVFtJwAAAABJRU5ErkJggg==',
+    'base64',
+  )
+  await page.locator('input[type=file]').setInputFiles({ name: 'stripes.png', mimeType: 'image/png', buffer })
+  await expect(page.locator('.image-label')).toContainText('24 × 8')
+  const pixels = (selector: string) =>
+    page.locator(selector).evaluate((canvas: HTMLCanvasElement) => {
+      const ctx = canvas.getContext('2d')!
+      return [1 / 5, 1 / 2, 4 / 5].map((x) => [
+        ...ctx.getImageData(Math.floor(canvas.width * x), Math.floor(canvas.height / 2), 1, 1).data,
+      ])
+    })
+  const expected = [[0, 0, 0, 0], [0, 255, 0, 128], [0, 0, 255, 255]]
+  await expect.poll(() => pixels('.sensor')).toEqual(expected)
+  await page.getByRole('button', { name: 'Split channels (⇧S)' }).click()
+  await expect.poll(() => pixels('.split-tile:last-child canvas')).toEqual(expected)
+})
+
 test('theme and wordmark follow the app against opposite OS preferences', async ({ page }) => {
   for (const dark of [true, false]) {
     await page.emulateMedia({ colorScheme: dark ? 'light' : 'dark', reducedMotion: 'reduce' })

@@ -394,6 +394,9 @@ export function Composer({ v }: { v: Session }) {
         <strong>{profile.panelLabelCase === 'lowercase_bold' ? 'a' : 'A'}</strong>
         {url && <img src={url} alt="Full frame source preview" style={{ maxWidth: wide ? '94%' : '69%' }} />}
       </div>
+      {d.pngDisplayAlpha && (
+        <small>Transparent areas stay transparent in this preview. Measurements use stored pixel values.</small>
+      )}
       {!!lanes.length && (
         <>
           <div className="row">

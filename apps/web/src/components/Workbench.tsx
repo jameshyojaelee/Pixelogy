@@ -50,6 +50,7 @@ import {
   extraModes,
   modes,
   stats,
+  visibleSamples,
   clamp,
   download,
   lightBackground,
@@ -524,7 +525,7 @@ function Display({ v }: { v: Session }) {
       adjust({ min: low, max: Math.max(high, low + step) })
       return
     }
-    adjust(contrastWindow(a, d.ceiling))
+    adjust(contrastWindow(visibleSamples(a, d.pngDisplayAlpha), d.ceiling))
   }
 
   return (

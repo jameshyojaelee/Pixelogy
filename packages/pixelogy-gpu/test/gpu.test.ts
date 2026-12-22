@@ -56,6 +56,41 @@ describe('shader contracts', () => {
 });
 
 describe('display color', () => {
+  it('interpolates PNG opacity without leaking hidden color or touching the raw samples', async () => {
+    const r = createTileRenderer();
+    await r.init();
+    r.replacePlanes([
+      { channel: 0, width: 2, height: 1, data: Uint16Array.of(255, 0) },
+      { channel: 1, width: 2, height: 1, data: Uint16Array.of(0, 255) },
+    ]);
+    r.setChannels([
+      { channel: 0, lut: 'red', displayMax: 255 },
+      { channel: 1, lut: 'green', displayMax: 255 },
+    ]);
+    r.setOverlays({ sourceAlpha: Uint8Array.of(0, 128) });
+    const pixels = r.renderToPixels(6, 3);
+    expect([...pixels.slice(4, 16)]).toEqual([0, 0, 0, 0, 0, 255, 0, 43, 0, 255, 0, 85]);
+    expect(r.readPixel(0, 0)?.values).toEqual({ 0: 255, 1: 0 });
+    r.setOverlays({});
+    expect([...r.renderToPixels(2, 1)]).toEqual([255, 0, 0, 255, 0, 255, 0, 255]);
+    r.dispose();
+  });
+
+  it('outlines detected regions over transparent pixels without revealing the pixels inside', () => {
+    const r = createTileRenderer();
+    r.uploadPlane({ channel: 0, width: 5, height: 5, data: new Uint16Array(25).fill(65535) });
+    const labels = new Uint32Array(25);
+    for (const y of [1, 2, 3]) for (const x of [1, 2, 3]) labels[y * 5 + x] = 7;
+    r.setOverlays({ sourceAlpha: new Uint8Array(25), labels, hiLo: true });
+    const pixels = r.renderToPixels();
+    const at = (x: number, y: number) => [...pixels.slice((y * 5 + x) * 4, (y * 5 + x) * 4 + 4)];
+    expect(at(1, 1)).toEqual([0, 255, 255, 255]);
+    expect(at(2, 2)).toEqual([0, 0, 0, 0]);
+    expect(at(0, 0)).toEqual([0, 0, 0, 0]);
+    r.setOverlays({ sourceAlpha: new Uint8Array(25), labels, contours: false });
+    expect(Math.max(...r.renderToPixels())).toBe(0);
+  });
+
   it('samples 13 complete normalized sRGB tables at the published indices', () => {
     expect(new Set(LUT_NAMES).size).toBe(13);
     for (const name of LUT_NAMES)

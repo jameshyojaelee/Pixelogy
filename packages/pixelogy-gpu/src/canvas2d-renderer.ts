@@ -22,6 +22,7 @@ function edge(labels: Uint32Array, id: number, x: number, y: number, w: number, 
 
 export function softwareFrame(f: Frame, out = new Uint8ClampedArray(4 * f.width * f.height)) {
   const { width, height, camera, sourceWidth: w, sourceHeight: h, overlays: o } = f;
+  const alpha = o.sourceAlpha;
   const gates = gatePalette(o.gateColors);
   const layers = f.batches.flatMap((b) => b.layers).filter((l) => l.alpha > 0);
   const acc = [0, 0, 0];
@@ -35,7 +36,7 @@ export function softwareFrame(f: Frame, out = new Uint8ClampedArray(4 * f.width 
       y1 = v > 0 ? Math.min(y0 + 1, h - 1) : y0;
     for (let i = 0; i < width; ++i) {
       const k = (j * width + i) * 4;
-      out[k + 3] = 255;
+      if (!alpha) out[k + 3] = 255;
       const px = (i + 0.5 - camera.panX) / camera.zoom;
       const x = Math.floor(px);
       if (x < 0 || y < 0 || x >= w || y >= h) continue;
@@ -44,19 +45,35 @@ export function softwareFrame(f: Frame, out = new Uint8ClampedArray(4 * f.width 
         u = fx - x0,
         x1 = u > 0 ? Math.min(x0 + 1, w - 1) : x0;
       const nearest = y * w + x;
+      const i00 = y0 * w + x0, i01 = y0 * w + x1, i10 = y1 * w + x0, i11 = y1 * w + x1;
+      // Weight colors by coverage before interpolating so hidden colors cannot bleed into edges.
+      const w00 = alpha ? (1 - v) * (1 - u) * alpha[i00]! : 0;
+      const w01 = alpha ? (1 - v) * u * alpha[i01]! : 0;
+      const w10 = alpha ? v * (1 - u) * alpha[i10]! : 0;
+      const w11 = alpha ? v * u * alpha[i11]! : 0;
+      const coverage = w00 + w01 + w10 + w11;
+      const id = o.labels?.[nearest] ?? 0;
+      const contour = !!id && o.contours !== false && edge(o.labels!, id, x, y, w, h);
+      if (alpha) {
+        // Outlines stay visible where a detected region covers transparent pixels.
+        out[k + 3] = contour ? 255 : coverage;
+        if (out[k + 3] === 0) continue;
+      }
       let flag = 0;
       acc.fill(0);
       for (const l of layers) {
         const data = l.plane.data;
         const raw = data[nearest]!;
         if (!Number.isFinite(raw)) continue;
-        if (l.clip) {
+        if (l.clip && (!alpha || alpha[nearest])) {
           if (raw >= l.ceiling) flag = 2;
           else if (raw <= l.floor && !flag) flag = 1;
         }
-        const a = (1 - u) * data[y0 * w + x0]! + u * data[y0 * w + x1]!;
-        const b = (1 - u) * data[y1 * w + x0]! + u * data[y1 * w + x1]!;
-        const value = (1 - v) * a + v * b;
+        const a = (1 - u) * data[i00]! + u * data[i01]!;
+        const b = (1 - u) * data[i10]! + u * data[i11]!;
+        const value = alpha
+          ? (w00 * data[i00]! + w01 * data[i01]! + w10 * data[i10]! + w11 * data[i11]!) / coverage
+          : (1 - v) * a + v * b;
         const t = clamp(((Number.isFinite(value) ? value : raw) - l.lo) / (l.hi - l.lo));
         const idx = 4 * (l.row * 256 + Math.round(255 * (l.invert ? 1 - t : t) ** l.gamma));
         for (let n = 0; n < 3; ++n) {
@@ -71,14 +88,13 @@ export function softwareFrame(f: Frame, out = new Uint8ClampedArray(4 * f.width 
         }
       }
       for (let n = 0; n < 3; ++n) acc[n] = clamp(acc[n]!);
-      const id = o.labels?.[nearest] ?? 0;
-      if (id && o.labels) {
+      if (id) {
         const gate = o.gateLut?.[id] ?? 0;
         if (gate) {
           const alpha = gates[gate * 4 + 3]!;
           for (let n = 0; n < 3; ++n) acc[n] = acc[n]! * (1 - alpha) + gates[gate * 4 + n]! * alpha;
         }
-        if (o.contours !== false && edge(o.labels, id, x, y, w, h)) {
+        if (contour) {
           acc[0] = 0;
           acc[1] = 1;
           acc[2] = 1;
@@ -98,7 +114,7 @@ export function softwareFrame(f: Frame, out = new Uint8ClampedArray(4 * f.width 
 }
 
 export function canvasRenderer(canvas: Surface) {
-  const ctx = canvas.getContext('2d', { alpha: false }) as
+  const ctx = canvas.getContext('2d') as
     CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
   if (!ctx) throw new Error('2D context unavailable');
   let image: ImageData | undefined;

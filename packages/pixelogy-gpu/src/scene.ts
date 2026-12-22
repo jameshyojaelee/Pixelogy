@@ -77,6 +77,8 @@ export function frame(scene: Scene, width: number, height: number): Frame {
   const first = planes.values().next().value;
   const sourceWidth = first?.width ?? 1,
     sourceHeight = first?.height ?? 1;
+  if (overlays.sourceAlpha && overlays.sourceAlpha.length !== sourceWidth * sourceHeight)
+    throw new RangeError('Source opacity dimensions do not match the image');
   if (
     (overlays.labels && overlays.labels.length !== sourceWidth * sourceHeight) ||
     (overlays.gateColors && overlays.gateColors.length !== 1024)

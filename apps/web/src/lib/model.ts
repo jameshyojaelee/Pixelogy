@@ -163,6 +163,7 @@ export interface Dataset {
   height: number
   names: string[]
   planes: Samples[][] // [z][channel][y*width+x]. All display operations use separate buffers.
+  pngDisplayAlpha?: Uint8Array // Display opacity only. Planes keep the stored values beneath it.
   ceiling: number
   sourceDtype: string
   rgb?: boolean
@@ -448,6 +449,12 @@ export function initial(data: Dataset): Stage {
     stainPickSlot: null,
     volume3d: false,
   }
+}
+
+/** Samples a viewer can see. For display settings only: measurements always use the full plane. */
+export function visibleSamples(a: Samples, alpha?: Uint8Array): Samples {
+  const visible = alpha ? a.filter((_, i) => alpha[i]! > 0) : a
+  return visible.length ? visible : a
 }
 
 export function stats(a: Samples, ceiling: number) {

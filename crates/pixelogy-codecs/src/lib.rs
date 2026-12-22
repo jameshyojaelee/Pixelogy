@@ -45,6 +45,25 @@ pub use types::*;
 /// Bio-Rad `.scn`, Olympus `.oir`/`.vsi`/`.oib`, PNG/JPEG/GIF) with graceful
 /// `CodecError::ExternalBridgeRequired` fallback for Leica `.scn` and unsupported sub-variants.
 pub fn decode_bytes(bytes: &[u8], filename_hint: Option<&str>) -> Result<DecodedImage, CodecError> {
+    decode_bytes_impl(bytes, filename_hint, None)
+}
+
+/// Decode the same raw pixels as `decode_bytes` and return a separate 8-bit PNG opacity mask
+/// for display. The mask is empty for opaque PNGs and other formats.
+pub fn decode_bytes_with_png_alpha(
+    bytes: &[u8],
+    filename_hint: Option<&str>,
+) -> Result<(DecodedImage, Vec<u8>), CodecError> {
+    let mut alpha = Vec::new();
+    let image = decode_bytes_impl(bytes, filename_hint, Some(&mut alpha))?;
+    Ok((image, alpha))
+}
+
+fn decode_bytes_impl(
+    bytes: &[u8],
+    filename_hint: Option<&str>,
+    png_alpha: Option<&mut Vec<u8>>,
+) -> Result<DecodedImage, CodecError> {
     let sniff = sniff_format(bytes, filename_hint);
     let name = filename_hint.unwrap_or("untitled");
 
@@ -67,7 +86,10 @@ pub fn decode_bytes(bytes: &[u8], filename_hint: Option<&str>) -> Result<Decoded
         DetectedFormat::OlympusVsi => olympus::decode_vsi(bytes, name),
         DetectedFormat::OlympusOib => olympus::decode_oib(bytes, name),
         DetectedFormat::OlympusOir => olympus::decode_oir(bytes, name),
-        DetectedFormat::Png => raster::decode_png(bytes, name),
+        DetectedFormat::Png => match png_alpha {
+            Some(alpha) => raster::decode_png_with_alpha(bytes, name, Some(alpha)),
+            None => raster::decode_png(bytes, name),
+        },
         DetectedFormat::Jpeg => raster::decode_jpeg(bytes, name),
         DetectedFormat::Gif => raster::decode_gif(bytes, name),
         DetectedFormat::Dicom => medical::decode_dicom(bytes, name),

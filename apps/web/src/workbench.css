@@ -127,6 +127,20 @@ aside {
   pointer-events: none;
   z-index: 5;
 }
+.opacity-note {
+  position: absolute;
+  top: 44px;
+  left: 13px;
+  max-width: calc(100% - 26px);
+  padding: 4px 8px;
+  background: var(--panel);
+  border: 1px solid var(--rim);
+  border-radius: 4px;
+  color: var(--sub);
+  font-size: 11px;
+  pointer-events: none;
+  z-index: 5;
+}
 .scalebar {
   left: 12px;
   gap: 7px;
