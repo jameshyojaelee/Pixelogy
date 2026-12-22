@@ -1,4 +1,4 @@
-import { invokeSaveExportFile, isTauriDesktop } from './desktop-bridge'
+import { invokeSaveExportFile, isTauriRuntime } from './desktop-bridge'
 import type { FixtureId, PStashGelLadderV1 } from '@pixelogy/data'
 import { projectStack, type ProjectionMode } from '@pixelogy/gpu'
 
@@ -522,7 +522,7 @@ function fallbackBrowserDownload(name: string, blob: Blob) {
 
 export function download(name: string, value: string | Blob) {
   const blob = typeof value === 'string' ? new Blob([value], { type: 'text/plain' }) : value
-  if (isTauriDesktop()) {
+  if (isTauriRuntime()) {
     void (
       typeof value === 'string'
         ? Promise.resolve(new TextEncoder().encode(value))

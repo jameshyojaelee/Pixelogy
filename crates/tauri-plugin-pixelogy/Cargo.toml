@@ -1,0 +1,32 @@
+[workspace]
+
+[package]
+name = "tauri-plugin-pixelogy"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+description = "Decoupled Tauri v2 iOS/iPadOS Studio Plugin for Pixelogy (pure-Rust bio-imaging codecs, engine, and bioimg:// async tile streaming)"
+links = "tauri-plugin-pixelogy"
+
+[lib]
+name = "tauri_plugin_pixelogy"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
+
+[dependencies]
+pixelogy-codecs = { path = "../pixelogy-codecs" }
+pixelogy-engine = { path = "../pixelogy-engine" }
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+http = "1"
+tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }

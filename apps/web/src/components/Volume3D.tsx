@@ -53,6 +53,8 @@ export function Volume3D({
   onClose?: () => void
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const activePointers = useRef<Map<number, { x: number; y: number }>>(new Map())
+  const pinchDist = useRef<number | null>(null)
   const [yaw, setYaw] = useState(0.55) // radians
   const [pitch, setPitch] = useState(0.42)
   const [zoom, setZoom] = useState(1.0)
@@ -349,13 +351,37 @@ export function Volume3D({
   }, [volume, yaw, pitch, zoom, zScale, dragging, spinning, boxSize, s.cvd])
 
   function onPointerDown(e: ReactPointer<HTMLCanvasElement>) {
-    e.currentTarget.setPointerCapture(e.pointerId)
-    lastPtr.current = { x: e.clientX, y: e.clientY }
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId)
+    } catch {
+      // ignore synthetic event capture failures
+    }
+    activePointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+    if (activePointers.current.size >= 2) {
+      const [a, b] = [...activePointers.current.values()]
+      if (a && b) pinchDist.current = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y))
+      lastPtr.current = null
+    } else {
+      pinchDist.current = null
+      lastPtr.current = { x: e.clientX, y: e.clientY }
+    }
     setDragging(true)
     setSpinning(false)
   }
 
   function onPointerMove(e: ReactPointer<HTMLCanvasElement>) {
+    if (!activePointers.current.has(e.pointerId)) return
+    activePointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+    if (activePointers.current.size >= 2) {
+      const [a, b] = [...activePointers.current.values()]
+      if (a && b && pinchDist.current) {
+        const nextDist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y))
+        const ratio = nextDist / pinchDist.current
+        pinchDist.current = nextDist
+        setZoom((z) => clamp(z * ratio, 0.35, 4.0))
+      }
+      return
+    }
     if (!dragging || !lastPtr.current) return
     const dx = e.clientX - lastPtr.current.x
     const dy = e.clientY - lastPtr.current.y
@@ -364,9 +390,18 @@ export function Volume3D({
     setPitch((p) => clamp(p + dy * 0.01, -Math.PI / 2 + 0.05, Math.PI / 2 - 0.05))
   }
 
-  function onPointerUp() {
-    setDragging(false)
-    lastPtr.current = null
+  function onPointerUp(e: ReactPointer<HTMLCanvasElement>) {
+    activePointers.current.delete(e.pointerId)
+    if (activePointers.current.size < 2) {
+      pinchDist.current = null
+    }
+    if (activePointers.current.size === 1) {
+      const [only] = [...activePointers.current.values()]
+      lastPtr.current = only ? { x: only.x, y: only.y } : null
+    } else {
+      setDragging(false)
+      lastPtr.current = null
+    }
   }
 
   return (
@@ -374,6 +409,7 @@ export function Volume3D({
       <canvas
         ref={canvasRef}
         className="volume3d-canvas"
+        style={{ touchAction: 'none' }}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}

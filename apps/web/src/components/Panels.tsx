@@ -15,7 +15,7 @@ import {
 } from 'lucide-react'
 import type { Session, Studio } from '../studio'
 import { allStudioModes, extraModes, fixtures, modes, realSamples } from '../lib/model'
-import { invokeOpenGuideWindow, isTauriDesktop } from '../lib/desktop-bridge'
+import { invokeOpenGuideWindow, isOsiMobileHost, isTauriDesktop } from '../lib/desktop-bridge'
 import { toPrivacyTier } from '../lib/ai'
 import {
   PIXELOGY_APP_VERSION,
@@ -87,15 +87,17 @@ function Shortcuts(props: Props) {
         Fiji Classic Keymap
       </Toggle>
       <small>Use Ctrl in place of ⌘ on Windows and Linux. Select a command to run it.</small>
-      <a
-        className="update-action-secondary"
-        href="./guide/#cheatsheet"
-        target="_blank"
-        rel="noopener noreferrer"
-        onClick={(e) => openGuideInDesktopIfAvailable(e, 'cheatsheet')}
-      >
-        <BookOpen size={12} /> Printable 1-page cheat sheet (PDF) <ExternalLink size={11} />
-      </a>
+      {!isOsiMobileHost() && (
+        <a
+          className="update-action-secondary"
+          href="./guide/#cheatsheet"
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => openGuideInDesktopIfAvailable(e, 'cheatsheet')}
+        >
+          <BookOpen size={12} /> Printable 1-page cheat sheet (PDF) <ExternalLink size={11} />
+        </a>
+      )}
       {keymap(props)
         .filter(([, k]) => k)
         .map(([name, key, act]) => (
@@ -286,21 +288,22 @@ function Guidelines(props: Props) {
           <Toggle on={u.fiji} change={u.setFiji}>
             Fiji Classic Keymap
           </Toggle>
-          {(() => {
-            const chapter = guideChapterForContext(v?.d.mode, i)
-            return (
-              <a
-                className="update-action-secondary"
-                href={`./guide/#${chapter}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                data-testid="open-full-guide-link"
-                onClick={(e) => openGuideInDesktopIfAvailable(e, chapter)}
-              >
-                <BookOpen size={12} /> Open full Guide Book <ExternalLink size={11} />
-              </a>
-            )
-          })()}
+          {!isOsiMobileHost() &&
+            (() => {
+              const chapter = guideChapterForContext(v?.d.mode, i)
+              return (
+                <a
+                  className="update-action-secondary"
+                  href={`./guide/#${chapter}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="open-full-guide-link"
+                  onClick={(e) => openGuideInDesktopIfAvailable(e, chapter)}
+                >
+                  <BookOpen size={12} /> Open full Guide Book <ExternalLink size={11} />
+                </a>
+              )
+            })()}
         </>
       )}
     </div>
@@ -398,7 +401,7 @@ function Content(props: Props) {
             <Wordmark light={u.light} />
             <small>v{PIXELOGY_APP_VERSION} · MIT · Open BioSuite</small>
           </div>
-          <UpdateCheckerCard u={u} />
+          {!isOsiMobileHost() && <UpdateCheckerCard u={u} />}
           <Toggle on={u.light} change={u.theme}>
             Light Print
           </Toggle>

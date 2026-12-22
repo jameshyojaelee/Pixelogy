@@ -12,7 +12,7 @@ import type { Session } from '../studio'
 import { copy, download, effectivePixelSize, modes, stats } from '../lib/model'
 import { audit, detect } from '../lib/measure'
 import { runAuditWithWasm } from '../lib/data'
-import { invokeOpenGuideWindow, isTauriDesktop } from '../lib/desktop-bridge'
+import { invokeOpenGuideWindow, isOsiMobileHost, isTauriDesktop } from '../lib/desktop-bridge'
 import { preview, stainPlane } from './Viewport'
 
 function viewerMethods({ d, ch, s }: Session) {
@@ -201,19 +201,21 @@ export function Audit({ v }: { v: Session }) {
         <Copy />
         Copy Methods boilerplate ({JOURNAL_PRESETS[journal].displayName.split(' ')[0]})
       </button>
-      <a
-        className="update-action-secondary"
-        href="./guide/#integrity-rules"
-        target="_blank"
-        rel="noopener noreferrer"
-        onClick={(e) => {
-          if (!isTauriDesktop()) return
-          e.preventDefault()
-          void invokeOpenGuideWindow('integrity-rules')
-        }}
-      >
-        <BookOpen size={12} /> INT-001 to INT-011 rule reference <ExternalLink size={11} />
-      </a>
+      {!isOsiMobileHost() && (
+        <a
+          className="update-action-secondary"
+          href="./guide/#integrity-rules"
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => {
+            if (!isTauriDesktop()) return
+            e.preventDefault()
+            void invokeOpenGuideWindow('integrity-rules')
+          }}
+        >
+          <BookOpen size={12} /> INT-001 to INT-011 rule reference <ExternalLink size={11} />
+        </a>
+      )}
     </div>
   )
 }

@@ -25,8 +25,12 @@ quick-xml.workspace = true
 zip.workspace = true
 ome_zarr_metadata.workspace = true
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))'.dependencies]
 zarrs = { version = "0.23", default-features = false, features = ["filesystem", "blosc", "crc32c", "gzip", "sharding", "transpose", "zstd", "zlib"] }
+zarrs_storage = "0.4"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+zarrs = { version = "0.23", default-features = false, features = ["filesystem", "crc32c", "gzip", "sharding", "transpose", "zlib"] }
 zarrs_storage = "0.4"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

@@ -3,16 +3,25 @@ import { useEffect, useState } from 'react'
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'framer-motion'
 import { FolderOpen } from 'lucide-react'
 import { Footer, Header, Home, Navigation } from './components/Shell'
+import { MobileHostBar } from './components/MobileHostBar'
 import { Workbench } from './components/Workbench'
 import { Panels } from './components/Panels'
 import { useStudio, useSession, type Studio } from './studio'
 import { type Dataset } from './lib/model'
 import { useBridges } from './lib/bridges'
+import { initOsiMobileDocument, isOsiMobileHost } from './lib/desktop-bridge'
 import './style.css'
 import './workbench.css'
 import './panels.css'
 
-if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window && /Mac/i.test(navigator.userAgent)) {
+initOsiMobileDocument('pixelogy')
+
+if (
+  typeof window !== 'undefined' &&
+  '__TAURI_INTERNALS__' in window &&
+  !isOsiMobileHost() &&
+  /Mac/i.test(navigator.userAgent)
+) {
   const root = document.documentElement.classList
   root.add('tauri-macos')
   const syncFullscreen = () =>
@@ -28,13 +37,47 @@ function documentId(d: Dataset) {
   return documentIds.get(d)!
 }
 
-function DocumentView({ u, d, status }: { u: Studio; d: Dataset; status: string[] }) {
+function DocumentView({
+  u,
+  d,
+  status,
+  mobileHost,
+  navOpen,
+  onToggleNav,
+  onCloseNav,
+}: {
+  u: Studio
+  d: Dataset
+  status: string[]
+  mobileHost: boolean
+  navOpen: boolean
+  onToggleNav: () => void
+  onCloseNav: () => void
+}) {
   const v = useSession(u, d)
+  const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false)
   return (
     <>
-      <div className="workspace">
+      {mobileHost && (
+        <MobileHostBar
+          u={u}
+          v={v}
+          navOpen={navOpen}
+          onToggleNav={onToggleNav}
+          inspectorOpen={mobileInspectorOpen}
+          onToggleInspector={() => setMobileInspectorOpen((prev) => !prev)}
+        />
+      )}
+      <div className={'workspace' + (mobileHost && navOpen ? ' osi-nav-open' : '')}>
+        {mobileHost && navOpen && (
+          <div className="osi-drawer-backdrop" aria-hidden="true" onClick={onCloseNav} />
+        )}
         <Navigation u={u} />
-        <Workbench v={v} />
+        <Workbench
+          v={v}
+          mobileInspectorOpen={mobileHost ? mobileInspectorOpen : undefined}
+          onCloseMobileInspector={mobileHost ? () => setMobileInspectorOpen(false) : undefined}
+        />
       </div>
       <Footer
         u={u}
@@ -54,9 +97,14 @@ function DocumentView({ u, d, status }: { u: Studio; d: Dataset; status: string[
 function App() {
   const u = useStudio(),
     status = useBridges(u.panel === 'Open BioSuite')
+  const mobileHost = isOsiMobileHost()
+  const [navOpen, setNavOpen] = useState(false)
   const reduced = useReducedMotion()
   const { load, notify } = u
   const [dragging, drag] = useState(false)
+  useEffect(() => {
+    setNavOpen(false)
+  }, [u.data, u.panel])
   useEffect(() => {
     const over = (e: DragEvent) => {
       if (!e.dataTransfer?.types.includes('Files')) return
@@ -99,15 +147,43 @@ function App() {
     <MotionConfig reducedMotion="user" skipAnimations={!!reduced}>
       <div
         className={
-          'app ' + (u.light ? 'light ' : '') + (u.compact ? 'compact ' : '') + (u.data ? 'loaded' : '')
+          'app ' +
+          (u.light ? 'light ' : '') +
+          (u.compact ? 'compact ' : '') +
+          (u.data ? 'loaded ' : '') +
+          (mobileHost ? 'osi-mobile ' : '')
         }
       >
-        <Header u={u} />
+        {!mobileHost && <Header u={u} />}
         {u.data ? (
-          <DocumentView u={u} key={documentId(u.data)} d={u.data} status={status} />
+          <DocumentView
+            u={u}
+            key={documentId(u.data)}
+            d={u.data}
+            status={status}
+            mobileHost={mobileHost}
+            navOpen={navOpen}
+            onToggleNav={() => setNavOpen((prev) => !prev)}
+            onCloseNav={() => setNavOpen(false)}
+          />
         ) : (
           <>
-            <div className="workspace">
+            {mobileHost && (
+              <MobileHostBar
+                u={u}
+                navOpen={navOpen}
+                onToggleNav={() => setNavOpen((prev) => !prev)}
+                inspectorOpen={false}
+              />
+            )}
+            <div className={'workspace' + (mobileHost && navOpen ? ' osi-nav-open' : '')}>
+              {mobileHost && navOpen && (
+                <div
+                  className="osi-drawer-backdrop"
+                  aria-hidden="true"
+                  onClick={() => setNavOpen(false)}
+                />
+              )}
               <Navigation u={u} />
               <Home u={u} />
             </div>

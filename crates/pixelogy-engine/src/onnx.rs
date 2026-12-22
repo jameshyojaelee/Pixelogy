@@ -1933,7 +1933,7 @@ pub struct MicroSamOnnxOutput {
     pub segmentation: MicroSamMaskResult,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
 mod native_runtime {
     use super::*;
     use std::io::Cursor;
@@ -2815,7 +2815,7 @@ mod native_runtime {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
 pub use native_runtime::{
     run_boundary_watershed_2d_onnx, run_image_to_image_2d_onnx, run_instanseg_2d_onnx,
     run_microsam_onnx, run_onnx_f32_nchw, run_onnx_segmentation_from_bytes, run_spotiflow_2d_onnx,

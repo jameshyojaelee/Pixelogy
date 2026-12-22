@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-flush-caches"
+description = "Enables the flush_caches command without any pre-configured scope."
+commands.allow = ["flush_caches"]
+
+[[permission]]
+identifier = "deny-flush-caches"
+description = "Denies the flush_caches command without any pre-configured scope."
+commands.deny = ["flush_caches"]

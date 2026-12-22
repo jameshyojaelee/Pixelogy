@@ -1,9 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  base64ToBytes,
+  getOsiHost,
+  invokeDetectExternalTools,
+  invokeFlushCaches,
   invokeGetPrivacyTier,
   invokeSetPrivacyTier,
-  invokeDetectExternalTools,
+  isOsiMobileHost,
   isTauriDesktop,
+  isTauriRuntime,
+  listenOsiEvent,
+  osiCaptureLabImage,
+  osiConsumeHandoff,
+  osiPickFiles,
+  osiPickFolder,
+  osiTriggerHaptic,
+  osiVaultReadBytes,
+  PIXELOGY_PICK_EXTENSIONS,
 } from './lib/desktop-bridge'
 import { contrastWindow } from './lib/scientific'
 import { toPrivacyTier } from './lib/ai'
@@ -49,10 +62,12 @@ import {
 } from './lib/model'
 import {
   analyzeDocumentWasm,
+  clearDataCaches,
   detectLanesWasm,
   ensureWasmReady,
   openExtraModeSample,
   openFixture,
+  openPathFromPlugin,
   openRealSample,
   openSource,
   readRoi,
@@ -137,8 +152,8 @@ export function useStudio() {
   const [compact, setCompact] = useState(innerWidth < 1380)
   const [quant, setQuant] = useState(innerWidth >= 1380)
   const [panel, setPanel] = useState<Panel>()
-  const [privacy, updateTier] = useState<Privacy>(isTauriDesktop() ? 'Air-gapped' : 'Open local')
-  const [privacyBusy, syncing] = useState(isTauriDesktop)
+  const [privacy, updateTier] = useState<Privacy>(isTauriRuntime() ? 'Air-gapped' : 'Open local')
+  const [privacyBusy, syncing] = useState(isTauriRuntime)
   const [detected, setDetected] = useState<string[]>([])
   const [ollama, setOllama] = useState<string[]>([])
   type Question =
@@ -172,7 +187,7 @@ export function useStudio() {
     readDismissedUpdateVersion(),
   )
   const [updateStatus, setUpdateStatus] = useState<UpdateCheckStatus>(() =>
-    isTauriDesktop() ? 'offline' : 'idle',
+    isTauriRuntime() ? 'offline' : 'idle',
   )
   const [updateRelease, setUpdateRelease] = useState<ReleaseInfo | null>(null)
   const [updateError, setUpdateError] = useState('')
@@ -220,9 +235,9 @@ export function useStudio() {
     }
   }, [privacy])
 
-  // Opt-in startup update check (default false; strictly never fires in Air-Gapped mode)
+  // Opt-in startup update check (default false; strictly never fires in Air-Gapped mode or OSI iOS host)
   useEffect(() => {
-    if (startupUpdateCheckedRef.current) return
+    if (isOsiMobileHost() || startupUpdateCheckedRef.current) return
     if (!checkUpdatesOnStartup || privacyBusy || privacy === 'Air-gapped') return
     startupUpdateCheckedRef.current = true
     void checkUpdatesNow()
@@ -237,19 +252,20 @@ export function useStudio() {
       updateTier(confirmed)
     } catch {
       updateTier('Air-gapped')
-      notify('Desktop privacy sync unavailable. Cloud access blocked.')
+      notify('Local privacy sync unavailable. Cloud access blocked.')
     } finally {
       syncing(false)
     }
   }
   function setPrivacy(next: Privacy) {
     if (privacyBusy) return
-    if (isTauriDesktop()) void syncTier(next)
+    if (isTauriRuntime()) void syncTier(next)
     else updateTier(next)
   }
   useEffect(() => {
-    if (!isTauriDesktop()) return
+    if (!isTauriRuntime()) return
     void syncTier()
+    if (!isTauriDesktop()) return
     void invokeDetectExternalTools()
       .then((report) =>
         setDetected(report?.personal_ai_clis.filter((c) => c.available).map((c) => c.tool) ?? []),
@@ -448,10 +464,159 @@ export function useStudio() {
     setPanel('Workflow guides')
   }
 
+  const openPath = useCallback(
+    async (filePath: string, displayName?: string, preferredMode?: AnyMode) => {
+      const ticket = ++loadId.current
+      setPendingAssay(null)
+      setPanel(undefined)
+      setBusy(true)
+      try {
+        const lower = (displayName || filePath).toLowerCase()
+        if (lower.endsWith('.roi')) {
+          if (!data) throw Error('Open the matching image before importing a region.')
+          const raw = await osiVaultReadBytes(filePath)
+          if (!raw) throw Error('Unable to read ROI file from vault.')
+          const bytes = base64ToBytes(raw.bytesBase64)
+          if (ticket === loadId.current) setImported(readRoi(bytes.slice().buffer, data))
+          return
+        }
+        const loaded = await openPathFromPlugin(filePath, displayName)
+        const finalDoc = preferredMode ? { ...loaded, mode: preferredMode } : loaded
+        if (ticket === loadId.current) show(finalDoc)
+      } catch (e) {
+        if (ticket === loadId.current) notify(e instanceof Error ? e.message : String(e))
+      } finally {
+        if (ticket === loadId.current) setBusy(false)
+      }
+    },
+    [data, show],
+  )
+
+  const openZarrFolder = useCallback(async () => {
+    setPanel(undefined)
+    if (!isOsiMobileHost()) {
+      notify('OME-Zarr folder picker is enabled inside Open Science Infra iOS/iPadOS.')
+      return
+    }
+    try {
+      const picked = await osiPickFolder('Select OME-Zarr (.zarr) store folder')
+      if (!picked) return
+      void osiTriggerHaptic('light')
+      await openPath(picked.path, picked.name)
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e))
+    }
+  }, [openPath])
+
+  const captureGelBlotCamera = useCallback(async () => {
+    setPanel(undefined)
+    try {
+      const captured = await osiCaptureLabImage({
+        format: 'tiff',
+        lockExposure: true,
+        showAlignmentGrid: true,
+        label: 'Gel / Blot Raw Capture',
+      })
+      if (!captured) return
+      void osiTriggerHaptic('success')
+      await openPath(captured.path, captured.name || 'gel-blot-capture.tiff', modes[0])
+      notify(
+        `Captured ${captured.bitDepth}-bit raw ${captured.format.toUpperCase()} (${captured.width}x${captured.height}) · Display != Quantification preserved`,
+      )
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Camera capture failed.')
+    }
+  }, [openPath])
+
   function open() {
     setPanel(undefined)
+    if (isOsiMobileHost()) {
+      void osiPickFiles(PIXELOGY_PICK_EXTENSIONS, false)
+        .then((files) => {
+          const picked = files?.[0]
+          if (!picked) return
+          void osiTriggerHaptic('light')
+          return openPath(picked.path, picked.name)
+        })
+        .catch((e) => notify(e instanceof Error ? e.message : String(e)))
+      return
+    }
     input.current?.click()
   }
+
+  // Subscribe to OpenScienceInfra-iOS host lifecycle events (memory warning, file open, handoffs)
+  const pendingHandledRef = useRef(false)
+  useEffect(() => {
+    if (!isOsiMobileHost()) return
+    let active = true
+    const cleanups: Array<() => void> = []
+
+    const consumeIncomingHandoff = async (handoffId: string) => {
+      try {
+        const res = await osiConsumeHandoff(handoffId)
+        if (!active || !res) return
+        const bytes = base64ToBytes(res.bytesBase64)
+        const fileName = res.payload.fileName || 'handoff.tif'
+        const file = new File([bytes.slice().buffer], fileName, {
+          type: res.payload.mimeType || 'application/octet-stream',
+        })
+        await load(file)
+        notify(`Loaded handoff from ${res.payload.fromStudio}: ${fileName}`)
+      } catch (e) {
+        if (active) notify(e instanceof Error ? e.message : 'Failed to open incoming handoff.')
+      }
+    }
+
+    void listenOsiEvent('osi:memory-warning', () => {
+      if (!active) return
+      clearDataCaches()
+      setRecent((prev) => (prev.length > 1 ? prev.slice(0, 1) : prev))
+      window.dispatchEvent(new CustomEvent('pixelogy-memory-warning'))
+      void invokeFlushCaches()
+        .then((report) => {
+          if (active && report && report.evicted_assets > 0) {
+            notify(`Released ${report.evicted_assets} cached tile asset(s) under iOS memory pressure.`)
+          }
+        })
+        .catch(() => {})
+    }).then((unsub) => {
+      if (active) cleanups.push(unsub)
+      else unsub()
+    })
+
+    void listenOsiEvent<{ path?: string; targetStudio?: string }>('osi:open-file', (payload) => {
+      if (!active || !payload?.path) return
+      if (payload.targetStudio && payload.targetStudio !== 'pixelogy') return
+      void openPath(payload.path)
+    }).then((unsub) => {
+      if (active) cleanups.push(unsub)
+      else unsub()
+    })
+
+    void listenOsiEvent<{ handoffId?: string; toStudio?: string }>('osi:handoff-received', (payload) => {
+      if (!active || !payload?.handoffId) return
+      if (payload.toStudio && payload.toStudio !== 'pixelogy') return
+      void consumeIncomingHandoff(payload.handoffId)
+    }).then((unsub) => {
+      if (active) cleanups.push(unsub)
+      else unsub()
+    })
+
+    if (!pendingHandledRef.current) {
+      pendingHandledRef.current = true
+      const host = getOsiHost()
+      if (host?.pendingHandoffId) {
+        void consumeIncomingHandoff(host.pendingHandoffId)
+      } else if (host?.pendingOpenFile) {
+        void openPath(host.pendingOpenFile)
+      }
+    }
+
+    return () => {
+      active = false
+      cleanups.forEach((fn) => fn())
+    }
+  }, [load, openPath])
 
   useEffect(() => {
     function hot(e: KeyboardEvent) {
@@ -517,6 +682,9 @@ export function useStudio() {
     busy,
     wasmReady,
     open,
+    openPath,
+    openZarrFolder,
+    captureGelBlotCamera,
     provider,
     setProvider,
     model,

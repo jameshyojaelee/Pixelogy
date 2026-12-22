@@ -7,8 +7,25 @@ export const PIXELOGY_APP_VERSION: string =
     : '0.2.0'
 
 export const PIXELOGY_REPO = 'jameshyojaelee/Pixelogy'
+export const OPENSCIENCEINFRA_UPDATES_API_URL =
+  'https://openscienceinfra.com/api/updates/pixelogy'
 export const GITHUB_LATEST_RELEASE_API_URL =
   'https://api.github.com/repos/jameshyojaelee/Pixelogy/releases/latest'
+
+function detectPixelogyRuntimeOs(): 'macos' | 'windows' | 'linux' | 'web' {
+  if (typeof window === 'undefined') return 'web'
+  const isTauri = '__TAURI__' in window || '__TAURI_INTERNALS__' in window
+  if (!isTauri) return 'web'
+  const ua = (typeof navigator !== 'undefined' ? navigator.userAgent : '').toLowerCase()
+  if (ua.includes('mac')) return 'macos'
+  if (ua.includes('win')) return 'windows'
+  return 'linux'
+}
+
+export function buildOsiUpdateCheckUrl(currentVersion: string): string {
+  const os = detectPixelogyRuntimeOs()
+  return `${OPENSCIENCEINFRA_UPDATES_API_URL}?v=${encodeURIComponent(currentVersion)}&os=${os}&arch=unknown`
+}
 export const PIXELOGY_DOWNLOAD_PAGE_URL = 'https://jameshyojaelee.github.io/Pixelogy/download/'
 export const PIXELOGY_RELEASES_PAGE_URL = 'https://github.com/jameshyojaelee/Pixelogy/releases'
 export const UPDATE_CHECK_TIMEOUT_MS = 5000
@@ -334,24 +351,37 @@ export async function checkForUpdates(
     }
 
     const timeoutMs = options.timeoutMs ?? UPDATE_CHECK_TIMEOUT_MS
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
-    let timer: ReturnType<typeof setTimeout> | null = null
-    if (controller && timeoutMs > 0) {
-      timer = setTimeout(() => controller.abort(), timeoutMs)
+    const fetchOne = async (targetUrl: string): Promise<Response> => {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+      let timer: ReturnType<typeof setTimeout> | null = null
+      if (controller && timeoutMs > 0) {
+        timer = setTimeout(() => controller.abort(), timeoutMs)
+      }
+      try {
+        return await fetchFn(targetUrl, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/vnd.github+json',
+          },
+          cache: 'no-store',
+          signal: controller?.signal,
+        })
+      } finally {
+        if (timer !== null) clearTimeout(timer)
+      }
     }
 
+    const osiUrl = buildOsiUpdateCheckUrl(currentVersion)
     let response: Response
     try {
-      response = await fetchFn(GITHUB_LATEST_RELEASE_API_URL, {
-        method: 'GET',
-        headers: {
-          Accept: 'application/vnd.github+json',
-        },
-        cache: 'no-store',
-        signal: controller?.signal,
-      })
-    } finally {
-      if (timer !== null) clearTimeout(timer)
+      const primary = await fetchOne(osiUrl)
+      if (primary.ok || primary.status === 404 || primary.status === 403 || primary.status === 429) {
+        response = primary
+      } else {
+        response = await fetchOne(GITHUB_LATEST_RELEASE_API_URL)
+      }
+    } catch {
+      response = await fetchOne(GITHUB_LATEST_RELEASE_API_URL)
     }
 
     if (response.status === 404) {

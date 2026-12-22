@@ -1,0 +1,14 @@
+[default]
+description = "Default permissions for the Pixelogy mobile studio plugin"
+permissions = [
+  "allow-open-image-path",
+  "allow-unload-asset",
+  "allow-get-pyramid-levels",
+  "allow-sniff-image-path",
+  "allow-list-synthetic-fixtures",
+  "allow-load-synthetic-fixture",
+  "allow-get-privacy-tier",
+  "allow-set-privacy-tier",
+  "allow-flush-caches",
+  "allow-get-runtime-info",
+]

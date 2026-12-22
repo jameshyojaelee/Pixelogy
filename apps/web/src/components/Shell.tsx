@@ -7,6 +7,7 @@ import {
   Atom,
   BookOpen,
   Boxes,
+  Camera,
   ChevronDown,
   ChevronRight,
   CircleHelp,
@@ -43,6 +44,7 @@ import {
 } from 'lucide-react'
 import { extraModes, fixtures, modes, privacyOptions, realSamples } from '../lib/model'
 import { openRealSample } from '../lib/data'
+import { isOsiMobileHost } from '../lib/desktop-bridge'
 import {
   PIXELOGY_DOWNLOAD_PAGE_URL,
   PIXELOGY_RELEASES_PAGE_URL,
@@ -414,27 +416,57 @@ export function Samples({ u }: { u: Studio }) {
 }
 
 export function Home({ u }: { u: Studio }) {
+  const mobileHost = isOsiMobileHost()
   return (
     <main className="welcome">
       <div className="start">
         <div className="heading workspace-title">
           <h1>Workspace</h1>
-          <span className="mono">16-bit · Float32 · WebGPU · Zero-GPL</span>
+          <span className="mono">
+            {mobileHost
+              ? '16-bit · Float32 · Pure Rust · RUO (Research Use Only)'
+              : '16-bit · Float32 · WebGPU · Zero-GPL'}
+          </span>
         </div>
         <section className="plate">
           <span className="ruler" aria-hidden="true" />
           <div>
-            <h2>Drop an image here</h2>
-            <p>TIFF · OME-TIFF · ND2 · LIF · CZI · DICOM · NIfTI · MP4/WebM</p>
+            <h2>{mobileHost ? 'Open or capture a raw specimen' : 'Drop an image here'}</h2>
+            <p>
+              {mobileHost
+                ? 'TIFF · OME-TIFF · OME-Zarr · CZI · ND2 · LIF · SVS · DICOM · NIfTI · 16-bit Camera'
+                : 'TIFF · OME-TIFF · ND2 · LIF · CZI · DICOM · NIfTI · MP4/WebM'}
+            </p>
             <div className="launch">
               <button className="primary" onClick={u.open}>
                 <FolderOpen />
-                Open file <kbd>⌘ O</kbd>
+                Open file {!mobileHost && <kbd>⌘ O</kbd>}
               </button>
-              <button className="secondary" onClick={() => u.setPanel('AI Studio')}>
-                <Plug />
-                Connect AI
-              </button>
+              {mobileHost ? (
+                <>
+                  <button
+                    className="secondary osi-camera-cta"
+                    data-testid="capture-gel-blot-btn"
+                    onClick={() => void u.captureGelBlotCamera()}
+                  >
+                    <Camera />
+                    Capture Gel / Blot (Camera)
+                  </button>
+                  <button
+                    className="secondary"
+                    data-testid="open-zarr-folder-btn"
+                    onClick={() => void u.openZarrFolder()}
+                  >
+                    <FolderSync />
+                    Open OME-Zarr
+                  </button>
+                </>
+              ) : (
+                <button className="secondary" onClick={() => u.setPanel('AI Studio')}>
+                  <Plug />
+                  Connect AI
+                </button>
+              )}
             </div>
           </div>
           <Optics />
@@ -477,13 +509,14 @@ export const bridges = ['SigCurve', 'FlowCyto', 'pStash']
 export const ports = [47841, 47831, 47851]
 
 export function Footer({ u, hud, status }: { u: Studio; hud?: string; status: string[] }) {
+  const mobileHost = isOsiMobileHost()
   return (
     <footer>
       <div className="flex gap-2 items-center truncate" title={hud}>
         <i className="led on" />
-        {hud || 'Local workspace'}
+        {hud || (mobileHost ? 'Local iOS workspace · RUO' : 'Local workspace')}
       </div>
-      {!hud && (
+      {!hud && !mobileHost && (
         <div className="flex gap-1 items-center opacity-80">
           <i className="divider" />
           <Command size={12} /> {u.fiji ? '⇧ P' : 'K'} &nbsp; Commands
@@ -491,15 +524,18 @@ export function Footer({ u, hud, status }: { u: Studio; hud?: string; status: st
       )}
       <button className="ml-auto" onClick={() => u.handoff(0)}>
         <Network />
-        Open BioSuite
+        {mobileHost ? 'Handoff' : 'Open BioSuite'}
       </button>
-      {bridges.map((b, i) => (
-        <button key={b} title={b + ' · ' + status[i]} onClick={() => u.handoff(i)}>
-          <i className={'led ' + status[i]} />
-          {b} <span>:{ports[i]}</span>
-        </button>
-      ))}
-      <IconButton icon={Workflow} label="Open BioSuite bridges" click={() => u.handoff(0)} />
+      {!mobileHost &&
+        bridges.map((b, i) => (
+          <button key={b} title={b + ' · ' + status[i]} onClick={() => u.handoff(i)}>
+            <i className={'led ' + status[i]} />
+            {b} <span>:{ports[i]}</span>
+          </button>
+        ))}
+      {!mobileHost && (
+        <IconButton icon={Workflow} label="Open BioSuite bridges" click={() => u.handoff(0)} />
+      )}
     </footer>
   )
 }

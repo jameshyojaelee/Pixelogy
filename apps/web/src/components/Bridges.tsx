@@ -1,6 +1,6 @@
 import { automaticColony, mergedMeasures, maskObjects, pairLabel } from '../lib/results'
 import { useMemo, useState } from 'react'
-import { Download, FileCode2, Send } from 'lucide-react'
+import { Download, FileCode2, Image as ImageIcon, Send, Table } from 'lucide-react'
 import { FlowCytoHandoffV1Schema, encodeZ1Handoff } from '@pixelogy/data'
 import {
   buildSigCurveHandoff,
@@ -13,6 +13,8 @@ import { bridges, ports } from './Shell'
 import type { Session, Studio } from '../studio'
 import { download, effectivePixelSize, modes } from '../lib/model'
 import { quantify } from '../lib/measure'
+import { isOsiMobileHost } from '../lib/desktop-bridge'
+import { handoffCalibratedImageToFigSmith, handoffCsvToSigCurve } from '../lib/osi-handoff'
 
 function transfer(index: number, token: string, payload: unknown) {
   return new Promise<void>((resolve, reject) => {
@@ -200,29 +202,96 @@ export function Bridges({ u, v, status }: { u: Studio; v?: Session; status: stri
     }
   }, [v?.s.pstash, v?.wasmSnap?.blot, d])
 
+  const mobileHost = isOsiMobileHost()
+  const [handoffBusy, setHandoffBusy] = useState<'sigcurve' | 'figsmith' | null>(null)
+
+  async function runOsiHandoff(target: 'sigcurve' | 'figsmith') {
+    if (!v) return
+    setHandoffBusy(target)
+    try {
+      if (target === 'sigcurve') {
+        const res = await handoffCsvToSigCurve(v)
+        u.notify(`Sent ${res.fileName} to SigCurve`)
+      } else {
+        const res = await handoffCalibratedImageToFigSmith(v)
+        u.notify(`Sent ${res.fileName} to FigSmith`)
+      }
+      u.setPanel(undefined)
+    } catch (e) {
+      u.notify(e instanceof Error ? e.message : 'Handoff failed.')
+    } finally {
+      setHandoffBusy(null)
+    }
+  }
+
   return (
     <div className="stack">
-      <div className="segment">
-        {bridges.map((name, j) => (
-          <button
-            className={i === j ? 'active' : ''}
-            key={j}
-            onClick={() => {
-              setToken('')
-              u.handoff(j)
-            }}
-          >
-            {name}
-          </button>
-        ))}
-      </div>
-      <div className="row">
-        <code>127.0.0.1:{ports[i]}</code>
-        <span className="tag">
-          <i className={'led ' + status[i]} />
-          {status[i] === 'on' ? 'Port reachable' : status[i]}
-        </span>
-      </div>
+      {mobileHost && (
+        <div className="card stack" data-testid="osi-ios-handoff-card">
+          <strong>1-Tap Open Science Infra Handoff</strong>
+          <small>
+            Transfer raw-plane quantification tables or calibrated scale-bar figures directly inside the
+            unified iOS app (offline, zero localhost ports).
+          </small>
+          {v ? (
+            <div className="stack">
+              <button
+                type="button"
+                className="primary"
+                data-testid="osi-handoff-sigcurve-btn"
+                disabled={handoffBusy !== null}
+                onClick={() => void runOsiHandoff('sigcurve')}
+              >
+                <Table size={14} />
+                {handoffBusy === 'sigcurve'
+                  ? 'Sending CSV to SigCurve…'
+                  : 'Send Quantification CSV to SigCurve'}
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                data-testid="osi-handoff-figsmith-btn"
+                disabled={handoffBusy !== null}
+                onClick={() => void runOsiHandoff('figsmith')}
+              >
+                <ImageIcon size={14} />
+                {handoffBusy === 'figsmith'
+                  ? 'Rendering Scale-Bar PNG…'
+                  : 'Send Calibrated Scale-Bar PNG to FigSmith'}
+              </button>
+            </div>
+          ) : (
+            <button type="button" className="primary" onClick={() => u.load(0)}>
+              Open Western blot sample first
+            </button>
+          )}
+        </div>
+      )}
+      {!mobileHost && (
+        <>
+          <div className="segment">
+            {bridges.map((name, j) => (
+              <button
+                className={i === j ? 'active' : ''}
+                key={j}
+                onClick={() => {
+                  setToken('')
+                  u.handoff(j)
+                }}
+              >
+                {name}
+              </button>
+            ))}
+          </div>
+          <div className="row">
+            <code>127.0.0.1:{ports[i]}</code>
+            <span className="tag">
+              <i className={'led ' + status[i]} />
+              {status[i] === 'on' ? 'Port reachable' : status[i]}
+            </span>
+          </div>
+        </>
+      )}
       {i === 2 ? (
         <div className="stack">
           <p>

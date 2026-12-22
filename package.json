@@ -22,6 +22,7 @@
     "build:wasm": "wasm-pack build crates/pixelogy-wasm --target web --out-dir ../../packages/pixelogy-data/wasm --out-name pixelogy_wasm && rm -f packages/pixelogy-data/wasm/.gitignore",
     "build:packages": "npm run build -w @pixelogy/data && npm run build -w @pixelogy/gpu && npm run build -w @pixelogy/core && npm run build -w @pixelogy/plugin-sdk && npm run build -w @pixelogy/mcp-server && npm run build -w @pixelogy/cli",
     "build:web": "npm run build -w @pixelogy/web",
+    "build:ios-module": "node scripts/build-ios-module.mjs",
     "build": "npm run build:wasm && npm run build:packages && npm run build:web",
     "typecheck": "npm run typecheck -w @pixelogy/data && npm run typecheck -w @pixelogy/gpu && npm run typecheck -w @pixelogy/core && npm run typecheck -w @pixelogy/plugin-sdk && npm run typecheck -w @pixelogy/mcp-server && npm run typecheck -w @pixelogy/cli && npm run typecheck -w @pixelogy/web",
     "test": "vitest run",

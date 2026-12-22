@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
 import { ports } from '../components/Shell'
+import { isOsiMobileHost } from './desktop-bridge'
 
 export function useBridges(enabled: boolean) {
   const [status, setStatus] = useState(() => ports.map(() => 'unknown'))
   useEffect(() => {
-    if (!enabled) return
+    if (!enabled || isOsiMobileHost()) return
     const pending = new Set<() => void>()
     function check() {
       ports.forEach((port, i) => {

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-sniff-image-path"
+description = "Enables the sniff_image_path command without any pre-configured scope."
+commands.allow = ["sniff_image_path"]
+
+[[permission]]
+identifier = "deny-sniff-image-path"
+description = "Denies the sniff_image_path command without any pre-configured scope."
+commands.deny = ["sniff_image_path"]

@@ -191,4 +191,35 @@ describe('updateChecker opt-in storage and Air-Gapped enforcement', () => {
     expect(aborted.status).toBe('error')
     expect(aborted.error).toMatch(/timed out/i)
   })
+
+  it('falls back to GitHub Releases when openscienceinfra.com is unreachable', async () => {
+    const urls: string[] = []
+    const fallbackFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const u = String(input)
+      urls.push(u)
+      if (u.startsWith('https://openscienceinfra.com/api/updates/pixelogy')) {
+        throw new Error('DNS blocked')
+      }
+      return new Response(
+        JSON.stringify({
+          tag_name: 'v0.3.0',
+          html_url: 'https://github.com/jameshyojaelee/Pixelogy/releases/tag/v0.3.0',
+          published_at: '2026-12-21T00:00:00Z',
+          body: 'Fallback OK',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    })
+
+    const res = await checkForUpdates({
+      currentVersion: '0.2.0',
+      privacyTier: 'open_local_default',
+      fetchImpl: fallbackFetch as unknown as typeof fetch,
+    })
+    expect(res.status).toBe('update-available')
+    expect(res.release?.version).toBe('0.3.0')
+    expect(urls).toHaveLength(2)
+    expect(urls[0]).toMatch(/^https:\/\/openscienceinfra\.com\/api\/updates\/pixelogy\?v=0\.2\.0&os=/)
+    expect(urls[1]).toBe('https://api.github.com/repos/jameshyojaelee/Pixelogy/releases/latest')
+  })
 })

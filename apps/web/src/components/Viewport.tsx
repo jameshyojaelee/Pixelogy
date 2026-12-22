@@ -34,11 +34,12 @@ import {
   polygonBounds,
   simplifyPolylineRdp,
 } from '../lib/measure'
-import type { Session } from '../studio'
+import type { Session, Tool } from '../studio'
 import { ScientificOverlay } from './ScientificOverlay'
 import { BRUSH_CLASS_PALETTE } from './PixelClassifierPanel'
 import { IconButton } from './Shell'
 import { Volume3D } from './Volume3D'
+import { isOsiMobileHost, listenOsiEvent, osiTriggerHaptic } from '../lib/desktop-bridge'
 
 export interface ViewportProps {
   v: Session
@@ -418,6 +419,14 @@ export function Viewport({
   const [draft, setDraft] = useState<Roi>()
   const [polyDraft, setPolyDraft] = useState<[number, number][]>([])
   const [hoverPt, setHoverPt] = useState<{ x: number; y: number } | null>(null)
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null)
+  const activeTouches = useRef<Map<number, { x: number; y: number }>>(new Map())
+  const pinchState = useRef<{ dist: number; midX: number; midY: number } | null>(null)
+  const activePenId = useRef<number | null>(null)
+  const longPressTimer = useRef<number | null>(null)
+  const longPressOrigin = useRef<{ x: number; y: number } | null>(null)
+  const lastDrawTool = useRef<Tool>('Rectangle')
+  const paintRef = useRef<() => void>(() => {})
   const drag = useRef<{
     x: number
     y: number
@@ -455,15 +464,73 @@ export function Viewport({
     else v.change(patch)
   }
 
+  // Track last non-navigation drawing tool so Apple Pencil double-tap toggles smoothly.
+  useEffect(() => {
+    if (v.tool !== 'Select' && v.tool !== 'Pan') {
+      lastDrawTool.current = v.tool
+    }
+  }, [v.tool])
+
   // Clear open polygon draft on tool switch or Escape
   useEffect(() => {
     setPolyDraft([])
+    setContextMenu(null)
   }, [v.tool, d])
+
+  const cancelLongPress = () => {
+    if (longPressTimer.current !== null) {
+      window.clearTimeout(longPressTimer.current)
+      longPressTimer.current = null
+    }
+    longPressOrigin.current = null
+  }
+
+  useEffect(() => () => cancelLongPress(), [])
+
+  // Handle Apple Pencil double-tap (toggle Select <-> active drawing tool)
+  useEffect(() => {
+    if (!isOsiMobileHost()) return
+    let active = true
+    let unsub: (() => void) | null = null
+    void listenOsiEvent('osi:pencil-double-tap', () => {
+      if (!active) return
+      void osiTriggerHaptic('selection')
+      const fallbackTool: Tool = d.mode === modes[0] ? 'Lane' : 'Rectangle'
+      const targetTool =
+        v.tool === 'Select' ? (lastDrawTool.current || fallbackTool) : 'Select'
+      v.setTool(targetTool)
+      v.u.notify(`Apple Pencil: ${targetTool}`)
+    }).then((fn) => {
+      if (active) unsub = fn
+      else fn()
+    })
+    return () => {
+      active = false
+      unsub?.()
+    }
+  }, [v.tool, d.mode])
+
+  // Release WebGL/WebGPU staging buffers cleanly under iOS Jetsam memory pressure
+  useEffect(() => {
+    if (!renderer) return
+    const onMemoryWarning = () => {
+      renderer.clear()
+      if (stainOd) upload(renderer, d.width, d.height, [stainOd])
+      else upload(renderer, d.width, d.height, planes)
+      display(renderer, d, v.colonies ? { ...s, mask: false } : s, labels, stainOd, isFloatPlane, true)
+      renderer.setCamera(ctrl.camera)
+      if (!v.split) renderer.render()
+    }
+    window.addEventListener('pixelogy-memory-warning', onMemoryWarning)
+    return () => window.removeEventListener('pixelogy-memory-warning', onMemoryWarning)
+  }, [renderer, d, s, planes, stainOd, labels, ctrl, isFloatPlane, v.split, v.colonies])
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (polyDraft.length > 0) setPolyDraft([])
         if (s.stainPickSlot != null) patchStage({ stainPickSlot: null })
+        setContextMenu(null)
       }
     }
     window.addEventListener('keydown', onKey)
@@ -543,6 +610,7 @@ export function Viewport({
       setView({ zoom: c.zoom / dpi(), panX: c.panX / dpi(), panY: c.panY / dpi() })
       if (ctrl.moving) frame.current = requestAnimationFrame(paint)
     }
+    paintRef.current = () => paint()
     function fit(animate: boolean) {
       const { w, h } = viewSize()
       ctrl.focusOnROI(
@@ -735,11 +803,108 @@ export function Viewport({
 
   function pointer(e: ReactPointer<HTMLDivElement>) {
     const el = e.currentTarget
-    if ((e.target as Element).closest('.camera,.volume3d')) {
+    if ((e.target as Element).closest('.camera,.volume3d,.osi-context-menu')) {
       setHoverPt(null)
       v.setHud('')
       return
     }
+
+    // Apple Pencil palm rejection: ignore stray palm/finger touch events while Pencil is active.
+    if (e.pointerType === 'pen') {
+      if (e.type === 'pointerdown') activePenId.current = e.pointerId
+      if (e.type === 'pointerup' || e.type === 'pointercancel') {
+        if (activePenId.current === e.pointerId) activePenId.current = null
+      }
+    } else if (e.pointerType === 'touch' && activePenId.current !== null) {
+      return
+    }
+
+    // Multi-touch 2-finger pinch-zoom & pan + 500ms touch long-press context menu
+    if (e.pointerType === 'touch') {
+      if (e.type === 'pointerdown') {
+        setContextMenu(null)
+        activeTouches.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+        if (activeTouches.current.size === 1) {
+          const rect = el.getBoundingClientRect()
+          const localX = clamp(e.clientX - rect.left, 16, Math.max(16, rect.width - 196))
+          const localY = clamp(e.clientY - rect.top, 16, Math.max(16, rect.height - 210))
+          longPressOrigin.current = { x: e.clientX, y: e.clientY }
+          cancelLongPress()
+          longPressOrigin.current = { x: e.clientX, y: e.clientY }
+          longPressTimer.current = window.setTimeout(() => {
+            longPressTimer.current = null
+            drag.current = null
+            setDraft(undefined)
+            void osiTriggerHaptic('medium')
+            setContextMenu({ x: localX, y: localY })
+          }, 500)
+        } else if (activeTouches.current.size >= 2) {
+          cancelLongPress()
+          drag.current = null
+          setDraft(undefined)
+          const [a, b] = [...activeTouches.current.values()]
+          if (a && b) {
+            pinchState.current = {
+              dist: Math.max(1, Math.hypot(b.x - a.x, b.y - a.y)),
+              midX: (a.x + b.x) / 2,
+              midY: (a.y + b.y) / 2,
+            }
+          }
+          try {
+            el.setPointerCapture(e.pointerId)
+          } catch {
+            // ignore capture error on synthetic touch events
+          }
+          return
+        }
+      } else if (e.type === 'pointermove') {
+        if (activeTouches.current.has(e.pointerId)) {
+          activeTouches.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+        }
+        if (longPressOrigin.current) {
+          const moved = Math.hypot(
+            e.clientX - longPressOrigin.current.x,
+            e.clientY - longPressOrigin.current.y,
+          )
+          if (moved > 10) cancelLongPress()
+        }
+        if (activeTouches.current.size >= 2) {
+          const [a, b] = [...activeTouches.current.values()]
+          if (a && b && pinchState.current) {
+            const nextDist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y))
+            const nextMidX = (a.x + b.x) / 2
+            const nextMidY = (a.y + b.y) / 2
+            const ratio = nextDist / pinchState.current.dist
+            const panDx = (nextMidX - pinchState.current.midX) * dpi()
+            const panDy = (nextMidY - pinchState.current.midY) * dpi()
+            const rect = el.getBoundingClientRect()
+            const focusX = (nextMidX - rect.left) * dpi()
+            const focusY = (nextMidY - rect.top) * dpi()
+            if (Math.abs(panDx) > 0.01 || Math.abs(panDy) > 0.01) {
+              ctrl.panBy(panDx, panDy, false)
+            }
+            if (Math.abs(ratio - 1) > 0.002) {
+              ctrl.zoomAt(focusX, focusY, clamp(ctrl.target.zoom * ratio, 0.005, 128))
+            }
+            pinchState.current = { dist: nextDist, midX: nextMidX, midY: nextMidY }
+            paintRef.current()
+          }
+          return
+        }
+      } else if (e.type === 'pointerup' || e.type === 'pointercancel') {
+        cancelLongPress()
+        activeTouches.current.delete(e.pointerId)
+        if (activeTouches.current.size < 2 && pinchState.current) {
+          pinchState.current = null
+          drag.current = null
+          setDraft(undefined)
+          return
+        }
+      }
+    } else if (e.type === 'pointerdown') {
+      setContextMenu(null)
+    }
+
     const tile = (e.target as Element).closest('.split-tile')?.querySelector('canvas')
     const b = (tile ?? el).getBoundingClientRect()
     const p = ctrl.screenToImage((e.clientX - b.left) * dpi(), (e.clientY - b.top) * dpi())
@@ -1151,6 +1316,87 @@ export function Viewport({
         {s.stainPickSlot != null && (
           <div className="eyedropper-banner">
             Click specimen to sample Stain {s.stainPickSlot + 1} · Esc to cancel
+          </div>
+        )}
+        {contextMenu && (
+          <div
+            className="osi-context-menu"
+            role="menu"
+            data-testid="osi-viewport-context-menu"
+            style={{ left: contextMenu.x, top: contextMenu.y }}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenu(null)
+                v.camera.current('fit')
+              }}
+            >
+              Fit image to view
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenu(null)
+                patchStage({ hilo: !s.hilo })
+              }}
+            >
+              {s.hilo ? 'Disable HiLo clipping' : 'Enable HiLo clipping'}
+            </button>
+            {d.mode === modes[0] && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setContextMenu(null)
+                  v.auto()
+                }}
+              >
+                Auto-detect lanes
+              </button>
+            )}
+            {v.selected >= 0 && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setContextMenu(null)
+                  v.select(-1)
+                }}
+              >
+                Clear selection
+              </button>
+            )}
+            {isOsiMobileHost() && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setContextMenu(null)
+                    void import('../lib/osi-handoff')
+                      .then((m) => m.handoffCsvToSigCurve(v))
+                      .catch((err) => v.u.notify(err instanceof Error ? err.message : 'Handoff failed.'))
+                  }}
+                >
+                  Send CSV to SigCurve
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setContextMenu(null)
+                    void import('../lib/osi-handoff')
+                      .then((m) => m.handoffCalibratedImageToFigSmith(v))
+                      .catch((err) => v.u.notify(err instanceof Error ? err.message : 'Handoff failed.'))
+                  }}
+                >
+                  Send Scale-Bar PNG to FigSmith
+                </button>
+              </>
+            )}
           </div>
         )}
         <div className="image-label">

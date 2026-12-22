@@ -5,6 +5,8 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 
 const resolve = (relative: string) => fileURLToPath(new URL(relative, import.meta.url))
+const isOsiMobile = process.env.VITE_OSI_MOBILE === '1'
+
 export default defineConfig({
   base: './',
   plugins: [
@@ -33,13 +35,19 @@ export default defineConfig({
   },
   server: { fs: { allow: [resolve('../..')] } },
   build: {
+    outDir: isOsiMobile ? 'dist-ios' : 'dist',
+    emptyOutDir: true,
     target: 'es2022',
     rollupOptions: {
-      input: {
-        main: resolve('index.html'),
-        download: resolve('download/index.html'),
-        guide: resolve('guide/index.html'),
-      },
+      input: isOsiMobile
+        ? {
+            main: resolve('index.html'),
+          }
+        : {
+            main: resolve('index.html'),
+            download: resolve('download/index.html'),
+            guide: resolve('guide/index.html'),
+          },
       output: {
         manualChunks(id) {
           if (id.includes('/node_modules/react-dom/') || id.includes('/node_modules/react/')) return 'react'

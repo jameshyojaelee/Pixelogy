@@ -1,8 +1,10 @@
 node_modules/
 dist/
+dist-ios/
 build/
 coverage/
 target/
+crates/tauri-plugin-pixelogy/target/
 pkg/
 crates/pixelogy-wasm/pkg/
 packages/pixelogy-data/wasm/

@@ -23,6 +23,7 @@ import {
   Eye,
   EyeOff,
   Hand,
+  Image as ImageIcon,
   Minus,
   MousePointer2,
   PanelRight,
@@ -33,11 +34,15 @@ import {
   ShieldCheck,
   MessageSquare,
   Square,
+  Table,
   Trash2,
   Undo2,
   Upload,
   Wand2,
+  X,
 } from 'lucide-react'
+import { isOsiMobileHost } from '../lib/desktop-bridge'
+import { handoffCalibratedImageToFigSmith, handoffCsvToSigCurve } from '../lib/osi-handoff'
 import { LUT_NAMES as LUT_PRESETS } from '@pixelogy/gpu'
 import {
   runEstimateStainVectorsWasm,
@@ -1974,11 +1979,38 @@ function Quant({
   )
 }
 
-export function Workbench({ v }: { v: Session }) {
+export function Workbench({
+  v,
+  mobileInspectorOpen,
+  onCloseMobileInspector,
+}: {
+  v: Session
+  mobileInspectorOpen?: boolean
+  onCloseMobileInspector?: () => void
+}) {
   const { d, u, s, change, ch } = v
+  const mobileHost = isOsiMobileHost()
   const [quantHeight, setQuantHeight] = useState(() => (innerHeight < 790 ? 180 : 220))
   const [inspectorWidth, setInspectorWidth] = useState<number | null>(null)
   const [inspectorCollapsed, setInspectorCollapsed] = useState(false)
+  const [handoffBusy, setHandoffBusy] = useState<'sigcurve' | 'figsmith' | null>(null)
+
+  async function quickHandoff(target: 'sigcurve' | 'figsmith') {
+    setHandoffBusy(target)
+    try {
+      if (target === 'sigcurve') {
+        const res = await handoffCsvToSigCurve(v)
+        u.notify(`Sent ${res.fileName} to SigCurve`)
+      } else {
+        const res = await handoffCalibratedImageToFigSmith(v)
+        u.notify(`Sent ${res.fileName} to FigSmith`)
+      }
+    } catch (e) {
+      u.notify(e instanceof Error ? e.message : 'Handoff failed.')
+    } finally {
+      setHandoffBusy(null)
+    }
+  }
 
   const q = useMemo(
     () => quantify(d, s, ch, v.scope),
@@ -2125,7 +2157,10 @@ export function Workbench({ v }: { v: Session }) {
   const validDetector = !isFloatPlane && Number.isFinite(d.ceiling) && s.projection === 'Slice'
 
   return (
-    <main className="bench" style={u.panel === 'Copilot' ? undefined : benchStyle}>
+    <main
+      className={'bench' + (mobileHost && mobileInspectorOpen ? ' osi-inspector-open' : '')}
+      style={u.panel === 'Copilot' ? undefined : benchStyle}
+    >
       <div className="ribbon">
         <div className="mode-switch">
           {modes.map((m, i) => {
@@ -2171,6 +2206,32 @@ export function Workbench({ v }: { v: Session }) {
           <Activity />
           HiLo {validDetector ? pct(satFrac) : 'N/A'}
         </button>
+        {mobileHost && (
+          <>
+            <button
+              type="button"
+              className="secondary osi-ribbon-handoff"
+              data-testid="ribbon-handoff-sigcurve"
+              disabled={handoffBusy !== null}
+              title="Send quantification CSV to SigCurve"
+              onClick={() => void quickHandoff('sigcurve')}
+            >
+              <Table size={14} />
+              SigCurve
+            </button>
+            <button
+              type="button"
+              className="secondary osi-ribbon-handoff"
+              data-testid="ribbon-handoff-figsmith"
+              disabled={handoffBusy !== null}
+              title="Send calibrated scale-bar PNG to FigSmith"
+              onClick={() => void quickHandoff('figsmith')}
+            >
+              <ImageIcon size={14} />
+              FigSmith
+            </button>
+          </>
+        )}
         <button onClick={() => u.setPanel('Reviewer #2')}>
           <ShieldCheck />
           Reviewer #2
@@ -2239,6 +2300,13 @@ export function Workbench({ v }: { v: Session }) {
         )}
         <Quant v={v} q={q} height={quantHeight} onResize={setQuantHeight} />
       </div>
+      {mobileHost && mobileInspectorOpen && onCloseMobileInspector && (
+        <div
+          className="osi-drawer-backdrop osi-inspector-backdrop"
+          aria-hidden="true"
+          onClick={onCloseMobileInspector}
+        />
+      )}
       {!inspectorCollapsed && (
         <aside>
           <div className="sash-v" aria-label="Resize inspector" onPointerDown={startAsideSash} />
@@ -2249,6 +2317,16 @@ export function Workbench({ v }: { v: Session }) {
                 {t === 'ROIs' ? ' · ' + s.rois.length : ''}
               </button>
             ))}
+            {mobileHost && onCloseMobileInspector && (
+              <button
+                type="button"
+                className="icon osi-close-inspector"
+                aria-label="Close inspector"
+                onClick={onCloseMobileInspector}
+              >
+                <X size={15} />
+              </button>
+            )}
           </div>
           <motion.div
             className="scroll grow"

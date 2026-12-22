@@ -62,6 +62,7 @@ import { applyBlotLaneAdjustments, deconvolvePixels } from './scientific'
 import { detect as fallbackDetect, roiMask, wells } from './measure'
 import { syntheticFallback } from './syntheticFallback'
 import { extractVideoFramesFromBlob, isSupportedVideoFile } from './video'
+import { base64ToBytes, invokeOpenImagePath, osiVaultReadBytes } from './desktop-bridge'
 
 export function readRoi(buffer: ArrayBuffer, d: Dataset): Roi {
   const v = new DataView(buffer)
@@ -580,6 +581,141 @@ export async function openSource(file: File): Promise<Dataset> {
     ).join('')
   }
   return d
+}
+
+/**
+ * Evict in-memory JS dataset caches cleanly under iOS Jetsam memory pressure (`osi:memory-warning`).
+ */
+export function clearDataCaches(): void {
+  fixtureCache.clear()
+  realSampleCache.clear()
+  extraSampleCache.clear()
+}
+
+function bufferToTypedPixels(
+  buf: ArrayBuffer,
+  dtype: string,
+): { dtype: DecodedPlane['meta']['dtype']; pixels: DecodedPlane['pixels'] } {
+  const norm = dtype.toLowerCase()
+  if (norm === 'uint8' || norm === 'u8') {
+    return { dtype: 'uint8', pixels: new Uint8Array(buf) }
+  }
+  if (norm === 'int16' || norm === 'i16') {
+    return { dtype: 'int16', pixels: new Int16Array(buf) }
+  }
+  if (norm === 'float32' || norm === 'f32') {
+    return { dtype: 'float32', pixels: new Float32Array(buf) }
+  }
+  return { dtype: 'uint16', pixels: new Uint16Array(buf) }
+}
+
+/**
+ * Open a local file or OME-Zarr directory via `plugin:pixelogy|open_image_path` and stream
+ * canonical raw little-endian planes over the `bioimg://` custom URI scheme (preserving
+ * Pixelogy's strict Display != Quantification firewall and SHA-256 / BLAKE3 provenance).
+ */
+export async function openPathFromPlugin(path: string, displayName?: string): Promise<Dataset> {
+  const fallbackName = displayName || path.split(/[\\/]/).filter(Boolean).pop() || 'image.tif'
+  const loaded = await invokeOpenImagePath(path)
+  if (loaded) {
+    const planeCoords =
+      loaded.provenance.plane_hashes.length > 0
+        ? loaded.provenance.plane_hashes.map((ph) => ({
+            c: ph.c,
+            z: ph.z,
+            t: ph.t,
+            width: ph.width,
+            height: ph.height,
+            dtype: ph.dtype,
+          }))
+        : [
+            {
+              c: 0,
+              z: 0,
+              t: 0,
+              width: loaded.summary.size_x,
+              height: loaded.summary.size_y,
+              dtype: loaded.summary.buffer_dtype,
+            },
+          ]
+    const seen = new Set<string>()
+    const planes: DecodedPlane[] = []
+    let bioimgFetchOk = true
+
+    for (let idx = 0; idx < planeCoords.length; idx++) {
+      const coord = planeCoords[idx]!
+      const key = `${coord.t}:${coord.z}:${coord.c}`
+      if (seen.has(key)) continue
+      seen.add(key)
+
+      const url = loaded.plane_url_template
+        .replace('{c}', String(coord.c))
+        .replace('{z}', String(coord.z))
+        .replace('{t}', String(coord.t))
+      try {
+        const resp = await fetch(url)
+        if (!resp.ok) {
+          bioimgFetchOk = false
+          break
+        }
+        const buf = await resp.arrayBuffer()
+        const headerDtype = resp.headers.get('X-Pixelogy-Dtype') ?? coord.dtype ?? loaded.summary.buffer_dtype
+        const headerW = Number(resp.headers.get('X-Pixelogy-Width') ?? coord.width ?? loaded.summary.size_x)
+        const headerH = Number(resp.headers.get('X-Pixelogy-Height') ?? coord.height ?? loaded.summary.size_y)
+        const headerSpp = Number(resp.headers.get('X-Pixelogy-SamplesPerPixel') ?? 1)
+        const headerBits = Number(
+          resp.headers.get('X-Pixelogy-BitDepth') ?? loaded.summary.effective_bit_depth,
+        )
+        const { dtype, pixels } = bufferToTypedPixels(buf, headerDtype)
+        planes.push({
+          meta: {
+            index: idx,
+            c: coord.c,
+            z: coord.z,
+            t: coord.t,
+            width: headerW,
+            height: headerH,
+            samples_per_pixel: Number.isFinite(headerSpp) && headerSpp >= 1 ? headerSpp : 1,
+            source_pixel_type: loaded.summary.source_pixel_type as DecodedPlane['meta']['source_pixel_type'],
+            effective_bit_depth: Number.isFinite(headerBits)
+              ? headerBits
+              : loaded.summary.effective_bit_depth,
+            dtype,
+            len: pixels.length,
+            label: loaded.summary.channels[coord.c]?.name ?? null,
+          },
+          pixels,
+        })
+      } catch {
+        bioimgFetchOk = false
+        break
+      }
+    }
+
+    if (bioimgFetchOk && planes.length > 0) {
+      const ds = decodedToDataset(
+        {
+          summary: loaded.summary,
+          provenance: loaded.provenance,
+          planes,
+        },
+        fallbackName,
+      )
+      return {
+        ...ds,
+        engine: 'Rust Plugin (bioimg://)',
+      }
+    }
+  }
+
+  // Fallback for environments where bioimg:// is unavailable: read raw file bytes from OSI vault.
+  const rawVault = await osiVaultReadBytes(path)
+  if (!rawVault) {
+    throw Error(`Unable to open path locally: ${fallbackName}`)
+  }
+  const bytes = base64ToBytes(rawVault.bytesBase64)
+  const file = new File([bytes.slice().buffer], fallbackName)
+  return openSource(file)
 }
 
 // ---------------------------------------------------------------------------

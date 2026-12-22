@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-list-synthetic-fixtures"
+description = "Enables the list_synthetic_fixtures command without any pre-configured scope."
+commands.allow = ["list_synthetic_fixtures"]
+
+[[permission]]
+identifier = "deny-list-synthetic-fixtures"
+description = "Denies the list_synthetic_fixtures command without any pre-configured scope."
+commands.deny = ["list_synthetic_fixtures"]
