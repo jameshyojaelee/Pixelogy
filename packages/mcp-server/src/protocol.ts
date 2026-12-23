@@ -37,6 +37,7 @@ export class PixelogyMcpServer {
   readonly policy: PrivacyPolicy;
   readonly pixelogyHomeDir: string;
   readonly workspaceRoot?: string;
+  readonly approvedThumbnailSha256 = new Set<string>();
   private readonly clientHost: string;
 
   constructor(options?: McpServerOptions) {
@@ -51,9 +52,18 @@ export class PixelogyMcpServer {
       localVisionEndpoint: options?.localVisionEndpoint,
     });
     this.audit = new McpAuditLogger(this.pixelogyHomeDir);
-    this.state = new PixelogyMcpState();
+    this.state = new PixelogyMcpState({
+      preloadStarterFixture: options?.preloadStarterFixture ?? false,
+    });
     this.registry = createToolRegistry();
     this.clientHost = options?.clientHost ?? 'local_mcp_client';
+  }
+
+  /** Approve a specific image SHA-256 for stripped <=512px QC thumbnail release under Summary-Only. */
+  approveThumbnailForImage(sha256: string): void {
+    if (/^[0-9a-f]{64}$/i.test(sha256)) {
+      this.approvedThumbnailSha256.add(sha256.toLowerCase());
+    }
   }
 
   getToolContext(overrides?: Partial<ToolExecutionContext>): ToolExecutionContext {
@@ -66,6 +76,7 @@ export class PixelogyMcpServer {
         overrides?.isLocalLoopbackVisionCaller ??
         (this.clientHost === 'local_ollama' || this.clientHost === 'local_vllm'),
       workspaceRoot: overrides?.workspaceRoot ?? this.workspaceRoot,
+      approvedThumbnailSha256: overrides?.approvedThumbnailSha256 ?? this.approvedThumbnailSha256,
     };
   }
 

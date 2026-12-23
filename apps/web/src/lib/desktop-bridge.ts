@@ -16,7 +16,7 @@ export interface SafeAreaInsets {
 export interface OsiHostContext {
   readonly schemaVersion: 1
   readonly hostVersion: string
-  readonly platform: 'ios' | 'ipados'
+  readonly platform: 'macos' | 'windows' | 'linux' | 'ios' | 'ipados'
   readonly studioSlug: string
   readonly vaultRoot: string
   readonly safeAreaInsets: SafeAreaInsets

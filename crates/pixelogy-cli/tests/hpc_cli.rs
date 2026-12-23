@@ -922,3 +922,220 @@ fn test_phase_b_cli_histology_interleaved_rgb_coloc_auto_contrast_wound_5d_and_r
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_p0_px_calibration_honesty_stain_default_recipe_and_batch_overlays() {
+    let tmp = unique_temp_dir("p0_px_regressions");
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Uncalibrated TIFF must keep um_per_px = null and refuse physical area units (P0-PX-1)
+    let w = 48u32;
+    let h = 48u32;
+    let mut rgb = vec![245u8; (w * h * 3) as usize];
+    for y in 12..36 {
+        for x in 12..36 {
+            let idx = ((y * w + x) * 3) as usize;
+            rgb[idx] = 150;
+            rgb[idx + 1] = 110;
+            rgb[idx + 2] = 175;
+        }
+    }
+    let uncal_tif = tmp.join("uncal_slide.tif");
+    let tif_bytes = pixelogy_codecs::encode_tiff_u8(w, h, 3, &rgb, None).unwrap();
+    std::fs::write(&uncal_tif, &tif_bytes).unwrap();
+
+    // Default histology preset aligns with GUI (`he`, NOT `hdab`!) when no `--stain` or filename hint is set (P0-PX-5)
+    let hist_default = Command::new(hpc_bin())
+        .args([
+            "quantify",
+            uncal_tif.to_str().unwrap(),
+            "--mode",
+            "histology",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(hist_default.status.code(), Some(EXIT_OK));
+    let hist_json: serde_json::Value = serde_json::from_slice(&hist_default.stdout).unwrap();
+    assert!(hist_json["um_per_px"].is_null());
+    assert_eq!(hist_json["calibration_source"].as_str(), Some("uncalibrated"));
+    assert_eq!(hist_json["metrics"]["preset"]["preset"].as_str(), Some("he"));
+    assert!(hist_json["metrics"]["tissue_area_mm2"].is_null());
+    assert!(hist_json["metrics"]["nuclei_per_mm2"].is_null());
+
+    // Explicit `--stain hdab` overrides default cleanly
+    let hist_hdab = Command::new(hpc_bin())
+        .args([
+            "quantify",
+            uncal_tif.to_str().unwrap(),
+            "--mode",
+            "histology",
+            "--stain",
+            "hdab",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(hist_hdab.status.code(), Some(EXIT_OK));
+    let hist_hdab_json: serde_json::Value = serde_json::from_slice(&hist_hdab.stdout).unwrap();
+    assert_eq!(
+        hist_hdab_json["metrics"]["preset"]["preset"].as_str(),
+        Some("hdab")
+    );
+
+    // Uncalibrated segment mode refuses physical units cleanly
+    let seg_uncal = Command::new(hpc_bin())
+        .args([
+            "quantify",
+            uncal_tif.to_str().unwrap(),
+            "--mode",
+            "segment",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(seg_uncal.status.code(), Some(EXIT_OK));
+    let seg_json: serde_json::Value = serde_json::from_slice(&seg_uncal.stdout).unwrap();
+    assert!(seg_json["um_per_px"].is_null());
+    assert_eq!(
+        seg_json["metrics"]["physical_metrics"]["status"].as_str(),
+        Some("refused")
+    );
+
+    // 2. Header-driven `estimate_item_bytes` reflects decoded dimensions (P0-PX-4)
+    let large_w = 1024u32;
+    let large_h = 1024u32;
+    let zeros = vec![0u8; (large_w * large_h * 3) as usize];
+    let large_tif = tmp.join("large_blank.tif");
+    std::fs::write(
+        &large_tif,
+        pixelogy_codecs::encode_tiff_u8(large_w, large_h, 3, &zeros, None).unwrap(),
+    )
+    .unwrap();
+    let est = pixelogy_cli::batch::estimate_item_bytes(large_tif.to_str().unwrap());
+    assert!(
+        est >= (large_w as u64) * (large_h as u64) * 3 * 4,
+        "header estimate ({est}) must cover width*height*spp*bps*4"
+    );
+
+    // 3. Recipe support & unsupported op rejection (P0-PX-5)
+    let bad_recipe = tmp.join("bad_recipe.json");
+    std::fs::write(
+        &bad_recipe,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": "pixelogy-recipe-v1",
+            "steps": [{ "step_id": "s1", "op": "nonexistent.magicOp", "params": {} }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bad_rec_out = Command::new(hpc_bin())
+        .args([
+            "quantify",
+            "western_blot_dilution_v1",
+            "--mode",
+            "blot",
+            "--recipe",
+            bad_recipe.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_rec_out.status.code(), Some(EXIT_USAGE_OR_SCHEMA));
+
+    let good_recipe = tmp.join("blot_2lanes_recipe.json");
+    std::fs::write(
+        &good_recipe,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": "pixelogy-recipe-v1",
+            "steps": [{ "step_id": "s1", "op": "blot.detectLanes", "params": { "expectedLanes": 2 } }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let good_rec_out = Command::new(hpc_bin())
+        .args([
+            "quantify",
+            "western_blot_dilution_v1",
+            "--mode",
+            "blot",
+            "--recipe",
+            good_recipe.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(good_rec_out.status.code(), Some(EXIT_OK));
+    let good_rec_json: serde_json::Value = serde_json::from_slice(&good_rec_out.stdout).unwrap();
+    assert_eq!(good_rec_json["metrics"]["lane_count"].as_u64(), Some(2));
+
+    // 4. Batch emits Okabe-Ito overlay PNG + label mask + OSI Design metadata & rejects stain conflict
+    let batch_manifest = tmp.join("batch_design.json");
+    std::fs::write(
+        &batch_manifest,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "cohort_id": "osi_design_batch",
+            "items": [{
+                "id": "fov_1",
+                "input": uncal_tif.to_str().unwrap(),
+                "mode": "histology",
+                "stain": "he",
+                "sample_id": "S01",
+                "biological_replicate_id": "mouse_1",
+                "technical_replicate_id": "fov_1",
+                "condition": "treated"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Conflicting `--stain hdab` vs manifest `"stain": "he"` must fail exit 2
+    let conflict_out = Command::new(hpc_bin())
+        .args([
+            "batch",
+            "--manifest",
+            batch_manifest.to_str().unwrap(),
+            "--stain",
+            "hdab",
+            "--out",
+            tmp.join("batch_conflict").to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(conflict_out.status.code(), Some(EXIT_USAGE_OR_SCHEMA));
+
+    // Valid batch produces uint32 label mask + lossless PNG overlay + OSI Design fields
+    let batch_out_dir = tmp.join("batch_ok");
+    let batch_ok = Command::new(hpc_bin())
+        .args([
+            "batch",
+            "--manifest",
+            batch_manifest.to_str().unwrap(),
+            "--stain",
+            "he",
+            "--out",
+            batch_out_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(batch_ok.status.code(), Some(EXIT_OK));
+    let batch_json: serde_json::Value = serde_json::from_slice(&batch_ok.stdout).unwrap();
+    let item0 = &batch_json["results"][0];
+    assert_eq!(item0["biological_replicate_id"].as_str(), Some("mouse_1"));
+    assert_eq!(item0["technical_replicate_id"].as_str(), Some("fov_1"));
+    assert_eq!(item0["condition"].as_str(), Some("treated"));
+    let overlay_path = item0["overlay_png_file"].as_str().unwrap();
+    let overlay_bytes = std::fs::read(overlay_path).unwrap();
+    assert_eq!(
+        &overlay_bytes[0..8],
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        "batch must emit valid lossless PNG overlay"
+    );
+    let mask_path = item0["label_mask_file"].as_str().unwrap();
+    assert!(std::path::Path::new(mask_path).is_file());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -2,7 +2,7 @@
 import { type PrivacyTier } from '@pixelogy/data';
 import { startMcpHttpServer } from './http.js';
 import { maxStrictnessTier, normalizePrivacyTierInput } from './privacy.js';
-import { DEFAULT_MCP_PORT } from './security.js';
+import { DEFAULT_MCP_PORT, DEFAULT_OSI_VAULT_DIR } from './security.js';
 import { startMcpStdioServer } from './stdio.js';
 
 const HELP_TEXT = [
@@ -13,10 +13,12 @@ const HELP_TEXT = [
   '',
   'Options:',
   `  --port <port>              Loopback HTTP port (default: ${DEFAULT_MCP_PORT}, supports --port=47851)`,
-  '  --privacy <tier>           Privacy tier: open | metrics_only | airgapped (supports --privacy=<tier>)',
-  '  --metrics-only             Shortcut for --privacy metrics_only',
-  '  --airgapped                Shortcut for --privacy airgapped',
-  '  --workspace-root <dir>     Confine local file reads to the specified directory',
+  '  --privacy <tier>           Privacy tier: summary_only | strict_offline | open | metrics_only | airgapped (default: summary_only)',
+  '  --metrics-only             Shortcut for --privacy metrics_only (Summary-Only)',
+  '  --airgapped                Shortcut for --privacy airgapped (Strict Offline)',
+  `  --workspace-root <dir>     Confine local file reads to the specified directory (default: ${DEFAULT_OSI_VAULT_DIR})`,
+  '  --demo                     Preload starter Western blot demo fixture (default: --no-demo)',
+  '  --no-demo                  Start with an empty workspace without preloading demo fixtures (default)',
   '  -h, --help                 Show this help message',
   '',
   'Exit Codes:',
@@ -47,6 +49,7 @@ async function main(): Promise<void> {
   let port: number = DEFAULT_MCP_PORT;
   let privacyTier: PrivacyTier | undefined;
   let workspaceRoot: string | undefined;
+  let preloadStarterFixture = false;
 
   for (let i = startIdx; i < args.length; i += 1) {
     const rawArg = args[i]!;
@@ -97,14 +100,25 @@ async function main(): Promise<void> {
         : 'metrics_only_redaction';
     } else if (flag === '--airgapped' && inlineValue === undefined) {
       privacyTier = 'airgapped_local_only';
+    } else if (flag === '--demo' && inlineValue === undefined) {
+      preloadStarterFixture = true;
+    } else if (flag === '--no-demo' && inlineValue === undefined) {
+      preloadStarterFixture = false;
     } else {
       process.stderr.write(`Error: Unknown flag "${rawArg}".\n`);
       process.exit(2);
     }
   }
 
+  const effectiveWorkspaceRoot = workspaceRoot ?? DEFAULT_OSI_VAULT_DIR;
+
   if (mode === 'http') {
-    const handle = await startMcpHttpServer({ port, privacyTier, workspaceRoot });
+    const handle = await startMcpHttpServer({
+      port,
+      privacyTier,
+      workspaceRoot: effectiveWorkspaceRoot,
+      preloadStarterFixture,
+    });
     process.stderr.write(
       `Pixelogy MCP Streamable HTTP listening at ${handle.mcpUrl} (privacy=${handle.server.policy.tier})\n`,
     );
@@ -114,7 +128,11 @@ async function main(): Promise<void> {
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
   } else {
-    startMcpStdioServer({ privacyTier, workspaceRoot });
+    startMcpStdioServer({
+      privacyTier,
+      workspaceRoot: effectiveWorkspaceRoot,
+      preloadStarterFixture,
+    });
   }
 }
 

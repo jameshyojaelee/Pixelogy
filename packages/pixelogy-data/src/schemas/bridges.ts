@@ -408,3 +408,63 @@ export function decodeZ1Handoff<T = unknown>(
   }
   return JSON.parse(strFromU8(combined)) as T;
 }
+
+// ---------------------------------------------------------------------------
+// 5. Unified Open Science Infra Cross-Studio Handoff (`osi-handoff-v2`)
+// ---------------------------------------------------------------------------
+
+export const OsiHandoffPayloadContractSchema = z.enum([
+  'osi.panel.png/1',
+  'osi.panel.svg/1',
+  'osi.panel.svg-raster/1',
+  'osi.table/1',
+  'osi.table.measurements/1',
+  'osi.regions/1',
+  'osi.mask/1',
+]);
+export type OsiHandoffPayloadContract = z.infer<typeof OsiHandoffPayloadContractSchema>;
+
+export const OsiHandoffCalibrationSchema = z.object({
+  um_per_px: z.number().finite().positive().nullable(),
+  umPerExportedPx: z.number().finite().positive().nullable().optional(),
+  calibrationSource: z.enum(['embedded_metadata', 'user_calibrated', 'uncalibrated']),
+  sourceWidthPx: z.number().int().positive(),
+  sourceHeightPx: z.number().int().positive(),
+  renderedWidthPx: z.number().int().positive().optional(),
+  renderedHeightPx: z.number().int().positive().optional(),
+  contentRect: z
+    .object({
+      x: z.number().finite(),
+      y: z.number().finite(),
+      width: z.number().positive(),
+      height: z.number().positive(),
+    })
+    .optional(),
+  scale: z.number().positive().optional(),
+});
+export type OsiHandoffCalibration = z.infer<typeof OsiHandoffCalibrationSchema>;
+
+export const OsiHandoffV2Schema = z.object({
+  protocol: z.literal('osi-handoff-v2'),
+  handoffId: z.string().min(1),
+  sentAt: z.string().datetime({ offset: true }),
+  sourceApp: z.string().min(1),
+  sourceVersion: z.string().min(1),
+  targetApp: z.string().min(1),
+  payloadContract: OsiHandoffPayloadContractSchema,
+  provenance: z.object({
+    sourceSha256: z.string().min(1).nullable(),
+    recipeSha256: z.string().min(1).nullable().optional(),
+    artifactSha256: z.string().min(1).optional(),
+    ruo: z.boolean().default(true),
+  }),
+  calibration: OsiHandoffCalibrationSchema.optional(),
+  styleContract: z
+    .object({
+      paletteId: z.literal('okabe-ito').default('okabe-ito'),
+      fontFloorPt: z.number().min(7).default(7),
+    })
+    .default({ paletteId: 'okabe-ito', fontFloorPt: 7 }),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+});
+export type OsiHandoffV2 = z.infer<typeof OsiHandoffV2Schema>;

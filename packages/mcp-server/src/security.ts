@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   BIOSUITE_PORTS,
@@ -12,6 +13,7 @@ import { MCP_SERVER_VERSION } from './types.js';
 
 export const DEFAULT_MCP_HOST = '127.0.0.1' as const;
 export const DEFAULT_MCP_PORT = BIOSUITE_PORTS.pixelogy; // 47851
+export const DEFAULT_OSI_VAULT_DIR = path.join(os.homedir(), 'OSI-Vault');
 
 const ALLOWED_CUSTOM_SCHEME_ORIGINS = [
   /^tauri:\/\/localhost$/i,
@@ -102,7 +104,10 @@ export function verifyBearerToken(authHeader: string | undefined, expectedToken:
   return crypto.timingSafeEqual(expectedBuf, providedBuf);
 }
 
-export function ensureMcpToken(pixelogyHomeDir?: string): { token: string; tokenPath: string } {
+export function ensureMcpToken(
+  pixelogyHomeDir?: string,
+  options?: { rotate?: boolean },
+): { token: string; tokenPath: string } {
   const homeDir = resolvePixelogyHomeDir(pixelogyHomeDir);
   const tokenPath = path.join(homeDir, 'mcp-token');
   fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
@@ -121,10 +126,12 @@ export function ensureMcpToken(pixelogyHomeDir?: string): { token: string; token
         `Security violation: MCP token path "${tokenPath}" must be a regular file (symlinks and special files are rejected).`,
       );
     }
-    const existing = fs.readFileSync(tokenPath, 'utf8').trim();
-    if (existing.length >= 32) {
-      enforceOwnerOnlyMode(tokenPath);
-      return { token: existing, tokenPath };
+    if (!options?.rotate) {
+      const existing = fs.readFileSync(tokenPath, 'utf8').trim();
+      if (existing.length >= 32) {
+        enforceOwnerOnlyMode(tokenPath);
+        return { token: existing, tokenPath };
+      }
     }
   }
 
@@ -143,24 +150,29 @@ export function ensureMcpToken(pixelogyHomeDir?: string): { token: string; token
     } finally {
       fs.closeSync(fd);
     }
-    try {
-      fs.linkSync(tmpPath, tokenPath);
-    } catch (linkErr) {
-      if ((linkErr as NodeJS.ErrnoException).code === 'EEXIST') {
-        const lstat = fs.lstatSync(tokenPath);
-        if (lstat.isSymbolicLink() || !lstat.isFile()) {
-          throw new Error(
-            `Security violation: MCP token path "${tokenPath}" must be a regular file (symlinks and special files are rejected).`,
-          );
+    if (options?.rotate) {
+      // Per-launch atomic rotation (0600 temp file -> rename over regular token file)
+      fs.renameSync(tmpPath, tokenPath);
+    } else {
+      try {
+        fs.linkSync(tmpPath, tokenPath);
+      } catch (linkErr) {
+        if ((linkErr as NodeJS.ErrnoException).code === 'EEXIST') {
+          const lstat = fs.lstatSync(tokenPath);
+          if (lstat.isSymbolicLink() || !lstat.isFile()) {
+            throw new Error(
+              `Security violation: MCP token path "${tokenPath}" must be a regular file (symlinks and special files are rejected).`,
+            );
+          }
+          const winner = fs.readFileSync(tokenPath, 'utf8').trim();
+          if (winner.length >= 32) {
+            enforceOwnerOnlyMode(tokenPath);
+            return { token: winner, tokenPath };
+          }
+          fs.renameSync(tmpPath, tokenPath);
+        } else {
+          throw linkErr;
         }
-        const winner = fs.readFileSync(tokenPath, 'utf8').trim();
-        if (winner.length >= 32) {
-          enforceOwnerOnlyMode(tokenPath);
-          return { token: winner, tokenPath };
-        }
-        fs.renameSync(tmpPath, tokenPath);
-      } else {
-        throw linkErr;
       }
     }
   } finally {
@@ -174,6 +186,11 @@ export function ensureMcpToken(pixelogyHomeDir?: string): { token: string; token
   }
   enforceOwnerOnlyMode(tokenPath);
   return { token, tokenPath };
+}
+
+/** Generate and atomically persist a fresh per-launch 0600 MCP bearer token (P0-PX-7). */
+export function rotateMcpToken(pixelogyHomeDir?: string): { token: string; tokenPath: string } {
+  return ensureMcpToken(pixelogyHomeDir, { rotate: true });
 }
 
 export function writeDesktopRuntimeFile(params: {
@@ -199,6 +216,7 @@ export function writeDesktopRuntimeFile(params: {
     handoffToken: params.token,
     privacyMode: params.privacyMode,
     protocols: [
+      'osi-handoff-v2',
       'sigcurve-handoff-v1',
       'flowcyto-handoff-v1',
       'flowcyto-gate-backsync-v1',
@@ -266,19 +284,28 @@ export function enforceOwnerOnlyMode(filePath: string): void {
 }
 
 /**
- * Enforces `workspaceRoot` filesystem containment using `fs.realpathSync` so neither
- * `..` traversal nor symlinks can escape the configured workspace root.
- * When `workspaceRoot` is undefined, simply returns `path.resolve(filePath)`.
+ * Enforces mandatory `workspaceRoot` filesystem containment using `fs.realpathSync` so neither
+ * `..` traversal nor symlinks can escape the configured workspace root (P0-PX-7).
+ * Unbounded filesystem access (missing `workspaceRoot`, `/`, or `$HOME`) is rejected.
  */
 export function assertWorkspacePathAllowed(filePath: string, workspaceRoot?: string): string {
-  const resolved = path.resolve(filePath);
-  if (!workspaceRoot) {
-    return resolved;
+  if (!workspaceRoot || workspaceRoot.trim().length === 0) {
+    throw new Error(
+      'WORKSPACE_ROOT_REQUIRED: Local filesystem access requires an explicit --workspace-root (unbounded filesystem access is disabled).',
+    );
   }
   const normalizedRoot = path.resolve(workspaceRoot);
   const realRoot = fs.existsSync(normalizedRoot)
     ? fs.realpathSync(normalizedRoot)
     : normalizedRoot;
+  const homeDir = path.resolve(os.homedir());
+  const parsedRoot = path.parse(realRoot);
+  if (realRoot === parsedRoot.root || realRoot === homeDir) {
+    throw new Error(
+      `WORKSPACE_BOUNDARY_VIOLATION: Refusing overly broad workspaceRoot "${workspaceRoot}". Specify a dedicated workspace or ~/OSI-Vault directory.`,
+    );
+  }
+  const resolved = path.resolve(filePath);
 
   // Check lexical containment relative to normalizedRoot or realRoot
   const relLexRoot = path.relative(normalizedRoot, resolved);

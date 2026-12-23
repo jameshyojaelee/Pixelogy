@@ -390,6 +390,13 @@ describe('@pixelogy/mcp-server security & privacy regression tests (#44)', () =>
     const server = new PixelogyMcpServer({
       pixelogyHomeDir: home,
       privacyTier: 'metrics_only_redaction',
+      workspaceRoot: home,
+    });
+    await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 0,
+      method: 'tools/call',
+      params: { name: 'load_fixture', arguments: { fixtureId: 'multiplex_12plex_roi_v1' } },
     });
 
     const policyResp = await server.handleMessage({
@@ -432,7 +439,11 @@ describe('@pixelogy/mcp-server security & privacy regression tests (#44)', () =>
       method: 'tools/call',
       params: {
         name: 'handoff_flowcyto',
-        arguments: { studyTitle: 'Clinical', fcsPath: '/Users/secret_patient/out.fcs' },
+        arguments: {
+          assetId: 'fixture_multiplex_12plex_roi_v1',
+          studyTitle: 'Clinical',
+          fcsPath: '/Users/secret_patient/out.fcs',
+        },
       },
     });
     const fcPath = (
@@ -447,7 +458,7 @@ describe('@pixelogy/mcp-server security & privacy regression tests (#44)', () =>
     bigBuf.writeUInt16LE(42, 2);
     bigBuf.writeUInt32LE(8, 4);
     fs.writeFileSync(largeTiffPath, bigBuf);
-    const sniffed = sniffFormatPath(largeTiffPath);
+    const sniffed = sniffFormatPath(largeTiffPath, home);
     expect(sniffed.format).toBe('tiff');
     expect(sniffed.byteLength).toBe(150_000);
     expect(sniffed.sha256).toMatch(/^[0-9a-f]{64}$/);

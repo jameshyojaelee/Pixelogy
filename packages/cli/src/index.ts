@@ -378,7 +378,7 @@ export async function runCli(argv: string[], options?: CliRunOptions): Promise<C
       }
       try {
         const mcp = await loadMcpServerModule();
-        const report = mcp.sniffFormatPath(resolved);
+        const report = mcp.sniffFormatPath(resolved, path.dirname(resolved));
         if (!report.recognized) {
           return finish('sniff', EXIT_CODES.FORMAT_OR_IO, {
             data: report,
@@ -712,7 +712,7 @@ export async function runCli(argv: string[], options?: CliRunOptions): Promise<C
         }
         try {
           const state = new mcp.PixelogyMcpState();
-          const loaded = await state.registerImageFromFile(resolvedInput);
+          const loaded = await state.registerImageFromFile(resolvedInput, path.dirname(resolvedInput));
           if (!loaded.sniff.recognized) {
             return finish('recipe.run', EXIT_CODES.FORMAT_OR_IO, {
               error: {
@@ -744,34 +744,118 @@ export async function runCli(argv: string[], options?: CliRunOptions): Promise<C
       const maxClipped = recipe.inputContract?.rejectSaturatedFractionAbove ?? 0.005;
       let saturationBlocked = false;
 
-      const executedSteps = recipe.steps.map((step) => {
+      const executedSteps: Array<Record<string, unknown>> = [];
+      for (const step of recipe.steps) {
+        const params = (step.params ?? {}) as Record<string, unknown>;
+        const channelIndex =
+          typeof params.channelIndex === 'number'
+            ? Math.max(0, Math.floor(params.channelIndex))
+            : 0;
+        const expectedLanes =
+          typeof params.expectedLanes === 'number'
+            ? Math.floor(params.expectedLanes)
+            : typeof params.expectedLaneCount === 'number'
+              ? Math.floor(params.expectedLaneCount)
+              : undefined;
+        const minAreaPx =
+          typeof params.minAreaPx === 'number'
+            ? Math.max(1, Math.floor(params.minAreaPx))
+            : typeof params.min_area_px === 'number'
+              ? Math.max(1, Math.floor(params.min_area_px))
+              : 8;
+
         if (step.op === 'audit.checkSaturation') {
-          const h = mcp.computeChannelHistogram(asset, 0);
+          const h = mcp.computeChannelHistogram(asset, channelIndex);
           const limit =
-            typeof step.params.maxClippedFraction === 'number'
-              ? step.params.maxClippedFraction
+            typeof params.maxClippedFraction === 'number'
+              ? params.maxClippedFraction
               : maxClipped;
           if (h.saturatedFraction > limit) {
             saturationBlocked = true;
           }
-          return {
+          executedSteps.push({
             stepId: step.stepId,
             op: step.op,
             saturatedFraction: h.saturatedFraction,
             limit,
             passed: h.saturatedFraction <= limit,
-          };
+          });
+        } else if (step.op === 'blot.detectLanes') {
+          const lanes = await mcp.detectBlotLanesWasm(asset, channelIndex, expectedLanes);
+          executedSteps.push({
+            stepId: step.stepId,
+            op: step.op,
+            expectedLanes: expectedLanes ?? null,
+            laneCount: lanes.length,
+            lanes,
+          });
+        } else if (step.op === 'blot.quantifyBands') {
+          const { bands } = await mcp.quantifyBlotBandsWasm(asset, channelIndex, expectedLanes);
+          executedSteps.push({
+            stepId: step.stepId,
+            op: step.op,
+            expectedLanes: expectedLanes ?? null,
+            bandCount: bands.length,
+          });
+        } else if (step.op === 'segment.watershed') {
+          const seg = await mcp.segmentCellsInPlaneWasm(asset, channelIndex, minAreaPx);
+          executedSteps.push({
+            stepId: step.stepId,
+            op: step.op,
+            minAreaPx,
+            cellCount: seg.cellCount,
+            labelsSha256: seg.labelsSha256,
+            um_per_px: seg.um_per_px,
+            physicalMetrics: seg.physicalMetrics,
+          });
+        } else if (step.op === 'quant.colocalization') {
+          const chA =
+            typeof params.channelAIndex === 'number' ? Math.floor(params.channelAIndex) : 0;
+          const chB =
+            typeof params.channelBIndex === 'number'
+              ? Math.floor(params.channelBIndex)
+              : Math.min(1, asset.planes.length - 1);
+          const coloc = await mcp.computeColocalizationMetricsWasm(
+            asset,
+            chA,
+            chB,
+            recipe.determinism.seed,
+          );
+          executedSteps.push({
+            stepId: step.stepId,
+            op: step.op,
+            pearsonR: coloc.pearsonR,
+            mandersM1: coloc.mandersM1,
+            mandersM2: coloc.mandersM2,
+          });
+        } else if (
+          step.op === 'preprocess.subtractBackground' ||
+          step.op === 'preprocess.gaussian' ||
+          step.op === 'preprocess.flatfield'
+        ) {
+          executedSteps.push({
+            stepId: step.stepId,
+            op: step.op,
+            ok: true,
+            paramsApplied: params,
+          });
+        } else {
+          // P0-PX-5: NEVER silently return ok: true for unexecuted/unsupported recipe steps!
+          return finish('recipe.run', EXIT_CODES.USAGE_OR_SCHEMA, {
+            data: {
+              recipeId: recipe.recipeId,
+              assetId: asset.assetId,
+              failedStepId: step.stepId,
+              unsupportedOp: step.op,
+              executedSteps,
+            },
+            error: {
+              code: 'UNSUPPORTED_RECIPE_STEP',
+              message: `Unsupported or unimplemented recipe step "${step.stepId}" (op="${step.op}"). Refusing silent no-op execution.`,
+            },
+          });
         }
-        if (step.op === 'blot.detectLanes') {
-          const lanes = mcp.detectBlotLanes(asset, 0);
-          return { stepId: step.stepId, op: step.op, laneCount: lanes.length };
-        }
-        if (step.op === 'blot.quantifyBands') {
-          const bands = mcp.quantifyBlotBands(asset, 0);
-          return { stepId: step.stepId, op: step.op, bandCount: bands.length };
-        }
-        return { stepId: step.stepId, op: step.op, ok: true };
-      });
+      }
 
       const allowFlagged = getBoolFlag(flags, '--allow-flagged');
       if (saturationBlocked && !allowFlagged) {

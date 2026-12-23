@@ -127,14 +127,27 @@ export function stainPlane(v: Session) {
   const stains = v.wasmSnap?.histology ?? v.wasmSnap?.pixelFallback
   return v.s.stainView === 'primary' ? stains?.stain1Od : stains?.stain2Od
 }
-export async function preview(
+export interface PreviewRenderMetadata {
+  dataUrl: string
+  sourceWidthPx: number
+  sourceHeightPx: number
+  renderedWidthPx: number
+  renderedHeightPx: number
+  contentRect: { x: number; y: number; width: number; height: number }
+  scale: number
+  umPerPx: number | null
+  umPerExportedPx: number | null
+  calibrationSource: 'embedded_metadata' | 'user_calibrated' | 'uncalibrated'
+}
+
+export async function previewWithMetadata(
   d: Dataset,
   s: Stage,
   size: number,
   annotated = false,
   excluded: Roi[] = [],
   od?: Float32Array,
-) {
+): Promise<PreviewRenderMetadata> {
   const r = createTileRenderer()
   await r.init()
   try {
@@ -148,17 +161,30 @@ export async function preview(
     r.setCamera({ zoom: scale, panX: 0, panY: 0 })
     const pixels = r.renderToPixels(w, h)
     const canvas = document.createElement('canvas')
+    const offset = excluded.length ? 24 : 0
     canvas.width = w
-    canvas.height = h + (annotated ? 36 : 0) + (excluded.length ? 24 : 0)
+    canvas.height = h + (annotated ? 36 : 0) + offset
     const g = canvas.getContext('2d')!
     g.fillStyle = '#111214'
     g.fillRect(0, 0, w, canvas.height)
-    const offset = excluded.length ? 24 : 0
     g.putImageData(new ImageData(new Uint8ClampedArray(pixels), w, h), 0, offset)
     g.fillStyle = 'white'
     g.font = 'bold 16px sans-serif'
     g.textAlign = 'center'
     for (const lane of excluded) g.fillText('X', (lane.x + lane.w / 2) * scale, 18)
+
+    const pxSize = effectivePixelSize(d, s)
+    const validUmPerPx = typeof pxSize === 'number' && Number.isFinite(pxSize) && pxSize > 0 ? pxSize : null
+    const actualScale = w / Math.max(1, d.width)
+    const umPerExportedPx =
+      validUmPerPx !== null && actualScale > 0 ? Number((validUmPerPx / actualScale).toFixed(6)) : null
+    const calibrationSource: 'embedded_metadata' | 'user_calibrated' | 'uncalibrated' =
+      validUmPerPx === null
+        ? 'uncalibrated'
+        : s.pixelSizeOverride != null && s.pixelSizeOverride > 0
+          ? 'user_calibrated'
+          : 'embedded_metadata'
+
     if (annotated) {
       g.translate(0, offset)
       g.strokeStyle = '#ffbd44'
@@ -195,19 +221,55 @@ export async function preview(
         6,
         h + 14,
       )
-      const length = Math.min(100, Math.floor((w * 0.25) / scale))
-      g.fillRect(6, h + 25, length * scale, 2)
-      const pxSize = effectivePixelSize(d, s)
-      g.fillText(
-        pxSize ? (length * pxSize).toFixed(2) + ' µm' : length + ' px',
-        12 + length * scale,
-        h + 30,
-      )
+      if (umPerExportedPx !== null) {
+        const niceSteps = [0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000]
+        const targetUm = w * 0.22 * umPerExportedPx
+        let chosenUm = niceSteps[0]!
+        let bestDiff = Infinity
+        for (const cand of niceSteps) {
+          const pxLen = cand / umPerExportedPx
+          if (pxLen < 12 || pxLen > w * 0.45) continue
+          const diff = Math.abs(Math.log(cand / Math.max(1e-9, targetUm)))
+          if (diff < bestDiff) {
+            bestDiff = diff
+            chosenUm = cand
+          }
+        }
+        const barPx = Math.max(8, Math.min(w * 0.45, chosenUm / umPerExportedPx))
+        g.fillRect(6, h + 25, barPx, 2)
+        const label = chosenUm >= 1000 ? `${chosenUm / 1000} mm` : `${chosenUm} µm`
+        g.fillText(label, 12 + barPx, h + 30)
+      } else {
+        g.fillText('UNCALIBRATED (px only)', 6, h + 30)
+      }
     }
-    return canvas.toDataURL('image/png')
+    return {
+      dataUrl: canvas.toDataURL('image/png'),
+      sourceWidthPx: d.width,
+      sourceHeightPx: d.height,
+      renderedWidthPx: canvas.width,
+      renderedHeightPx: canvas.height,
+      contentRect: { x: 0, y: offset, width: w, height: h },
+      scale: actualScale,
+      umPerPx: validUmPerPx,
+      umPerExportedPx,
+      calibrationSource,
+    }
   } finally {
     r.dispose()
   }
+}
+
+export async function preview(
+  d: Dataset,
+  s: Stage,
+  size: number,
+  annotated = false,
+  excluded: Roi[] = [],
+  od?: Float32Array,
+) {
+  const res = await previewWithMetadata(d, s, size, annotated, excluded, od)
+  return res.dataUrl
 }
 
 function Orthogonal({ d, s, axis }: { d: Dataset; s: Stage; axis: 'XZ' | 'YZ' }) {

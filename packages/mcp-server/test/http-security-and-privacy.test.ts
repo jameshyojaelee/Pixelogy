@@ -182,7 +182,8 @@ describe('@pixelogy/mcp-server Streamable HTTP security, 3-tier privacy & local 
     expect(okJson.statusCode).toBe(200);
     expect(okJson.headers['mcp-method']).toBe('tools/call');
     expect(okJson.headers['mcp-name']).toBe('get_privacy_policy');
-    expect(JSON.parse(okJson.body).result.structuredContent.tier).toBe('open_local_default');
+    // OSI v2 default privacy tier is Summary-Only (`metrics_only_redaction`)
+    expect(JSON.parse(okJson.body).result.structuredContent.tier).toBe('metrics_only_redaction');
 
     // 5. Streamable HTTP SSE mode (`Accept: text/event-stream`)
     const okSse = await rawHttpRequest({
@@ -201,19 +202,26 @@ describe('@pixelogy/mcp-server Streamable HTTP security, 3-tier privacy & local 
     expect(okSse.body).toContain('"id":11');
   });
 
-  it('hard-blocks pixel egress with PRIVACY_PIXEL_REDACTED and scrubs PHI under metrics_only_redaction', async () => {
+  it('hard-blocks pixel egress with PRIVACY_PIXEL_REDACTED and drops non-allowlisted PHI under metrics_only_redaction', async () => {
     const home = makeTempHome();
     const server = new PixelogyMcpServer({
       pixelogyHomeDir: home,
       privacyTier: 'metrics_only_redaction',
     });
+    await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 0,
+      method: 'tools/call',
+      params: { name: 'load_fixture', arguments: { fixtureId: 'western_blot_dilution_v1' } },
+    });
+    const blotId = 'fixture_western_blot_dilution_v1';
 
     // render_preview_png MUST NOT emit type: "image" block
     const prevResp = await server.handleMessage({
       jsonrpc: '2.0',
       id: 1,
       method: 'tools/call',
-      params: { name: 'render_preview_png', arguments: { maxDim: 512 } },
+      params: { name: 'render_preview_png', arguments: { assetId: blotId, maxDim: 512 } },
     });
     const prevRes = prevResp!.result as {
       isError: boolean;
@@ -235,18 +243,20 @@ describe('@pixelogy/mcp-server Streamable HTTP security, 3-tier privacy & local 
     });
     expect(String(resRead!.error?.message)).toContain(PRIVACY_PIXEL_REDACTED);
 
-    // inspect_image scrubs PHI metadata
+    // inspect_image enforces typed metadata allowlist (drops PatientName & Operator completely!)
     const inspectResp = await server.handleMessage({
       jsonrpc: '2.0',
       id: 3,
       method: 'tools/call',
-      params: { name: 'inspect_image', arguments: {} },
+      params: { name: 'inspect_image', arguments: { assetId: blotId } },
     });
     const meta = (
       inspectResp!.result as { structuredContent: { metadata: Record<string, unknown> } }
     ).structuredContent.metadata;
-    expect(meta.PatientName).toBe('[REDACTED_PHI]');
-    expect(meta.Operator).toBe('[REDACTED_PHI]');
+    expect(meta.PatientName).toBeUndefined();
+    expect(meta.Operator).toBeUndefined();
+    expect(meta.width).toBe(256);
+    expect(meta.bit_depth).toBe(16);
   });
 
   it('enforces airgapped_local_only: blocks cloud vision & external SigCurve URLs while permitting verified loopback Ollama vision', async () => {
@@ -258,11 +268,20 @@ describe('@pixelogy/mcp-server Streamable HTTP security, 3-tier privacy & local 
       privacyTier: 'airgapped_local_only',
       clientHost: 'claude_desktop',
     });
+    await airgapCloudClient.handleMessage({
+      jsonrpc: '2.0',
+      id: 0,
+      method: 'tools/call',
+      params: { name: 'load_fixture', arguments: { fixtureId: 'western_blot_dilution_v1' } },
+    });
     const blockedPreview = await airgapCloudClient.handleMessage({
       jsonrpc: '2.0',
       id: 1,
       method: 'tools/call',
-      params: { name: 'render_preview_png', arguments: { maxDim: 512 } },
+      params: {
+        name: 'render_preview_png',
+        arguments: { assetId: 'fixture_western_blot_dilution_v1', maxDim: 512 },
+      },
     });
     const blockedRes = blockedPreview!.result as {
       isError: boolean;
@@ -302,11 +321,20 @@ describe('@pixelogy/mcp-server Streamable HTTP security, 3-tier privacy & local 
       clientHost: 'local_ollama',
       localVisionEndpoint: 'http://127.0.0.1:11434',
     });
+    await airgapOllama.handleMessage({
+      jsonrpc: '2.0',
+      id: 0,
+      method: 'tools/call',
+      params: { name: 'load_fixture', arguments: { fixtureId: 'western_blot_dilution_v1' } },
+    });
     const allowedPreview = await airgapOllama.handleMessage({
       jsonrpc: '2.0',
       id: 3,
       method: 'tools/call',
-      params: { name: 'render_preview_png', arguments: { maxDim: 512 } },
+      params: {
+        name: 'render_preview_png',
+        arguments: { assetId: 'fixture_western_blot_dilution_v1', maxDim: 512 },
+      },
     });
     const allowedRes = allowedPreview!.result as {
       isError?: boolean;

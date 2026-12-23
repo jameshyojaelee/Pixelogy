@@ -93,7 +93,11 @@ describe('@pixelogy/mcp-server adversarial regression suite (Findings 1, 5, 6, 7
     }
     writeGrayscale16Tiff(satPath, 16, 16, pixels);
 
-    const server = new PixelogyMcpServer({ pixelogyHomeDir: home });
+    const server = new PixelogyMcpServer({
+      pixelogyHomeDir: home,
+      workspaceRoot: dir,
+      privacyTier: 'open_local_default',
+    });
     const inspectResp = await server.handleMessage({
       jsonrpc: '2.0',
       id: 1,
@@ -329,9 +333,9 @@ describe('@pixelogy/mcp-server adversarial regression suite (Findings 1, 5, 6, 7
     expect((symV2!.result as { isError?: boolean }).isError).toBe(true);
     expect(JSON.stringify(symV2!.result)).toContain('WORKSPACE_BOUNDARY_VIOLATION');
 
-    // /dev/zero must be rejected immediately (stat.isFile() check, no event-loop hang)
+    // /dev/zero must be rejected immediately (stat.isFile() check when inside root, OR WORKSPACE_ROOT_REQUIRED when unconfined!)
     if (fs.existsSync('/dev/zero')) {
-      expect(() => sniffFormatPath('/dev/zero')).toThrow(/non-regular/i);
+      expect(() => sniffFormatPath('/dev/zero', '/dev')).toThrow(/non-regular/i);
       const unconfined = new PixelogyMcpServer({ pixelogyHomeDir: home });
       const devZeroInspect = await unconfined.handleMessage({
         jsonrpc: '2.0',
@@ -340,7 +344,7 @@ describe('@pixelogy/mcp-server adversarial regression suite (Findings 1, 5, 6, 7
         params: { name: 'inspect_image', arguments: { filePath: '/dev/zero' } },
       });
       expect((devZeroInspect!.result as { isError?: boolean }).isError).toBe(true);
-      expect(JSON.stringify(devZeroInspect!.result)).toMatch(/non-regular/i);
+      expect(JSON.stringify(devZeroInspect!.result)).toMatch(/WORKSPACE_ROOT_REQUIRED|non-regular/i);
 
       const devZeroV2 = await unconfined.handleMessage({
         jsonrpc: '2.0',
@@ -349,13 +353,18 @@ describe('@pixelogy/mcp-server adversarial regression suite (Findings 1, 5, 6, 7
         params: { name: 'pixelogy_deconvolve', arguments: { filePath: '/dev/zero' } },
       });
       expect((devZeroV2!.result as { isError?: boolean }).isError).toBe(true);
-      expect(JSON.stringify(devZeroV2!.result)).toMatch(/non-regular/i);
+      expect(JSON.stringify(devZeroV2!.result)).toMatch(/WORKSPACE_ROOT_REQUIRED|non-regular/i);
     }
   });
 
   it('Finding 7: validates rawArgs, rejects fake/invalid assays, enforces locked-group & LUT enum, and fixes V2 assetId/filePath dispatch + schemas', async () => {
     const home = makeTempDir();
-    const server = new PixelogyMcpServer({ pixelogyHomeDir: home });
+    const singleDir = makeTempDir('pixelogy-1ch-');
+    const server = new PixelogyMcpServer({
+      pixelogyHomeDir: home,
+      workspaceRoot: singleDir,
+      privacyTier: 'open_local_default',
+    });
 
     const callTool = async (name: string, args: Record<string, unknown>) => {
       const resp = await server.handleMessage({
@@ -366,6 +375,9 @@ describe('@pixelogy/mcp-server adversarial regression suite (Findings 1, 5, 6, 7
       });
       return resp!.result as { isError?: boolean; structuredContent: Record<string, unknown> };
     };
+
+    const assayFx = await callTool('load_fixture', { fixtureId: 'assays_colony_wound_v1' });
+    const assayAssetId = String(assayFx.structuredContent.assetId);
 
     // 1. Missing/wrong-type args return structured INVALID_TOOL_ARGUMENTS errors (not uncaught TypeErrors)
     const badMw = await callTool('calibrate_mw', { ladderPositionsPx: 'not-array' });
@@ -385,15 +397,15 @@ describe('@pixelogy/mcp-server adversarial regression suite (Findings 1, 5, 6, 7
     expect(badSig.structuredContent.error).toBe('INVALID_TOOL_ARGUMENTS');
 
     // 2. quantify_assay rejects invalid/missing assayType & computes real plane-based wound_healing / spheroid metrics
-    const badAssay = await callTool('quantify_assay', { assayType: 'bogus_assay' });
+    const badAssay = await callTool('quantify_assay', { assetId: assayAssetId, assayType: 'bogus_assay' });
     expect(badAssay.isError).toBe(true);
 
-    const wound = await callTool('quantify_assay', { assayType: 'wound_healing' });
+    const wound = await callTool('quantify_assay', { assetId: assayAssetId, assayType: 'wound_healing' });
     expect(wound.isError).toBeUndefined();
     expect(wound.structuredContent.woundClosurePct).not.toEqual([0, 24.5, 49.8, 72.1]);
     expect(typeof wound.structuredContent.woundAreaUm2).toBe('number');
 
-    const spheroid = await callTool('quantify_assay', { assayType: 'spheroid' });
+    const spheroid = await callTool('quantify_assay', { assetId: assayAssetId, assayType: 'spheroid' });
     expect(spheroid.isError).toBeUndefined();
     expect(spheroid.structuredContent.circularity).not.toBe(0.89);
 
@@ -450,7 +462,6 @@ describe('@pixelogy/mcp-server adversarial regression suite (Findings 1, 5, 6, 7
     });
     expect(beat3ch.isError).toBeUndefined();
 
-    const singleDir = makeTempDir('pixelogy-1ch-');
     const singleTiff = path.join(singleDir, 'single.tif');
     writeGrayscale16Tiff(singleTiff, 16, 16, new Uint16Array(16 * 16).fill(500));
 

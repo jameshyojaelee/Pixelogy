@@ -165,7 +165,7 @@ function objSchema(
     type: 'object',
     properties,
     ...(required && required.length > 0 ? { required } : {}),
-    additionalProperties: true,
+    additionalProperties: false,
   };
 }
 

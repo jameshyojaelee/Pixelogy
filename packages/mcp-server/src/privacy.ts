@@ -49,12 +49,133 @@ const PHI_METADATA_KEYS = new Set([
   'referring_physician',
   'studydescription',
   'study_description',
+  'imagedescription',
+  'image_description',
+  'barcode',
+  'filename',
   'email',
   'username',
   'user',
   'owner',
   'hostname',
 ]);
+
+/**
+ * Regex catching prefixed or vendor-namespaced PHI / free-text keys (e.g. `aperio.User`,
+ * `aperio.Filename`, `aperio.Date`, `aperio.ScanScope ID`, `image_description`, barcodes).
+ */
+const PHI_KEY_PATTERN =
+  /^(?:aperio\.|dicom\.|patient|mrn|dob|birth|accession|operator|institution|physician|study_?desc|image_?desc|barcode|filename|username|user$|owner|hostname|email)/i;
+
+/**
+ * Strictly typed technical metadata allowlist for image metadata responses under
+ * `Summary-Only` (`metrics_only_redaction`) and `Strict Offline` (`airgapped_local_only`).
+ * Every key outside this allowlist (including all `aperio.*` and `image_description` tags)
+ * is dropped unconditionally.
+ */
+const SAFE_SHORT_TOKEN_RE = /^[A-Za-z0-9._:/ -]{1,64}$/;
+
+export const IMAGE_METADATA_ALLOWLIST = new Set<string>([
+  'width',
+  'height',
+  'depth_z',
+  'timepoints_t',
+  'bit_depth',
+  'effective_bit_depth',
+  'detector_ceiling',
+  'um_per_px',
+  'pixel_size_um',
+  'physical_size_x',
+  'physical_size_y',
+  'physical_size_z',
+  'calibration_source',
+  'objective',
+  'app_mag',
+  'magnification',
+  'numerical_aperture',
+  'channel_count',
+  'samples_per_pixel',
+  'dtype',
+  'format',
+  'modality',
+  'byte_length',
+  'compression',
+  'excitation_nm',
+  'emission_nm',
+  'wavelength_nm',
+  'svs.compression',
+  'svs.ifd_count',
+  'svs.decoded_pyramid_level',
+  'svs.downsample_factor',
+  'svs.downsampled_fallback',
+  'svs.full_res_width',
+  'svs.full_res_height',
+  'svs.full_res_um_per_px',
+  'svs.effective_um_per_px',
+]);
+
+const NUMERIC_ALLOWLIST_KEYS = new Set<string>([
+  'width',
+  'height',
+  'depth_z',
+  'timepoints_t',
+  'bit_depth',
+  'effective_bit_depth',
+  'detector_ceiling',
+  'um_per_px',
+  'pixel_size_um',
+  'physical_size_x',
+  'physical_size_y',
+  'physical_size_z',
+  'app_mag',
+  'magnification',
+  'numerical_aperture',
+  'channel_count',
+  'samples_per_pixel',
+  'byte_length',
+  'svs.ifd_count',
+  'svs.decoded_pyramid_level',
+  'svs.downsample_factor',
+  'svs.full_res_width',
+  'svs.full_res_height',
+  'svs.full_res_um_per_px',
+  'svs.effective_um_per_px',
+]);
+
+const WAVELENGTH_ALLOWLIST_KEYS = new Set<string>([
+  'excitation_nm',
+  'emission_nm',
+  'wavelength_nm',
+]);
+
+// Opaque per-session random handle tables (NEVER derived from deterministic SHA-256 of MRNs/paths!)
+let sessionDirHandles = new Map<string, string>();
+let sessionBaseHandles = new Map<string, string>();
+let sessionAssetHandles = new Map<string, string>();
+
+/** Reset all per-session opaque redaction handles (used in tests and session rotation). */
+export function resetRedactionSession(): void {
+  sessionDirHandles = new Map<string, string>();
+  sessionBaseHandles = new Map<string, string>();
+  sessionAssetHandles = new Map<string, string>();
+}
+
+function getOrAllocateHandle(table: Map<string, string>, key: string): string {
+  const existing = table.get(key);
+  if (existing) return existing;
+  const fresh = crypto.randomBytes(6).toString('hex');
+  table.set(key, fresh);
+  return fresh;
+}
+
+/** Return an opaque per-session random handle (`asset_<12-hex>`) for an internal asset ID. */
+export function getOpaqueAssetHandle(assetId: string): string {
+  const existing = sessionAssetHandles.get(assetId);
+  if (existing) return existing;
+  const fresh = `asset_${crypto.randomBytes(6).toString('hex')}`;
+  sessionAssetHandles.set(assetId, fresh);
+  return fresh;
+}
 
 // Matches file:// URIs, ~/... home paths, known filesystem root prefixes even inside custom URIs,
 // arbitrary multi-segment POSIX absolute paths (including /hospital/..., /clinical/...), and
@@ -87,6 +208,8 @@ export function normalizePrivacyTierInput(raw?: string | null): PrivacyTier | un
     return 'open_local_default';
   }
   if (
+    normalized === 'summary_only' ||
+    normalized === 'summary' ||
     normalized === 'metrics' ||
     normalized === 'metrics_only' ||
     normalized === 'metrics_only_redaction'
@@ -94,6 +217,8 @@ export function normalizePrivacyTierInput(raw?: string | null): PrivacyTier | un
     return 'metrics_only_redaction';
   }
   if (
+    normalized === 'strict_offline' ||
+    normalized === 'offline' ||
     normalized === 'airgapped' ||
     normalized === 'airgap' ||
     normalized === 'airgapped_local' ||
@@ -144,11 +269,21 @@ function resolveEnvPrivacyTier(env: NodeJS.ProcessEnv): PrivacyTier | undefined 
 
 function readDesktopRuntimePrivacyFloor(homeDir: string): PrivacyTier | undefined {
   const runtimePath = path.join(homeDir, 'desktop-runtime.json');
+  let lstat: fs.Stats;
   try {
-    const lstat = fs.lstatSync(runtimePath);
-    if (lstat.isSymbolicLink() || !lstat.isFile()) {
+    lstat = fs.lstatSync(runtimePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
       return undefined;
     }
+    // Fail CLOSED if desktop-runtime.json exists or cannot be lstat'd cleanly
+    return 'airgapped_local_only';
+  }
+  if (lstat.isSymbolicLink() || !lstat.isFile()) {
+    // Fail CLOSED on symlinked or special desktop-runtime.json (P0-PX-2)
+    return 'airgapped_local_only';
+  }
+  try {
     const raw = JSON.parse(fs.readFileSync(runtimePath, 'utf8')) as unknown;
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
       const modeVal = (raw as { privacyMode?: unknown }).privacyMode;
@@ -156,10 +291,12 @@ function readDesktopRuntimePrivacyFloor(homeDir: string): PrivacyTier | undefine
         return normalizePrivacyTierInput(modeVal) ?? 'metrics_only_redaction';
       }
     }
+    // Malformed or missing privacyMode field in existing runtime file -> fail CLOSED
+    return 'airgapped_local_only';
   } catch {
-    // Ignore absent or unreadable desktop-runtime.json
+    // Malformed JSON or read error in existing desktop-runtime.json -> fail CLOSED
+    return 'airgapped_local_only';
   }
-  return undefined;
 }
 
 export function loadEffectivePrivacyPolicy(options?: {
@@ -173,7 +310,9 @@ export function loadEffectivePrivacyPolicy(options?: {
   const policyPath = path.join(homeDir, 'privacy-policy.json');
 
   let persisted: Partial<PrivacyPolicy> = {};
+  let hasPersistedPolicy = false;
   if (fs.existsSync(policyPath)) {
+    hasPersistedPolicy = true;
     try {
       const raw = JSON.parse(fs.readFileSync(policyPath, 'utf8')) as unknown;
       const parsed = PrivacyPolicySchema.safeParse(raw);
@@ -200,12 +339,20 @@ export function loadEffectivePrivacyPolicy(options?: {
 
   const envTier = resolveEnvPrivacyTier(env);
   const desktopRuntimeTier = readDesktopRuntimePrivacyFloor(homeDir);
-  const baseTier: PrivacyTier = maxStrictnessTier(
-    persisted.tier ?? 'open_local_default',
-    desktopRuntimeTier,
-  );
-  const withEnv = maxStrictnessTier(baseTier, envTier);
-  const effectiveTier = maxStrictnessTier(withEnv, options?.overrideTier);
+
+  // OSI v2 default: Summary-Only (`metrics_only_redaction`) when no explicit policy/override is supplied.
+  // Any persisted policy file, desktop-runtime.json floor, or env var still acts as a monotonic upward floor.
+  let effectiveTier: PrivacyTier;
+  if (hasPersistedPolicy || desktopRuntimeTier !== undefined || envTier !== undefined) {
+    const baseTier: PrivacyTier = maxStrictnessTier(
+      persisted.tier ?? 'open_local_default',
+      desktopRuntimeTier,
+    );
+    const withEnv = maxStrictnessTier(baseTier, envTier);
+    effectiveTier = maxStrictnessTier(withEnv, options?.overrideTier);
+  } else {
+    effectiveTier = options?.overrideTier ?? 'metrics_only_redaction';
+  }
 
   const localVision =
     options?.localVisionEndpoint ??
@@ -258,20 +405,35 @@ export interface PixelEgressDecision {
  */
 export function evaluatePixelEgress(
   policy: PrivacyPolicy,
-  options?: { isLocalLoopbackVisionCaller?: boolean },
+  options?: {
+    isLocalLoopbackVisionCaller?: boolean;
+    assetSha256?: string;
+    approvedThumbnailSha256?: Set<string>;
+    requestedMaxDim?: number;
+  },
 ): PixelEgressDecision {
   if (policy.tier === 'open_local_default') {
     return { allowed: true };
   }
   if (policy.tier === 'metrics_only_redaction') {
+    // OSI v2 Summary-Only: zero pixels by default; allow ONLY explicit per-image hash-bound
+    // approval for stripped <=512px QC thumbnails.
+    const maxDim = options?.requestedMaxDim ?? 512;
+    if (
+      options?.assetSha256 &&
+      options?.approvedThumbnailSha256?.has(options.assetSha256) &&
+      maxDim <= 512
+    ) {
+      return { allowed: true };
+    }
     return {
       allowed: false,
       code: PRIVACY_PIXEL_REDACTED,
       reason:
-        'Privacy tier metrics_only_redaction blocks all image pixel blocks over MCP; numeric histograms and spatial summaries are returned instead.',
+        'Privacy tier Summary-Only (metrics_only_redaction) blocks image pixel blocks over MCP by default (zero pixels unless per-image hash-bound <=512px thumbnail approval is present); numeric histograms and spatial summaries are returned instead.',
     };
   }
-  // airgapped_local_only
+  // airgapped_local_only (Strict Offline)
   if (options?.isLocalLoopbackVisionCaller && isLoopbackUrl(policy.localVisionEndpoint)) {
     return { allowed: true };
   }
@@ -279,15 +441,14 @@ export function evaluatePixelEgress(
     allowed: false,
     code: PRIVACY_PIXEL_REDACTED,
     reason:
-      'Privacy tier airgapped_local_only blocks image pixel egress unless connected to a verified loopback local vision endpoint (127.0.0.1 / ::1).',
+      'Privacy tier Strict Offline (airgapped_local_only) blocks image pixel egress unless connected to a verified loopback local vision endpoint (127.0.0.1 / ::1).',
   };
 }
 
 /**
- * Scrubs PHI metadata keys and hashes BOTH local filesystem directory prefixes and
- * basenames (preserving only the safe file extension so filenames like
- * `Patient_JaneDoe_MRN123.tif` never leak PHI) when running under
- * `metrics_only_redaction` or `airgapped_local_only`.
+ * Replaces local filesystem paths with opaque random per-session handles (preserving only
+ * the safe file extension). Uses cryptographically random per-session handles rather than
+ * deterministic hashes of filenames/MRNs so MRNs cannot be reversed via offline brute force.
  */
 export function redactFilePath(filePath: string, scrub: boolean): string {
   if (!scrub) {
@@ -298,8 +459,8 @@ export function redactFilePath(filePath: string, scrub: boolean): string {
   const lastSlash = normalized.lastIndexOf('/');
   const base = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
   const dir = lastSlash >= 0 ? normalized.slice(0, lastSlash) : '';
-  const dirHash = crypto.createHash('sha256').update(dir).digest('hex').slice(0, 12);
-  const baseHash = crypto.createHash('sha256').update(base).digest('hex').slice(0, 12);
+  const dirHandle = getOrAllocateHandle(sessionDirHandles, dir);
+  const baseHandle = getOrAllocateHandle(sessionBaseHandles, base);
 
   let ext = '';
   const lowerBase = base.toLowerCase();
@@ -320,7 +481,7 @@ export function redactFilePath(filePath: string, scrub: boolean): string {
     }
   }
 
-  return `redacted://${dirHash}/file_${baseHash}${ext}`;
+  return `redacted://${dirHandle}/file_${baseHandle}${ext}`;
 }
 
 function looksLikeLocalPath(value: string): boolean {
@@ -378,6 +539,82 @@ export function scrubJsonValue(value: unknown, scrub: boolean): unknown {
   return scrubUnknownValue(value);
 }
 
+function normalizeAllowlistKey(rawKey: string): string {
+  const lower = rawKey.trim().toLowerCase();
+  if (lower.startsWith('svs.')) {
+    return lower;
+  }
+  return rawKey
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .replace(/[^a-z0-9_.]/g, '_');
+}
+
+/**
+ * Strictly typed metadata allowlist scrubber for image/asset metadata (P0-PX-2).
+ * Drops ALL keys outside `IMAGE_METADATA_ALLOWLIST` (including `aperio.*`, `image_description`,
+ * `PatientName`, `Operator`, `Filename`, `User`, barcodes, and free-text tags) and validates
+ * allowed technical values against strict numeric/wavelength/token types.
+ */
+export function scrubImageMetadataAllowlist<T extends Record<string, unknown>>(
+  record: T,
+  scrub: boolean,
+): Record<string, unknown> {
+  if (!scrub) {
+    return { ...record };
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    const lowerKey = key.trim().toLowerCase();
+    // Unconditionally drop aperio.* and image_description tags regardless of casing
+    if (
+      lowerKey.startsWith('aperio.') ||
+      lowerKey === 'image_description' ||
+      lowerKey === 'imagedescription'
+    ) {
+      continue;
+    }
+    const normKey = normalizeAllowlistKey(key);
+    if (!IMAGE_METADATA_ALLOWLIST.has(normKey)) {
+      continue;
+    }
+    if (WAVELENGTH_ALLOWLIST_KEYS.has(normKey)) {
+      const num = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN;
+      if (Number.isFinite(num) && num >= 200 && num <= 2500) {
+        out[normKey] = num;
+      }
+      continue;
+    }
+    if (NUMERIC_ALLOWLIST_KEYS.has(normKey)) {
+      if (value === null) {
+        out[normKey] = null;
+      } else {
+        const num = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN;
+        if (Number.isFinite(num) && num >= 0) {
+          out[normKey] = num;
+        }
+      }
+      continue;
+    }
+    if (normKey === 'svs.downsampled_fallback') {
+      if (typeof value === 'boolean') {
+        out[normKey] = value;
+      } else if (value === 'true' || value === 'false') {
+        out[normKey] = value === 'true';
+      }
+      continue;
+    }
+    if (typeof value === 'string' && !looksLikeLocalPath(value) && SAFE_SHORT_TOKEN_RE.test(value.trim())) {
+      out[normKey] = value.trim();
+    } else if (typeof value === 'number' && Number.isFinite(value)) {
+      out[normKey] = value;
+    } else if (typeof value === 'boolean') {
+      out[normKey] = value;
+    }
+  }
+  return out;
+}
+
 export function scrubMetadataRecord<T extends Record<string, unknown>>(
   record: T,
   scrub: boolean,
@@ -387,8 +624,17 @@ export function scrubMetadataRecord<T extends Record<string, unknown>>(
   }
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(record)) {
-    const compactKey = key.toLowerCase().replace(/[^a-z0-9_]/g, '');
-    if (PHI_METADATA_KEYS.has(compactKey)) {
+    const lowerKey = key.trim().toLowerCase();
+    const compactKey = lowerKey.replace(/[^a-z0-9_]/g, '');
+    // Always drop vendor aperio.* and free-text image_description keys completely
+    if (
+      lowerKey.startsWith('aperio.') ||
+      compactKey === 'imagedescription' ||
+      compactKey === 'image_description'
+    ) {
+      continue;
+    }
+    if (PHI_METADATA_KEYS.has(compactKey) || PHI_KEY_PATTERN.test(lowerKey)) {
       out[key] = '[REDACTED_PHI]';
       continue;
     }

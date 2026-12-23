@@ -6,6 +6,7 @@ use clap::ValueEnum;
 use pixelogy_codecs::types::{
     DecodedImage, DecodedImageSummary, DetectedFormat, ImagePlane, PixelBuffer,
 };
+use pixelogy_export::PanelRasterBuffer;
 use pixelogy_engine::assays::{
     quantify_clonogenic_plate_with_mask, quantify_scratch_wound_series, quantify_spheroid,
     ColonyAssayParams, ScratchWoundParams, WellSpec,
@@ -35,7 +36,290 @@ use pixelogy_engine::microscopy::{
 use pixelogy_engine::provenance::{hash_bytes_sha256, hash_decoded_image, RawProvenance};
 use pixelogy_engine::spatial::{compute_ripley_k_l, extract_cell_table};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Okabe-Ito colorblind-safe categorical palette (RGB8) used for segmentation and tier overlays.
+pub const OKABE_ITO_RGB: [[u8; 3]; 7] = [
+    [230, 159, 0],   // Orange
+    [86, 180, 233],  // Sky Blue
+    [0, 158, 115],   // Bluish Green
+    [240, 228, 66],  // Yellow
+    [0, 114, 178],   // Blue
+    [213, 94, 0],    // Vermilion
+    [204, 121, 167], // Reddish Purple
+];
+
+/// Supported brightfield stain presets for `--stain` CLI flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StainOption {
+    #[value(name = "he")]
+    #[serde(rename = "he")]
+    He,
+    #[value(name = "hdab")]
+    #[serde(rename = "hdab")]
+    Hdab,
+    #[value(name = "haec")]
+    #[serde(rename = "haec")]
+    Haec,
+    #[value(name = "fast_red_fast_blue_dab")]
+    #[serde(rename = "fast_red_fast_blue_dab")]
+    FastRedFastBlueDab,
+}
+
+impl StainOption {
+    pub fn to_stain_preset(self) -> StainPreset {
+        match self {
+            Self::He => StainPreset::HE,
+            Self::Hdab => StainPreset::HDab,
+            Self::Haec => StainPreset::HAec,
+            Self::FastRedFastBlueDab => StainPreset::FastRedFastBlueDab,
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, CliError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "he" | "h&e" | "h_e" => Ok(Self::He),
+            "hdab" | "h_dab" | "h-dab" | "dab" => Ok(Self::Hdab),
+            "haec" | "h_aec" | "h-aec" | "aec" => Ok(Self::Haec),
+            "fast_red_fast_blue_dab" | "fastredfastbluedab" => Ok(Self::FastRedFastBlueDab),
+            other => Err(CliError::UsageOrSchema(format!(
+                "Unsupported stain preset '{other}'. Expected one of: he, hdab, haec, fast_red_fast_blue_dab"
+            ))),
+        }
+    }
+}
+
+/// Optional parameters controlling quantification execution (CLI flags + validated recipe).
+#[derive(Debug, Clone, Default)]
+pub struct QuantifyOptions {
+    pub stain: Option<StainOption>,
+    pub recipe_path: Option<PathBuf>,
+    pub expected_lanes: Option<usize>,
+    pub lane_width_px: Option<f64>,
+    pub min_nucleus_area_px: Option<usize>,
+    pub nuclei_h_maxima_h: Option<f64>,
+    pub mask_output_prefix: Option<PathBuf>,
+}
+
+/// Artifacts written alongside JSON metrics for mask/overlay visual QC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MaskOverlayArtifacts {
+    pub label_mask_file: Option<String>,
+    pub label_mask_sha256: Option<String>,
+    pub overlay_png_file: Option<String>,
+    pub overlay_png_sha256: Option<String>,
+}
+
+/// Supported deterministic recipe operations executable by `pixelogy-hpc`.
+const SUPPORTED_HPC_RECIPE_OPS: &[&str] = &[
+    "blot.detectLanes",
+    "blot.trackLanes",
+    "blot.quantifyBands",
+    "blot.normalize",
+    "blot.background",
+    "segment.watershed",
+    "microscopy.segmentNuclei",
+    "microscopy.colocalization",
+    "histology.deconvolve",
+    "histology.score",
+    "assay.colony",
+    "assay.spheroid",
+    "assay.wound",
+    "audit.checkSaturation",
+];
+
+/// Validate and merge a Pixelogy recipe JSON into `QuantifyOptions`, rejecting unsupported ops
+/// and conflicting stain specifications.
+pub fn apply_recipe_file(
+    recipe_path: &Path,
+    opts: &mut QuantifyOptions,
+) -> Result<serde_json::Value, CliError> {
+    let raw = fs::read_to_string(recipe_path).map_err(|e| {
+        CliError::FormatOrIo(format!(
+            "Failed to read recipe '{}': {e}",
+            recipe_path.display()
+        ))
+    })?;
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+        CliError::UsageOrSchema(format!(
+            "Invalid recipe JSON '{}': {e}",
+            recipe_path.display()
+        ))
+    })?;
+    let steps = val
+        .get("steps")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            CliError::UsageOrSchema(format!(
+                "Recipe '{}' must contain a 'steps' array",
+                recipe_path.display()
+            ))
+        })?;
+
+    for (idx, step) in steps.iter().enumerate() {
+        let op = step
+            .get("op")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                CliError::UsageOrSchema(format!("Recipe step[{idx}] is missing string field 'op'"))
+            })?;
+        if !SUPPORTED_HPC_RECIPE_OPS.contains(&op) {
+            return Err(CliError::UsageOrSchema(format!(
+                "UNSUPPORTED_RECIPE_STEP: recipe step[{idx}] op '{op}' is not supported by pixelogy-hpc. Supported ops: {}",
+                SUPPORTED_HPC_RECIPE_OPS.join(", ")
+            )));
+        }
+        let params = step.get("params").and_then(|v| v.as_object());
+        if let Some(p) = params {
+            if let Some(el) = p
+                .get("expectedLanes")
+                .or_else(|| p.get("expected_lanes"))
+                .and_then(|v| v.as_u64())
+            {
+                if el == 0 || el > 64 {
+                    return Err(CliError::UsageOrSchema(format!(
+                        "Recipe step[{idx}] expectedLanes must be in 1..=64 (got {el})"
+                    )));
+                }
+                opts.expected_lanes = Some(el as usize);
+            }
+            if let Some(lw) = p
+                .get("laneWidthPx")
+                .or_else(|| p.get("lane_width_px"))
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                opts.lane_width_px = Some(lw);
+            }
+            if let Some(ma) = p
+                .get("minAreaPx")
+                .or_else(|| p.get("min_area_px"))
+                .or_else(|| p.get("minNucleusAreaPx"))
+                .or_else(|| p.get("min_nucleus_area_px"))
+                .and_then(|v| v.as_u64())
+            {
+                opts.min_nucleus_area_px = Some((ma as usize).max(1));
+            }
+            if let Some(hm) = p
+                .get("hMaxima")
+                .or_else(|| p.get("h_maxima_h"))
+                .or_else(|| p.get("nuclei_h_maxima_h"))
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                opts.nuclei_h_maxima_h = Some(hm);
+            }
+            if let Some(stain_str) = p
+                .get("stain")
+                .or_else(|| p.get("preset"))
+                .and_then(|v| v.as_str())
+            {
+                let parsed = StainOption::parse_str(stain_str)?;
+                if let Some(existing) = opts.stain {
+                    if existing != parsed {
+                        return Err(CliError::UsageOrSchema(format!(
+                            "Stain conflict: CLI/manifest requested {:?} but recipe step[{idx}] specifies {:?}",
+                            existing, parsed
+                        )));
+                    }
+                } else {
+                    opts.stain = Some(parsed);
+                }
+            }
+        }
+    }
+
+    Ok(val)
+}
+
+fn write_mask_and_overlay(
+    prefix: &Path,
+    base_plane: &ImagePlane,
+    labels: &[u32],
+    tier_mask: Option<&[u8]>,
+    width: usize,
+    height: usize,
+) -> Result<MaskOverlayArtifacts, CliError> {
+    let label_bytes: Vec<u8> = labels.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let label_sha = hash_bytes_sha256(&label_bytes);
+    let label_path = PathBuf::from(format!("{}_labels.u32", prefix.display()));
+    fs::write(&label_path, &label_bytes)?;
+
+    // Build RGB8 base image + Okabe-Ito categorical mask/tier overlay for visual QC.
+    let n = width * height;
+    let mut rgb = vec![0u8; n * 3];
+    let spp = usize::from(base_plane.samples_per_pixel).max(1);
+    let flat = pixel_buffer_to_f64(&base_plane.pixels);
+    let max_val = flat
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(1.0_f64, f64::max);
+    let scale = if max_val <= 255.0 { 1.0 } else { 255.0 / max_val };
+    for i in 0..n {
+        if spp >= 3 && i * spp + 2 < flat.len() {
+            rgb[i * 3] = (flat[i * spp] * scale).clamp(0.0, 255.0) as u8;
+            rgb[i * 3 + 1] = (flat[i * spp + 1] * scale).clamp(0.0, 255.0) as u8;
+            rgb[i * 3 + 2] = (flat[i * spp + 2] * scale).clamp(0.0, 255.0) as u8;
+        } else if i * spp < flat.len() {
+            let g = (flat[i * spp] * scale).clamp(0.0, 255.0) as u8;
+            rgb[i * 3] = g;
+            rgb[i * 3 + 1] = g;
+            rgb[i * 3 + 2] = g;
+        }
+
+        let overlay_color = if let Some(tm) = tier_mask {
+            match tm.get(i).copied().unwrap_or(0) {
+                1 => Some(OKABE_ITO_RGB[1]), // Sky Blue (1+)
+                2 => Some(OKABE_ITO_RGB[0]), // Orange (2+)
+                3 => Some(OKABE_ITO_RGB[5]), // Vermilion (3+)
+                _ => {
+                    let lbl = labels.get(i).copied().unwrap_or(0);
+                    if lbl > 0 {
+                        Some(OKABE_ITO_RGB[2]) // Bluish Green (negative nucleus)
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            let lbl = labels.get(i).copied().unwrap_or(0);
+            if lbl > 0 {
+                Some(OKABE_ITO_RGB[((lbl as usize) - 1) % OKABE_ITO_RGB.len()])
+            } else {
+                None
+            }
+        };
+
+        if let Some([cr, cg, cb]) = overlay_color {
+            // 50% alpha blend so underlying morphology stays clearly inspectable.
+            rgb[i * 3] = ((u16::from(rgb[i * 3]) + u16::from(cr)) / 2) as u8;
+            rgb[i * 3 + 1] = ((u16::from(rgb[i * 3 + 1]) + u16::from(cg)) / 2) as u8;
+            rgb[i * 3 + 2] = ((u16::from(rgb[i * 3 + 2]) + u16::from(cb)) / 2) as u8;
+        }
+    }
+
+    let buf = PanelRasterBuffer::Rgb8 {
+        width: width as u32,
+        height: height as u32,
+        data: rgb,
+    };
+    let png_bytes = buf
+        .to_lossless_png()
+        .map_err(|e| CliError::FormatOrIo(format!("Failed to encode overlay PNG: {e}")))?;
+    let png_sha = hash_bytes_sha256(&png_bytes);
+    let png_path = PathBuf::from(format!("{}_overlay.png", prefix.display()));
+    fs::write(&png_path, &png_bytes)?;
+
+    Ok(MaskOverlayArtifacts {
+        label_mask_file: Some(label_path.to_string_lossy().to_string()),
+        label_mask_sha256: Some(label_sha),
+        overlay_png_file: Some(png_path.to_string_lossy().to_string()),
+        overlay_png_sha256: Some(png_sha),
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,12 +338,16 @@ pub enum QuantMode {
 pub struct QuantifyOutput {
     pub input: String,
     pub mode: QuantMode,
+    pub um_per_px: Option<f64>,
+    pub calibration_source: String,
     pub summary: DecodedImageSummary,
     pub provenance: RawProvenance,
     pub plane0_histogram: Histogram,
     pub plane0_auto_contrast: AutoContrastBounds,
     pub plane0_saturation: SaturationReport,
     pub metrics: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_artifacts: Option<MaskOverlayArtifacts>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,21 +534,62 @@ fn infer_histology_preset(img: &DecodedImage) -> StainPreset {
         StainPreset::HDab
     } else if lower.contains("aec") {
         StainPreset::HAec
-    } else if img.format == DetectedFormat::AperioSvs
-        || lower.contains("h&e")
-        || lower.contains("_he")
-        || lower.contains("he_")
-        || lower.ends_with(".svs")
-    {
-        StainPreset::HE
     } else {
-        StainPreset::HDab
+        // Align CLI default with GUI (`apps/web/src/lib/model.ts`), which defaults to H&E
+        // unless DAB/IHC or AEC is explicitly declared or passed via `--stain`.
+        StainPreset::HE
     }
+}
+
+fn check_wsi_downsample_guard(img: &DecodedImage, mode: QuantMode) -> Result<(), CliError> {
+    if !matches!(
+        mode,
+        QuantMode::Histology | QuantMode::Segment | QuantMode::Spatial
+    ) {
+        return Ok(());
+    }
+    let is_downsampled = img
+        .metadata
+        .get("svs.downsampled_fallback")
+        .is_some_and(|v| v == "true");
+    let downsample_factor = img
+        .metadata
+        .get("svs.downsample_factor")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(1.0);
+    if is_downsampled && downsample_factor > 2.0 {
+        let eff_um = img
+            .metadata
+            .get("svs.effective_um_per_px")
+            .cloned()
+            .unwrap_or_else(|| "unknown".to_string());
+        return Err(CliError::UsageOrSchema(format!(
+            "WSI_DOWNSAMPLE_REFUSED: SVS slide decoded at {downsample_factor:.1}x downsampled pyramid level (effective_um_per_px={eff_um}). Running {:?} on a heavily downsampled WSI overview causes invalid nuclear/IHC counts (e.g. 0% Ki-67). Quantify full-resolution tiles via read_pyramid_tile_path on Level 0.",
+            mode
+        )));
+    }
+    Ok(())
 }
 
 /// Run deterministic scientific quantification on any supported Tier-1 file or synthetic fixture.
 pub fn run_quantification(input: &str, mode: QuantMode) -> Result<QuantifyOutput, CliError> {
+    run_quantification_with_options(input, mode, &QuantifyOptions::default())
+}
+
+/// Run deterministic scientific quantification with explicit stain/recipe/mask options.
+pub fn run_quantification_with_options(
+    input: &str,
+    mode: QuantMode,
+    options: &QuantifyOptions,
+) -> Result<QuantifyOutput, CliError> {
+    let mut resolved_opts = options.clone();
+    if let Some(recipe_path) = &options.recipe_path {
+        let _ = apply_recipe_file(recipe_path, &mut resolved_opts)?;
+    }
+
     let (img, companions, provenance, gt_opt) = load_input_image(input)?;
+    check_wsi_downsample_guard(&img, mode)?;
+
     let p0 = img
         .planes
         .first()
@@ -272,7 +601,20 @@ pub fn run_quantification(input: &str, mode: QuantMode) -> Result<QuantifyOutput
     // `auto_contrast_bounds` takes percentiles in [0.0, 100.0] (1st to 99th percentile).
     let plane0_auto_contrast = auto_contrast_bounds(&p0.pixels, 1.0, 99.0);
     let plane0_saturation = detect_plane_saturation(p0);
-    let pixel_size_um = img.calibration.size_x.unwrap_or(1.0);
+    let calibrated_um_per_px = img
+        .calibration
+        .size_x
+        .filter(|&v| v.is_finite() && v > 0.0);
+    let calibration_source = if calibrated_um_per_px.is_some() {
+        if img.calibration.source.trim().is_empty() {
+            "embedded_metadata".to_string()
+        } else {
+            img.calibration.source.clone()
+        }
+    } else {
+        "uncalibrated".to_string()
+    };
+    let mut mask_artifacts: Option<MaskOverlayArtifacts> = None;
 
     let metrics = match mode {
         QuantMode::Blot => {
@@ -288,7 +630,17 @@ pub fn run_quantification(input: &str, mode: QuantMode) -> Result<QuantifyOutput
                 sliding_paraboloid_background(&gray, w, h, bg_radius, light_bg, true)?;
             let mut lane_params = LaneTrackingParams::default();
             let mut used_preset_centers = false;
-            if let Some(gt) = &gt_opt {
+            if let Some(expected_lanes) = resolved_opts.expected_lanes {
+                let step = (w as f64) / (expected_lanes as f64);
+                let centers: Vec<f64> = (0..expected_lanes)
+                    .map(|i| ((i as f64) + 0.5) * step)
+                    .collect();
+                lane_params.initial_centers_x = Some(centers);
+                lane_params.lane_width_px = resolved_opts
+                    .lane_width_px
+                    .unwrap_or_else(|| (step * 0.72).clamp(8.0, w as f64));
+                used_preset_centers = true;
+            } else if let Some(gt) = &gt_opt {
                 if let Some(centers) = gt
                     .get("lane_centers_x")
                     .and_then(|v| v.as_array())
@@ -296,12 +648,14 @@ pub fn run_quantification(input: &str, mode: QuantMode) -> Result<QuantifyOutput
                     .filter(|c| !c.is_empty())
                 {
                     lane_params.initial_centers_x = Some(centers);
-                    lane_params.lane_width_px = 76.0;
+                    lane_params.lane_width_px = resolved_opts.lane_width_px.unwrap_or(76.0);
                     used_preset_centers = true;
                 }
             }
             if !used_preset_centers {
-                lane_params.lane_width_px = estimate_lane_width_px(&corrected, w, h);
+                lane_params.lane_width_px = resolved_opts
+                    .lane_width_px
+                    .unwrap_or_else(|| estimate_lane_width_px(&corrected, w, h));
             }
             let lanes = track_curved_lanes(&corrected, w, h, &lane_params)?;
             let peak_params = PeakDeconvParams::default();
@@ -369,18 +723,56 @@ pub fn run_quantification(input: &str, mode: QuantMode) -> Result<QuantifyOutput
         }
         QuantMode::Segment => {
             let gray = plane_to_grayscale_f64(&p0.pixels, w, h, p0.samples_per_pixel);
-            let (nuc_labels, nuc_count) =
-                segment_nuclei_watershed(&gray, w, h, &NucleiWatershedParams::default())?;
+            let mut seg_params = NucleiWatershedParams::default();
+            if let Some(min_a) = resolved_opts.min_nucleus_area_px {
+                seg_params.min_area_px = min_a;
+            }
+            if let Some(h_max) = resolved_opts.nuclei_h_maxima_h {
+                seg_params.h_maxima_h = h_max;
+            }
+            let (nuc_labels, nuc_count) = segment_nuclei_watershed(&gray, w, h, &seg_params)?;
+            let ring_scale = calibrated_um_per_px.unwrap_or(1.0);
             let (_whole, rings) =
-                voronoi_cytoplasmic_rings(&nuc_labels, w, h, pixel_size_um, 0.0, 3.0, None)?;
+                voronoi_cytoplasmic_rings(&nuc_labels, w, h, ring_scale, 0.0, 3.0, None)?;
             let label_bytes: Vec<u8> = nuc_labels.iter().flat_map(|v| v.to_le_bytes()).collect();
             let ring_nonzero = rings.iter().filter(|&&v| v > 0).count();
+            if let Some(prefix) = &resolved_opts.mask_output_prefix {
+                mask_artifacts = Some(write_mask_and_overlay(
+                    prefix,
+                    p0,
+                    &nuc_labels,
+                    None,
+                    w,
+                    h,
+                )?);
+            }
+            let physical_metrics = match calibrated_um_per_px {
+                Some(um) => {
+                    let nuc_px = nuc_labels.iter().filter(|&&v| v > 0).count() as f64;
+                    let um2 = nuc_px * um * um;
+                    serde_json::json!({
+                        "status": "measured",
+                        "um_per_px": um,
+                        "nuclei_area_um2": um2,
+                        "nuclei_area_mm2": um2 / 1_000_000.0,
+                    })
+                }
+                None => serde_json::json!({
+                    "status": "refused",
+                    "reason": "uncalibrated_image",
+                    "um2": null,
+                    "mm2": null,
+                }),
+            };
             serde_json::json!({
                 "width": w,
                 "height": h,
+                "um_per_px": calibrated_um_per_px,
+                "calibration_source": calibration_source,
                 "nuclei_count": nuc_count,
                 "cytoplasm_ring_pixels": ring_nonzero,
                 "nuclei_mask_sha256": hash_bytes_sha256(&label_bytes),
+                "physical_metrics": physical_metrics,
             })
         }
         QuantMode::Spatial => {
@@ -400,8 +792,25 @@ pub fn run_quantification(input: &str, mode: QuantMode) -> Result<QuantifyOutput
                     plane_to_grayscale_f64(&p0.pixels, w, h, p0.samples_per_pixel),
                 )
             };
+            let mut seg_params = NucleiWatershedParams::default();
+            if let Some(min_a) = resolved_opts.min_nucleus_area_px {
+                seg_params.min_area_px = min_a;
+            }
+            if let Some(h_max) = resolved_opts.nuclei_h_maxima_h {
+                seg_params.h_maxima_h = h_max;
+            }
             let (nuc_labels, nuc_count) =
-                segment_nuclei_watershed(seg_plane, sw, sh, &NucleiWatershedParams::default())?;
+                segment_nuclei_watershed(seg_plane, sw, sh, &seg_params)?;
+            if let Some(prefix) = &resolved_opts.mask_output_prefix {
+                mask_artifacts = Some(write_mask_and_overlay(
+                    prefix,
+                    p0,
+                    &nuc_labels,
+                    None,
+                    sw,
+                    sh,
+                )?);
+            }
 
             let mut named_slices: Vec<(String, &[f64])> = Vec::with_capacity(channels_vec.len());
             for (c_idx, cw, ch, data) in &channels_vec {
@@ -416,51 +825,69 @@ pub fn run_quantification(input: &str, mode: QuantMode) -> Result<QuantifyOutput
             }
             let slice_refs: Vec<(&str, &[f64])> =
                 named_slices.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+            let eff_scale = calibrated_um_per_px.unwrap_or(1.0);
             let cells = extract_cell_table(
                 &nuc_labels,
                 None,
                 sw,
                 sh,
-                pixel_size_um,
+                eff_scale,
                 &slice_refs,
                 "hpc_exp",
                 "bio_rep_1",
                 "tech_rep_1",
             )?;
-            let pts: Vec<(f64, f64)> = cells
-                .iter()
-                .map(|c| (c.centroid_x_um, c.centroid_y_um))
-                .collect();
-            let mask = vec![true; sw * sh];
-            let radii = [10.0, 20.0, 30.0];
-            let ripley = if pts.len() >= 3 {
-                Some(compute_ripley_k_l(
-                    &pts,
-                    None,
-                    &mask,
-                    sw,
-                    sh,
-                    pixel_size_um,
-                    &radii,
-                    None,
-                    19,
-                    42,
-                )?)
+            let ripley = if let Some(um) = calibrated_um_per_px {
+                let pts: Vec<(f64, f64)> = cells
+                    .iter()
+                    .map(|c| (c.centroid_x_um, c.centroid_y_um))
+                    .collect();
+                let mask = vec![true; sw * sh];
+                let radii = [10.0, 20.0, 30.0];
+                if pts.len() >= 3 {
+                    Some(compute_ripley_k_l(
+                        &pts, None, &mask, sw, sh, um, &radii, None, 19, 42,
+                    )?)
+                } else {
+                    None
+                }
             } else {
                 None
             };
+            let physical_metrics = match calibrated_um_per_px {
+                Some(um) => serde_json::json!({ "status": "measured", "um_per_px": um }),
+                None => serde_json::json!({
+                    "status": "refused",
+                    "reason": "uncalibrated_image",
+                    "um2": null,
+                    "mm2": null,
+                }),
+            };
             serde_json::json!({
+                "um_per_px": calibrated_um_per_px,
+                "calibration_source": calibration_source,
                 "nuclei_count": nuc_count,
                 "channel_count": slice_refs.len(),
                 "cell_records": cells.len(),
                 "ripley_k_l": ripley,
+                "physical_metrics": physical_metrics,
             })
         }
         QuantMode::Histology => {
-            let params = HistologyParams {
-                preset: infer_histology_preset(&img),
+            let mut params = HistologyParams {
+                preset: resolved_opts
+                    .stain
+                    .map(StainOption::to_stain_preset)
+                    .unwrap_or_else(|| infer_histology_preset(&img)),
+                um_per_px: calibrated_um_per_px,
                 ..HistologyParams::default()
             };
+            if let Some(min_a) = resolved_opts.min_nucleus_area_px {
+                params.min_nucleus_area_px = min_a;
+            }
+            if let Some(h_max) = resolved_opts.nuclei_h_maxima_h {
+                params.nuclei_h_maxima_h = h_max;
+            }
             let res = if p0.samples_per_pixel >= 3 {
                 let rgb = pixel_buffer_to_f64(&p0.pixels);
                 analyze_histology_interleaved_rgb(
@@ -488,6 +915,16 @@ pub fn run_quantification(input: &str, mode: QuantMode) -> Result<QuantifyOutput
                 }
                 analyze_histology_rgb(r, g, b, wr, hr, &params)?
             };
+            if let Some(prefix) = &resolved_opts.mask_output_prefix {
+                mask_artifacts = Some(write_mask_and_overlay(
+                    prefix,
+                    p0,
+                    &res.nuclei_labels,
+                    Some(&res.tier_mask),
+                    res.report.width,
+                    res.report.height,
+                )?);
+            }
             serde_json::to_value(res.report)?
         }
         QuantMode::Colony => {
@@ -551,8 +988,39 @@ pub fn run_quantification(input: &str, mode: QuantMode) -> Result<QuantifyOutput
         }
         QuantMode::Spheroid => {
             let gray = plane_to_grayscale_f64(&p0.pixels, w, h, p0.samples_per_pixel);
-            let report = quantify_spheroid(&gray, None, None, w, h, pixel_size_um)?;
-            serde_json::to_value(report)?
+            let report = quantify_spheroid(
+                &gray,
+                None,
+                None,
+                w,
+                h,
+                calibrated_um_per_px.unwrap_or(1.0),
+            )?;
+            let mut val = serde_json::to_value(report)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "um_per_px".to_string(),
+                    calibrated_um_per_px
+                        .map(serde_json::Value::from)
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                obj.insert(
+                    "calibration_source".to_string(),
+                    serde_json::Value::String(calibration_source.clone()),
+                );
+                if calibrated_um_per_px.is_none() {
+                    obj.insert(
+                        "physical_metrics".to_string(),
+                        serde_json::json!({
+                            "status": "refused",
+                            "reason": "uncalibrated_image",
+                            "um2": null,
+                            "mm2": null,
+                        }),
+                    );
+                }
+            }
+            val
         }
         QuantMode::Wound => {
             // In `assays_colony_wound_v1`, `img` itself is the 13T scratch-wound stack; fall back
@@ -604,12 +1072,15 @@ pub fn run_quantification(input: &str, mode: QuantMode) -> Result<QuantifyOutput
     Ok(QuantifyOutput {
         input: input.to_string(),
         mode,
+        um_per_px: calibrated_um_per_px,
+        calibration_source,
         summary: img.summary(),
         provenance,
         plane0_histogram,
         plane0_auto_contrast,
         plane0_saturation,
         metrics,
+        mask_artifacts,
     })
 }
 

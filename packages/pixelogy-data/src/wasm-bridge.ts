@@ -504,6 +504,7 @@ export interface HistologyParams {
   min_nucleus_area_px?: number;
   nuclei_h_maxima_h?: number;
   cytoplasm_ring_px?: number;
+  um_per_px?: number | null;
 }
 
 export interface HistologyReport {
@@ -530,6 +531,11 @@ export interface HistologyReport {
   allred_score: number;
   mean_stain1_od_tissue: number;
   mean_stain2_od_tissue: number;
+  um_per_px: number | null;
+  calibration_source: string;
+  tissue_area_mm2: number | null;
+  positive_area_mm2: number | null;
+  nuclei_per_mm2: number | null;
 }
 
 export interface HistologyAnalysisResult {

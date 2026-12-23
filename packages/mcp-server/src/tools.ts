@@ -18,16 +18,16 @@ import {
   PixelogyMcpState,
   calibrateMolecularWeight,
   computeChannelHistogram,
-  computeColocalizationMetrics,
+  computeColocalizationMetricsWasm,
   computeSpatialRipleyMetrics,
-  detectBlotLanes,
-  detectPunctaInPlane,
+  detectBlotLanesWasm,
+  detectPunctaInPlaneWasm,
   matchPStashGelDigest,
   normalizeBlotSignals,
   quantifyBioAssay,
-  quantifyBlotBands,
+  quantifyBlotBandsWasm,
   runReviewer2AuditOnWorkspace,
-  segmentCellsInPlane,
+  segmentCellsInPlaneWasm,
   sniffFormatBytes,
   sniffFormatPath,
   transpileRecipeToCode,
@@ -41,6 +41,7 @@ import {
   redactFilePath,
   sanitizeErrorMessage,
   sanitizePrivacyPolicyForOutput,
+  scrubImageMetadataAllowlist,
   scrubMetadataRecord,
 } from './privacy.js';
 import type {
@@ -111,8 +112,30 @@ function objSchema(
     type: 'object',
     properties,
     ...(required && required.length > 0 ? { required } : {}),
-    additionalProperties: true,
+    additionalProperties: false,
   };
+}
+
+const MAX_INLINE_RECORDS = 200;
+
+function writeLargeTableArtifact(
+  ctx: ToolExecutionContext,
+  tableId: string,
+  payload: Record<string, unknown>,
+): string | undefined {
+  if (!ctx.workspaceRoot) {
+    return undefined;
+  }
+  try {
+    const outDir = path.join(ctx.workspaceRoot, '.pixelogy-artifacts');
+    fs.mkdirSync(outDir, { recursive: true });
+    const safeName = tableId.replace(/[^A-Za-z0-9._-]/g, '_');
+    const artifactPath = path.join(outDir, `${safeName}.json`);
+    fs.writeFileSync(artifactPath, JSON.stringify(payload, null, 2), 'utf8');
+    return artifactPath;
+  } catch {
+    return undefined;
+  }
 }
 
 function checkRuntimeBridgeAlive(runtimeFilePath: string): {
@@ -246,10 +269,13 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
               X: asset.width,
             },
             bitDepth: asset.bitDepth,
+            dtype: asset.dtype,
             detectorCeiling: asset.detectorCeiling,
+            um_per_px: asset.pixelSizeUm,
             pixelSizeUm: asset.pixelSizeUm,
+            calibrationSource: asset.calibrationSource,
             channels: asset.channels,
-            metadata: scrubMetadataRecord(asset.metadata, policy.scrubPhiMetadata),
+            metadata: scrubImageMetadataAllowlist(asset.metadata, policy.scrubPhiMetadata),
             histograms: histograms.map(({ bins: _bins, ...summary }) => summary),
           },
           imageSha256: asset.sha256,
@@ -367,11 +393,15 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
             uri: redactFilePath(asset.uri, policy.scrubPhiMetadata),
             sha256: asset.sha256,
             bitDepth: asset.bitDepth,
+            dtype: asset.dtype,
             detectorCeiling: asset.detectorCeiling,
+            um_per_px: asset.pixelSizeUm,
+            pixelSizeUm: asset.pixelSizeUm,
+            calibrationSource: asset.calibrationSource,
             rawPixelsImmutable: true,
             privacyTier: policy.tier,
             auditEntriesCount: audit.readAll().length,
-            metadata: scrubMetadataRecord(asset.metadata, policy.scrubPhiMetadata),
+            metadata: scrubImageMetadataAllowlist(asset.metadata, policy.scrubPhiMetadata),
           },
           imageSha256: asset.sha256,
         };
@@ -489,8 +519,14 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         const hist = computeChannelHistogram(asset, channelIndex);
         const { bins: _bins, ...histSummary } = hist;
 
+        const rawMaxDim = typeof args.maxDim === 'number' ? args.maxDim : 512;
+        const maxDim: 512 | 768 | 1024 = rawMaxDim === 1024 ? 1024 : rawMaxDim === 768 ? 768 : 512;
+
         const decision = evaluatePixelEgress(policy, {
           isLocalLoopbackVisionCaller: ctx.isLocalLoopbackVisionCaller,
+          assetSha256: asset.sha256,
+          approvedThumbnailSha256: ctx.approvedThumbnailSha256,
+          requestedMaxDim: maxDim,
         });
         if (!decision.allowed) {
           return {
@@ -506,13 +542,13 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
               assetId: asset.assetId,
               width: asset.width,
               height: asset.height,
+              um_per_px: asset.pixelSizeUm,
+              calibrationSource: asset.calibrationSource,
               histogramSummary: histSummary,
             },
           };
         }
 
-        const rawMaxDim = typeof args.maxDim === 'number' ? args.maxDim : 512;
-        const maxDim: 512 | 768 | 1024 = rawMaxDim === 1024 ? 1024 : rawMaxDim === 768 ? 768 : 512;
         const lut = args.lut !== undefined ? assertAllowedLut(args.lut) : state.activeLut;
         const hilo = typeof args.hiloEnabled === 'boolean' ? args.hiloEnabled : state.hiloEnabled;
         const cvd = (typeof args.cvdMode === 'string' ? args.cvdMode : state.cvdMode) as CvdSimulationMode;
@@ -526,7 +562,7 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           lut,
           hiloEnabled: hilo,
           cvdMode: cvd,
-          pixelSizeUm: asset.pixelSizeUm,
+          umPerPx: asset.pixelSizeUm,
         });
 
         return {
@@ -540,6 +576,10 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
             width: rendered.outWidth,
             height: rendered.outHeight,
             scaleFactor: rendered.scaleFactor,
+            um_per_px: rendered.umPerPx,
+            umPerExportedPx: rendered.umPerExportedPx,
+            contentRect: rendered.contentRect,
+            scaleBar: rendered.scaleBar,
             lut,
             hiloEnabled: hilo,
             cvdMode: cvd,
@@ -758,16 +798,17 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           openWorldHint: false,
         },
       },
-      handler: (args, { state }) => {
+      handler: async (args, { state }) => {
         const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
         const ch = typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 0;
         const expected =
           typeof args.expectedLaneCount === 'number' ? Math.floor(args.expectedLaneCount) : undefined;
-        const lanes = detectBlotLanes(asset, ch, expected);
+        const lanes = await detectBlotLanesWasm(asset, ch, expected);
         return {
           imageSha256: asset.sha256,
           structuredContent: {
             assetId: asset.assetId,
+            engine: 'pixelogy_wasm',
             channel: asset.channels[ch] ?? `Ch_${ch}`,
             laneCount: lanes.length,
             lanes,
@@ -799,19 +840,19 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           openWorldHint: false,
         },
       },
-      handler: (args, { state }) => {
+      handler: async (args, { state }) => {
         const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
         const ch = typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 0;
         const expected =
           typeof args.expectedLaneCount === 'number' ? Math.floor(args.expectedLaneCount) : undefined;
-        const lanes = detectBlotLanes(asset, ch, expected);
-        const bands = quantifyBlotBands(asset, ch, lanes);
+        const { bands, engine } = await quantifyBlotBandsWasm(asset, ch, expected);
         const tableId = `blot_bands_${asset.assetId}`;
         state.tables.set(tableId, { tableId, assetId: asset.assetId, bands });
         return {
           imageSha256: asset.sha256,
           structuredContent: {
             assetId: asset.assetId,
+            engine,
             tableId,
             bandCount: bands.length,
             anySaturated: bands.some((b) => b.saturatedPixels > 0),
@@ -929,12 +970,12 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           openWorldHint: false,
         },
       },
-      handler: (args, { state }) => {
+      handler: async (args, { state }) => {
         const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
         const chA = typeof args.channelAIndex === 'number' ? Math.floor(args.channelAIndex) : 1;
         const chB = typeof args.channelBIndex === 'number' ? Math.floor(args.channelBIndex) : 2;
         const seed = typeof args.seed === 'number' ? Math.floor(args.seed) : 42;
-        const metrics = computeColocalizationMetrics(asset, chA, chB, seed);
+        const metrics = await computeColocalizationMetricsWasm(asset, chA, chB, seed);
         return {
           imageSha256: asset.sha256,
           structuredContent: { assetId: asset.assetId, ...metrics },
@@ -963,14 +1004,27 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           openWorldHint: false,
         },
       },
-      handler: (args, { state }) => {
+      handler: async (args, { state, policy, ctx }) => {
         const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
         const ch = typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 1;
         const snr = typeof args.snrThreshold === 'number' ? args.snrThreshold : 3.0;
-        const res = detectPunctaInPlane(asset, ch, snr);
+        const res = await detectPunctaInPlaneWasm(asset, ch, snr);
+        const tableId = `puncta_${asset.assetId}`;
+        state.tables.set(tableId, { tableId, assetId: asset.assetId, punctaCount: res.punctaCount, puncta: res.puncta });
+        const truncated = res.puncta.length > MAX_INLINE_RECORDS;
+        const artifactPath = truncated
+          ? writeLargeTableArtifact(ctx, tableId, { tableId, assetId: asset.assetId, puncta: res.puncta })
+          : undefined;
         return {
           imageSha256: asset.sha256,
-          structuredContent: { assetId: asset.assetId, ...res },
+          structuredContent: {
+            assetId: asset.assetId,
+            tableId,
+            ...res,
+            puncta: truncated ? res.puncta.slice(0, MAX_INLINE_RECORDS) : res.puncta,
+            truncated,
+            ...(artifactPath ? { artifactPath: redactFilePath(artifactPath, policy.scrubPhiMetadata) } : {}),
+          },
         };
       },
     },
@@ -979,7 +1033,7 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         name: 'segment_cells',
         title: 'Segment Cells / Nuclei & Extract Single-Cell Features',
         description:
-          'Deterministic classical segmentation extracting calibrated cell coordinates, area (µm^2), mean intensity, and phenotype.',
+          'Deterministic WASM Otsu + H-maxima watershed segmentation extracting calibrated cell coordinates, area (µm^2), mean intensity, and phenotype.',
         inputSchema: objSchema({
           assetId: { type: 'string' },
           nuclearChannelIndex: { type: 'integer', minimum: 0, default: 0 },
@@ -997,17 +1051,28 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           openWorldHint: false,
         },
       },
-      handler: (args, { state }) => {
+      handler: async (args, { state, policy, ctx }) => {
         const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
         const ch =
           typeof args.nuclearChannelIndex === 'number' ? Math.floor(args.nuclearChannelIndex) : 0;
         const minArea = typeof args.minAreaPx === 'number' ? Math.floor(args.minAreaPx) : 8;
-        const res = segmentCellsInPlane(asset, ch, minArea);
+        const res = await segmentCellsInPlaneWasm(asset, ch, minArea);
         const tableId = `cells_${asset.assetId}`;
-        state.tables.set(tableId, { tableId, assetId: asset.assetId, cellCount: res.cellCount });
+        state.tables.set(tableId, { tableId, assetId: asset.assetId, cellCount: res.cellCount, cells: res.cells });
+        const truncated = res.cells.length > MAX_INLINE_RECORDS;
+        const artifactPath = truncated
+          ? writeLargeTableArtifact(ctx, tableId, { tableId, assetId: asset.assetId, cells: res.cells })
+          : undefined;
         return {
           imageSha256: asset.sha256,
-          structuredContent: { assetId: asset.assetId, tableId, ...res },
+          structuredContent: {
+            assetId: asset.assetId,
+            tableId,
+            ...res,
+            cells: truncated ? res.cells.slice(0, MAX_INLINE_RECORDS) : res.cells,
+            truncated,
+            ...(artifactPath ? { artifactPath: redactFilePath(artifactPath, policy.scrubPhiMetadata) } : {}),
+          },
         };
       },
     },
@@ -1035,11 +1100,31 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           openWorldHint: false,
         },
       },
-      handler: (args, { state }) => {
+      handler: async (args, { state }) => {
         const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
-        const seg = segmentCellsInPlane(asset, 0, 6);
+        const seg = await segmentCellsInPlaneWasm(asset, 0, 6);
         const filter = typeof args.phenotypeFilter === 'string' ? args.phenotypeFilter : undefined;
-        const cells = filter ? seg.cells.filter((c) => c.phenotype === filter) : seg.cells;
+        const filtered = filter ? seg.cells.filter((c) => c.phenotype === filter) : seg.cells;
+        if (asset.pixelSizeUm === null) {
+          return {
+            imageSha256: asset.sha256,
+            structuredContent: {
+              assetId: asset.assetId,
+              um_per_px: null,
+              calibrationSource: 'uncalibrated',
+              cellCount: filtered.length,
+              physicalMetrics: { status: 'refused', reason: 'uncalibrated_image', um2: null, mm2: null },
+              meanNearestNeighborUm: null,
+              spatialPattern: 'refused_uncalibrated',
+              ripleySeries: [],
+            },
+          };
+        }
+        const cells = filtered.map((c) => ({
+          xUm: c.xUm ?? c.xPx * asset.pixelSizeUm!,
+          yUm: c.yUm ?? c.yPx * asset.pixelSizeUm!,
+          phenotype: c.phenotype,
+        }));
         const radii = Array.isArray(args.radiiUm)
           ? (args.radiiUm as number[])
           : [5, 10, 15, 25];
@@ -1051,7 +1136,12 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         );
         return {
           imageSha256: asset.sha256,
-          structuredContent: { assetId: asset.assetId, ...res },
+          structuredContent: {
+            assetId: asset.assetId,
+            um_per_px: asset.pixelSizeUm,
+            calibrationSource: asset.calibrationSource,
+            ...res,
+          },
         };
       },
     },
@@ -1066,6 +1156,7 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
             assetId: { type: 'string' },
             assayType: { type: 'string', enum: ['colony', 'spheroid', 'wound_healing'] },
             seededCells: { type: 'integer', minimum: 1 },
+            untreatedControlColonies: { type: 'number', minimum: 0.0001 },
           },
           ['assayType'],
         ),
@@ -1092,8 +1183,14 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           );
         }
         const seeded = typeof args.seededCells === 'number' ? args.seededCells : undefined;
-        const res = quantifyBioAssay(asset, rawAssay, seeded);
+        const controlColonies =
+          typeof args.untreatedControlColonies === 'number'
+            ? args.untreatedControlColonies
+            : undefined;
+        const res = quantifyBioAssay(asset, rawAssay, seeded, controlColonies);
+        const isRefused = res.status === 'refused';
         return {
+          isError: isRefused ? true : undefined,
           imageSha256: asset.sha256,
           structuredContent: { assetId: asset.assetId, ...res },
         };
@@ -1191,22 +1288,71 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         },
       },
       handler: (args, { state, policy }) => {
+        // P0-PX-3: Build Methods text STRICTLY from actual executed session ledger events!
+        // Never fabricate claims that analyses or Reviewer #2 audits ran on an empty session.
         const journal = JournalPresetIdSchema.parse(args.journalProfile ?? 'nature');
         const preset = JOURNAL_PRESETS[journal];
         const assets = Array.from(state.assets.values());
-        const modalities = Array.from(new Set(assets.map((a) => a.modality))).join(', ');
         const hashes = assets.map((a) => ({ assetId: a.assetId, sha256: a.sha256 }));
-        const text = [
-          `Quantitative bio-image analysis was performed in Pixelogy v0.2.0 (${preset.displayName} preset, privacy tier: ${policy.tier}).`,
-          `Raw sensor pixel arrays (${modalities || 'bio-imaging'}) were verified by SHA-256 cryptographic hashing and kept strictly immutable throughout analysis.`,
-          `Display contrast and LUT adjustments were isolated from quantitative computation via a type-enforced Display/Quant firewall with linear gamma (gamma = 1.0) locked across compared conditions.`,
-          `All quantitative panels underwent automated 11-rule Reviewer #2 integrity screening (INT-001 through INT-011) prior to lossless ${preset.minDpi} DPI figure packaging.`,
-        ].join(' ');
+        const executedOps = state.executedOperations.filter(
+          (op) => op.tool !== 'generate_methods_text' && op.tool !== 'get_privacy_policy' && op.tool !== 'list_fixtures',
+        );
+        const auditRuns = Array.from(state.auditReports.entries());
+        const reviewer2AuditExecuted = auditRuns.length > 0;
+        const figureCount = state.figures.size;
+
+        const sentences: string[] = [];
+        if (assets.length === 0 && executedOps.length === 0) {
+          sentences.push(
+            `No bio-imaging assets have been loaded and no quantitative operations have been executed in this Pixelogy v0.2.0 session (${preset.displayName} target preset, privacy tier: ${policy.tier}).`,
+          );
+          sentences.push(
+            `No Reviewer #2 integrity audit has been executed in this session.`,
+          );
+        } else {
+          const modalities = Array.from(new Set(assets.map((a) => a.modality))).join(', ');
+          sentences.push(
+            `Quantitative bio-image analysis was performed in Pixelogy v0.2.0 (${preset.displayName} preset, privacy tier: ${policy.tier}) on ${assets.length} loaded asset(s) (${modalities || 'unspecified modality'}).`,
+          );
+          sentences.push(
+            `Raw sensor pixel arrays were verified by SHA-256 cryptographic hashing and kept immutable throughout analysis.`,
+          );
+          if (executedOps.length > 0) {
+            const toolList = Array.from(new Set(executedOps.map((o) => o.tool))).join(', ');
+            sentences.push(
+              `Executed session operations (${executedOps.length}): ${toolList}.`,
+            );
+          } else {
+            sentences.push(`No quantitative analysis operations have been executed yet.`);
+          }
+          if (reviewer2AuditExecuted) {
+            const lastAudit = state.lastAuditRunId
+              ? state.auditReports.get(state.lastAuditRunId)
+              : auditRuns.at(-1)?.[1];
+            sentences.push(
+              `Automated 11-rule Reviewer #2 integrity screening (INT-001 through INT-011) was executed (${auditRuns.length} run(s); latest verdict passed=${String(lastAudit?.passed ?? false)}, errors=${lastAudit?.errors ?? 0}, warnings=${lastAudit?.warnings ?? 0}).`,
+            );
+          } else {
+            sentences.push(
+              `Reviewer #2 automated integrity screening has NOT been executed in this session.`,
+            );
+          }
+          if (figureCount > 0) {
+            sentences.push(
+              `${figureCount} publication figure scene(s) were composed targeting lossless ${preset.minDpi} DPI packaging.`,
+            );
+          }
+        }
+
         return {
           structuredContent: {
             journalProfile: journal,
-            methodsText: text,
+            methodsText: sentences.join(' '),
             assetHashes: hashes,
+            executedOperationsCount: executedOps.length,
+            executedTools: Array.from(new Set(executedOps.map((o) => o.tool))),
+            reviewer2AuditExecuted,
+            auditRunCount: auditRuns.length,
           },
         };
       },
@@ -1349,30 +1495,64 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           openWorldHint: false,
         },
       },
-      handler: (args, { state }) => {
+      handler: async (args, { state }) => {
         const recipe = validateRecipeStrict(args.recipe);
         const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
         state.recipes.set(recipe.recipeId, recipe);
-        const executedSteps = recipe.steps.map((step) => {
+        const executedSteps: Array<Record<string, unknown>> = [];
+        for (const step of recipe.steps) {
           if (step.op === 'audit.checkSaturation') {
             const h = computeChannelHistogram(asset, 0);
-            return {
+            executedSteps.push({
               stepId: step.stepId,
               op: step.op,
               ok: true,
               saturatedFraction: h.saturatedFraction,
-            };
+            });
+          } else if (step.op === 'blot.detectLanes') {
+            const exp =
+              typeof step.params.expectedLanes === 'number'
+                ? Math.floor(step.params.expectedLanes)
+                : typeof step.params.expectedLaneCount === 'number'
+                  ? Math.floor(step.params.expectedLaneCount)
+                  : undefined;
+            const lanes = await detectBlotLanesWasm(asset, 0, exp);
+            executedSteps.push({ stepId: step.stepId, op: step.op, ok: true, laneCount: lanes.length });
+          } else if (step.op === 'blot.quantifyBands') {
+            const exp =
+              typeof step.params.expectedLanes === 'number'
+                ? Math.floor(step.params.expectedLanes)
+                : undefined;
+            const { bands } = await quantifyBlotBandsWasm(asset, 0, exp);
+            executedSteps.push({ stepId: step.stepId, op: step.op, ok: true, bandCount: bands.length });
+          } else if (step.op === 'segment.watershed') {
+            const minA =
+              typeof step.params.minAreaPx === 'number' ? Math.floor(step.params.minAreaPx) : 8;
+            const seg = await segmentCellsInPlaneWasm(asset, 0, minA);
+            executedSteps.push({
+              stepId: step.stepId,
+              op: step.op,
+              ok: true,
+              cellCount: seg.cellCount,
+              labelsSha256: seg.labelsSha256,
+            });
+          } else if (step.op === 'quant.colocalization') {
+            const chA = typeof step.params.channelAIndex === 'number' ? Math.floor(step.params.channelAIndex) : 0;
+            const chB = typeof step.params.channelBIndex === 'number' ? Math.floor(step.params.channelBIndex) : Math.min(1, asset.planes.length - 1);
+            const coloc = await computeColocalizationMetricsWasm(asset, chA, chB, recipe.determinism.seed);
+            executedSteps.push({ stepId: step.stepId, op: step.op, ok: true, pearsonR: coloc.pearsonR });
+          } else if (
+            step.op === 'preprocess.subtractBackground' ||
+            step.op === 'preprocess.gaussian' ||
+            step.op === 'preprocess.flatfield'
+          ) {
+            executedSteps.push({ stepId: step.stepId, op: step.op, ok: true, recorded: true });
+          } else {
+            throw new Error(
+              `UNSUPPORTED_RECIPE_STEP: Recipe step "${step.stepId}" op "${step.op}" is not supported for execution.`,
+            );
           }
-          if (step.op === 'blot.detectLanes') {
-            const lanes = detectBlotLanes(asset, 0);
-            return { stepId: step.stepId, op: step.op, ok: true, laneCount: lanes.length };
-          }
-          if (step.op === 'blot.quantifyBands') {
-            const bands = quantifyBlotBands(asset, 0);
-            return { stepId: step.stepId, op: step.op, ok: true, bandCount: bands.length };
-          }
-          return { stepId: step.stepId, op: step.op, ok: true };
-        });
+        }
         return {
           imageSha256: asset.sha256,
           structuredContent: {
@@ -1739,15 +1919,86 @@ function validateValueAgainstPropSchema(
   }
 }
 
+function damerauLevenshtein(a: string, b: string): number {
+  const s = a.toLowerCase();
+  const t = b.toLowerCase();
+  const m = s.length;
+  const n = t.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = 0; i <= m; i += 1) dp[i]![0] = i;
+  for (let j = 0; j <= n; j += 1) dp[0]![j] = j;
+  for (let i = 1; i <= m; i += 1) {
+    for (let j = 1; j <= n; j += 1) {
+      const cost = s[i - 1] === t[j - 1] ? 0 : 1;
+      let best = Math.min(dp[i - 1]![j]! + 1, dp[i]![j - 1]! + 1, dp[i - 1]![j - 1]! + cost);
+      if (i > 1 && j > 1 && s[i - 1] === t[j - 2] && s[i - 2] === t[j - 1]) {
+        best = Math.min(best, dp[i - 2]![j - 2]! + cost);
+      }
+      dp[i]![j] = best;
+    }
+  }
+  return dp[m]![n]!;
+}
+
+function suggestClosestKey(unknownKey: string, allowedKeys: string[]): string | undefined {
+  let bestKey: string | undefined;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const candidate of allowedKeys) {
+    if (candidate.toLowerCase() === unknownKey.toLowerCase()) {
+      return candidate;
+    }
+    const dist = damerauLevenshtein(unknownKey, candidate);
+    if (dist < bestDist && dist <= Math.max(3, Math.floor(candidate.length / 2))) {
+      bestDist = dist;
+      bestKey = candidate;
+    }
+  }
+  return bestKey;
+}
+
+interface ValidationOutcome {
+  errors: string[];
+  unknownKeys: string[];
+  suggestions: Array<{ key: string; did_you_mean?: string }>;
+}
+
 function validateToolArguments(
   rawArgs: unknown,
-  inputSchema: { required?: string[]; properties?: Record<string, unknown> },
-): string[] {
+  inputSchema: {
+    required?: string[];
+    properties?: Record<string, unknown>;
+    additionalProperties?: boolean;
+  },
+): ValidationOutcome {
   const errors: string[] = [];
+  const unknownKeys: string[] = [];
+  const suggestions: Array<{ key: string; did_you_mean?: string }> = [];
+
   if (rawArgs === null || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
-    return ['Tool arguments must be a JSON object'];
+    return { errors: ['Tool arguments must be a JSON object'], unknownKeys, suggestions };
   }
   const args = rawArgs as Record<string, unknown>;
+
+  // OSI v2 Universal MCP Safety: Closed-schema unknown-argument rejection (`UNKNOWN_ARGUMENT` + `did_you_mean`)
+  if (inputSchema.additionalProperties === false) {
+    const allowedKeys = Object.keys(inputSchema.properties ?? {});
+    const allowedSet = new Set(allowedKeys);
+    for (const key of Object.keys(args)) {
+      if (!allowedSet.has(key)) {
+        unknownKeys.push(key);
+        const didYouMean = suggestClosestKey(key, allowedKeys);
+        suggestions.push({ key, ...(didYouMean ? { did_you_mean: didYouMean } : {}) });
+        errors.push(
+          didYouMean
+            ? `Unknown argument "${key}". Did you mean "${didYouMean}"?`
+            : `Unknown argument "${key}" (allowed: ${allowedKeys.join(', ') || 'none'}).`,
+        );
+      }
+    }
+  }
+
   if (Array.isArray(inputSchema.required)) {
     for (const reqKey of inputSchema.required) {
       if (args[reqKey] === undefined || args[reqKey] === null) {
@@ -1762,7 +2013,7 @@ function validateToolArguments(
       }
     }
   }
-  return errors;
+  return { errors, unknownKeys, suggestions };
 }
 
 export async function executeRegisteredTool(
@@ -1782,16 +2033,20 @@ export async function executeRegisteredTool(
     });
     return {
       isError: true,
-      structuredContent: { error: 'TOOL_NOT_FOUND', tool: toolName },
-      content: [{ type: 'text', text: JSON.stringify({ error: 'TOOL_NOT_FOUND', tool: toolName }) }],
+      structuredContent: { error: 'TOOL_NOT_FOUND', executed: false, tool: toolName },
+      content: [
+        { type: 'text', text: JSON.stringify({ error: 'TOOL_NOT_FOUND', executed: false, tool: toolName }) },
+      ],
     };
   }
 
-  const argErrors = validateToolArguments(rawArgs, registered.descriptor.inputSchema);
-  if (argErrors.length > 0) {
-    const sanitizedIssues = argErrors.map((issue) =>
+  const validation = validateToolArguments(rawArgs, registered.descriptor.inputSchema);
+  if (validation.errors.length > 0) {
+    const sanitizedIssues = validation.errors.map((issue) =>
       sanitizeErrorMessage(issue, runtime.policy.scrubPhiMetadata),
     );
+    const hasUnknown = validation.unknownKeys.length > 0;
+    const primarySuggestion = validation.suggestions.find((s) => s.did_you_mean)?.did_you_mean;
     const message = sanitizeErrorMessage(
       `Invalid arguments for tool "${toolName}": ${sanitizedIssues.join('; ')}`,
       runtime.policy.scrubPhiMetadata,
@@ -1803,11 +2058,20 @@ export async function executeRegisteredTool(
       pixelBlockEmitted: false,
       outcome: 'error',
     });
-    const structuredContent = {
-      error: 'INVALID_TOOL_ARGUMENTS',
+    const structuredContent: Record<string, unknown> = {
+      error: hasUnknown ? 'UNKNOWN_ARGUMENT' : 'INVALID_TOOL_ARGUMENTS',
+      code: hasUnknown ? 'UNKNOWN_ARGUMENT' : 'INVALID_TOOL_ARGUMENTS',
+      executed: false,
       tool: toolName,
       message,
       issues: sanitizedIssues,
+      ...(hasUnknown
+        ? {
+            unknownKeys: validation.unknownKeys,
+            suggestions: validation.suggestions,
+            ...(primarySuggestion ? { did_you_mean: primarySuggestion } : {}),
+          }
+        : {}),
     };
     return {
       isError: true,
@@ -1821,6 +2085,16 @@ export async function executeRegisteredTool(
     const pixelEmitted = Boolean(outcome.pixelBlockEmitted);
     const auditOutcome =
       outcome.auditOutcome ?? (outcome.isError ? 'error' : 'ok');
+
+    if (!outcome.isError) {
+      const assetId =
+        typeof outcome.structuredContent.assetId === 'string'
+          ? outcome.structuredContent.assetId
+          : typeof rawArgs.assetId === 'string'
+            ? rawArgs.assetId
+            : undefined;
+      runtime.state.recordOperation(toolName, assetId);
+    }
 
     runtime.audit.record({
       tool: toolName,
@@ -1851,7 +2125,24 @@ export async function executeRegisteredTool(
       pixelBlockEmitted: false,
       outcome: 'error',
     });
-    const structuredContent = { error: 'TOOL_EXECUTION_ERROR', tool: toolName, message };
+    const code = rawMessage.startsWith('MISSING_ASSET_ID:')
+      ? 'MISSING_ASSET_ID'
+      : rawMessage.startsWith('ASSET_NOT_FOUND:')
+        ? 'ASSET_NOT_FOUND'
+        : rawMessage.startsWith('WORKSPACE_ROOT_REQUIRED:')
+          ? 'WORKSPACE_ROOT_REQUIRED'
+          : rawMessage.startsWith('WORKSPACE_BOUNDARY_VIOLATION:')
+            ? 'WORKSPACE_BOUNDARY_VIOLATION'
+            : rawMessage.startsWith('WSI_DOWNSAMPLE_REFUSED:')
+              ? 'WSI_DOWNSAMPLE_REFUSED'
+              : 'TOOL_EXECUTION_ERROR';
+    const structuredContent = {
+      error: code,
+      code,
+      executed: false,
+      tool: toolName,
+      message,
+    };
     return {
       isError: true,
       structuredContent,

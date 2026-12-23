@@ -1,7 +1,6 @@
 import type { Session } from '../studio'
 import { effectivePixelSize, modes } from './model'
 import { quantify } from './measure'
-import { mergedMeasures } from './results'
 import {
   base64ToBytes,
   bytesToBase64,
@@ -10,10 +9,24 @@ import {
   osiSaveOrShareFile,
   osiTriggerHaptic,
 } from './desktop-bridge'
-import { preview, stainPlane } from '../components/Viewport'
+import {
+  previewWithMetadata,
+  stainPlane,
+  type PreviewRenderMetadata,
+} from '../components/Viewport'
 
-function csvEscape(val: unknown): string {
-  const s = String(val ?? '')
+const SIGNED_NUMBER_LITERAL_RE = /^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/
+
+/**
+ * Neutralize spreadsheet CSV formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`)
+ * while leaving valid signed numeric literals untouched.
+ */
+export function csvEscape(val: unknown): string {
+  if (val === null || val === undefined) return ''
+  let s = String(val)
+  if (/^[=+\-@\t\r]/.test(s) && !SIGNED_NUMBER_LITERAL_RE.test(s)) {
+    s = `'${s}`
+  }
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
 }
 
@@ -22,47 +35,212 @@ function safeBaseName(name: string): string {
   return stripped.replace(/^-+|-+$/g, '') || 'pixelogy-image'
 }
 
+export interface NumericMeasurementRow {
+  metric: string
+  numeric_value: number | null
+  units: string
+  status: 'measured' | 'refused'
+}
+
+export interface QuantificationTableJson {
+  protocol: 'osi-handoff-v2'
+  payloadContract: 'osi.table.measurements/1'
+  fileName: string
+  sourceImage: string
+  sourceSha256: string | null
+  mode: string
+  um_per_px: number | null
+  calibrationSource: 'embedded_metadata' | 'user_calibrated' | 'uncalibrated'
+  styleContract: { paletteId: 'okabe-ito'; fontFloorPt: 7 }
+  design: {
+    sample_id: string
+    biological_replicate_id: string | null
+    technical_replicate_id: string | null
+    condition: string | null
+  }
+  columns: string[]
+  rows: Array<Record<string, string | number | null>>
+}
+
 export interface QuantificationCsvPackage {
   fileName: string
+  tableJsonFileName: string
   csv: string
+  tableJson: QuantificationTableJson
   rowCount: number
 }
 
+function resolveCalibration(v: Session): {
+  um_per_px: number | null
+  calibrationSource: 'embedded_metadata' | 'user_calibrated' | 'uncalibrated'
+} {
+  const eff = effectivePixelSize(v.d, v.s)
+  if (typeof eff !== 'number' || !Number.isFinite(eff) || eff <= 0) {
+    return { um_per_px: null, calibrationSource: 'uncalibrated' }
+  }
+  return {
+    um_per_px: eff,
+    calibrationSource:
+      v.s.pixelSizeOverride != null && v.s.pixelSizeOverride > 0
+        ? 'user_calibrated'
+        : 'embedded_metadata',
+  }
+}
+
+function buildNumericSummaryRows(
+  v: Session,
+  q: ReturnType<typeof quantify>,
+  umPerPx: number | null,
+): NumericMeasurementRow[] {
+  const rows: NumericMeasurementRow[] = []
+  const snap = v.wasmSnap
+  const pushNum = (metric: string, val: number | null | undefined, units: string) => {
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      rows.push({ metric, numeric_value: val, units, status: 'measured' })
+    } else {
+      rows.push({ metric, numeric_value: null, units, status: 'refused' })
+    }
+  }
+
+  if (snap?.histology) {
+    const h = snap.histology.report
+    pushNum('tissue_area_px', h.tissue_area_px, 'px^2')
+    pushNum('tissue_fraction', h.tissue_fraction, 'fraction')
+    pushNum('positive_area_px', h.positive_area_px, 'px^2')
+    pushNum('positive_area_pct', h.positive_area_pct, 'percent')
+    pushNum('pixel_h_score', h.pixel_h_score, 'h_score_0_300')
+    pushNum('nuclei_count', h.nuclei_count, 'count')
+    pushNum('nuclear_positive_pct', h.nuclear_positive_pct, 'percent')
+    pushNum('nuclear_h_score', h.nuclear_h_score, 'h_score_0_300')
+    pushNum('allred_score', h.allred_score, 'score_0_8')
+    pushNum('tissue_area_mm2', umPerPx !== null ? h.tissue_area_mm2 : null, 'mm^2')
+    pushNum('positive_area_mm2', umPerPx !== null ? h.positive_area_mm2 : null, 'mm^2')
+    pushNum('nuclei_per_mm2', umPerPx !== null ? h.nuclei_per_mm2 : null, 'count/mm^2')
+    return rows
+  }
+
+  if (snap?.colocalization) {
+    const c = snap.colocalization
+    pushNum('pearson_r', c.pearson_r, 'dimensionless')
+    pushNum('manders_tm1', c.costes_status === 'ok' ? c.manders_tm1 : null, 'fraction')
+    pushNum('manders_tm2', c.costes_status === 'ok' ? c.manders_tm2 : null, 'fraction')
+    pushNum('costes_p_value', c.costes_status === 'ok' ? c.costes_p_value : null, 'p_value')
+    pushNum('li_icq', c.li_icq, 'dimensionless')
+    if (snap.punctaCount !== undefined) {
+      pushNum('puncta_count', snap.punctaCount, 'count')
+    }
+    return rows
+  }
+
+  if (snap?.segmentation) {
+    pushNum('nuclei_count', snap.segmentation.objectCount, 'count')
+    if (snap.ripley) {
+      pushNum('besag_l_auc', umPerPx !== null ? snap.ripley.auc_l_centered : null, 'um')
+    }
+    return rows
+  }
+
+  if (snap?.spheroid) {
+    const sp = snap.spheroid
+    pushNum('area_px', sp.area_px, 'px^2')
+    pushNum('equiv_diameter_um', umPerPx !== null ? sp.equiv_diameter_um : null, 'um')
+    pushNum('prolate_volume_um3', umPerPx !== null ? sp.prolate_volume_um3 : null, 'um^3')
+    pushNum('circularity', sp.circularity, 'dimensionless')
+    pushNum('necrotic_core_area_ratio', sp.necrotic_core_area_ratio, 'fraction')
+    return rows
+  }
+
+  if (snap?.colony) {
+    const totalColonies = snap.colony.wells.reduce((acc, w) => acc + w.colony_count, 0)
+    pushNum('colony_count', totalColonies, 'count')
+    if (snap.colony.wells[0]) {
+      pushNum('area_covered_pct', snap.colony.wells[0].pct_area_covered, 'percent')
+    }
+    return rows
+  }
+
+  // Fallback: parse purely numeric scalars from `q.measures` (never emit formatted `%` or `6 / 8` strings as numeric!)
+  for (const [metric, raw] of Object.entries(q.measures)) {
+    const cleaned = String(raw).trim()
+    const num = SIGNED_NUMBER_LITERAL_RE.test(cleaned) ? Number(cleaned) : null
+    rows.push({
+      metric,
+      numeric_value: num,
+      units: 'raw',
+      status: num !== null ? 'measured' : 'refused',
+    })
+  }
+  return rows
+}
+
 /**
- * Build a deterministic, provenance-tagged quantification CSV from the active session's
- * raw-plane measurements (strictly respecting Display != Quantification).
+ * Build a machine-readable, formula-safe quantification CSV and companion `.table.json`
+ * (`osi.table.measurements/1`) strictly separated from formatted UI display text (P0-PX-6).
  */
 export function buildQuantificationCsv(v: Session): QuantificationCsvPackage {
   const { d, s, ch } = v
   const q = quantify(d, s, ch, v.scope)
   const base = safeBaseName(d.name)
-  const effPx = effectivePixelSize(d, s)
+  const { um_per_px, calibrationSource } = resolveCalibration(v)
+  const sampleId = base
+  const design = {
+    sample_id: sampleId,
+    biological_replicate_id: null as string | null,
+    technical_replicate_id: null as string | null,
+    condition: null as string | null,
+  }
   const lines: string[] = []
+  const jsonRows: Array<Record<string, string | number | null>> = []
 
   // Blot & Gel lane/band table when available
   if (d.mode === modes[0] && v.wasmSnap?.blot?.lanes?.length) {
-    lines.push(
-      [
-        'Lane',
-        'Band',
-        'Center_Y_px',
-        'Integrated_Signal_Raw',
-        'Peak_Height_Raw',
-        'FWHM_px',
-        'SNR',
-        'Source_Image',
-        'Source_SHA256',
-      ].join(','),
-    )
-    let rowCount = 0
+    const columns = [
+      'Lane',
+      'Band',
+      'Center_Y_px',
+      'Integrated_Signal_Raw',
+      'Peak_Height_Raw',
+      'FWHM_px',
+      'SNR',
+      'um_per_px',
+      'calibration_source',
+      'sample_id',
+      'biological_replicate_id',
+      'technical_replicate_id',
+      'condition',
+      'Source_Image',
+      'Source_SHA256',
+    ]
+    lines.push(columns.join(','))
     v.wasmSnap.blot.lanes.forEach((ln, li) => {
       if (ln.peaks.length === 0) {
+        const area = v.wasmSnap?.integratedAreas?.[li] ?? 0
+        jsonRows.push({
+          Lane: li + 1,
+          Band: 0,
+          Center_Y_px: null,
+          Integrated_Signal_Raw: area,
+          Peak_Height_Raw: null,
+          FWHM_px: null,
+          SNR: null,
+          um_per_px,
+          calibration_source: calibrationSource,
+          ...design,
+          Source_Image: d.name,
+          Source_SHA256: d.sha256 ?? null,
+        })
         lines.push(
           [
             li + 1,
             0,
             '',
-            (v.wasmSnap?.integratedAreas?.[li] ?? 0).toFixed(4),
+            area,
+            '',
+            '',
+            '',
+            um_per_px ?? '',
+            csvEscape(calibrationSource),
+            csvEscape(sampleId),
             '',
             '',
             '',
@@ -70,74 +248,225 @@ export function buildQuantificationCsv(v: Session): QuantificationCsvPackage {
             csvEscape(d.sha256 ?? ''),
           ].join(','),
         )
-        rowCount++
       } else {
         ln.peaks.forEach((pk, bi) => {
+          jsonRows.push({
+            Lane: li + 1,
+            Band: bi + 1,
+            Center_Y_px: pk.center_y,
+            Integrated_Signal_Raw: pk.area,
+            Peak_Height_Raw: pk.amplitude,
+            FWHM_px: pk.fwhm,
+            SNR: pk.snr,
+            um_per_px,
+            calibration_source: calibrationSource,
+            ...design,
+            Source_Image: d.name,
+            Source_SHA256: d.sha256 ?? null,
+          })
           lines.push(
             [
               li + 1,
               bi + 1,
-              pk.center_y.toFixed(2),
-              pk.area.toFixed(4),
-              pk.amplitude.toFixed(4),
-              pk.fwhm.toFixed(2),
-              pk.snr.toFixed(3),
+              pk.center_y,
+              pk.area,
+              pk.amplitude,
+              pk.fwhm,
+              pk.snr,
+              um_per_px ?? '',
+              csvEscape(calibrationSource),
+              csvEscape(sampleId),
+              '',
+              '',
+              '',
               csvEscape(d.name),
               csvEscape(d.sha256 ?? ''),
             ].join(','),
           )
-          rowCount++
         })
       }
     })
-    return { fileName: `${base}-blot-quant.csv`, csv: lines.join('\n') + '\n', rowCount }
+    const fileName = `${base}-blot-quant.csv`
+    const tableJsonFileName = `${base}-blot-quant.table.json`
+    return {
+      fileName,
+      tableJsonFileName,
+      csv: lines.join('\n') + '\n',
+      rowCount: jsonRows.length,
+      tableJson: {
+        protocol: 'osi-handoff-v2',
+        payloadContract: 'osi.table.measurements/1',
+        fileName,
+        sourceImage: d.name,
+        sourceSha256: d.sha256 ?? null,
+        mode: d.mode,
+        um_per_px,
+        calibrationSource,
+        styleContract: { paletteId: 'okabe-ito', fontFloorPt: 7 },
+        design,
+        columns,
+        rows: jsonRows,
+      },
+    }
   }
 
   // Per-cell spatial table when available
   if (v.wasmSnap?.cellTable?.length) {
-    lines.push(
-      ['Cell_ID', 'Centroid_X_px', 'Centroid_Y_px', 'Area_px', 'Area_um2', 'Circularity', 'Source_Image', 'Source_SHA256'].join(','),
-    )
+    const columns = [
+      'Cell_ID',
+      'Centroid_X_px',
+      'Centroid_Y_px',
+      'Area_px',
+      'Area_um2',
+      'Circularity',
+      'um_per_px',
+      'calibration_source',
+      'sample_id',
+      'biological_replicate_id',
+      'technical_replicate_id',
+      'condition',
+      'Source_Image',
+      'Source_SHA256',
+    ]
+    lines.push(columns.join(','))
     const cells = v.wasmSnap.cellTable
     for (const cell of cells) {
+      const areaUm2 = um_per_px !== null ? cell.area_px * um_per_px * um_per_px : null
+      jsonRows.push({
+        Cell_ID: cell.cell_id,
+        Centroid_X_px: cell.centroid_x_px,
+        Centroid_Y_px: cell.centroid_y_px,
+        Area_px: cell.area_px,
+        Area_um2: areaUm2,
+        Circularity: cell.circularity,
+        um_per_px,
+        calibration_source: calibrationSource,
+        ...design,
+        Source_Image: d.name,
+        Source_SHA256: d.sha256 ?? null,
+      })
       lines.push(
         [
           cell.cell_id,
-          cell.centroid_x_px.toFixed(2),
-          cell.centroid_y_px.toFixed(2),
+          cell.centroid_x_px,
+          cell.centroid_y_px,
           cell.area_px,
-          cell.area_um2.toFixed(4),
-          cell.circularity.toFixed(4),
+          areaUm2 ?? '',
+          cell.circularity,
+          um_per_px ?? '',
+          csvEscape(calibrationSource),
+          csvEscape(sampleId),
+          '',
+          '',
+          '',
           csvEscape(d.name),
           csvEscape(d.sha256 ?? ''),
         ].join(','),
       )
     }
-    return { fileName: `${base}-cells-quant.csv`, csv: lines.join('\n') + '\n', rowCount: cells.length }
+    const fileName = `${base}-cells-quant.csv`
+    const tableJsonFileName = `${base}-cells-quant.table.json`
+    return {
+      fileName,
+      tableJsonFileName,
+      csv: lines.join('\n') + '\n',
+      rowCount: cells.length,
+      tableJson: {
+        protocol: 'osi-handoff-v2',
+        payloadContract: 'osi.table.measurements/1',
+        fileName,
+        sourceImage: d.name,
+        sourceSha256: d.sha256 ?? null,
+        mode: d.mode,
+        um_per_px,
+        calibrationSource,
+        styleContract: { paletteId: 'okabe-ito', fontFloorPt: 7 },
+        design,
+        columns,
+        rows: jsonRows,
+      },
+    }
   }
 
-  // Fallback: summary quantification metrics + ROI measurements
-  const summary = mergedMeasures(v, q, true)
-  lines.push(['Metric', 'Value', 'Channel', 'Slice_Z', 'Pixel_Size_um', 'Source_Image', 'Source_SHA256'].join(','))
-  const entries = Object.entries(summary)
-  for (const [metric, value] of entries) {
+  // Machine-readable numeric summary table (strictly decoupled from formatted UI display text!)
+  const columns = [
+    'Metric',
+    'Numeric_Value',
+    'Units',
+    'Status',
+    'Channel',
+    'Slice_Z',
+    'um_per_px',
+    'calibration_source',
+    'sample_id',
+    'biological_replicate_id',
+    'technical_replicate_id',
+    'condition',
+    'Source_Image',
+    'Source_SHA256',
+  ]
+  lines.push(columns.join(','))
+  const numericRows = buildNumericSummaryRows(v, q, um_per_px)
+  const channelLabel = d.names[ch] ?? `Ch${ch + 1}`
+  for (const row of numericRows) {
+    jsonRows.push({
+      Metric: row.metric,
+      Numeric_Value: row.numeric_value,
+      Units: row.units,
+      Status: row.status,
+      Channel: channelLabel,
+      Slice_Z: s.z + 1,
+      um_per_px,
+      calibration_source: calibrationSource,
+      ...design,
+      Source_Image: d.name,
+      Source_SHA256: d.sha256 ?? null,
+    })
     lines.push(
       [
-        csvEscape(metric),
-        csvEscape(value),
-        csvEscape(d.names[ch] ?? `Ch${ch + 1}`),
+        csvEscape(row.metric),
+        row.numeric_value ?? '',
+        csvEscape(row.units),
+        csvEscape(row.status),
+        csvEscape(channelLabel),
         s.z + 1,
-        effPx != null ? effPx.toFixed(4) : '',
+        um_per_px ?? '',
+        csvEscape(calibrationSource),
+        csvEscape(sampleId),
+        '',
+        '',
+        '',
         csvEscape(d.name),
         csvEscape(d.sha256 ?? ''),
       ].join(','),
     )
   }
-  return { fileName: `${base}-quant.csv`, csv: lines.join('\n') + '\n', rowCount: entries.length }
+  const fileName = `${base}-quant.csv`
+  const tableJsonFileName = `${base}-quant.table.json`
+  return {
+    fileName,
+    tableJsonFileName,
+    csv: lines.join('\n') + '\n',
+    rowCount: numericRows.length,
+    tableJson: {
+      protocol: 'osi-handoff-v2',
+      payloadContract: 'osi.table.measurements/1',
+      fileName,
+      sourceImage: d.name,
+      sourceSha256: d.sha256 ?? null,
+      mode: d.mode,
+      um_per_px,
+      calibrationSource,
+      styleContract: { paletteId: 'okabe-ito', fontFloorPt: 7 },
+      design,
+      columns,
+      rows: jsonRows,
+    },
+  }
 }
 
 /**
- * 1-tap OpenScienceInfra-iOS Handoff: Send quantification CSV to SigCurve and open it.
+ * 1-tap OpenScienceInfra Handoff (`osi-handoff-v2`): Send numeric quantification CSV + table metadata to SigCurve.
  */
 export async function handoffCsvToSigCurve(v: Session): Promise<{ handoffId: string; fileName: string }> {
   const pkg = buildQuantificationCsv(v)
@@ -150,15 +479,22 @@ export async function handoffCsvToSigCurve(v: Session): Promise<{ handoffId: str
     fileName: pkg.fileName,
     bytesBase64: bytesToBase64(bytes),
     metadata: {
+      protocol: 'osi-handoff-v2',
+      payloadContract: 'osi.table.measurements/1',
       sourceImage: v.d.name,
       mode: v.d.mode,
       sha256: v.d.sha256 ?? null,
+      um_per_px: pkg.tableJson.um_per_px,
+      calibrationSource: pkg.tableJson.calibrationSource,
+      styleContract: pkg.tableJson.styleContract,
+      tableJsonFileName: pkg.tableJsonFileName,
+      tableJson: pkg.tableJson,
       rowCount: pkg.rowCount,
       ruo: true,
     },
   })
   if (!payload) {
-    throw new Error('SigCurve handoff requires the Open Science Infra iOS host.')
+    throw new Error('SigCurve handoff requires the Open Science Infra host.')
   }
   void osiTriggerHaptic('success')
   const host = getOsiHost()
@@ -169,11 +505,16 @@ export async function handoffCsvToSigCurve(v: Session): Promise<{ handoffId: str
 }
 
 /**
- * Render a calibrated scale-bar PNG directly from native planes (Display != Quantification safe).
+ * Render a calibrated scale-bar PNG directly from native planes with exact rendered pixel geometry
+ * and `umPerExportedPx` (preventing 2x scale-bar errors when previews are downsized for FigSmith).
  */
-export async function renderCalibratedScaleBarPng(v: Session): Promise<{ fileName: string; bytes: Uint8Array }> {
+export async function renderCalibratedScaleBarPng(v: Session): Promise<{
+  fileName: string
+  bytes: Uint8Array
+  meta: PreviewRenderMetadata
+}> {
   const maxDim = Math.min(2048, Math.max(v.d.width, v.d.height))
-  const dataUrl = await preview(
+  const meta = await previewWithMetadata(
     v.d,
     { ...v.s, projection: 'Slice' },
     maxDim,
@@ -181,19 +522,19 @@ export async function renderCalibratedScaleBarPng(v: Session): Promise<{ fileNam
     [],
     stainPlane(v),
   )
-  const bytes = base64ToBytes(dataUrl)
+  const bytes = base64ToBytes(meta.dataUrl)
   const base = safeBaseName(v.d.name)
-  return { fileName: `${base}-calibrated-scalebar.png`, bytes }
+  return { fileName: `${base}-calibrated-scalebar.png`, bytes, meta }
 }
 
 /**
- * 1-tap OpenScienceInfra-iOS Handoff: Send calibrated scale-bar PNG to FigSmith and open it.
+ * 1-tap OpenScienceInfra Handoff (`osi-handoff-v2`): Send calibrated scale-bar PNG to FigSmith
+ * with canonical `um_per_px`, `umPerExportedPx`, actual rendered dimensions, and `contentRect`.
  */
 export async function handoffCalibratedImageToFigSmith(
   v: Session,
 ): Promise<{ handoffId: string; fileName: string }> {
-  const { fileName, bytes } = await renderCalibratedScaleBarPng(v)
-  const effPx = effectivePixelSize(v.d, v.s)
+  const { fileName, bytes, meta } = await renderCalibratedScaleBarPng(v)
   const payload = await osiCreateHandoff({
     fromStudio: 'pixelogy',
     toStudio: 'figsmith',
@@ -202,16 +543,30 @@ export async function handoffCalibratedImageToFigSmith(
     fileName,
     bytesBase64: bytesToBase64(bytes),
     metadata: {
+      protocol: 'osi-handoff-v2',
+      payloadContract: 'osi.panel.png/1',
       sourceImage: v.d.name,
-      widthPx: v.d.width,
-      heightPx: v.d.height,
-      pixelSizeUm: effPx ?? null,
+      // Actual exported PNG pixel dimensions & source-to-render transform (P0-PX-6)
+      widthPx: meta.renderedWidthPx,
+      heightPx: meta.renderedHeightPx,
+      renderedWidthPx: meta.renderedWidthPx,
+      renderedHeightPx: meta.renderedHeightPx,
+      sourceWidthPx: meta.sourceWidthPx,
+      sourceHeightPx: meta.sourceHeightPx,
+      contentRect: meta.contentRect,
+      scale: meta.scale,
+      // Canonical OSI v2 spatial calibration fields
+      um_per_px: meta.umPerPx,
+      umPerPx: meta.umPerPx,
+      umPerExportedPx: meta.umPerExportedPx,
+      calibrationSource: meta.calibrationSource,
+      styleContract: { paletteId: 'okabe-ito', fontFloorPt: 7 },
       sha256: v.d.sha256 ?? null,
       ruo: true,
     },
   })
   if (!payload) {
-    throw new Error('FigSmith handoff requires the Open Science Infra iOS host.')
+    throw new Error('FigSmith handoff requires the Open Science Infra host.')
   }
   void osiTriggerHaptic('success')
   const host = getOsiHost()

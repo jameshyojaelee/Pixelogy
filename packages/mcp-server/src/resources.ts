@@ -11,7 +11,7 @@ import {
   evaluatePixelEgress,
   redactFilePath,
   sanitizePrivacyPolicyForOutput,
-  scrubMetadataRecord,
+  scrubImageMetadataAllowlist,
 } from './privacy.js';
 import type {
   McpResourceDescriptor,
@@ -133,9 +133,11 @@ export function readBioimgResource(
       },
       bitDepth: asset.bitDepth,
       detectorCeiling: asset.detectorCeiling,
+      um_per_px: asset.pixelSizeUm,
       pixelSizeUm: asset.pixelSizeUm,
+      calibrationSource: asset.calibrationSource,
       channels: asset.channels,
-      metadata: scrubMetadataRecord(asset.metadata, policy.scrubPhiMetadata),
+      metadata: scrubImageMetadataAllowlist(asset.metadata, policy.scrubPhiMetadata),
     };
     audit.record({
       tool: 'resources/read:image/metadata',
@@ -173,6 +175,9 @@ export function readBioimgResource(
     const reqDim = Number.parseInt(prevMatch[3], 10);
     const decision = evaluatePixelEgress(policy, {
       isLocalLoopbackVisionCaller: ctx.isLocalLoopbackVisionCaller,
+      assetSha256: asset.sha256,
+      approvedThumbnailSha256: ctx.approvedThumbnailSha256,
+      requestedMaxDim: reqDim,
     });
     if (!decision.allowed) {
       audit.record({

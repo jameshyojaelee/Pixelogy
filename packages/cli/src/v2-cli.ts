@@ -658,7 +658,11 @@ export async function runV2AssayCli(options: {
   }
 
   const mcp = await loadMcpServerModule();
-  const server = new mcp.PixelogyMcpServer({ pixelogyHomeDir: options.pixelogyHomeDir });
+  const resolvedInputPath = options.inputArg ? path.resolve(options.cwd, options.inputArg) : undefined;
+  const server = new mcp.PixelogyMcpServer({
+    pixelogyHomeDir: options.pixelogyHomeDir,
+    workspaceRoot: resolvedInputPath ? path.dirname(resolvedInputPath) : options.cwd,
+  });
 
   if (options.inputArg) {
     const resolved = path.resolve(options.cwd, options.inputArg);

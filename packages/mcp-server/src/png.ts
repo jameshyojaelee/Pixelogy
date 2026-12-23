@@ -13,7 +13,7 @@ export type PreviewLutName =
 export interface RenderPreviewOptions {
   width: number;
   height: number;
-  pixels: Uint16Array | Uint8Array | Float32Array;
+  pixels: Uint16Array | Uint8Array | Int16Array | Float32Array;
   detectorCeiling: number;
   maxDim?: 512 | 768 | 1024;
   min?: number;
@@ -21,8 +21,22 @@ export interface RenderPreviewOptions {
   lut?: PreviewLutName;
   hiloEnabled?: boolean;
   cvdMode?: CvdSimulationMode;
-  pixelSizeUm?: number;
+  pixelSizeUm?: number | null;
+  umPerPx?: number | null;
 }
+
+export type RenderedScaleBarMeta =
+  | {
+      status: 'measured';
+      lengthUm: number;
+      lengthPx: number;
+      label: string;
+      umPerExportedPx: number;
+    }
+  | {
+      status: 'refused';
+      reason: 'uncalibrated_image';
+    };
 
 export interface RenderedPreviewResult {
   pngBytes: Buffer;
@@ -30,6 +44,10 @@ export interface RenderedPreviewResult {
   outWidth: number;
   outHeight: number;
   scaleFactor: number;
+  umPerPx: number | null;
+  umPerExportedPx: number | null;
+  contentRect: { x: number; y: number; width: number; height: number };
+  scaleBar: RenderedScaleBarMeta;
   estimatedVisionTokens: {
     openaiHighDetail: number;
     anthropicApprox: number;
@@ -38,6 +56,93 @@ export interface RenderedPreviewResult {
   calibrationFooterHeightPx: number;
   clippedHighFraction: number;
   clippedLowFraction: number;
+}
+
+const NICE_SCALE_BAR_UM = [
+  0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000,
+] as const;
+
+// Minimal 3x5 pixel bitmap font for crisp deterministic footer labels without external font deps
+const BITMAP_FONT_3X5: Record<string, string[]> = {
+  '0': ['111', '101', '101', '101', '111'],
+  '1': ['010', '110', '010', '010', '111'],
+  '2': ['111', '001', '111', '100', '111'],
+  '3': ['111', '001', '111', '001', '111'],
+  '4': ['101', '101', '111', '001', '001'],
+  '5': ['111', '100', '111', '001', '111'],
+  '6': ['111', '100', '111', '101', '111'],
+  '7': ['111', '001', '001', '010', '010'],
+  '8': ['111', '101', '111', '101', '111'],
+  '9': ['111', '101', '111', '001', '111'],
+  '.': ['000', '000', '000', '000', '010'],
+  ' ': ['000', '000', '000', '000', '000'],
+  u: ['000', '101', '101', '101', '111'],
+  m: ['000', '101', '111', '101', '101'],
+  U: ['101', '101', '101', '101', '111'],
+  N: ['101', '111', '111', '111', '101'],
+  C: ['111', '100', '100', '100', '111'],
+  A: ['010', '101', '111', '101', '101'],
+  L: ['100', '100', '100', '100', '111'],
+  I: ['111', '010', '010', '010', '111'],
+  B: ['110', '101', '110', '101', '110'],
+  R: ['110', '101', '110', '101', '101'],
+  T: ['111', '010', '010', '010', '010'],
+  E: ['111', '100', '110', '100', '111'],
+  D: ['110', '101', '101', '101', '110'],
+};
+
+function drawBitmapText(
+  rgb: Uint8Array,
+  outW: number,
+  outH: number,
+  x0: number,
+  y0: number,
+  text: string,
+  color: [number, number, number] = [240, 245, 255],
+): void {
+  let cursorX = x0;
+  for (const ch of text) {
+    const glyph = BITMAP_FONT_3X5[ch] ?? BITMAP_FONT_3X5[' ']!;
+    for (let gy = 0; gy < glyph.length; gy += 1) {
+      const row = glyph[gy]!;
+      for (let gx = 0; gx < row.length; gx += 1) {
+        if (row[gx] === '1') {
+          const px = cursorX + gx;
+          const py = y0 + gy;
+          if (px >= 0 && px < outW && py >= 0 && py < outH) {
+            const idx = (py * outW + px) * 3;
+            rgb[idx] = color[0];
+            rgb[idx + 1] = color[1];
+            rgb[idx + 2] = color[2];
+          }
+        }
+      }
+    }
+    cursorX += 4;
+  }
+}
+
+export function choosePhysicalScaleBar(
+  imgWidthPx: number,
+  umPerExportedPx: number,
+): { lengthUm: number; lengthPx: number; label: string } {
+  const targetUm = imgWidthPx * 0.2 * umPerExportedPx;
+  const maxBarPx = Math.max(12, Math.floor(imgWidthPx * 0.42));
+  let chosenUm: number = NICE_SCALE_BAR_UM[0];
+  let bestDiff = Number.POSITIVE_INFINITY;
+
+  for (const candidate of NICE_SCALE_BAR_UM) {
+    const px = Math.round(candidate / umPerExportedPx);
+    if (px < 8 || px > maxBarPx) continue;
+    const diff = Math.abs(Math.log(candidate / Math.max(1e-9, targetUm)));
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      chosenUm = candidate;
+    }
+  }
+  const lengthPx = Math.max(8, Math.min(maxBarPx, Math.round(chosenUm / umPerExportedPx)));
+  const label = chosenUm >= 1000 ? `${chosenUm / 1000} mm` : `${chosenUm} um`;
+  return { lengthUm: chosenUm, lengthPx, label };
 }
 
 const CRC_TABLE = (() => {
@@ -276,16 +381,48 @@ export function renderAnnotatedPreviewPng(options: RenderPreviewOptions): Render
     }
   }
 
-  // White scale bar on bottom right of footer (~20% of width)
-  const scaleBarW = Math.max(16, Math.floor(outW * 0.2));
-  const scaleBarX0 = Math.max(rampStartX + rampWidth + 8, outW - scaleBarW - 10);
-  for (let y = imgH + 12; y < imgH + 17; y += 1) {
-    for (let x = scaleBarX0; x < Math.min(outW - 6, scaleBarX0 + scaleBarW); x += 1) {
-      const idx = (y * outW + x) * 3;
-      rgb[idx] = 255;
-      rgb[idx + 1] = 255;
-      rgb[idx + 2] = 255;
+  const rawUm = options.umPerPx ?? options.pixelSizeUm;
+  const validUmPerPx =
+    typeof rawUm === 'number' && Number.isFinite(rawUm) && rawUm > 0 ? rawUm : null;
+  const effectiveScale = imgW / srcW;
+  const umPerExportedPx =
+    validUmPerPx !== null && effectiveScale > 0
+      ? Number((validUmPerPx / effectiveScale).toFixed(6))
+      : null;
+
+  let scaleBar: RenderedScaleBarMeta;
+  if (umPerExportedPx !== null) {
+    const bar = choosePhysicalScaleBar(imgW, umPerExportedPx);
+    const barRight = outW - 8;
+    const barLeft = Math.max(rampStartX + rampWidth + 6, barRight - bar.lengthPx);
+    const actualBarPx = Math.max(1, barRight - barLeft);
+    for (let y = imgH + 17; y < imgH + 22; y += 1) {
+      for (let x = barLeft; x < barRight; x += 1) {
+        const idx = (y * outW + x) * 3;
+        rgb[idx] = 255;
+        rgb[idx + 1] = 255;
+        rgb[idx + 2] = 255;
+      }
     }
+    const labelWidthPx = bar.label.length * 4;
+    const textX = Math.max(rampStartX + rampWidth + 4, barRight - labelWidthPx);
+    drawBitmapText(rgb, outW, outH, textX, imgH + 8, bar.label);
+    scaleBar = {
+      status: 'measured',
+      lengthUm: bar.lengthUm,
+      lengthPx: actualBarPx,
+      label: bar.label,
+      umPerExportedPx,
+    };
+  } else {
+    // Uncalibrated image: NEVER draw a fake physical scale bar (P0-PX-6)
+    const label = 'UNCALIBRATED';
+    const textX = Math.max(rampStartX + rampWidth + 4, outW - label.length * 4 - 6);
+    drawBitmapText(rgb, outW, outH, textX, imgH + 11, label, [230, 159, 0]);
+    scaleBar = {
+      status: 'refused',
+      reason: 'uncalibrated_image',
+    };
   }
 
   const pngBytes = encodeRgbPng(outW, outH, rgb);
@@ -297,7 +434,11 @@ export function renderAnnotatedPreviewPng(options: RenderPreviewOptions): Render
     base64: pngBytes.toString('base64'),
     outWidth: outW,
     outHeight: outH,
-    scaleFactor: scale,
+    scaleFactor: effectiveScale,
+    umPerPx: validUmPerPx,
+    umPerExportedPx,
+    contentRect: { x: 0, y: 0, width: imgW, height: imgH },
+    scaleBar,
     estimatedVisionTokens: {
       openaiHighDetail: 85 + 170 * tilesX * tilesY,
       anthropicApprox: Math.ceil((outW * outH) / 750),

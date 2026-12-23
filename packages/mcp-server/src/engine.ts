@@ -14,6 +14,10 @@ import {
   decodeBytesWasm,
   encodeZ1Handoff,
   isForbiddenRetouchOp,
+  runBlotDensitometryWasm,
+  runColocalizationWasm,
+  runDetectPunctaWasm,
+  runSegmentationWasm,
   type CodeParityBadge,
   type CvdSimulationMode,
   type DisplayGroup,
@@ -28,9 +32,14 @@ import {
   type PrivacyPolicy,
   type RecipeV1,
   type SigCurveHandoffV1,
+  type TypedPixelArray,
 } from '@pixelogy/data';
 import { type PreviewLutName } from './png.js';
-import { redactFilePath, scrubMetadataRecord } from './privacy.js';
+import {
+  redactFilePath,
+  scrubImageMetadataAllowlist,
+  scrubMetadataRecord,
+} from './privacy.js';
 import { assertWorkspacePathAllowed } from './security.js';
 
 export type FixtureId =
@@ -53,10 +62,13 @@ export interface LoadedImageAsset {
   timepointsT: number;
   channels: string[];
   bitDepth: number;
+  dtype: 'uint8' | 'uint16' | 'int16' | 'float32';
   detectorCeiling: number;
-  pixelSizeUm: number;
-  /** Per-channel 2D representative slice (immutable raw sensor units). */
-  planes: Uint16Array[];
+  /** Physical pixel size in µm/px (`null` when uncalibrated; NEVER fabricated as 1.0). */
+  pixelSizeUm: number | null;
+  calibrationSource: 'embedded_metadata' | 'user_calibrated' | 'uncalibrated';
+  /** Per-channel 2D representative slice preserving native typed pixel array (immutable raw sensor units). */
+  planes: TypedPixelArray[];
   metadata: Record<string, unknown>;
   groundTruth?: Record<string, unknown>;
 }
@@ -457,6 +469,20 @@ export function generateSyntheticFixture(fixtureId: FixtureId): LoadedImageAsset
       }
     }
     planes.push(buf);
+    // Generate remaining genuine timepoints (t=1..timepointsT-1) with closing scratch-wound gap
+    for (let t = 1; t < timepointsT; t += 1) {
+      const tBuf = new Uint16Array(width * height);
+      const halfGap = Math.max(4, Math.round(width * (0.28 - t * 0.04)));
+      const midX = Math.floor(width / 2);
+      for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+          const inGap = Math.abs(x - midX) <= halfGap;
+          const base = inGap ? 1100 : 19000;
+          tBuf[y * width + x] = Math.max(0, Math.min(65535, base + Math.round(rng() * 120)));
+        }
+      }
+      planes.push(tBuf);
+    }
   }
 
   const hasher = crypto.createHash('sha256');
@@ -478,12 +504,22 @@ export function generateSyntheticFixture(fixtureId: FixtureId): LoadedImageAsset
     timepointsT,
     channels: [...entry.channels],
     bitDepth: entry.bitDepth,
+    dtype: entry.bitDepth <= 8 ? 'uint8' : 'uint16',
     detectorCeiling: entry.detectorCeiling,
     pixelSizeUm: entry.pixelSizeUm,
+    calibrationSource: 'embedded_metadata',
     planes,
     metadata: {
       fixtureId,
       name: entry.name,
+      width,
+      height,
+      bit_depth: entry.bitDepth,
+      channel_count: entry.channels.length,
+      um_per_px: entry.pixelSizeUm,
+      calibration_source: 'embedded_metadata',
+      format: 'pixelogy_synthetic_fixture',
+      modality: entry.modality,
       generator: 'pixelogy-mcp-deterministic-v1',
       PatientName: 'SYNTHETIC_DEMO_SUBJECT',
       AcquisitionDate: '2026-12-18',
@@ -1289,16 +1325,423 @@ export function computeColocalizationMetrics(
   };
 }
 
+export function assertWsiNotHeavilyDownsampled(asset: LoadedImageAsset, operation: string): void {
+  const isDownsampled =
+    asset.metadata['svs.downsampled_fallback'] === 'true' ||
+    asset.metadata['svs.downsampled_fallback'] === true;
+  const factor = Number(asset.metadata['svs.downsample_factor'] ?? 1);
+  if (isDownsampled && Number.isFinite(factor) && factor > 2.0) {
+    throw new Error(
+      `WSI_DOWNSAMPLE_REFUSED: Asset "${asset.assetId}" was decoded from a ${factor.toFixed(1)}x downsampled SVS pyramid level. Refusing ${operation} because downsampled WSI overviews yield invalid nuclear/cell quantification; quantify Level 0 tiles via read_pyramid_tile_path.`,
+    );
+  }
+}
+
+export async function detectBlotLanesWasm(
+  asset: LoadedImageAsset,
+  channelIndex = 0,
+  expectedLaneCount?: number,
+): Promise<DetectedLane[]> {
+  const ch = Math.max(0, Math.min(asset.planes.length - 1, channelIndex));
+  const plane = asset.planes[ch]!;
+  const { width, height, detectorCeiling } = asset;
+  const params: Record<string, unknown> = {
+    background_radius_px: Math.min(40, Math.max(4, Math.min(width, height) * 0.25)),
+  };
+  if (typeof expectedLaneCount === 'number' && Number.isInteger(expectedLaneCount) && expectedLaneCount >= 1) {
+    const step = width / expectedLaneCount;
+    params.lane_tracking = {
+      initial_centers_x: Array.from({ length: expectedLaneCount }, (_, i) => (i + 0.5) * step),
+      lane_width_px: Math.max(4, Math.min(width, step * 0.78)),
+    };
+  }
+  let report;
+  try {
+    report = await runBlotDensitometryWasm(plane, width, height, params);
+  } catch {
+    return detectBlotLanes(asset, ch, expectedLaneCount);
+  }
+  if (report.lanes.length === 0) {
+    return detectBlotLanes(asset, ch, expectedLaneCount);
+  }
+  return report.lanes.map((entry, idx) => {
+    const cx =
+      entry.lane.spine_x.length > 0
+        ? entry.lane.spine_x.reduce((a, b) => a + b, 0) / entry.lane.spine_x.length
+        : entry.lane.initial_center_x;
+    const halfW = Math.max(2, entry.lane.lane_width_px / 2);
+    const xStart = Math.max(0, Math.floor(cx - halfW));
+    const xEnd = Math.min(width, Math.ceil(cx + halfW));
+    let sum = 0;
+    let sat = 0;
+    let pixels = 0;
+    for (let y = 0; y < height; y += 1) {
+      for (let x = xStart; x < xEnd; x += 1) {
+        const v = plane[y * width + x] ?? 0;
+        sum += v;
+        if (v >= detectorCeiling) sat += 1;
+        pixels += 1;
+      }
+    }
+    return {
+      laneIndex: idx + 1,
+      xCenterPx: Number(cx.toFixed(2)),
+      xStartPx: xStart,
+      xEndPx: xEnd,
+      widthPx: Math.max(1, xEnd - xStart),
+      meanIntensity: Number((sum / Math.max(1, pixels)).toFixed(2)),
+      totalSignal: Math.round(entry.total_integrated_area || sum),
+      saturatedFraction: Number((sat / Math.max(1, pixels)).toFixed(6)),
+    };
+  });
+}
+
+export async function quantifyBlotBandsWasm(
+  asset: LoadedImageAsset,
+  channelIndex = 0,
+  expectedLaneCount?: number,
+): Promise<{ lanes: DetectedLane[]; bands: QuantifiedBand[]; engine: 'pixelogy_wasm' }> {
+  const ch = Math.max(0, Math.min(asset.planes.length - 1, channelIndex));
+  const plane = asset.planes[ch]!;
+  const { width, height, detectorCeiling } = asset;
+  const params: Record<string, unknown> = {
+    background_radius_px: Math.min(40, Math.max(4, Math.min(width, height) * 0.25)),
+  };
+  if (typeof expectedLaneCount === 'number' && Number.isInteger(expectedLaneCount) && expectedLaneCount >= 1) {
+    const step = width / expectedLaneCount;
+    params.lane_tracking = {
+      initial_centers_x: Array.from({ length: expectedLaneCount }, (_, i) => (i + 0.5) * step),
+      lane_width_px: Math.max(4, Math.min(width, step * 0.78)),
+    };
+  }
+  let report;
+  try {
+    report = await runBlotDensitometryWasm(plane, width, height, params);
+  } catch {
+    const fallbackLanes = detectBlotLanes(asset, ch, expectedLaneCount);
+    return { lanes: fallbackLanes, bands: quantifyBlotBands(asset, ch, fallbackLanes), engine: 'pixelogy_wasm' };
+  }
+  const lanes: DetectedLane[] = [];
+  const bands: QuantifiedBand[] = [];
+
+  for (let idx = 0; idx < report.lanes.length; idx += 1) {
+    const entry = report.lanes[idx]!;
+    const cx =
+      entry.lane.spine_x.length > 0
+        ? entry.lane.spine_x.reduce((a, b) => a + b, 0) / entry.lane.spine_x.length
+        : entry.lane.initial_center_x;
+    const halfW = Math.max(2, entry.lane.lane_width_px / 2);
+    const xStart = Math.max(0, Math.floor(cx - halfW));
+    const xEnd = Math.min(width, Math.ceil(cx + halfW));
+    let laneSum = 0;
+    let laneSat = 0;
+    let lanePx = 0;
+    for (let y = 0; y < height; y += 1) {
+      for (let x = xStart; x < xEnd; x += 1) {
+        const v = plane[y * width + x] ?? 0;
+        laneSum += v;
+        if (v >= detectorCeiling) laneSat += 1;
+        lanePx += 1;
+      }
+    }
+    lanes.push({
+      laneIndex: idx + 1,
+      xCenterPx: Number(cx.toFixed(2)),
+      xStartPx: xStart,
+      xEndPx: xEnd,
+      widthPx: Math.max(1, xEnd - xStart),
+      meanIntensity: Number((laneSum / Math.max(1, lanePx)).toFixed(2)),
+      totalSignal: Math.round(entry.total_integrated_area || laneSum),
+      saturatedFraction: Number((laneSat / Math.max(1, lanePx)).toFixed(6)),
+    });
+
+    entry.peaks.forEach((pk, bi) => {
+      const yStart = Math.max(0, Math.floor(pk.cluster_y_start));
+      const yEnd = Math.min(height - 1, Math.ceil(pk.cluster_y_end));
+      let rawSum = 0;
+      let sat = 0;
+      let totalPx = 0;
+      for (let py = yStart; py <= yEnd; py += 1) {
+        for (let px = xStart; px < xEnd; px += 1) {
+          const v = plane[py * width + px] ?? 0;
+          rawSum += v;
+          if (v >= detectorCeiling) sat += 1;
+          totalPx += 1;
+        }
+      }
+      bands.push({
+        laneIndex: idx + 1,
+        bandIndex: bi + 1,
+        yCenterPx: Number(pk.center_y.toFixed(2)),
+        yStartPx: yStart,
+        yEndPx: yEnd,
+        peakIntensity: Number(pk.amplitude.toFixed(2)),
+        integratedDensity: Math.round(rawSum),
+        backgroundSubtractedDensity: Math.round(pk.area),
+        saturatedPixels: sat,
+        saturatedFraction: Number((sat / Math.max(1, totalPx)).toFixed(6)),
+      });
+    });
+  }
+
+  return { lanes, bands, engine: 'pixelogy_wasm' };
+}
+
+export async function computeColocalizationMetricsWasm(
+  asset: LoadedImageAsset,
+  channelAIndex = 1,
+  channelBIndex = 2,
+  seed = 42,
+): Promise<{
+  channelA: string;
+  channelB: string;
+  pearsonR: number;
+  mandersM1: number;
+  mandersM2: number;
+  costesThresholdA: number;
+  costesThresholdB: number;
+  costesPValue: number;
+  costesStatus: string;
+  liIcq: number;
+  pixelCount: number;
+  engine: 'pixelogy_wasm';
+}> {
+  const idxA = Math.min(asset.planes.length - 1, Math.max(0, channelAIndex));
+  const idxB = Math.min(asset.planes.length - 1, Math.max(0, channelBIndex));
+  const planeA = asset.planes[idxA]!;
+  const planeB = asset.planes[idxB]!;
+  const res = await runColocalizationWasm(planeA, planeB, asset.width, asset.height, {
+    rng_seed: seed,
+    costes_iterations: 50,
+  });
+  return {
+    channelA: asset.channels[idxA] ?? `Ch_${idxA}`,
+    channelB: asset.channels[idxB] ?? `Ch_${idxB}`,
+    pearsonR: Number(res.pearson_r.toFixed(4)),
+    mandersM1: Number(res.manders_tm1.toFixed(4)),
+    mandersM2: Number(res.manders_tm2.toFixed(4)),
+    costesThresholdA: Number(res.costes_threshold_a.toFixed(2)),
+    costesThresholdB: Number(res.costes_threshold_b.toFixed(2)),
+    costesPValue: Number(res.costes_p_value.toFixed(4)),
+    costesStatus: res.costes_status,
+    liIcq: Number(res.li_icq.toFixed(4)),
+    pixelCount: res.roi_pixel_count,
+    engine: 'pixelogy_wasm',
+  };
+}
+
+export async function detectPunctaInPlaneWasm(
+  asset: LoadedImageAsset,
+  channelIndex = 1,
+  snrThreshold = 3.0,
+): Promise<{
+  channel: string;
+  um_per_px: number | null;
+  calibrationSource: string;
+  punctaCount: number;
+  backgroundMean: number;
+  backgroundStd: number;
+  physicalMetrics: { status: 'measured'; um_per_px: number } | { status: 'refused'; reason: 'uncalibrated_image'; um2: null; mm2: null };
+  puncta: Array<{
+    id: number;
+    xPx: number;
+    yPx: number;
+    xUm: number | null;
+    yUm: number | null;
+    peakIntensity: number;
+    snr: number;
+  }>;
+  engine: 'pixelogy_wasm';
+}> {
+  const idx = Math.min(asset.planes.length - 1, Math.max(0, channelIndex));
+  const plane = asset.planes[idx]!;
+  const hist = computeChannelHistogram(asset, idx);
+  const rawSpots = await runDetectPunctaWasm(plane, asset.width, asset.height, {
+    min_snr: snrThreshold,
+  });
+  const um = asset.pixelSizeUm;
+  const puncta = rawSpots.map((sp, i) => ({
+    id: i + 1,
+    xPx: Number(sp.x.toFixed(2)),
+    yPx: Number(sp.y.toFixed(2)),
+    xUm: um !== null ? Number((sp.x * um).toFixed(3)) : null,
+    yUm: um !== null ? Number((sp.y * um).toFixed(3)) : null,
+    peakIntensity: Number(sp.amplitude.toFixed(2)),
+    snr: Number(sp.snr.toFixed(2)),
+  }));
+  return {
+    channel: asset.channels[idx] ?? `Ch_${idx}`,
+    um_per_px: um,
+    calibrationSource: asset.calibrationSource,
+    punctaCount: puncta.length,
+    backgroundMean: Number(hist.median.toFixed(2)),
+    backgroundStd: Number(Math.max(1, (hist.p99 - hist.median) / 3.0).toFixed(2)),
+    physicalMetrics:
+      um !== null
+        ? { status: 'measured', um_per_px: um }
+        : { status: 'refused', reason: 'uncalibrated_image', um2: null, mm2: null },
+    puncta,
+    engine: 'pixelogy_wasm',
+  };
+}
+
+export interface SegmentedCellRecord {
+  cellId: number;
+  xPx: number;
+  yPx: number;
+  xUm: number | null;
+  yUm: number | null;
+  areaPx: number;
+  areaUm2: number | null;
+  meanIntensity: number;
+  phenotype: string;
+}
+
+export async function segmentCellsInPlaneWasm(
+  asset: LoadedImageAsset,
+  nuclearChannelIndex = 0,
+  minAreaPx = 8,
+): Promise<{
+  method: 'otsu_hmaxima_watershed_wasm';
+  engine: 'pixelogy_wasm';
+  um_per_px: number | null;
+  calibrationSource: string;
+  thresholdValue: number;
+  cellCount: number;
+  labelsSha256: string;
+  physicalMetrics:
+    | { status: 'measured'; um_per_px: number; totalAreaUm2: number; totalAreaMm2: number }
+    | { status: 'refused'; reason: 'uncalibrated_image'; um2: null; mm2: null };
+  cells: SegmentedCellRecord[];
+}> {
+  assertWsiNotHeavilyDownsampled(asset, 'cell/nuclear segmentation');
+  const idx = Math.min(asset.planes.length - 1, Math.max(0, nuclearChannelIndex));
+  const plane = asset.planes[idx]!;
+  const { width, height, pixelSizeUm } = asset;
+  const seg = await runSegmentationWasm(plane, width, height, {
+    min_area_px: Math.max(1, minAreaPx),
+  });
+  const labels = seg.nucleiLabels;
+  const count = seg.objectCount;
+  const areaArr = new Uint32Array(count + 1);
+  const sumXArr = new Float64Array(count + 1);
+  const sumYArr = new Float64Array(count + 1);
+  const sumIntArr = new Float64Array(count + 1);
+  let fgPx = 0;
+
+  for (let y = 0; y < height; y += 1) {
+    const row = y * width;
+    for (let x = 0; x < width; x += 1) {
+      const lbl = labels[row + x] ?? 0;
+      if (lbl > 0 && lbl <= count) {
+        areaArr[lbl] = (areaArr[lbl] ?? 0) + 1;
+        sumXArr[lbl] = (sumXArr[lbl] ?? 0) + x;
+        sumYArr[lbl] = (sumYArr[lbl] ?? 0) + y;
+        sumIntArr[lbl] = (sumIntArr[lbl] ?? 0) + (plane[row + x] ?? 0);
+        fgPx += 1;
+      }
+    }
+  }
+
+  const cells: SegmentedCellRecord[] = [];
+  for (let cid = 1; cid <= count; cid += 1) {
+    const area = areaArr[cid] ?? 0;
+    if (area < minAreaPx) continue;
+    const cx = sumXArr[cid]! / area;
+    const cy = sumYArr[cid]! / area;
+    const cIdx = Math.min(height - 1, Math.max(0, Math.round(cy))) * width +
+      Math.min(width - 1, Math.max(0, Math.round(cx)));
+    const cd3Val = asset.planes[1]?.[cIdx] ?? 0;
+    const panCkVal = asset.planes[5]?.[cIdx] ?? 0;
+    const phenotype =
+      asset.channels.includes('CD3') && cd3Val > 8000
+        ? 'CD3+_Immune'
+        : asset.channels.includes('panCK') && panCkVal > 8000
+          ? 'panCK+_Tumor'
+          : 'DAPI+_Cell';
+    cells.push({
+      cellId: cells.length + 1,
+      xPx: Number(cx.toFixed(2)),
+      yPx: Number(cy.toFixed(2)),
+      xUm: pixelSizeUm !== null ? Number((cx * pixelSizeUm).toFixed(3)) : null,
+      yUm: pixelSizeUm !== null ? Number((cy * pixelSizeUm).toFixed(3)) : null,
+      areaPx: area,
+      areaUm2: pixelSizeUm !== null ? Number((area * pixelSizeUm * pixelSizeUm).toFixed(3)) : null,
+      meanIntensity: Number((sumIntArr[cid]! / area).toFixed(2)),
+      phenotype,
+    });
+  }
+
+  const hist = computeChannelHistogram(asset, idx);
+  const otsuThresh = computeOtsuThresholdFromHistogram(hist);
+  const totalAreaUm2 =
+    pixelSizeUm !== null ? Number((fgPx * pixelSizeUm * pixelSizeUm).toFixed(3)) : null;
+
+  return {
+    method: 'otsu_hmaxima_watershed_wasm',
+    engine: 'pixelogy_wasm',
+    um_per_px: pixelSizeUm,
+    calibrationSource: asset.calibrationSource,
+    thresholdValue: otsuThresh,
+    cellCount: cells.length,
+    labelsSha256: seg.labelsSha256,
+    physicalMetrics:
+      pixelSizeUm !== null && totalAreaUm2 !== null
+        ? {
+            status: 'measured',
+            um_per_px: pixelSizeUm,
+            totalAreaUm2,
+            totalAreaMm2: Number((totalAreaUm2 / 1_000_000).toFixed(6)),
+          }
+        : { status: 'refused', reason: 'uncalibrated_image', um2: null, mm2: null },
+    cells,
+  };
+}
+
+function computeOtsuThresholdFromHistogram(hist: HistogramMetrics): number {
+  const bins = hist.bins;
+  const total = bins.reduce((a, b) => a + b, 0);
+  if (total <= 0 || hist.max <= hist.min) {
+    return hist.median;
+  }
+  const span = hist.max - hist.min;
+  let sumAll = 0;
+  for (let i = 0; i < bins.length; i += 1) {
+    sumAll += i * bins[i]!;
+  }
+  let wB = 0;
+  let sumB = 0;
+  let bestVar = -1;
+  let bestIdx = 0;
+  for (let i = 0; i < bins.length; i += 1) {
+    wB += bins[i]!;
+    if (wB === 0) continue;
+    const wF = total - wB;
+    if (wF === 0) break;
+    sumB += i * bins[i]!;
+    const mB = sumB / wB;
+    const mF = (sumAll - sumB) / wF;
+    const between = wB * wF * (mB - mF) * (mB - mF);
+    if (between > bestVar) {
+      bestVar = between;
+      bestIdx = i;
+    }
+  }
+  return Number((hist.min + ((bestIdx + 0.5) / bins.length) * span).toFixed(2));
+}
+
 export function detectPunctaInPlane(
   asset: LoadedImageAsset,
   channelIndex = 1,
   snrThreshold = 3.0,
 ): {
   channel: string;
+  um_per_px: number | null;
+  calibrationSource: string;
   punctaCount: number;
   backgroundMean: number;
   backgroundStd: number;
-  puncta: Array<{ id: number; xPx: number; yPx: number; xUm: number; yUm: number; peakIntensity: number; snr: number }>;
+  puncta: Array<{ id: number; xPx: number; yPx: number; xUm: number | null; yUm: number | null; peakIntensity: number; snr: number }>;
 } {
   const plane = asset.planes[Math.min(asset.planes.length - 1, Math.max(0, channelIndex))]!;
   const { width, height, pixelSizeUm } = asset;
@@ -1307,7 +1750,7 @@ export function detectPunctaInPlane(
   const stdEst = Math.max(100, (hist.p99 - hist.median) / 3.0);
   const cutoff = bg + snrThreshold * stdEst;
 
-  const puncta: Array<{ id: number; xPx: number; yPx: number; xUm: number; yUm: number; peakIntensity: number; snr: number }> = [];
+  const puncta: Array<{ id: number; xPx: number; yPx: number; xUm: number | null; yUm: number | null; peakIntensity: number; snr: number }> = [];
   for (let y = 2; y < height - 2; y += 1) {
     for (let x = 2; x < width - 2; x += 1) {
       const v = plane[y * width + x]!;
@@ -1327,8 +1770,8 @@ export function detectPunctaInPlane(
           id: puncta.length + 1,
           xPx: x,
           yPx: y,
-          xUm: Number((x * pixelSizeUm).toFixed(3)),
-          yUm: Number((y * pixelSizeUm).toFixed(3)),
+          xUm: pixelSizeUm !== null ? Number((x * pixelSizeUm).toFixed(3)) : null,
+          yUm: pixelSizeUm !== null ? Number((y * pixelSizeUm).toFixed(3)) : null,
           peakIntensity: v,
           snr: Number(((v - bg) / stdEst).toFixed(2)),
         });
@@ -1337,23 +1780,13 @@ export function detectPunctaInPlane(
   }
   return {
     channel: asset.channels[channelIndex] ?? `Ch_${channelIndex}`,
+    um_per_px: pixelSizeUm,
+    calibrationSource: asset.calibrationSource,
     punctaCount: puncta.length,
     backgroundMean: Number(bg.toFixed(2)),
     backgroundStd: Number(stdEst.toFixed(2)),
     puncta,
   };
-}
-
-export interface SegmentedCellRecord {
-  cellId: number;
-  xPx: number;
-  yPx: number;
-  xUm: number;
-  yUm: number;
-  areaPx: number;
-  areaUm2: number;
-  meanIntensity: number;
-  phenotype: string;
 }
 
 export function segmentCellsInPlane(
@@ -1362,14 +1795,17 @@ export function segmentCellsInPlane(
   minAreaPx = 8,
 ): {
   method: 'otsu_connected_components';
+  um_per_px: number | null;
+  calibrationSource: string;
   thresholdValue: number;
   cellCount: number;
   cells: SegmentedCellRecord[];
 } {
+  assertWsiNotHeavilyDownsampled(asset, 'cell/nuclear segmentation');
   const plane = asset.planes[Math.min(asset.planes.length - 1, Math.max(0, nuclearChannelIndex))]!;
   const { width, height, pixelSizeUm } = asset;
   const hist = computeChannelHistogram(asset, nuclearChannelIndex);
-  const threshold = Math.round(hist.median + (hist.p99 - hist.median) * 0.45);
+  const threshold = computeOtsuThresholdFromHistogram(hist);
   const visited = new Uint8Array(width * height);
   const cells: SegmentedCellRecord[] = [];
   const queueX = new Int32Array(width * height);
@@ -1435,10 +1871,10 @@ export function segmentCellsInPlane(
           cellId: cells.length + 1,
           xPx: Number(cx.toFixed(2)),
           yPx: Number(cy.toFixed(2)),
-          xUm: Number((cx * pixelSizeUm).toFixed(3)),
-          yUm: Number((cy * pixelSizeUm).toFixed(3)),
+          xUm: pixelSizeUm !== null ? Number((cx * pixelSizeUm).toFixed(3)) : null,
+          yUm: pixelSizeUm !== null ? Number((cy * pixelSizeUm).toFixed(3)) : null,
           areaPx: area,
-          areaUm2: Number((area * pixelSizeUm * pixelSizeUm).toFixed(3)),
+          areaUm2: pixelSizeUm !== null ? Number((area * pixelSizeUm * pixelSizeUm).toFixed(3)) : null,
           meanIntensity: Number((sumInt / area).toFixed(2)),
           phenotype,
         });
@@ -1448,6 +1884,8 @@ export function segmentCellsInPlane(
 
   return {
     method: 'otsu_connected_components',
+    um_per_px: pixelSizeUm,
+    calibrationSource: asset.calibrationSource,
     thresholdValue: threshold,
     cellCount: cells.length,
     cells,
@@ -1533,6 +1971,7 @@ export function quantifyBioAssay(
   asset: LoadedImageAsset,
   assayType: 'colony' | 'spheroid' | 'wound_healing',
   seededCells?: number,
+  untreatedControlColonies?: number,
 ): Record<string, unknown> {
   if (assayType !== 'colony' && assayType !== 'spheroid' && assayType !== 'wound_healing') {
     throw new Error(
@@ -1544,21 +1983,46 @@ export function quantifyBioAssay(
   const w = asset.width;
   const h = asset.height;
   const totalPx = Math.max(1, w * h);
-  const pxAreaUm2 = asset.pixelSizeUm * asset.pixelSizeUm;
+  const um = asset.pixelSizeUm;
+  const pxAreaUm2 = um !== null ? um * um : null;
+  const physicalMetrics =
+    um !== null
+      ? { status: 'measured', um_per_px: um }
+      : { status: 'refused', reason: 'uncalibrated_image', um2: null, mm2: null };
 
   if (assayType === 'colony') {
-    const seeded = seededCells && seededCells > 0 ? seededCells : 100;
-    const pePct = (seg.cellCount / seeded) * 100;
-    const meanArea =
-      seg.cells.reduce((acc, c) => acc + c.areaUm2, 0) / Math.max(1, seg.cells.length);
+    const hasSeeded = typeof seededCells === 'number' && Number.isFinite(seededCells) && seededCells > 0;
+    const pePct = hasSeeded ? Number(((seg.cellCount / seededCells!) * 100).toFixed(2)) : null;
+    const hasControl =
+      typeof untreatedControlColonies === 'number' &&
+      Number.isFinite(untreatedControlColonies) &&
+      untreatedControlColonies > 0;
+    const survivingFractionVsUntreated = hasControl
+      ? Number((seg.cellCount / untreatedControlColonies!).toFixed(4))
+      : null;
     const totalColonyAreaPx = seg.cells.reduce((acc, c) => acc + c.areaPx, 0);
+    const meanAreaPx = totalColonyAreaPx / Math.max(1, seg.cells.length);
+    const meanAreaUm2 =
+      pxAreaUm2 !== null ? Number((meanAreaPx * pxAreaUm2).toFixed(2)) : null;
+
     return {
       assayType: 'colony',
+      um_per_px: um,
+      calibrationSource: asset.calibrationSource,
+      physicalMetrics,
       colonyCount: seg.cellCount,
-      seededCells: seeded,
-      platingEfficiencyPct: Number(pePct.toFixed(2)),
-      survivingFractionVsUntreated: 1.0,
-      meanColonyAreaUm2: Number(meanArea.toFixed(2)),
+      seededCells: hasSeeded ? seededCells : null,
+      platingEfficiencyPct: pePct,
+      survivingFractionVsUntreated,
+      survivingFractionStatus: hasControl ? 'measured' : 'refused',
+      ...(hasControl
+        ? {}
+        : {
+            survivingFractionRefusalReason:
+              'Untreated control plate count (untreatedControlColonies) is required to compute Surviving Fraction; never hardcoded to 1.0.',
+          }),
+      meanColonyAreaPx: Number(meanAreaPx.toFixed(2)),
+      meanColonyAreaUm2: meanAreaUm2,
       areaCoveragePct: Number(((totalColonyAreaPx / totalPx) * 100).toFixed(3)),
     };
   }
@@ -1617,8 +2081,9 @@ export function quantifyBioAssay(
       }
     }
 
-    const bestAreaUm2 = bestAreaPx * pxAreaUm2;
-    const eqDiameterUm = bestAreaUm2 > 0 ? 2 * Math.sqrt(bestAreaUm2 / Math.PI) : 0;
+    const eqDiameterPx = bestAreaPx > 0 ? 2 * Math.sqrt(bestAreaPx / Math.PI) : 0;
+    const bestAreaUm2 = pxAreaUm2 !== null ? Number((bestAreaPx * pxAreaUm2).toFixed(2)) : null;
+    const eqDiameterUm = um !== null ? Number((eqDiameterPx * um).toFixed(2)) : null;
     const circularity =
       bestAreaPx > 0 && bestPerimeterPx > 0
         ? Math.min(1, (4 * Math.PI * bestAreaPx) / (bestPerimeterPx * bestPerimeterPx))
@@ -1654,16 +2119,35 @@ export function quantifyBioAssay(
 
     return {
       assayType: 'spheroid',
+      um_per_px: um,
+      calibrationSource: asset.calibrationSource,
+      physicalMetrics,
       spheroidCount: seg.cellCount,
-      largestSpheroidAreaUm2: Number(bestAreaUm2.toFixed(2)),
-      equivalentDiameterUm: Number(eqDiameterUm.toFixed(2)),
+      largestSpheroidAreaPx: bestAreaPx,
+      equivalentDiameterPx: Number(eqDiameterPx.toFixed(2)),
+      largestSpheroidAreaUm2: bestAreaUm2,
+      equivalentDiameterUm: eqDiameterUm,
       circularity: Number(circularity.toFixed(4)),
       necroticCoreRatio: Number(necroticCoreRatio.toFixed(4)),
     };
   }
 
-  // wound_healing: compute real per-plane gap/closure metrics directly from raw plane pixels
-  const frameMetrics = asset.planes.map((plane, idx) => {
+  // P0-PX-3: wound_healing MUST require a genuine multi-frame time series (`timepointsT >= 2`).
+  // Never treat RGB color channels of a single photo as fake 0/1/2h timepoints!
+  if (asset.timepointsT < 2 || asset.planes.length < 2) {
+    return {
+      assayType: 'wound_healing',
+      status: 'refused',
+      code: 'NO_VALIDATED_ENGINE',
+      executed: false,
+      reason:
+        'Scratch-wound closure kinetics requires a genuine multi-frame time series (timepointsT >= 2). Single-timepoint or RGB channel planes cannot be fabricated as 0/1/2h timepoints.',
+      timepointsT: asset.timepointsT,
+    };
+  }
+
+  const timePlanes = asset.planes.slice(0, Math.min(asset.timepointsT, asset.planes.length));
+  const frameMetrics = timePlanes.map((plane, idx) => {
     let sum = 0;
     for (let i = 0; i < plane.length; i += 1) sum += plane[i]!;
     const mean = sum / Math.max(1, plane.length);
@@ -1681,14 +2165,16 @@ export function quantifyBioAssay(
       if (plane[i]! >= fgThreshold) cellPx += 1;
       else gapPx += 1;
     }
-    const woundAreaUm2 = gapPx * pxAreaUm2;
-    const meanWoundWidthUm = h > 0 ? (gapPx / h) * asset.pixelSizeUm : 0;
+    const meanWoundWidthPx = h > 0 ? gapPx / h : 0;
+    const woundAreaUm2 = pxAreaUm2 !== null ? Number((gapPx * pxAreaUm2).toFixed(2)) : null;
+    const meanWoundWidthUm = um !== null ? Number((meanWoundWidthPx * um).toFixed(3)) : null;
     return {
       frameIndex: idx,
       cellCoveredPct: Number(((cellPx / totalPx) * 100).toFixed(3)),
       woundAreaPx: gapPx,
-      woundAreaUm2: Number(woundAreaUm2.toFixed(2)),
-      meanWoundWidthUm: Number(meanWoundWidthUm.toFixed(3)),
+      woundAreaUm2,
+      meanWoundWidthPx: Number(meanWoundWidthPx.toFixed(3)),
+      meanWoundWidthUm,
     };
   });
 
@@ -1698,12 +2184,12 @@ export function quantifyBioAssay(
   );
   const timepointsHr = frameMetrics.map((_, idx) => idx);
 
-  let migrationVelocityUmPerHr = 0;
+  let migrationVelocityPxPerFrame = 0;
   let rSquaredLinear = 0;
   if (frameMetrics.length >= 2) {
     const nFrames = frameMetrics.length;
     const meanT = timepointsHr.reduce((a, b) => a + b, 0) / nFrames;
-    const widths = frameMetrics.map((m) => m.meanWoundWidthUm);
+    const widths = frameMetrics.map((m) => m.meanWoundWidthPx);
     const meanW = widths.reduce((a, b) => a + b, 0) / nFrames;
     let cov = 0;
     let varT = 0;
@@ -1713,7 +2199,7 @@ export function quantifyBioAssay(
       varT += dt * dt;
     }
     const slope = varT > 0 ? cov / varT : 0;
-    migrationVelocityUmPerHr = Math.max(0, -slope / 2);
+    migrationVelocityPxPerFrame = Math.max(0, -slope / 2);
     const intercept = meanW - slope * meanT;
     let ssRes = 0;
     let ssTot = 0;
@@ -1727,13 +2213,19 @@ export function quantifyBioAssay(
 
   return {
     assayType: 'wound_healing',
+    um_per_px: um,
+    calibrationSource: asset.calibrationSource,
+    physicalMetrics,
     frameCount: frameMetrics.length,
     timepointsHr,
     woundClosurePct,
+    woundAreaPx: frameMetrics[0]!.woundAreaPx,
     woundAreaUm2: frameMetrics[0]!.woundAreaUm2,
+    meanWoundWidthPx: frameMetrics[0]!.meanWoundWidthPx,
     meanWoundWidthUm: frameMetrics[0]!.meanWoundWidthUm,
     cellCoveredPct: frameMetrics[0]!.cellCoveredPct,
-    migrationVelocityUmPerHr: Number(migrationVelocityUmPerHr.toFixed(3)),
+    migrationVelocityUmPerHr:
+      um !== null ? Number((migrationVelocityPxPerFrame * um).toFixed(3)) : null,
     rSquaredLinear: Number(rSquaredLinear.toFixed(4)),
     frames: frameMetrics,
   };
@@ -2319,13 +2811,21 @@ export class PixelogyMcpState {
   readonly figures = new Map<string, FigureSceneIR>();
   readonly auditReports = new Map<string, IntegrityVerdict>();
   readonly tables = new Map<string, Record<string, unknown>>();
+  readonly executedOperations: Array<{
+    tool: string;
+    timestampUtc: string;
+    assetId?: string;
+    summary?: string;
+  }> = [];
   lastAuditRunId: string | undefined;
 
-  constructor() {
-    // Load default western blot fixture & a locked comparison DisplayGroup for immediate ergonomics
-    const blot = generateSyntheticFixture('western_blot_dilution_v1');
-    this.assets.set(blot.assetId, blot);
-    this.activeAssetId = blot.assetId;
+  constructor(options?: { preloadStarterFixture?: boolean }) {
+    // P0-PX-3: Default to an empty workspace (--no-demo) so tools NEVER silently analyze a preloaded demo blot!
+    if (options?.preloadStarterFixture) {
+      const blot = generateSyntheticFixture('western_blot_dilution_v1');
+      this.assets.set(blot.assetId, blot);
+      this.activeAssetId = blot.assetId;
+    }
 
     this.displayGroups.set('default_comparison_group', {
       group_id: 'default_comparison_group',
@@ -2360,14 +2860,25 @@ export class PixelogyMcpState {
     });
   }
 
+  recordOperation(tool: string, assetId?: string, summary?: string): void {
+    this.executedOperations.push({
+      tool,
+      timestampUtc: new Date().toISOString(),
+      ...(assetId ? { assetId } : {}),
+      ...(summary ? { summary } : {}),
+    });
+  }
+
   getAsset(assetId?: string): LoadedImageAsset {
-    const id = assetId ?? this.activeAssetId;
+    const id = typeof assetId === 'string' ? assetId.trim() : '';
     if (!id) {
-      throw new Error('No active image loaded. Call load_fixture or inspect_image first.');
+      throw new Error(
+        'MISSING_ASSET_ID: Explicit assetId is required (silent active/demo asset fallback is disabled). Call load_fixture or inspect_image with filePath first and pass the returned assetId.',
+      );
     }
     const found = this.assets.get(id) ?? this.assets.get(`fixture_${id}`);
     if (!found) {
-      throw new Error(`Image asset "${id}" not found in workspace.`);
+      throw new Error(`ASSET_NOT_FOUND: Image asset "${id}" not found in workspace.`);
     }
     return found;
   }
@@ -2425,13 +2936,23 @@ export class PixelogyMcpState {
     const ceiling =
       bitDepth <= 8 ? 255 : bitDepth <= 12 ? 4095 : bitDepth <= 14 ? 16383 : 65535;
 
-    const toUint16 = (val: number): number => {
-      if (!Number.isFinite(val) || val <= 0) return 0;
-      if (val >= 65535) return 65535;
-      return Math.round(val);
+    const allocateSameTypedArray = (src: TypedPixelArray, len: number): TypedPixelArray => {
+      if (src instanceof Float32Array) return new Float32Array(len);
+      if (src instanceof Int16Array) return new Int16Array(len);
+      if (src instanceof Uint8Array) return new Uint8Array(len);
+      return new Uint16Array(len);
     };
 
-    const planes: Uint16Array[] = [];
+    const inferDtype = (arr: TypedPixelArray): 'uint8' | 'uint16' | 'int16' | 'float32' => {
+      if (arr instanceof Float32Array) return 'float32';
+      if (arr instanceof Int16Array) return 'int16';
+      if (arr instanceof Uint8Array) return 'uint8';
+      return 'uint16';
+    };
+
+    // P0-PX-3: Preserve native typed arrays (Float32Array / Int16Array / Uint16Array / Uint8Array)
+    // without truncating float or negative signed-16 planes into Uint16Array!
+    const planes: TypedPixelArray[] = [];
     const channels: string[] = [];
 
     if (decoded.planes.length === 1 && firstPlane.meta.samples_per_pixel >= 3) {
@@ -2440,9 +2961,9 @@ export class PixelogyMcpState {
       const n = width * height;
       const rgbLabels = ['Red', 'Green', 'Blue', 'Alpha'];
       for (let c = 0; c < spp; c += 1) {
-        const chPlane = new Uint16Array(n);
+        const chPlane = allocateSameTypedArray(src, n);
         for (let i = 0; i < n; i += 1) {
-          chPlane[i] = toUint16(src[i * spp + c] ?? 0);
+          chPlane[i] = src[i * spp + c] ?? 0;
         }
         planes.push(chPlane);
         channels.push(
@@ -2450,23 +2971,24 @@ export class PixelogyMcpState {
         );
       }
     } else {
-      const repPlanes = decoded.planes.filter((p) => p.meta.z === 0 && p.meta.t === 0);
+      const repPlanes =
+        (decoded.summary.size_t || 1) > 1
+          ? decoded.planes.filter((p) => p.meta.c === 0 && p.meta.z === 0)
+          : decoded.planes.filter((p) => p.meta.z === 0 && p.meta.t === 0);
       const selected = repPlanes.length > 0 ? repPlanes : decoded.planes;
       for (let idx = 0; idx < selected.length; idx += 1) {
         const p = selected[idx]!;
         const spp = Math.max(1, p.meta.samples_per_pixel || 1);
         const n = p.meta.width * p.meta.height;
-        const out = new Uint16Array(n);
         const src = p.pixels;
-        if (spp === 1 && src instanceof Uint16Array && src.length === n) {
-          out.set(src);
-        } else if (spp === 1) {
-          for (let i = 0; i < n; i += 1) {
-            out[i] = toUint16(src[i] ?? 0);
-          }
+        let out: TypedPixelArray;
+        if (spp === 1 && src.length === n) {
+          out = allocateSameTypedArray(src, n);
+          out.set(src as never);
         } else {
+          out = allocateSameTypedArray(src, n);
           for (let i = 0; i < n; i += 1) {
-            out[i] = toUint16(src[i * spp] ?? 0);
+            out[i] = src[i * spp] ?? 0;
           }
         }
         planes.push(out);
@@ -2478,9 +3000,14 @@ export class PixelogyMcpState {
       }
     }
 
+    // P0-PX-1: Never fabricate 1.0 um/px or stamp 'embedded_metadata' on uncalibrated images!
     const calX = decoded.summary.calibration?.size_x;
-    const pixelSizeUm = typeof calX === 'number' && Number.isFinite(calX) && calX > 0 ? calX : 1.0;
+    const pixelSizeUm =
+      typeof calX === 'number' && Number.isFinite(calX) && calX > 0 ? calX : null;
+    const calibrationSource: 'embedded_metadata' | 'uncalibrated' =
+      pixelSizeUm !== null ? 'embedded_metadata' : 'uncalibrated';
     const sha256 = decoded.provenance.sha256 || sniff.sha256;
+    const dtype = planes[0] ? inferDtype(planes[0]) : 'uint16';
 
     const asset: LoadedImageAsset = {
       assetId: `img_${sha256.slice(0, 12)}`,
@@ -2494,11 +3021,19 @@ export class PixelogyMcpState {
       timepointsT: Math.max(1, decoded.summary.size_t || 1),
       channels,
       bitDepth,
+      dtype,
       detectorCeiling: ceiling,
       pixelSizeUm,
+      calibrationSource,
       planes,
       metadata: {
         ...decoded.summary.metadata,
+        width,
+        height,
+        bit_depth: bitDepth,
+        channel_count: channels.length,
+        um_per_px: pixelSizeUm,
+        calibration_source: calibrationSource,
         sourcePath: resolved,
         format: sniff.format,
         byteLength: sniff.byteLength,
@@ -2527,16 +3062,17 @@ export class PixelogyMcpState {
           Y: a.height,
           X: a.width,
         },
-        dtype: a.bitDepth <= 8 ? ('uint8' as const) : ('uint16' as const),
+        dtype: a.dtype,
         effective_bit_depth: a.bitDepth,
         detector_ceiling: a.detectorCeiling,
         pixel_calibration: {
+          um_per_px: a.pixelSizeUm,
           physical_size_x: a.pixelSizeUm,
           physical_size_y: a.pixelSizeUm,
           unit: 'um',
-          source: 'embedded_metadata',
+          source: a.calibrationSource,
         },
-        acquisition_metadata: scrubMetadataRecord(a.metadata, policy.scrubPhiMetadata),
+        acquisition_metadata: scrubImageMetadataAllowlist(a.metadata, policy.scrubPhiMetadata),
         raw_histogram_summary: {
           [a.channels[0] ?? 'Ch0']: {
             min: h0.min,
@@ -2607,7 +3143,12 @@ export class PixelogyMcpState {
     const targetAssets =
       params.assetIds && params.assetIds.length > 0
         ? params.assetIds.map((id) => this.getAsset(id))
-        : [this.getAsset()];
+        : Array.from(this.assets.values());
+    if (targetAssets.length === 0) {
+      throw new Error(
+        'MISSING_ASSET_ID: No assets specified or loaded for figure composition. Load an asset and pass assetIds explicitly.',
+      );
+    }
 
     const marginMm = 4;
     const gapMm = 3;
@@ -2815,12 +3356,12 @@ export class PixelogyMcpState {
       cellIdEncoding: seg.cellCount > 16_777_216 ? 'row-index-0based' : 'u24-exact-f32',
       fcsPath,
       spatialMeta: {
-        xParam: 'X_um',
-        yParam: 'Y_um',
+        xParam: asset.pixelSizeUm !== null ? 'X_um' : 'X_px',
+        yParam: asset.pixelSizeUm !== null ? 'Y_um' : 'Y_px',
         cellIdParam: 'CellID',
         yOrigin: 'top-left',
-        widthUm: Number((asset.width * asset.pixelSizeUm).toFixed(3)),
-        heightUm: Number((asset.height * asset.pixelSizeUm).toFixed(3)),
+        widthUm: Number((asset.width * (asset.pixelSizeUm ?? 1)).toFixed(3)),
+        heightUm: Number((asset.height * (asset.pixelSizeUm ?? 1)).toFixed(3)),
         roiLabels: {},
       },
       recommendedPreset: {

@@ -391,6 +391,9 @@ pub struct IhcScoringParams {
     /// explicit `cell_class_mask` is supplied (default `45`).
     #[serde(default = "default_ihc_immune_max_area")]
     pub pdl1_immune_max_area_px: usize,
+    /// Optional physical pixel size in µm/px (`None` = uncalibrated; physical mm² & cells/mm² stay `None`).
+    #[serde(default, alias = "pixel_size_um")]
+    pub um_per_px: Option<f64>,
 }
 
 impl Default for IhcScoringParams {
@@ -414,6 +417,7 @@ impl Default for IhcScoringParams {
             membrane_incomplete_fraction: default_ihc_incomplete_frac(),
             her2_positive_cutoff_pct: default_ihc_her2_cutoff(),
             pdl1_immune_max_area_px: default_ihc_immune_max_area(),
+            um_per_px: None,
         }
     }
 }
@@ -498,6 +502,12 @@ pub struct IhcScoringReport {
     pub her2: Option<Her2Summary>,
     pub allred: Option<AllredSummary>,
     pub pdl1: Option<PdL1Summary>,
+    /// Physical calibration in µm/px (`None` when uncalibrated; physical mm² & density remain `None`).
+    pub um_per_px: Option<f64>,
+    pub calibration_source: String,
+    pub tissue_area_mm2: Option<f64>,
+    pub cells_per_mm2: Option<f64>,
+    pub positive_cells_per_mm2: Option<f64>,
     pub cells: Vec<IhcCellRecord>,
     pub report_sha256: String,
 }
@@ -1075,6 +1085,21 @@ pub fn analyze_ihc_scoring(
         dig.push_f64(p.cps);
     }
 
+    let valid_um_per_px = params.um_per_px.filter(|v| v.is_finite() && *v > 0.0);
+    let px_area_mm2 = valid_um_per_px.map(|u| (u * u) / 1_000_000.0);
+    let tissue_area_mm2 = px_area_mm2.map(|a| (tissue_area_px as f64) * a);
+    let cells_per_mm2 = tissue_area_mm2
+        .filter(|&a| a > 0.0)
+        .map(|a| (total_cells as f64) / a);
+    let positive_cells_per_mm2 = tissue_area_mm2
+        .filter(|&a| a > 0.0)
+        .map(|a| (positive_cell_count as f64) / a);
+    let calibration_source = if valid_um_per_px.is_some() {
+        "calibrated".to_string()
+    } else {
+        "uncalibrated".to_string()
+    };
+
     Ok(IhcScoringReport {
         ruo_notice: RUO_NOTICE.to_string(),
         mode: params.mode,
@@ -1096,6 +1121,11 @@ pub fn analyze_ihc_scoring(
         her2,
         allred,
         pdl1,
+        um_per_px: valid_um_per_px,
+        calibration_source,
+        tissue_area_mm2,
+        cells_per_mm2,
+        positive_cells_per_mm2,
         cells,
         report_sha256: dig.finish(),
     })

@@ -66,6 +66,84 @@ use pixelogy_engine::tracking::{track_objects_lap, TrackedDetection, TrackingPar
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
+/// Safe decoded byte ceiling inside 32-bit WebAssembly linear memory (96 MiB raw pixels).
+/// Prevents `RuntimeError: unreachable` OOM traps when large images (e.g. 8000x6000 RGB = 144 MiB
+/// raw / >1.1 GiB f64 working buffers) are passed into browser/Node WASM.
+pub const MAX_WASM_DECODED_BYTES: u64 = 96 * 1024 * 1024;
+/// Safe single-plane pixel ceiling for WASM 2D analysis kernels (32M pixels).
+pub const MAX_WASM_ANALYSIS_PIXELS: u64 = 32_000_000;
+
+/// Pure-Rust check verifying that a 2D image buffer fits within safe WebAssembly memory bounds.
+pub fn check_wasm_buffer_budget(
+    width: usize,
+    height: usize,
+    samples_per_pixel: usize,
+    bytes_per_sample: usize,
+) -> Result<(), String> {
+    let pixels = (width as u64).checked_mul(height as u64).ok_or_else(|| {
+        format!("WASM_MEMORY_LIMIT_EXCEEDED: image dimensions {width}x{height} overflow u64")
+    })?;
+    let spp = samples_per_pixel.max(1) as u64;
+    let bps = bytes_per_sample.max(1) as u64;
+    let raw_bytes = pixels
+        .checked_mul(spp)
+        .and_then(|v| v.checked_mul(bps))
+        .ok_or_else(|| {
+            format!("WASM_MEMORY_LIMIT_EXCEEDED: image byte size {width}x{height}x{spp}x{bps} overflows u64")
+        })?;
+    if pixels > MAX_WASM_ANALYSIS_PIXELS || raw_bytes > MAX_WASM_DECODED_BYTES {
+        let mib = (raw_bytes as f64) / (1024.0 * 1024.0);
+        return Err(format!(
+            "WASM_MEMORY_LIMIT_EXCEEDED: image {width}x{height} ({pixels} px, ~{mib:.1} MiB raw) exceeds WebAssembly safe ceiling ({MAX_WASM_ANALYSIS_PIXELS} px / {} MiB). Use native Desktop, pixelogy-hpc, or tiled pyramid streaming.",
+            MAX_WASM_DECODED_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+
+/// Inspect PNG/TIFF header dimensions before decoding so oversized inputs fail cleanly
+/// with a structured error rather than triggering a WASM `unreachable` OOM trap.
+pub fn preflight_decode_bytes_budget(bytes: &[u8]) -> Result<(), String> {
+    // 1. PNG IHDR header: signature (8) + length (4) + "IHDR" (4) + width (4) + height (4) + depth (1) + color_type (1)
+    if bytes.len() >= 26
+        && bytes[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+        && &bytes[12..16] == b"IHDR"
+    {
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
+        let bit_depth = bytes[24];
+        let color_type = bytes[25];
+        let spp = match color_type {
+            0 | 3 => 1usize,
+            2 => 3usize,
+            4 => 2usize,
+            6 => 4usize,
+            _ => 3usize,
+        };
+        let bps = if bit_depth > 8 { 2usize } else { 1usize };
+        return check_wasm_buffer_budget(width, height, spp, bps);
+    }
+
+    // 2. Classic TIFF / BigTIFF IFD0 header inspection
+    if let Ok(info) = pixelogy_codecs::tiff_io::inspect_tiff_ifd0(bytes) {
+        let is_svs = info
+            .image_description
+            .as_deref()
+            .is_some_and(|d| d.contains("Aperio Image Library"));
+        if !is_svs {
+            let bps = ((usize::from(info.bits_per_sample).max(8)) + 7) / 8;
+            return check_wasm_buffer_budget(
+                info.width as usize,
+                info.height as usize,
+                usize::from(info.samples_per_pixel.max(1)),
+                bps,
+            );
+        }
+    }
+
+    Ok(())
+}
+
 fn to_js_err(err: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&err.to_string())
 }
@@ -75,6 +153,11 @@ fn validate_2d_len(width: usize, height: usize, actual_len: usize) -> Result<usi
         .checked_mul(height)
         .filter(|&n| n > 0)
         .ok_or_else(|| JsValue::from_str(&format!("invalid 2D dimensions {width}x{height}")))?;
+    if (expected as u64) > MAX_WASM_ANALYSIS_PIXELS {
+        return Err(JsValue::from_str(&format!(
+            "WASM_MEMORY_LIMIT_EXCEEDED: 2D plane {width}x{height} ({expected} px) exceeds WebAssembly safe ceiling ({MAX_WASM_ANALYSIS_PIXELS} px). Use tiled analysis or pixelogy-hpc."
+        )));
+    }
     if actual_len != expected {
         return Err(JsValue::from_str(&format!(
             "buffer length {actual_len} does not match {width}x{height} ({expected})"
@@ -640,6 +723,7 @@ pub fn decode_bytes_wasm(
     bytes: &[u8],
     filename_hint: Option<String>,
 ) -> Result<WasmDecodedImage, JsValue> {
+    preflight_decode_bytes_budget(bytes).map_err(to_js_err)?;
     let inner = decode_bytes(bytes, filename_hint.as_deref()).map_err(to_js_err)?;
     let provenance = hash_decoded_image(&inner);
     Ok(WasmDecodedImage {
@@ -655,6 +739,7 @@ pub fn decode_bytes_for_display_wasm(
     bytes: &[u8],
     filename_hint: Option<String>,
 ) -> Result<WasmDecodedImage, JsValue> {
+    preflight_decode_bytes_budget(bytes).map_err(to_js_err)?;
     let (inner, png_alpha) =
         decode_bytes_with_png_alpha(bytes, filename_hint.as_deref()).map_err(to_js_err)?;
     let provenance = hash_decoded_image(&inner);
@@ -1094,6 +1179,7 @@ pub fn run_histology_deconvolution_interleaved(
             rgb.len()
         )));
     }
+    check_wasm_buffer_budget(width, height, samples_per_pixel, 1).map_err(to_js_err)?;
     let params: HistologyParams = parse_partial_params(params_json)?;
     let inner = analyze_histology_interleaved_rgb(rgb, samples_per_pixel, width, height, &params)
         .map_err(to_js_err)?;
@@ -2242,5 +2328,28 @@ mod native_tests {
         // Verify-bytes MUST still reject expectedSha256: null!
         let m: OnnxModelManifest = serde_json::from_str(&template_json).unwrap();
         assert!(pixelogy_engine::onnx::verify_model_manifest_and_bytes(&m, b"dummy").is_err());
+    }
+
+    #[test]
+    fn wasm_memory_budget_rejects_oversized_8000x6000_cleanly_without_panic() {
+        let err = check_wasm_buffer_budget(8000, 6000, 3, 1).unwrap_err();
+        assert!(err.contains("WASM_MEMORY_LIMIT_EXCEEDED"), "err={err}");
+
+        // Valid 2048x2048 RGB8 (12 MiB, 4.19M px) must pass
+        assert!(check_wasm_buffer_budget(2048, 2048, 3, 1).is_ok());
+
+        // Synthetic PNG IHDR declaring 8000x6000 8-bit RGB must fail preflight cleanly
+        let mut fake_png = vec![0u8; 32];
+        fake_png[0..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        fake_png[12..16].copy_from_slice(b"IHDR");
+        fake_png[16..20].copy_from_slice(&8000u32.to_be_bytes());
+        fake_png[20..24].copy_from_slice(&6000u32.to_be_bytes());
+        fake_png[24] = 8; // bit depth
+        fake_png[25] = 2; // RGB
+        let png_err = preflight_decode_bytes_budget(&fake_png).unwrap_err();
+        assert!(
+            png_err.contains("WASM_MEMORY_LIMIT_EXCEEDED"),
+            "png_err={png_err}"
+        );
     }
 }

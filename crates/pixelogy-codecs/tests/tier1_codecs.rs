@@ -3046,3 +3046,81 @@ fn test_wsi_pyramid_inspection_and_bounded_tile_streaming() {
         assert_eq!(l0_tile.pixels.byte_len(), 512 * 512 * 3);
     }
 }
+
+#[test]
+fn test_svs_structural_pyramid_rejects_blank_description_barcode_and_untiled_wsi_associated_ifds() {
+    // Construct a 640x480 tiled SVS base (>512px) with:
+    // - IFD 1: untiled 320x240 thumbnail (blank description) -> rejected
+    // - IFD 2: tiled 320x240 true pyramid level (same 4:3 aspect ratio) -> accepted
+    // - IFD 3: tiled 320x80 barcode/label with blank description (4:1 aspect != 4:3) -> rejected
+    // - IFD 4: untiled 160x120 macro with blank description -> rejected because base > 512px
+    let make_tiled_page = |w: u32, h: u32, tw: u32, th: u32, desc: Option<&str>| -> TiffWritePage {
+        let cols = w.div_ceil(tw);
+        let rows = h.div_ceil(th);
+        let tile = vec![180u8; (tw * th * 3) as usize];
+        let tiles = vec![tile; (cols * rows) as usize];
+        TiffWritePage {
+            width: w,
+            height: h,
+            bits_per_sample: 8,
+            samples_per_pixel: 3,
+            sample_format: 1,
+            photometric: 2,
+            compression: 1,
+            predictor: 1,
+            description: desc.map(str::to_string),
+            raw_strip_data: Vec::new(),
+            tile_size: Some((tw, th)),
+            tiles: Some(tiles),
+            extra_tags: BTreeMap::new(),
+            sub_ifds: Vec::new(),
+        }
+    };
+
+    let base = make_tiled_page(
+        640,
+        480,
+        64,
+        64,
+        Some("Aperio Image Library v12.0|MPP = 0.5|AppMag = 20|User = DR_JANE_DOE|Filename = MRN_9988776.svs"),
+    );
+    let untiled_thumb =
+        TiffWritePage::from_u8(320, 240, 3, &vec![200u8; 320 * 240 * 3], None).unwrap();
+    let valid_lvl1 = make_tiled_page(320, 240, 64, 64, None);
+    let blank_barcode = make_tiled_page(320, 80, 64, 64, None);
+    let untiled_macro =
+        TiffWritePage::from_u8(160, 120, 3, &vec![210u8; 160 * 120 * 3], None).unwrap();
+
+    let svs_bytes = encode_tiff_pages(
+        &[base, untiled_thumb, valid_lvl1, blank_barcode, untiled_macro],
+        false,
+    )
+    .unwrap();
+
+    let dec = decode_bytes(&svs_bytes, Some("slide.svs")).unwrap();
+    assert_eq!(dec.format, DetectedFormat::AperioSvs);
+    assert_eq!(
+        dec.pyramid_levels.len(),
+        2,
+        "only Level 0 (640x480) and structural tiled Level 1 (320x240) should be classified as pyramid levels"
+    );
+    assert_eq!(dec.pyramid_levels[0].ifd_index, Some(0));
+    assert_eq!(dec.pyramid_levels[1].ifd_index, Some(2));
+    assert_eq!(
+        dec.metadata.get("svs.downsampled_fallback").map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        dec.metadata.get("svs.downsample_factor").map(String::as_str),
+        Some("1.000000")
+    );
+    assert_eq!(
+        dec.metadata.get("svs.effective_um_per_px").map(String::as_str),
+        Some("0.500000")
+    );
+
+    let levels =
+        pixelogy_codecs::inspect_pyramid_levels_bytes(&svs_bytes, Some("slide.svs")).unwrap();
+    assert_eq!(levels.len(), 2);
+    assert_eq!(levels[1].ifd_index, Some(2));
+}

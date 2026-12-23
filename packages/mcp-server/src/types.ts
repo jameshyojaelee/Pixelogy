@@ -116,8 +116,10 @@ export interface McpServerOptions {
   localVisionEndpoint?: string;
   /** Optional host identifier to inform privacy gating (e.g. 'local_ollama', 'claude_desktop'). */
   clientHost?: string;
-  /** Optional explicit workspace root directory. */
+  /** Optional explicit workspace root directory (required for local filesystem reads). */
   workspaceRoot?: string;
+  /** Opt-in flag to preload starter Western blot demo fixture (default false: `--no-demo`). */
+  preloadStarterFixture?: boolean;
 }
 
 export interface ToolExecutionContext {
@@ -127,4 +129,6 @@ export interface ToolExecutionContext {
   clientHost: string;
   isLocalLoopbackVisionCaller: boolean;
   workspaceRoot?: string;
+  /** Optional hash-bound per-image approval set for <=512px stripped QC thumbnails under Summary-Only. */
+  approvedThumbnailSha256?: Set<string>;
 }

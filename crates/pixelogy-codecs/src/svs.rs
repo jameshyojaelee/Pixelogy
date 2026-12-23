@@ -1,12 +1,57 @@
 use crate::error::CodecError;
 use crate::tiff_io::{
-    decode_ifd_plane, decode_ifd_tile, estimate_ifd_decoded_bytes, TiffDocument,
+    decode_ifd_plane, decode_ifd_tile, estimate_ifd_decoded_bytes, TiffDocument, TiffIfd,
     MAX_DECODED_IMAGE_BYTES, TAG_IMAGE_DESCRIPTION,
 };
 use crate::types::{
     ChannelMeta, DecodedImage, DetectedFormat, ImagePlane, PhysicalCalibration, PyramidLevelMeta,
 };
 use std::collections::BTreeMap;
+
+/// Structural WSI pyramid level classification for Aperio `.svs` IFDs.
+///
+/// Rejects associated images (`label`, `macro`, `overview`, `thumbnail`), untiled IFDs on
+/// real whole-slide images (`base > 512 px`), and any IFD whose aspect ratio deviates by more
+/// than 5% from Level 0 (catching blank-description barcode/macro pages).
+pub(crate) fn is_structural_svs_pyramid_level(
+    base: &TiffIfd,
+    ifd: &TiffIfd,
+    idx: usize,
+    desc_lower: &str,
+) -> bool {
+    if desc_lower.contains("label")
+        || desc_lower.contains("macro")
+        || desc_lower.contains("overview")
+        || desc_lower.contains("thumbnail")
+    {
+        return false;
+    }
+    if idx == 1 && !ifd.is_tiled() {
+        return false;
+    }
+    if ifd.width == 0 || ifd.height == 0 || ifd.width >= base.width || ifd.height >= base.height {
+        return false;
+    }
+    // Real whole-slide pathology images (>512px) store pyramid tiers strictly as tiled IFDs.
+    // Untiled pages on WSI slides are associated images (label/macro/thumbnail), even when
+    // ImageDescription is blank or stripped.
+    if (base.width > 512 || base.height > 512) && !ifd.is_tiled() {
+        return false;
+    }
+    // Aspect ratio parity against Level 0 (<= 5% relative tolerance or <= 1.5 px integer-rounding slack).
+    let expected_w_from_y =
+        f64::from(base.width) * (f64::from(ifd.height) / f64::from(base.height));
+    let expected_h_from_x =
+        f64::from(base.height) * (f64::from(ifd.width) / f64::from(base.width));
+    if !expected_w_from_y.is_finite() || !expected_h_from_x.is_finite() {
+        return false;
+    }
+    let w_ok =
+        (f64::from(ifd.width) - expected_w_from_y).abs() <= (expected_w_from_y * 0.05).max(1.5);
+    let h_ok =
+        (f64::from(ifd.height) - expected_h_from_x).abs() <= (expected_h_from_x * 0.05).max(1.5);
+    w_ok && h_ok
+}
 
 /// Parse Aperio `.svs` pipe-delimited `ImageDescription` metadata into a sorted key-value map.
 pub fn parse_aperio_description(desc: &str) -> BTreeMap<String, String> {
@@ -68,6 +113,7 @@ pub fn decode_svs(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         base.calibration_from_resolution(bytes)
     };
 
+    let base_calibration_um = calibration.size_x;
     let mut pyramid_levels = vec![PyramidLevelMeta {
         level: 0,
         width: base.width,
@@ -77,7 +123,6 @@ pub fn decode_svs(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         ifd_index: Some(0),
     }];
     let mut associated = Vec::new();
-    let mut thumbnail_ifd_index: Option<usize> = None;
 
     for (idx, ifd) in doc.ifds.iter().enumerate().skip(1) {
         let d = ifd
@@ -88,10 +133,11 @@ pub fn decode_svs(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
             associated.push(format!("label({}x{},ifd={idx})", ifd.width, ifd.height));
         } else if d.contains("macro") {
             associated.push(format!("macro({}x{},ifd={idx})", ifd.width, ifd.height));
-        } else if idx == 1 && !ifd.is_tiled() {
-            thumbnail_ifd_index = Some(idx);
+        } else if d.contains("overview") {
+            associated.push(format!("overview({}x{},ifd={idx})", ifd.width, ifd.height));
+        } else if d.contains("thumbnail") || (idx == 1 && !ifd.is_tiled()) {
             associated.push(format!("thumbnail({}x{},ifd={idx})", ifd.width, ifd.height));
-        } else if ifd.width < base.width && ifd.height < base.height {
+        } else if is_structural_svs_pyramid_level(base, ifd, idx, &d) {
             let level = pyramid_levels.len();
             pyramid_levels.push(PyramidLevelMeta {
                 level,
@@ -101,18 +147,22 @@ pub fn decode_svs(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
                 tile_height: ifd.tile_height,
                 ifd_index: Some(idx),
             });
+        } else {
+            associated.push(format!(
+                "unclassified_associated({}x{},ifd={idx})",
+                ifd.width, ifd.height
+            ));
         }
     }
 
-    // Select the highest-resolution pyramid IFD that fits within MAX_DECODED_IMAGE_BYTES.
-    // Level 0 is always tried first when it fits; gigapixel slides (>512 MiB at Level 0)
-    // automatically fall back to the highest-resolution pyramid level (or thumbnail) that fits.
-    let mut candidates: Vec<(Option<usize>, usize, u64)> = pyramid_levels
+    // Select the highest-resolution validated pyramid IFD that fits within MAX_DECODED_IMAGE_BYTES.
+    // Never fall back to untiled thumbnail/associated images.
+    let mut candidates: Vec<(usize, usize, u64)> = pyramid_levels
         .iter()
         .filter_map(|pl| {
             let ifd_idx = pl.ifd_index?;
             let area = u64::from(pl.width).saturating_mul(u64::from(pl.height));
-            Some((Some(pl.level), ifd_idx, area))
+            Some((pl.level, ifd_idx, area))
         })
         .collect();
     candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
@@ -125,24 +175,23 @@ pub fn decode_svs(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
                 .and_then(estimate_ifd_decoded_bytes)
                 .is_some_and(|b| b <= MAX_DECODED_IMAGE_BYTES)
         })
-        .map(|&(lvl, ifd_idx, _)| (lvl, ifd_idx))
-        .or_else(|| {
-            thumbnail_ifd_index.and_then(|ifd_idx| {
-                doc.ifds
-                    .get(ifd_idx)
-                    .and_then(estimate_ifd_decoded_bytes)
-                    .filter(|&b| b <= MAX_DECODED_IMAGE_BYTES)
-                    .map(|_| (None, ifd_idx))
-            })
-        });
+        .map(|&(lvl, ifd_idx, _)| (lvl, ifd_idx));
 
-    let (chosen_level, chosen_ifd_idx) = selected.ok_or(CodecError::OutOfBounds)?;
+    let (chosen_level, chosen_ifd_idx) = selected.ok_or_else(|| {
+        CodecError::UnsupportedFormat(
+            "SVS pyramid levels exceed single-plane decode limit (512 MiB) and no valid reduced pyramid level fits; use tiled read_pyramid_tile_path on Level 0".to_string(),
+        )
+    })?;
     let chosen_ifd = &doc.ifds[chosen_ifd_idx];
-    let plane_label = match chosen_level {
-        Some(lvl) => format!("SVS Level {lvl}"),
-        None => "SVS Thumbnail Fallback".to_string(),
-    };
+    let plane_label = format!("SVS Level {chosen_level}");
     let baseline_plane = decode_ifd_plane(bytes, chosen_ifd, 0, 0, 0, Some(plane_label))?;
+
+    let downsample_factor = if chosen_ifd.width > 0 {
+        (f64::from(base.width) / f64::from(chosen_ifd.width)).max(1.0)
+    } else {
+        1.0
+    };
+    let downsampled_fallback = chosen_level > 0 || chosen_ifd.width != base.width || chosen_ifd.height != base.height;
 
     if chosen_ifd.width != base.width || chosen_ifd.height != base.height {
         if let (Some(sx), true) = (calibration.size_x, chosen_ifd.width > 0) {
@@ -191,15 +240,26 @@ pub fn decode_svs(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
     metadata.insert("svs.ifd_count".to_string(), doc.ifds.len().to_string());
     metadata.insert(
         "svs.decoded_pyramid_level".to_string(),
-        match chosen_level {
-            Some(lvl) => lvl.to_string(),
-            None => "thumbnail".to_string(),
-        },
+        chosen_level.to_string(),
     );
     metadata.insert(
         "svs.decoded_ifd_index".to_string(),
         chosen_ifd_idx.to_string(),
     );
+    metadata.insert(
+        "svs.downsample_factor".to_string(),
+        format!("{downsample_factor:.6}"),
+    );
+    metadata.insert(
+        "svs.downsampled_fallback".to_string(),
+        if downsampled_fallback { "true" } else { "false" }.to_string(),
+    );
+    if let Some(base_um) = base_calibration_um {
+        metadata.insert("svs.full_res_um_per_px".to_string(), format!("{base_um:.6}"));
+    }
+    if let Some(eff_um) = calibration.size_x {
+        metadata.insert("svs.effective_um_per_px".to_string(), format!("{eff_um:.6}"));
+    }
     metadata.insert("svs.full_res_width".to_string(), base.width.to_string());
     metadata.insert("svs.full_res_height".to_string(), base.height.to_string());
     if !associated.is_empty() {

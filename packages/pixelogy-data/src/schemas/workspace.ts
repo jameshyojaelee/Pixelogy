@@ -38,6 +38,7 @@ export const RawHistogramSummarySchema = z.object({
 export type RawHistogramSummary = z.infer<typeof RawHistogramSummarySchema>;
 
 export const PixelCalibrationSchema = z.object({
+  um_per_px: z.number().finite().positive().nullable().optional(),
   physical_size_x: z.number().finite().positive().nullable().optional(),
   physical_size_y: z.number().finite().positive().nullable().optional(),
   physical_size_z: z.number().finite().positive().nullable().optional(),

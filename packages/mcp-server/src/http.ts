@@ -20,6 +20,7 @@ import {
   isAllowedHostHeader,
   isAllowedOriginHeader,
   removeDesktopRuntimeFile,
+  rotateMcpToken,
   verifyBearerToken,
   writeDesktopRuntimeFile,
 } from './security.js';
@@ -255,7 +256,10 @@ export async function startMcpHttpServer(
   const maxBodyBytes = options?.maxBodyBytes ?? 4 * 1024 * 1024;
 
   const mcpServer = options?.server ?? new PixelogyMcpServer(options);
-  const ensured = ensureMcpToken(mcpServer.pixelogyHomeDir);
+  // P0-PX-7: Rotate bearer token per launch (0600 atomic write) unless caller passed an explicit token
+  const ensured = options?.bearerToken
+    ? ensureMcpToken(mcpServer.pixelogyHomeDir)
+    : rotateMcpToken(mcpServer.pixelogyHomeDir);
   const token = options?.bearerToken ?? ensured.token;
 
   let boundPort = preferredPort;

@@ -504,6 +504,7 @@ export interface IhcScoringParams {
   membrane_incomplete_fraction?: number;
   her2_positive_cutoff_pct?: number;
   pdl1_immune_max_area_px?: number;
+  um_per_px?: number | null;
 }
 
 export interface IhcCellRecord {
@@ -573,6 +574,11 @@ export interface IhcScoringReport {
   her2: Her2Summary | null;
   allred: AllredSummary | null;
   pdl1: PdL1Summary | null;
+  um_per_px: number | null;
+  calibration_source: string;
+  tissue_area_mm2: number | null;
+  cells_per_mm2: number | null;
+  positive_cells_per_mm2: number | null;
   cells: IhcCellRecord[];
   report_sha256: string;
 }

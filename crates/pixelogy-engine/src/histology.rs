@@ -94,6 +94,9 @@ pub struct HistologyParams {
     /// Optional cytoplasmic/membranous ring width in pixels around segmented nuclei (`0` = nuclear only).
     #[serde(default)]
     pub cytoplasm_ring_px: usize,
+    /// Optional physical pixel size in µm/px (`None` = uncalibrated; physical mm² & density stay `None`).
+    #[serde(default, alias = "pixel_size_um")]
+    pub um_per_px: Option<f64>,
 }
 
 impl Default for HistologyParams {
@@ -109,6 +112,7 @@ impl Default for HistologyParams {
             min_nucleus_area_px: default_min_nuc_area(),
             nuclei_h_maxima_h: default_h_max(),
             cytoplasm_ring_px: 0,
+            um_per_px: None,
         }
     }
 }
@@ -221,6 +225,12 @@ pub struct HistologyReport {
     pub allred_score: u8,
     pub mean_stain1_od_tissue: f64,
     pub mean_stain2_od_tissue: f64,
+    /// Physical calibration in µm/px (`None` when uncalibrated; physical area/density remain `None`).
+    pub um_per_px: Option<f64>,
+    pub calibration_source: String,
+    pub tissue_area_mm2: Option<f64>,
+    pub positive_area_mm2: Option<f64>,
+    pub nuclei_per_mm2: Option<f64>,
 }
 
 /// Complete brightfield histology analysis bundle including unmixed OD planes and segmentation masks.
@@ -828,6 +838,19 @@ pub fn analyze_histology_rgb(
         allred_scores(positive_area_pct, pixel_tier_counts)
     };
 
+    let valid_um_per_px = params.um_per_px.filter(|v| v.is_finite() && *v > 0.0);
+    let px_area_mm2 = valid_um_per_px.map(|u| (u * u) / 1_000_000.0);
+    let tissue_area_mm2 = px_area_mm2.map(|a| (tissue_area_px as f64) * a);
+    let positive_area_mm2 = px_area_mm2.map(|a| (positive_area_px as f64) * a);
+    let nuclei_per_mm2 = tissue_area_mm2
+        .filter(|&a| a > 0.0)
+        .map(|a| (nuclei_count as f64) / a);
+    let calibration_source = if valid_um_per_px.is_some() {
+        "calibrated".to_string()
+    } else {
+        "uncalibrated".to_string()
+    };
+
     let report = HistologyReport {
         preset: params.preset,
         width,
@@ -860,6 +883,11 @@ pub fn analyze_histology_rgb(
         } else {
             0.0
         },
+        um_per_px: valid_um_per_px,
+        calibration_source,
+        tissue_area_mm2,
+        positive_area_mm2,
+        nuclei_per_mm2,
     };
 
     Ok(HistologyAnalysisResult {
@@ -1025,5 +1053,83 @@ mod tests {
             estimate_stain_vectors_from_rgb([255.0, 255.0, 255.0], [115.0, 68.0, 34.0], None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_histology_and_ihc_reports_compute_mm2_only_when_calibrated() {
+        let w = 40usize;
+        let h = 40usize;
+        let mut r = vec![250.0_f64; w * h];
+        let mut g = vec![250.0_f64; w * h];
+        let mut b = vec![250.0_f64; w * h];
+        for y in 10..30 {
+            for x in 10..30 {
+                let idx = y * w + x;
+                r[idx] = 120.0;
+                g[idx] = 80.0;
+                b[idx] = 60.0;
+            }
+        }
+
+        let uncal = analyze_histology_rgb(&r, &g, &b, w, h, &HistologyParams::default()).unwrap();
+        assert_eq!(uncal.report.um_per_px, None);
+        assert_eq!(uncal.report.calibration_source, "uncalibrated");
+        assert_eq!(uncal.report.tissue_area_mm2, None);
+        assert_eq!(uncal.report.positive_area_mm2, None);
+        assert_eq!(uncal.report.nuclei_per_mm2, None);
+
+        let cal = analyze_histology_rgb(
+            &r,
+            &g,
+            &b,
+            w,
+            h,
+            &HistologyParams {
+                um_per_px: Some(0.5),
+                ..HistologyParams::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cal.report.um_per_px, Some(0.5));
+        assert_eq!(cal.report.calibration_source, "calibrated");
+        // 20x20 = 400 tissue pixels * (0.5 um)^2 = 100 um^2 = 1e-4 mm^2
+        let expected_mm2 = (cal.report.tissue_area_px as f64) * 0.25 / 1_000_000.0;
+        assert!((cal.report.tissue_area_mm2.unwrap() - expected_mm2).abs() < 1e-12);
+
+        // Verify IhcScoringReport physical area & density calibration parity
+        let rf: Vec<f32> = r.iter().map(|&v| v as f32).collect();
+        let gf: Vec<f32> = g.iter().map(|&v| v as f32).collect();
+        let bf: Vec<f32> = b.iter().map(|&v| v as f32).collect();
+        let ihc_uncal = crate::pathology::analyze_ihc_scoring(
+            &rf,
+            &gf,
+            &bf,
+            w,
+            h,
+            None,
+            None,
+            &crate::pathology::IhcScoringParams::default(),
+        )
+        .unwrap();
+        assert_eq!(ihc_uncal.um_per_px, None);
+        assert_eq!(ihc_uncal.tissue_area_mm2, None);
+        assert_eq!(ihc_uncal.cells_per_mm2, None);
+
+        let ihc_cal = crate::pathology::analyze_ihc_scoring(
+            &rf,
+            &gf,
+            &bf,
+            w,
+            h,
+            None,
+            None,
+            &crate::pathology::IhcScoringParams {
+                um_per_px: Some(0.5),
+                ..crate::pathology::IhcScoringParams::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ihc_cal.um_per_px, Some(0.5));
+        assert!(ihc_cal.tissue_area_mm2.unwrap() > 0.0);
     }
 }

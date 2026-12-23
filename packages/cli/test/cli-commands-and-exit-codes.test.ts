@@ -602,4 +602,68 @@ describe('@pixelogy/cli deterministic exit codes (0/2/3/4/5) and subcommands', (
     expect(negMinNcc.exitCode).toBe(EXIT_CODES.USAGE_OR_SCHEMA);
     expect(negMinNcc.envelope.error?.code).toBe('INVALID_MIN_NCC');
   });
+
+  it('P0-PX-5: recipe run fails non-zero on unsupported ops, honors expectedLanes, and executes segment.watershed', async () => {
+    const dir = makeTempDir();
+
+    // 1. Unsupported/unimplemented recipe step MUST fail non-zero (never silent ok: true!)
+    const unsupportedPath = path.join(dir, 'unsupported.recipe.json');
+    fs.writeFileSync(
+      unsupportedPath,
+      JSON.stringify({
+        schemaVersion: 'bioimg-recipe-v1',
+        recipeId: 'rcp_unsupported',
+        name: 'Unsupported Step Test',
+        createdAt: '2026-12-23T00:00:00Z',
+        engineVersion: '0.2.0',
+        steps: [{ stepId: 's1', op: 'segment.objects3d', params: {} }],
+      }),
+    );
+    const badRes = await runCli(['recipe', 'run', unsupportedPath, '--json'], { cwd: dir });
+    expect(badRes.exitCode).toBe(EXIT_CODES.USAGE_OR_SCHEMA);
+    expect(badRes.envelope.error?.code).toBe('UNSUPPORTED_RECIPE_STEP');
+
+    // 2. blot.detectLanes honors explicit `expectedLanes: 1` (never silently ignores it and returns 8!)
+    const oneLanePath = path.join(dir, 'one-lane.recipe.json');
+    fs.writeFileSync(
+      oneLanePath,
+      JSON.stringify({
+        schemaVersion: 'bioimg-recipe-v1',
+        recipeId: 'rcp_one_lane',
+        name: 'Single Lane Honor Test',
+        createdAt: '2026-12-23T00:00:00Z',
+        engineVersion: '0.2.0',
+        steps: [{ stepId: 's1', op: 'blot.detectLanes', params: { expectedLanes: 1 } }],
+      }),
+    );
+    const oneLaneRes = await runCli(['recipe', 'run', oneLanePath, '--json'], { cwd: dir });
+    expect(oneLaneRes.exitCode).toBe(EXIT_CODES.OK);
+    const oneLaneSteps = (oneLaneRes.envelope.data as { executedSteps: Array<{ laneCount: number }> })
+      .executedSteps;
+    expect(oneLaneSteps[0]!.laneCount).toBe(1);
+
+    // 3. segment.watershed executes real WASM nuclear watershed and returns cellCount + labelsSha256
+    const segPath = path.join(dir, 'watershed.recipe.json');
+    fs.writeFileSync(
+      segPath,
+      JSON.stringify({
+        schemaVersion: 'bioimg-recipe-v1',
+        recipeId: 'rcp_watershed',
+        name: 'Watershed Exec Test',
+        createdAt: '2026-12-23T00:00:00Z',
+        engineVersion: '0.2.0',
+        steps: [{ stepId: 's1', op: 'segment.watershed', params: { minAreaPx: 8 } }],
+      }),
+    );
+    const segRes = await runCli(
+      ['recipe', 'run', segPath, '--fixture', 'confocal_4ch_3d_v1', '--json'],
+      { cwd: dir },
+    );
+    expect(segRes.exitCode).toBe(EXIT_CODES.OK);
+    const segStep = (
+      segRes.envelope.data as { executedSteps: Array<{ cellCount: number; labelsSha256: string }> }
+    ).executedSteps[0]!;
+    expect(segStep.cellCount).toBeGreaterThanOrEqual(8);
+    expect(segStep.labelsSha256).toMatch(/^[0-9a-f]{64}$/);
+  });
 });

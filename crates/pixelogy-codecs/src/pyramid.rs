@@ -171,8 +171,13 @@ fn collect_tiff_pyramid_levels(
             }
             let is_reduced = (ifd.new_subfile_type & 1) != 0;
             let include = if is_aperio {
-                // Aperio SVS pyramid levels are downsampled IFDs after IFD 0 (excluding thumbnail/label/macro)
-                true
+                // Aperio SVS pyramid levels must pass structural aspect-ratio & WSI tiling checks
+                // so blank-description label/macro/overview pages are never exposed as pyramid levels.
+                let d = ifd
+                    .tag_ascii(bytes, TAG_IMAGE_DESCRIPTION)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                crate::svs::is_structural_svs_pyramid_level(base, ifd, idx, &d)
             } else if is_qptiff {
                 let d = ifd
                     .tag_ascii(bytes, TAG_IMAGE_DESCRIPTION)
@@ -299,7 +304,7 @@ fn collect_tiff_pyramid_levels_reader<R: Read + Seek>(
             }
             let is_reduced = (ifd.new_subfile_type & 1) != 0;
             let include = if is_aperio {
-                true
+                crate::svs::is_structural_svs_pyramid_level(base, ifd, idx, &d)
             } else if is_qptiff {
                 is_reduced || d.contains("reducedresolution")
             } else {

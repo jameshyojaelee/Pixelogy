@@ -7,10 +7,12 @@ pub mod quantify;
 pub mod slurm;
 pub mod v2_commands;
 
-use crate::batch::run_batch_cohort;
+use crate::batch::{run_batch_cohort_with_options, BatchRunOptions};
 use crate::exit_codes::{CliError, EXIT_OK};
 use crate::export::{run_export_figure, FigureExportFormat};
-use crate::quantify::{run_audit_command, run_quantification, QuantMode};
+use crate::quantify::{
+    run_audit_command, run_quantification_with_options, QuantMode, QuantifyOptions, StainOption,
+};
 use crate::slurm::detect_process_slurm_resources;
 use crate::v2_commands::{
     run_models_command, run_scan_manuscript_command, run_v2_command, ModelsAction,
@@ -65,6 +67,15 @@ pub enum HpcCommand {
         /// Scientific quantification mode.
         #[arg(long, value_enum)]
         mode: QuantMode,
+        /// Explicit brightfield histology stain preset (`he`, `hdab`, `haec`, `fast_red_fast_blue_dab`).
+        #[arg(long, value_enum)]
+        stain: Option<StainOption>,
+        /// Optional validated Pixelogy recipe JSON file controlling lane/segmentation/stain parameters.
+        #[arg(long)]
+        recipe: Option<PathBuf>,
+        /// Optional output file prefix to write `<prefix>_labels.u32` and Okabe-Ito `<prefix>_overlay.png`.
+        #[arg(long)]
+        mask_out_prefix: Option<PathBuf>,
     },
     /// Run the 11-rule Reviewer #2 Scientific Integrity Auditor (exit code 4 on ERROR).
     Audit {
@@ -88,6 +99,12 @@ pub enum HpcCommand {
         /// Directory where per-item JSON results and cohort manifest are written.
         #[arg(long)]
         out: PathBuf,
+        /// Explicit brightfield histology stain preset (`he`, `hdab`, `haec`, `fast_red_fast_blue_dab`).
+        #[arg(long, value_enum)]
+        stain: Option<StainOption>,
+        /// Optional validated Pixelogy recipe JSON file applied across cohort items.
+        #[arg(long)]
+        recipe: Option<PathBuf>,
         /// Permit exit code 0 even when audited items trigger integrity ERRORs.
         #[arg(long)]
         allow_flagged: bool,
@@ -271,8 +288,20 @@ pub fn execute_cli(cli: HpcCli) -> Result<(String, i32), CliError> {
                 Ok((text, EXIT_OK))
             }
         },
-        HpcCommand::Quantify { input, mode } => {
-            let output = run_quantification(&input, mode)?;
+        HpcCommand::Quantify {
+            input,
+            mode,
+            stain,
+            recipe,
+            mask_out_prefix,
+        } => {
+            let opts = QuantifyOptions {
+                stain,
+                recipe_path: recipe,
+                mask_output_prefix: mask_out_prefix,
+                ..QuantifyOptions::default()
+            };
+            let output = run_quantification_with_options(&input, mode, &opts)?;
             let text = if cli.json {
                 serde_json::to_string_pretty(&output)?
             } else {
@@ -314,6 +343,8 @@ pub fn execute_cli(cli: HpcCli) -> Result<(String, i32), CliError> {
             shard_index,
             shard_count,
             out,
+            stain,
+            recipe,
             allow_flagged,
         } => {
             let resources = detect_process_slurm_resources(
@@ -322,7 +353,13 @@ pub fn execute_cli(cli: HpcCli) -> Result<(String, i32), CliError> {
                 shard_index,
                 shard_count,
             )?;
-            let (summary, code) = run_batch_cohort(&manifest, &out, &resources, allow_flagged)?;
+            let batch_opts = BatchRunOptions {
+                stain,
+                recipe_path: recipe,
+                allow_flagged,
+            };
+            let (summary, code) =
+                run_batch_cohort_with_options(&manifest, &out, &resources, &batch_opts)?;
             let text = if cli.json {
                 serde_json::to_string_pretty(&summary)?
             } else {

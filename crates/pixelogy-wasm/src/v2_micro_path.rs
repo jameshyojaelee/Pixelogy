@@ -231,6 +231,7 @@ pub fn run_ihc_scoring_json(
     cell_class_mask: Option<Vec<u8>>,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 3, 1).map_err(to_js_err)?;
     let params: IhcScoringParams = parse_partial_params(params_json)?;
     let report = analyze_ihc_scoring(
         r,
