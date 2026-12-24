@@ -52,7 +52,171 @@ import { detectLanesWasm } from '../lib/data'
 import type { Session, Studio } from '../studio'
 import { IconButton, spring, Toggle } from './Shell'
 import { preview, stainPlane } from './Viewport'
-import { type PersonalCliBridgeStatus } from '@pixelogy/core'
+import {
+  CLI_EFFORT_OPTIONS,
+  CLI_MODEL_PRESETS,
+  CLAUDE_SCIENCE_QUICK_PICKS,
+  CUSTOM_MODEL_SENTINEL,
+  DIRECT_API_EFFORT_OPTIONS,
+  DIRECT_API_MODEL_PRESETS,
+  LOCAL_VISION_MODEL_PRESETS,
+  OPENROUTER_CLAUDE_SCIENCE_QUICK_PICKS,
+  getClaudeScienceNotice,
+  isPresetModel,
+  isSafeAiModelId,
+  type AiEffortLevel,
+  type AiEffortOption,
+  type AiModelPreset,
+  type PersonalAiCliId,
+  type PersonalCliBridgeStatus,
+} from '@pixelogy/core'
+import { cliLabelToId, cloudLabelToProviderId } from '../lib/aiPrefs'
+
+function GroupedModelSelect({
+  presets,
+  value,
+  customActive,
+  ariaLabel,
+  onSelect,
+}: {
+  presets: ReadonlyArray<AiModelPreset>
+  value: string
+  customActive: boolean
+  ariaLabel: string
+  onSelect: (nextValue: string, nextCustom: boolean) => void
+}) {
+  const isCustom = customActive || (value !== '' && !isPresetModel(presets, value))
+  const selectValue = isCustom ? CUSTOM_MODEL_SENTINEL : value
+
+  const groups = useMemo(() => {
+    const ordered: Array<{ label: string | null; items: AiModelPreset[] }> = []
+    const byName = new Map<string, AiModelPreset[]>()
+    for (const preset of presets) {
+      const key = preset.group ?? ''
+      if (!byName.has(key)) {
+        const items: AiModelPreset[] = []
+        byName.set(key, items)
+        ordered.push({ label: preset.group ?? null, items })
+      }
+      byName.get(key)!.push(preset)
+    }
+    return ordered
+  }, [presets])
+
+  return (
+    <select
+      aria-label={ariaLabel}
+      value={selectValue}
+      onChange={(e) => {
+        const next = e.target.value
+        if (next === CUSTOM_MODEL_SENTINEL) {
+          onSelect(value, true)
+        } else {
+          onSelect(next, false)
+        }
+      }}
+    >
+      {groups.map((grp, idx) =>
+        grp.label ? (
+          <optgroup key={`${grp.label}-${idx}`} label={grp.label}>
+            {grp.items.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </optgroup>
+        ) : (
+          grp.items.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))
+        ),
+      )}
+      <option value={CUSTOM_MODEL_SENTINEL}>Custom model ID…</option>
+    </select>
+  )
+}
+
+function EffortSelect({
+  options,
+  value,
+  ariaLabel,
+  emptyLabel,
+  onChange,
+}: {
+  options: ReadonlyArray<AiEffortOption>
+  value: AiEffortLevel
+  ariaLabel: string
+  emptyLabel: string
+  onChange: (next: AiEffortLevel) => void
+}) {
+  if (options.length === 0) {
+    return (
+      <select aria-label={ariaLabel} value="default" disabled>
+        <option value="default">{emptyLabel}</option>
+      </select>
+    )
+  }
+  return (
+    <select
+      aria-label={ariaLabel}
+      value={value}
+      onChange={(e) => onChange(e.target.value as AiEffortLevel)}
+    >
+      {options.map((opt) => (
+        <option key={opt.value} value={opt.value}>
+          {opt.label}
+        </option>
+      ))}
+    </select>
+  )
+}
+
+function ClaudeScienceBanner({
+  provider,
+  model,
+  onPickModel,
+  alwaysShowQuickPicks = false,
+}: {
+  provider: string
+  model: string
+  onPickModel: (nextModel: string) => void
+  alwaysShowQuickPicks?: boolean
+}) {
+  const notice = getClaudeScienceNotice(provider, model)
+  const isOpenRouter = provider.trim().toLowerCase() === 'openrouter'
+  const isClaudeProvider =
+    provider === 'claude' ||
+    provider === 'Claude CLI (Sub)' ||
+    provider === 'Anthropic' ||
+    provider === 'OpenRouter'
+  if (!isClaudeProvider || (!notice && !alwaysShowQuickPicks)) return null
+
+  const picks = isOpenRouter ? OPENROUTER_CLAUDE_SCIENCE_QUICK_PICKS : CLAUDE_SCIENCE_QUICK_PICKS
+
+  return (
+    <div className={'ai-science-notice ' + (notice?.severity === 'warn' ? 'warn' : '')}>
+      <small>
+        {notice
+          ? notice.message
+          : 'Science quick picks: Claude 5.5 and Claude 5 series avoid extra bio/science safety warnings seen on 5.6 models.'}
+      </small>
+      <div className="ai-chip-row">
+        {picks.map((pick) => (
+          <button
+            key={pick.value}
+            type="button"
+            className={model === pick.value ? 'active' : ''}
+            onClick={() => onPickModel(pick.value)}
+          >
+            {pick.shortLabel}
+          </button>
+        ))}
+      </div>
+    </div>
+  )
+}
 
 export function Privacy({ u }: { u: Studio }) {
   return (
@@ -112,6 +276,12 @@ function Subscriptions({ u, openLocal }: { u: Studio; openLocal: () => void }) {
   const [show, reveal] = useState(false)
   const [status, setStatus] = useState('Checking…')
   const [cliStatus, setCliStatus] = useState<PersonalCliBridgeStatus | null>(null)
+  const [configCli, setConfigCli] = useState<PersonalAiCliId>('claude')
+  const [customCliMode, setCustomCliMode] = useState<Record<PersonalAiCliId, boolean>>({
+    claude: false,
+    codex: false,
+    gemini: false,
+  })
   const privacy =
     u.privacy === 'Air-gapped' ? 'airgapped' : u.privacy === 'Metrics only' ? 'metrics_only' : 'open'
   function setup(id: string) {
@@ -247,8 +417,7 @@ function Subscriptions({ u, openLocal }: { u: Studio; openLocal: () => void }) {
                   className="secondary"
                   disabled={u.privacy === 'Air-gapped'}
                   onClick={() => {
-                    u.setProvider(cliToolLabel(cli))
-                    u.setModel('')
+                    u.connectAiProvider(cliToolLabel(cli))
                     u.setPanel('Copilot')
                   }}
                 >
@@ -260,8 +429,7 @@ function Subscriptions({ u, openLocal }: { u: Studio; openLocal: () => void }) {
                 key={m}
                 className="secondary"
                 onClick={() => {
-                  u.setProvider('Ollama')
-                  u.setModel(m)
+                  u.connectAiProvider('Ollama', m)
                   u.setPanel('Copilot')
                 }}
               >
@@ -296,8 +464,7 @@ function Subscriptions({ u, openLocal }: { u: Studio; openLocal: () => void }) {
                     className="secondary"
                     disabled={u.privacy === 'Air-gapped'}
                     onClick={() => {
-                      u.setProvider(label)
-                      u.setModel('')
+                      u.connectAiProvider(label)
                       u.setPanel('Copilot')
                     }}
                   >
@@ -306,6 +473,93 @@ function Subscriptions({ u, openLocal }: { u: Studio; openLocal: () => void }) {
                 )
               })}
           </div>
+        </div>
+      )}
+      {(localOrigin || isTauriDesktop()) && (
+        <div className="card stack">
+          <div className="row">
+            <strong>Personal CLI model &amp; effort</strong>
+            <div className="segment">
+              {(['claude', 'codex', 'gemini'] as const).map((cli) => (
+                <button
+                  key={cli}
+                  type="button"
+                  className={configCli === cli ? 'active' : ''}
+                  onClick={() => setConfigCli(cli)}
+                >
+                  {cli === 'claude' ? 'Claude' : cli === 'codex' ? 'Codex' : 'Gemini'}
+                </button>
+              ))}
+            </div>
+          </div>
+          {(() => {
+            const selectedModel = u.aiPrefs.cliModels[configCli]
+            const selectedEffort = u.aiPrefs.cliEfforts[configCli]
+            const presets = CLI_MODEL_PRESETS[configCli]
+            const showCustomInput =
+              customCliMode[configCli] || (selectedModel !== '' && !isPresetModel(presets, selectedModel))
+            const invalidModel = selectedModel.trim() !== '' && !isSafeAiModelId(selectedModel.trim())
+            return (
+              <>
+                <div className="model-picker-grid">
+                  <label className="model-picker-field">
+                    <span>Model</span>
+                    <GroupedModelSelect
+                      presets={presets}
+                      value={selectedModel}
+                      customActive={customCliMode[configCli]}
+                      ariaLabel="Subscription CLI model"
+                      onSelect={(nextVal, nextCustom) => {
+                        setCustomCliMode((prev) => ({ ...prev, [configCli]: nextCustom }))
+                        if (!nextCustom) u.setCliModel(configCli, nextVal)
+                      }}
+                    />
+                  </label>
+                  <label className="model-picker-field">
+                    <span>Effort</span>
+                    <EffortSelect
+                      options={CLI_EFFORT_OPTIONS[configCli]}
+                      value={selectedEffort}
+                      ariaLabel="Subscription CLI effort"
+                      emptyLabel="Default (CLI N/A)"
+                      onChange={(nextEffort) => u.setCliEffort(configCli, nextEffort)}
+                    />
+                  </label>
+                </div>
+                {showCustomInput && (
+                  <input
+                    className="mono"
+                    aria-label="Custom CLI model ID"
+                    placeholder={
+                      configCli === 'claude'
+                        ? 'e.g. claude-sonnet-5-5, claude-opus-5, claude-sonnet-4-5-20250929'
+                        : configCli === 'codex'
+                          ? 'e.g. gpt-5.4, gpt-5.3-codex'
+                          : 'e.g. gemini-4-neon, gemini-3.8-flash'
+                    }
+                    value={selectedModel}
+                    onChange={(e) => u.setCliModel(configCli, e.target.value)}
+                  />
+                )}
+                {invalidModel && (
+                  <small className="danger">
+                    Invalid model ID. Start with a letter or digit and use only letters, digits, or . _ : / @ -
+                  </small>
+                )}
+                {configCli === 'claude' && (
+                  <ClaudeScienceBanner
+                    provider="claude"
+                    model={selectedModel}
+                    alwaysShowQuickPicks
+                    onPickModel={(nextModel) => {
+                      setCustomCliMode((prev) => ({ ...prev, claude: false }))
+                      u.setCliModel('claude', nextModel)
+                    }}
+                  />
+                )}
+              </>
+            )
+          })()}
         </div>
       )}
       <div className="steps">
@@ -397,9 +651,16 @@ function Direct({ u }: { u: Studio }) {
     [provider, setProvider] = useState('OpenAI')
   const [models, setModels] = useState<string[]>([]),
     [status, setStatus] = useState('')
-  const [model, setModel] = useState(''),
+  const [model, setModel] = useState(() => u.aiPrefs.cloudModels.openai),
+    [effort, setEffort] = useState<AiEffortLevel>(() => u.aiPrefs.cloudEfforts.openai),
+    [customCloudMode, setCustomCloudMode] = useState(false),
     [key, setKey] = useState('')
   const [retry, refresh] = useState(0)
+
+  const cloudId = cloudLabelToProviderId(provider) ?? 'openai'
+  const cloudPresets = DIRECT_API_MODEL_PRESETS[cloudId]
+  const cloudEffortOpts = DIRECT_API_EFFORT_OPTIONS[cloudId]
+  const invalidCloudModel = model.trim() !== '' && !isSafeAiModelId(model.trim())
 
   useEffect(() => {
     const stop = new AbortController()
@@ -422,9 +683,8 @@ function Direct({ u }: { u: Studio }) {
     return () => stop.abort()
   }, [runtime, retry])
 
-  function connect(nextProvider: string, nextModel: string) {
-    u.setProvider(nextProvider)
-    u.setModel(nextModel)
+  function connect(nextProvider: string, nextModel: string, nextEffort?: AiEffortLevel) {
+    u.connectAiProvider(nextProvider, nextModel, nextEffort)
     u.setPanel('Copilot')
   }
 
@@ -464,9 +724,15 @@ function Direct({ u }: { u: Studio }) {
         aria-label="Cloud provider"
         value={provider}
         onChange={(e) => {
-          setProvider(e.target.value)
+          const nextProvider = e.target.value
+          const nextId = cloudLabelToProviderId(nextProvider) ?? 'openai'
+          const savedModel = u.aiPrefs.cloudModels[nextId]
+          const savedEffort = u.aiPrefs.cloudEfforts[nextId]
+          setProvider(nextProvider)
           setKey('')
-          setModel('')
+          setModel(savedModel)
+          setEffort(savedEffort)
+          setCustomCloudMode(savedModel !== '' && !isPresetModel(DIRECT_API_MODEL_PRESETS[nextId], savedModel))
         }}
       >
         {Object.keys(cloud).map((p) => (
@@ -480,7 +746,65 @@ function Direct({ u }: { u: Studio }) {
         value={key}
         onChange={(e) => setKey(e.target.value)}
       />
-      <input placeholder="Model ID" value={model} onChange={(e) => setModel(e.target.value)} />
+      <div className="model-picker-grid">
+        <label className="model-picker-field">
+          <span>Model preset</span>
+          <GroupedModelSelect
+            presets={cloudPresets}
+            value={model}
+            customActive={customCloudMode}
+            ariaLabel="Cloud model preset"
+            onSelect={(nextVal, nextCustom) => {
+              setCustomCloudMode(nextCustom)
+              if (!nextCustom) {
+                setModel(nextVal)
+                u.setCloudModel(cloudId, nextVal)
+              }
+            }}
+          />
+        </label>
+        <label className="model-picker-field">
+          <span>Effort</span>
+          <EffortSelect
+            options={cloudEffortOpts}
+            value={effort}
+            ariaLabel="Cloud reasoning effort"
+            emptyLabel="Model Default"
+            onChange={(nextEffort) => {
+              setEffort(nextEffort)
+              u.setCloudEffort(cloudId, nextEffort)
+            }}
+          />
+        </label>
+      </div>
+      <input
+        className="mono"
+        placeholder="Model ID"
+        value={model}
+        onChange={(e) => {
+          const nextVal = e.target.value
+          setModel(nextVal)
+          setCustomCloudMode(nextVal !== '' && !isPresetModel(cloudPresets, nextVal))
+          if (nextVal.trim()) u.setCloudModel(cloudId, nextVal.trim())
+        }}
+      />
+      {invalidCloudModel && (
+        <small className="danger">
+          Invalid model ID. Start with a letter or digit and use only letters, digits, or . _ : / @ -
+        </small>
+      )}
+      {(provider === 'Anthropic' || provider === 'OpenRouter') && (
+        <ClaudeScienceBanner
+          provider={provider}
+          model={model}
+          alwaysShowQuickPicks
+          onPickModel={(nextModel) => {
+            setCustomCloudMode(false)
+            setModel(nextModel)
+            u.setCloudModel(cloudId, nextModel)
+          }}
+        />
+      )}
       <p className="small-note">
         <Lock />
         Stored in browser session storage. Requests send the key to {provider} for authentication. API charges
@@ -489,10 +813,13 @@ function Direct({ u }: { u: Studio }) {
       <div className="row">
         <button
           className="primary"
-          disabled={u.privacy === 'Air-gapped' || !key.trim() || !model.trim()}
+          disabled={u.privacy === 'Air-gapped' || !key.trim() || !model.trim() || invalidCloudModel}
           onClick={() => {
+            const trimmed = model.trim()
             sessionStorage.setItem('key-' + provider, key.trim())
-            connect(provider, model.trim())
+            u.setCloudModel(cloudId, trimmed)
+            u.setCloudEffort(cloudId, effort)
+            connect(provider, trimmed, effort)
           }}
         >
           Use {provider}
@@ -974,7 +1301,12 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
     [text, write] = useState('')
   const [png, setPng] = useState(''),
     [vision, setVision] = useState(false),
-    [busy, setBusy] = useState(false)
+    [busy, setBusy] = useState(false),
+    [customCopilotModel, setCustomCopilotModel] = useState(false)
+
+  useEffect(() => {
+    setCustomCopilotModel(false)
+  }, [provider])
 
   const latestAnswer = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -1065,7 +1397,7 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
         vision && allow ? png : undefined,
         controller.signal,
         undefined,
-        { systemPrompt: bundle.systemPrompt, maxTokens: 1600 },
+        { systemPrompt: bundle.systemPrompt, maxTokens: 1600, effort: u.effort },
       )
       const parsed = parseCopilotTurnResponse(raw)
       if (parsed.draftText && !parsed.draftText.text.includes('[N = ? biological replicates]')) {
@@ -1155,6 +1487,7 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
           vision && allow ? png : undefined,
           controller.signal,
           facts,
+          { effort: u.effort },
         )
         const parsedTurn = parseCopilotTurnResponse(raw)
         answer = parsedTurn.summary
@@ -1206,16 +1539,109 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
           (c): c is 'claude' | 'codex' | 'gemini' => c === 'claude' || c === 'codex' || c === 'gemini',
         )
 
+  const activeCliId = cliLabelToId(provider)
+  const activeCloudId = cloudLabelToProviderId(provider)
+  const activeIsLocal = Object.hasOwn(local, provider)
+  const copilotModelPresets: ReadonlyArray<AiModelPreset> = useMemo(() => {
+    if (activeCliId) return CLI_MODEL_PRESETS[activeCliId]
+    if (activeCloudId) return DIRECT_API_MODEL_PRESETS[activeCloudId]
+    if (activeIsLocal) {
+      const detectedOpts: AiModelPreset[] = (provider === 'Ollama' ? u.ollama : []).map((name) => ({
+        value: name,
+        label: name,
+        group: 'Installed locally',
+      }))
+      const seen = new Set(detectedOpts.map((o) => o.value))
+      const extras = LOCAL_VISION_MODEL_PRESETS.filter((p) => !seen.has(p.value))
+      return [...detectedOpts, ...extras]
+    }
+    return []
+  }, [activeCliId, activeCloudId, activeIsLocal, provider, u.ollama])
+
+  const copilotEffortOptions: ReadonlyArray<AiEffortOption> = activeCliId
+    ? CLI_EFFORT_OPTIONS[activeCliId]
+    : activeCloudId
+      ? DIRECT_API_EFFORT_OPTIONS[activeCloudId]
+      : []
+
+  const showCopilotCustomInput =
+    !guided &&
+    (customCopilotModel ||
+      (u.model !== '' && !isPresetModel(copilotModelPresets, u.model)))
+  const invalidCopilotModel = !guided && u.model.trim() !== '' && !isSafeAiModelId(u.model.trim())
+  const missingRequiredModel = !guided && !activeCliId && u.model.trim() === ''
+  const modelReady = !invalidCopilotModel && !missingRequiredModel
+
+  const activeModelSummary = guided
+    ? 'Guided local actions · no model'
+    : (u.model.trim() || 'CLI Default') +
+      (u.effort !== 'default' ? ` · effort: ${u.effort}` : activeCliId ? ' · Personal CLI' : '')
+
   return (
     <div className="stack">
       <button className="option" onClick={() => u.setPanel('AI Studio')}>
         <Plug />
         <div>
           <strong>{guided ? 'Connect your AI' : provider}</strong>
-          <small>{guided ? 'Guided local actions · no model' : u.model || 'Personal subscription CLI'}</small>
+          <small>{activeModelSummary}</small>
         </div>
         <ChevronRight />
       </button>
+      {!guided && (
+        <div className="card stack">
+          <div className="model-picker-grid">
+            <label className="model-picker-field">
+              <span>Model</span>
+              <GroupedModelSelect
+                presets={copilotModelPresets}
+                value={u.model}
+                customActive={customCopilotModel}
+                ariaLabel="Copilot model"
+                onSelect={(nextVal, nextCustom) => {
+                  setCustomCopilotModel(nextCustom)
+                  if (!nextCustom) u.setModel(nextVal)
+                }}
+              />
+            </label>
+            <label className="model-picker-field">
+              <span>Effort</span>
+              <EffortSelect
+                options={copilotEffortOptions}
+                value={u.effort}
+                ariaLabel="Copilot reasoning effort"
+                emptyLabel={activeCliId === 'gemini' ? 'Default (CLI N/A)' : 'Model Default'}
+                onChange={(nextEffort) => u.setEffort(nextEffort)}
+              />
+            </label>
+          </div>
+          {showCopilotCustomInput && (
+            <input
+              className="mono"
+              aria-label="Custom Copilot model ID"
+              placeholder={
+                activeCliId === 'claude' || activeCloudId === 'anthropic'
+                  ? 'Custom model ID (e.g. claude-sonnet-5-5, claude-opus-5)'
+                  : 'Custom model ID'
+              }
+              value={u.model}
+              onChange={(e) => u.setModel(e.target.value)}
+            />
+          )}
+          {invalidCopilotModel && (
+            <small className="danger">
+              Invalid model ID. Start with a letter or digit and use only letters, digits, or . _ : / @ -
+            </small>
+          )}
+          <ClaudeScienceBanner
+            provider={provider}
+            model={u.model}
+            onPickModel={(nextModel) => {
+              setCustomCopilotModel(false)
+              u.setModel(nextModel)
+            }}
+          />
+        </div>
+      )}
       {guided && (availableDesktopClis.length > 0 || u.ollama.length > 0) && (
         <div className="card stack">
           <div className="row">
@@ -1230,8 +1656,7 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
                 key={cli}
                 className="secondary"
                 onClick={() => {
-                  u.setProvider(cliToolLabel(cli))
-                  u.setModel('')
+                  u.connectAiProvider(cliToolLabel(cli))
                 }}
               >
                 Activate {cli}
@@ -1242,8 +1667,7 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
                 key={m}
                 className="secondary"
                 onClick={() => {
-                  u.setProvider('Ollama')
-                  u.setModel(m)
+                  u.connectAiProvider('Ollama', m)
                 }}
               >
                 Ollama · {m}
@@ -1268,7 +1692,7 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
           <div className="flex gap-1 flex-wrap">
             <button
               className="secondary"
-              disabled={busy || u.privacyBusy || (vision && allow && !png)}
+              disabled={busy || u.privacyBusy || !modelReady || (vision && allow && !png)}
               onClick={() => void runWorkflow('diagnose', 'Diagnose image quality & ceilings')}
             >
               <MessageSquare size={12} />
@@ -1279,14 +1703,14 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
             </button>
             <button
               className="secondary"
-              disabled={busy || u.privacyBusy || (vision && allow && !png)}
+              disabled={busy || u.privacyBusy || !modelReady || (vision && allow && !png)}
               onClick={() => void runWorkflow('analysis_coach', 'What should I run next?')}
             >
               Analysis coach
             </button>
             <button
               className="secondary"
-              disabled={busy || u.privacyBusy || (vision && allow && !png)}
+              disabled={busy || u.privacyBusy || !modelReady || (vision && allow && !png)}
               aria-label="Draft Methods"
               onClick={() => void runWorkflow('draft_methods', 'Draft Methods & Legend')}
             >
@@ -1295,7 +1719,7 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
             {v.selected >= 0 && v.s.rois[v.selected] && (
               <button
                 className="secondary"
-                disabled={busy || u.privacyBusy || (vision && allow && !png)}
+                disabled={busy || u.privacyBusy || !modelReady || (vision && allow && !png)}
                 onClick={() =>
                   void runWorkflow('explain_roi', `Explain selected ROI ${v.selected + 1}`, {
                     roiIdx: v.selected,
@@ -1307,7 +1731,7 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
             )}
             <button
               className="secondary"
-              disabled={busy || u.privacyBusy || (vision && allow && !png)}
+              disabled={busy || u.privacyBusy || !modelReady || (vision && allow && !png)}
               onClick={() =>
                 void runWorkflow('nl_recipe', text.trim() || 'Compile session RecipeV1 & code', {
                   instruction: text.trim() || undefined,
@@ -1470,7 +1894,7 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
             />
             <button
               className="primary"
-              disabled={!text.trim() || busy || (vision && allow && !png)}
+              disabled={!text.trim() || busy || !modelReady || (vision && allow && !png)}
               aria-label="Send prompt"
             >
               <Send />

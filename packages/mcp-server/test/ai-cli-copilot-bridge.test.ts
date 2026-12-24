@@ -276,4 +276,103 @@ describe('@pixelogy/mcp-server Phase-B Personal AI CLI bridge upgrades', () => {
       expect(JSON.parse(resp.body).code).toBe('PRIVACY_CLOUD_CLI_TOOLS_BLOCKED');
     }
   });
+
+  it('forwards Claude 5.5 / 5 models, effort flags, and tool/privacy_tier aliases while rejecting invalid effort or injected models', async () => {
+    expect(
+      buildSafeCliArgv({
+        cli: 'claude',
+        model: 'claude-sonnet-5-5',
+        effort: 'high',
+      }),
+    ).toEqual([
+      '-p',
+      '--output-format',
+      'json',
+      '--tools',
+      '',
+      '--permission-mode',
+      'plan',
+      '--model',
+      'claude-sonnet-5-5',
+      '--effort',
+      'high',
+    ]);
+
+    expect(
+      buildSafeCliArgv({
+        cli: 'codex',
+        model: 'gpt-5.4',
+        effort: 'minimal',
+      }),
+    ).toEqual([
+      'exec',
+      '--sandbox',
+      'read-only',
+      '--skip-git-repo-check',
+      '--model',
+      'gpt-5.4',
+      '-c',
+      'model_reasoning_effort="minimal"',
+      '-',
+    ]);
+
+    const runtimeHome = makeTempDir('pixelogy-model-effort-bridge-');
+    const captured: CliCommandRunParams[] = [];
+    const handle = await startMcpHttpServer({
+      pixelogyHomeDir: runtimeHome,
+      port: 0,
+      cliProbe: (cli) => ({
+        installed: true,
+        binaryPath: `/opt/homebrew/bin/${cli}`,
+        version: '2.1.0',
+      }),
+      cliRunner: async (params) => {
+        captured.push(params);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ type: 'result', is_error: false, result: 'Claude 5.5 response' }),
+          stderr: '',
+        };
+      },
+    });
+    handles.push(handle);
+
+    // Wire-compatible payload using `tool` + `privacy_tier` + `model: "claude-opus-5-5"` + `effort: "xhigh"`
+    const okRes = await rawHttpRequest({
+      port: handle.port,
+      method: 'POST',
+      path: '/api/ai-cli',
+      headers: { Authorization: `Bearer ${handle.token}` },
+      body: JSON.stringify({
+        tool: 'claude',
+        model: 'claude-opus-5-5',
+        effort: 'xhigh',
+        privacy_tier: 'open_local_default',
+        prompt: 'Analyze IHC H-score threshold calibration',
+      }),
+    });
+    expect(okRes.statusCode).toBe(200);
+    expect(JSON.parse(okRes.body).text).toBe('Claude 5.5 response');
+    expect(captured[0]!.args).toContain('--model');
+    expect(captured[0]!.args).toContain('claude-opus-5-5');
+    expect(captured[0]!.args).toContain('--effort');
+    expect(captured[0]!.args).toContain('xhigh');
+
+    // Reject unsupported effort for Claude (`minimal`), unsupported effort for Gemini, and leading-dash model
+    for (const badBody of [
+      { cli: 'claude', model: 'claude-sonnet-5', effort: 'minimal', prompt: 'hi' },
+      { cli: 'gemini', model: 'gemini-4-neon', effort: 'high', prompt: 'hi' },
+      { cli: 'claude', model: '--dangerously-skip-permissions', prompt: 'hi' },
+      { cli: 'claude', model: 'claude-opus-5; rm -rf /', prompt: 'hi' },
+    ]) {
+      const badRes = await rawHttpRequest({
+        port: handle.port,
+        method: 'POST',
+        path: '/api/ai-cli',
+        headers: { Authorization: `Bearer ${handle.token}` },
+        body: JSON.stringify(badBody),
+      });
+      expect(badRes.statusCode).toBe(400);
+    }
+  });
 });

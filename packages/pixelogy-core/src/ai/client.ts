@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   AiCopilotProposal,
   AiCopilotProposalSchema,
+  AiEffortLevel,
   AiProviderConfig,
   AiProviderConfigSchema,
   BIOSUITE_PORTS,
@@ -14,6 +15,11 @@ import {
   isForbiddenRetouchOp,
   isPixelEgressAllowed,
 } from '@pixelogy/data';
+import {
+  CLI_EFFORT_OPTIONS,
+  DIRECT_API_EFFORT_OPTIONS,
+  normalizeEffortForOptions,
+} from './models.js';
 import { FirewallViolationError } from '../commands.js';
 import { computeOptimalScaleBar } from '../figure-composer.js';
 import { sha256Hex } from '../utils/hash.js';
@@ -1081,6 +1087,15 @@ export class PixelogyAiClient {
     if (this.provider.model !== undefined) {
       bodyPayload['model'] = this.provider.model;
     }
+    if (this.provider.cli !== 'ollama' && this.provider.effort) {
+      const normalizedEffort = normalizeEffortForOptions(
+        CLI_EFFORT_OPTIONS[this.provider.cli],
+        this.provider.effort,
+      );
+      if (normalizedEffort !== 'default') {
+        bodyPayload['effort'] = normalizedEffort;
+      }
+    }
     if (request.systemPrompt !== undefined) {
       bodyPayload['system_prompt'] = request.systemPrompt;
     }
@@ -1282,6 +1297,10 @@ export class PixelogyAiClient {
     }
 
     const mime = request.imagePreviewMimeType ?? 'image/png';
+    const normalizedEffort: AiEffortLevel = normalizeEffortForOptions(
+      DIRECT_API_EFFORT_OPTIONS[this.provider.provider],
+      this.provider.effort,
+    );
 
     if (this.provider.provider === 'anthropic') {
       const contentBlocks: Array<Record<string, unknown>> = [];
@@ -1293,6 +1312,20 @@ export class PixelogyAiClient {
       }
       contentBlocks.push({ type: 'text', text: fullPrompt });
 
+      const anthropicBody: Record<string, unknown> = {
+        model: this.provider.model,
+        max_tokens:
+          normalizedEffort === 'default'
+            ? (request.maxTokens ?? 2048)
+            : Math.max(request.maxTokens ?? 2048, 8192),
+        system: request.systemPrompt,
+        messages: [{ role: 'user', content: contentBlocks }],
+      };
+      if (normalizedEffort !== 'default') {
+        anthropicBody['thinking'] = { type: 'adaptive' };
+        anthropicBody['output_config'] = { effort: normalizedEffort };
+      }
+
       const res = await this.fetchFn(endpointUrl, {
         method: 'POST',
         headers: {
@@ -1301,12 +1334,7 @@ export class PixelogyAiClient {
           'anthropic-version': '2023-06-01',
         },
         redirect: 'error',
-        body: JSON.stringify({
-          model: this.provider.model,
-          max_tokens: request.maxTokens ?? 2048,
-          system: request.systemPrompt,
-          messages: [{ role: 'user', content: contentBlocks }],
-        }),
+        body: JSON.stringify(anthropicBody),
       });
       if (!res.ok) {
         throw new Error(`Anthropic API failed with HTTP ${res.status}: ${await res.text()}`);
@@ -1340,6 +1368,20 @@ export class PixelogyAiClient {
       if (request.systemPrompt) {
         body['systemInstruction'] = { parts: [{ text: request.systemPrompt }] };
       }
+      if (normalizedEffort !== 'default') {
+        const gemini25Budgets: Record<Exclude<AiEffortLevel, 'default'>, number> = {
+          minimal: 512,
+          low: 1024,
+          medium: 4096,
+          high: 8192,
+          xhigh: 16384,
+          max: 24576,
+        };
+        const thinkingConfig = /^gemini-2\.5-/i.test(this.provider.model)
+          ? { thinkingBudget: gemini25Budgets[normalizedEffort] }
+          : { thinkingLevel: normalizedEffort.toUpperCase() };
+        body['generationConfig'] = { thinkingConfig };
+      }
 
       const res = await this.fetchFn(endpointUrl, {
         method: 'POST',
@@ -1354,11 +1396,14 @@ export class PixelogyAiClient {
         throw new Error(`Gemini API failed with HTTP ${res.status}: ${await res.text()}`);
       }
       const data = (await res.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
       };
-      const text = (data.candidates?.[0]?.content?.parts ?? [])
+      const partsOut = data.candidates?.[0]?.content?.parts ?? [];
+      const nonThought = partsOut
+        .filter((p) => !p.thought && typeof p.text === 'string')
         .map((p) => p.text ?? '')
         .join('\n');
+      const text = nonThought || partsOut.map((p) => p.text ?? '').join('\n');
       return {
         text,
         providerMode: 'direct_api',
@@ -1391,16 +1436,21 @@ export class PixelogyAiClient {
     }
     messages.push({ role: 'user', content: userContent });
 
+    const openaiBody: Record<string, unknown> = {
+      model: this.provider.model,
+      messages,
+      temperature: request.temperature ?? 0.1,
+      max_tokens: request.maxTokens ?? 2048,
+    };
+    if (this.provider.provider === 'openai' && normalizedEffort !== 'default') {
+      openaiBody['reasoning_effort'] = normalizedEffort;
+    }
+
     const res = await this.fetchFn(endpointUrl, {
       method: 'POST',
       headers,
       redirect: 'error',
-      body: JSON.stringify({
-        model: this.provider.model,
-        messages,
-        temperature: request.temperature ?? 0.1,
-        max_tokens: request.maxTokens ?? 2048,
-      }),
+      body: JSON.stringify(openaiBody),
     });
     if (!res.ok) {
       throw new Error(`${this.provider.provider} API failed with HTTP ${res.status}: ${await res.text()}`);

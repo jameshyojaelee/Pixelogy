@@ -228,6 +228,82 @@ test('Gemini uses native generateContent and every CLI omits the model override'
   expect(requests).toHaveLength(4)
 })
 
+test('Claude model picker supports 5.5, 5 series, custom IDs, effort, and 5.6 science notice', async ({
+  page,
+}) => {
+  const requests: Record<string, unknown>[] = []
+  await page.route('https://api.anthropic.com/**', async (route) => {
+    requests.push({ target: 'anthropic', ...route.request().postDataJSON() })
+    await route.fulfill({ json: { content: [{ type: 'text', text: 'Anthropic 5.5 reply' }] } })
+  })
+  await page.route('http://127.0.0.1:47851/**', async (route) => {
+    if (route.request().url().endsWith('/api/ai-cli')) {
+      requests.push({ target: 'cli', ...route.request().postDataJSON() })
+      await route.fulfill({ json: { text: 'Claude CLI pinned reply' } })
+    } else {
+      await route.fulfill({
+        json: { result: {}, detectedClis: [{ cli: 'claude', installed: true }] },
+      })
+    }
+  })
+
+  await open(page)
+  await click(page, 'AI Studio')
+
+  // 1. Configure Claude CLI with Claude Sonnet 5.5 + High effort via AI Studio
+  await page.getByLabel('Subscription CLI model').selectOption('claude-sonnet-5-5')
+  await page.getByLabel('Subscription CLI effort').selectOption('high')
+  await click(page, 'Use claude CLI')
+  await page.getByPlaceholder('Ask Claude CLI (Sub)').fill('Check blot saturation')
+  await click(page, 'Send prompt')
+  await expect(page.locator('.reply').last()).toHaveText('Claude CLI pinned reply')
+  expect(requests.at(-1)).toMatchObject({
+    target: 'cli',
+    tool: 'claude',
+    model: 'claude-sonnet-5-5',
+    effort: 'high',
+  })
+
+  // 2. Switch to Claude Opus 5.6 live inside Copilot -> notice appears -> 1-click pin Opus 5.5
+  await page.getByLabel('Copilot model').selectOption('claude-opus-5-6')
+  await expect(page.locator('.ai-science-notice')).toContainText('Claude 5.6')
+  await page.locator('.ai-science-notice').getByRole('button', { name: 'Opus 5.5' }).click()
+  await expect(page.getByLabel('Copilot model')).toHaveValue('claude-opus-5-5')
+  await expect(page.locator('.ai-science-notice')).toHaveCount(0)
+
+  // 3. Switch to Claude 5 series (`claude-sonnet-5`) inside Copilot and verify wire payload
+  await page.getByLabel('Copilot model').selectOption('claude-sonnet-5')
+  await page.getByPlaceholder('Ask Claude CLI (Sub)').fill('Evaluate TPN normalization')
+  await click(page, 'Send prompt')
+  expect(requests.at(-1)).toMatchObject({
+    target: 'cli',
+    tool: 'claude',
+    model: 'claude-sonnet-5',
+    effort: 'high',
+  })
+
+  // 4. Direct Anthropic API defaults to claude-sonnet-5-5 and accepts custom model snapshots
+  await close(page)
+  await click(page, 'AI Studio')
+  await click(page, 'Local & API keys')
+  await page.getByLabel('Cloud provider').selectOption('Anthropic')
+  await expect(page.getByPlaceholder('Model ID')).toHaveValue('claude-sonnet-5-5')
+  await page.getByPlaceholder('API key').fill('sk-ant-test')
+  await page.getByLabel('Cloud model preset').selectOption('__custom__')
+  await page.getByPlaceholder('Model ID').fill('claude-opus-5-20260601')
+  await page.getByLabel('Cloud reasoning effort').selectOption('xhigh')
+  await click(page, 'Use Anthropic')
+  await page.getByPlaceholder('Ask Anthropic').fill('Summarize fluorescence channels')
+  await click(page, 'Send prompt')
+  await expect(page.locator('.reply').last()).toHaveText('Anthropic 5.5 reply')
+  expect(requests.at(-1)).toMatchObject({
+    target: 'anthropic',
+    model: 'claude-opus-5-20260601',
+    thinking: { type: 'adaptive' },
+    output_config: { effort: 'xhigh' },
+  })
+})
+
 test('automatic and manual analysis use separate contours and thresholds', async ({ page }) => {
   await open(page, '12-Plex Spatial Tissue')
   await click(page, 'Analysis')

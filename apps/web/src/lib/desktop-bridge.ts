@@ -278,6 +278,7 @@ type Request = {
   prompt: string
   privacy_tier: PrivacyTier
   model?: string
+  effort?: string
 }
 type Reply = { executed: boolean; exit_code: number | null; stdout: string; stderr: string }
 

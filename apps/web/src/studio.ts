@@ -21,6 +21,16 @@ import {
 import { contrastWindow } from './lib/scientific'
 import { toPrivacyTier } from './lib/ai'
 import {
+  getSavedEffortForProvider,
+  getSavedModelForProvider,
+  loadStoredAiPrefs,
+  saveStoredAiPrefs,
+  updateSavedEffortForProvider,
+  updateSavedModelForProvider,
+  type StoredAiPrefs,
+} from './lib/aiPrefs'
+import type { AiEffortLevel, DirectApiProviderId, PersonalAiCliId } from '@pixelogy/core'
+import {
   checkForUpdates,
   readCheckUpdatesOnStartup,
   readDismissedUpdateVersion,
@@ -175,8 +185,129 @@ export function useStudio() {
   const [toast, notify] = useState('')
   const [busy, setBusy] = useState(false)
   const [wasmReady, setWasmReady] = useState<boolean>()
-  const [provider, setProvider] = useState('Guided')
-  const [model, setModel] = useState('')
+  const [provider, setProviderState] = useState('Guided')
+  const [aiPrefs, setAiPrefsState] = useState<StoredAiPrefs>(() => loadStoredAiPrefs())
+  const [model, setModelState] = useState('')
+  const [effort, setEffortState] = useState<AiEffortLevel>('default')
+
+  const updateAiPrefs = useCallback((updater: (prev: StoredAiPrefs) => StoredAiPrefs) => {
+    setAiPrefsState((prev) => {
+      const next = updater(prev)
+      saveStoredAiPrefs(next)
+      return next
+    })
+  }, [])
+
+  const setProvider = useCallback(
+    (nextProvider: string) => {
+      setProviderState(nextProvider)
+      setModelState(getSavedModelForProvider(aiPrefs, nextProvider))
+      setEffortState(getSavedEffortForProvider(aiPrefs, nextProvider))
+    },
+    [aiPrefs],
+  )
+
+  const setModel = useCallback(
+    (nextModel: string) => {
+      setModelState(nextModel)
+      updateAiPrefs((prev) => updateSavedModelForProvider(prev, provider, nextModel))
+    },
+    [provider, updateAiPrefs],
+  )
+
+  const setEffort = useCallback(
+    (nextEffort: AiEffortLevel) => {
+      setEffortState(nextEffort)
+      updateAiPrefs((prev) => updateSavedEffortForProvider(prev, provider, nextEffort))
+    },
+    [provider, updateAiPrefs],
+  )
+
+  const setCliModel = useCallback(
+    (cli: PersonalAiCliId, nextModel: string) => {
+      updateAiPrefs((prev) => ({
+        ...prev,
+        cliModels: { ...prev.cliModels, [cli]: nextModel },
+      }))
+      const expectedLabel =
+        cli === 'claude' ? 'Claude CLI (Sub)' : cli === 'codex' ? 'Codex CLI (Sub)' : 'Gemini CLI (Sub)'
+      if (provider === expectedLabel) setModelState(nextModel)
+    },
+    [provider, updateAiPrefs],
+  )
+
+  const setCliEffort = useCallback(
+    (cli: PersonalAiCliId, nextEffort: AiEffortLevel) => {
+      updateAiPrefs((prev) => ({
+        ...prev,
+        cliEfforts: { ...prev.cliEfforts, [cli]: nextEffort },
+      }))
+      const expectedLabel =
+        cli === 'claude' ? 'Claude CLI (Sub)' : cli === 'codex' ? 'Codex CLI (Sub)' : 'Gemini CLI (Sub)'
+      if (provider === expectedLabel) setEffortState(nextEffort)
+    },
+    [provider, updateAiPrefs],
+  )
+
+  const setCloudModel = useCallback(
+    (cloudProvider: DirectApiProviderId, nextModel: string) => {
+      updateAiPrefs((prev) => ({
+        ...prev,
+        cloudModels: { ...prev.cloudModels, [cloudProvider]: nextModel },
+      }))
+      const expectedLabel =
+        cloudProvider === 'anthropic'
+          ? 'Anthropic'
+          : cloudProvider === 'openai'
+            ? 'OpenAI'
+            : cloudProvider === 'gemini'
+              ? 'Google Gemini'
+              : 'OpenRouter'
+      if (provider === expectedLabel) setModelState(nextModel)
+    },
+    [provider, updateAiPrefs],
+  )
+
+  const setCloudEffort = useCallback(
+    (cloudProvider: DirectApiProviderId, nextEffort: AiEffortLevel) => {
+      updateAiPrefs((prev) => ({
+        ...prev,
+        cloudEfforts: { ...prev.cloudEfforts, [cloudProvider]: nextEffort },
+      }))
+      const expectedLabel =
+        cloudProvider === 'anthropic'
+          ? 'Anthropic'
+          : cloudProvider === 'openai'
+            ? 'OpenAI'
+            : cloudProvider === 'gemini'
+              ? 'Google Gemini'
+              : 'OpenRouter'
+      if (provider === expectedLabel) setEffortState(nextEffort)
+    },
+    [provider, updateAiPrefs],
+  )
+
+  const connectAiProvider = useCallback(
+    (nextProvider: string, nextModel?: string, nextEffort?: AiEffortLevel) => {
+      setProviderState(nextProvider)
+      setAiPrefsState((prev) => {
+        let next = prev
+        const resolvedModel = nextModel ?? getSavedModelForProvider(prev, nextProvider)
+        const resolvedEffort = nextEffort ?? getSavedEffortForProvider(prev, nextProvider)
+        if (nextModel !== undefined) {
+          next = updateSavedModelForProvider(next, nextProvider, resolvedModel)
+        }
+        if (nextEffort !== undefined) {
+          next = updateSavedEffortForProvider(next, nextProvider, resolvedEffort)
+        }
+        if (next !== prev) saveStoredAiPrefs(next)
+        setModelState(resolvedModel)
+        setEffortState(resolvedEffort)
+        return next
+      })
+    },
+    [],
+  )
   const [bridge, setBridge] = useState(0)
   const [imported, setImported] = useState<Roi>()
   const [pendingAssay, setPendingAssay] = useState<{ mode: AnyMode; subMode: string } | null>(null)
@@ -689,6 +820,14 @@ export function useStudio() {
     setProvider,
     model,
     setModel,
+    effort,
+    setEffort,
+    aiPrefs,
+    setCliModel,
+    setCliEffort,
+    setCloudModel,
+    setCloudEffort,
+    connectAiProvider,
     bridge,
     handoff,
     imported,

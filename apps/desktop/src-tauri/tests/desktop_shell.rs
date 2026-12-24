@@ -268,6 +268,7 @@ fn test_external_tool_probe_and_privacy_shield_enforcement() {
             prompt: "Summarize blot linearity".to_string(),
             system_prompt: None,
             model: None,
+            effort: None,
             privacy_tier: PrivacyTier::AirgappedLocalOnly,
             has_image_attachment: false,
             image_path: None,
@@ -291,6 +292,7 @@ fn test_external_tool_probe_and_privacy_shield_enforcement() {
             prompt: "Inspect QC metrics".to_string(),
             system_prompt: None,
             model: Some("qwen2.5-vl".to_string()),
+            effort: None,
             privacy_tier: PrivacyTier::AirgappedLocalOnly,
             has_image_attachment: true,
             image_path: None,
@@ -310,6 +312,7 @@ fn test_external_tool_probe_and_privacy_shield_enforcement() {
             prompt: "Check band saturation".to_string(),
             system_prompt: None,
             model: None,
+            effort: None,
             privacy_tier: PrivacyTier::MetricsOnlyRedaction,
             has_image_attachment: true,
             image_path: None,
@@ -334,6 +337,7 @@ fn test_external_tool_probe_and_privacy_shield_enforcement() {
             prompt: "R2=0.9994, saturated_pixels=0".to_string(),
             system_prompt: None,
             model: None,
+            effort: None,
             privacy_tier: PrivacyTier::MetricsOnlyRedaction,
             has_image_attachment: false,
             image_path: None,
@@ -356,6 +360,7 @@ fn test_external_tool_probe_and_privacy_shield_enforcement() {
             prompt: "R2=0.9994, saturated_pixels=0".to_string(),
             system_prompt: None,
             model: None,
+            effort: None,
             privacy_tier: PrivacyTier::MetricsOnlyRedaction,
             has_image_attachment: false,
             image_path: None,
@@ -379,6 +384,7 @@ fn test_external_tool_probe_and_privacy_shield_enforcement() {
             prompt: "echo hi".to_string(),
             system_prompt: None,
             model: None,
+            effort: None,
             privacy_tier: PrivacyTier::OpenLocalDefault,
             has_image_attachment: false,
             image_path: None,
@@ -412,6 +418,7 @@ fn test_security_privacy_shield_and_flag_injection_regressions() {
             prompt: "Summarize metrics".to_string(),
             system_prompt: None,
             model: None,
+            effort: None,
             privacy_tier: PrivacyTier::OpenLocalDefault, // malicious downgrade attempt
             has_image_attachment: false,
             image_path: None,
@@ -437,6 +444,7 @@ fn test_security_privacy_shield_and_flag_injection_regressions() {
                 .to_string(),
             system_prompt: None,
             model: None,
+            effort: None,
             privacy_tier: PrivacyTier::OpenLocalDefault,
             has_image_attachment: false,
             image_path: None,
@@ -467,6 +475,7 @@ fn test_security_privacy_shield_and_flag_injection_regressions() {
                 prompt: flag_prompt.to_string(),
                 system_prompt: None,
                 model: None,
+                effort: None,
                 privacy_tier: PrivacyTier::OpenLocalDefault,
                 has_image_attachment: false,
                 image_path: None,
@@ -508,6 +517,7 @@ fn test_security_privacy_shield_and_flag_injection_regressions() {
             prompt: "hello".to_string(),
             system_prompt: None,
             model: Some("--insecure".to_string()),
+            effort: None,
             privacy_tier: PrivacyTier::AirgappedLocalOnly,
             has_image_attachment: false,
             image_path: None,
@@ -527,6 +537,7 @@ fn test_security_privacy_shield_and_flag_injection_regressions() {
             prompt: "hello".to_string(),
             system_prompt: None,
             model: Some("qwen3-coder:cloud".to_string()),
+            effort: None,
             privacy_tier: PrivacyTier::AirgappedLocalOnly,
             has_image_attachment: false,
             image_path: None,
@@ -551,6 +562,7 @@ fn test_security_privacy_shield_and_flag_injection_regressions() {
             prompt: "Inspect blot".to_string(),
             system_prompt: None,
             model: Some("qwen2.5-vl".to_string()),
+            effort: None,
             privacy_tier: PrivacyTier::OpenLocalDefault,
             has_image_attachment: true,
             image_path: Some(img_file.to_string_lossy().to_string()),
@@ -569,6 +581,7 @@ fn test_security_privacy_shield_and_flag_injection_regressions() {
             prompt: "Inspect blot".to_string(),
             system_prompt: None,
             model: None,
+            effort: None,
             privacy_tier: PrivacyTier::OpenLocalDefault,
             has_image_attachment: true,
             image_path: Some(img_file.to_string_lossy().to_string()),
@@ -1489,6 +1502,7 @@ fn test_adversarial_desktop_security_and_wire_hardening() {
                 prompt: "Inspect".to_string(),
                 system_prompt: None,
                 model: Some("qwen2.5-vl".to_string()),
+                effort: None,
                 privacy_tier: PrivacyTier::OpenLocalDefault,
                 has_image_attachment: true,
                 image_path: Some(bad_img.to_string_lossy().to_string()),
@@ -1541,6 +1555,111 @@ fn test_adversarial_desktop_security_and_wire_hardening() {
     assert!(limiter.try_enqueue().is_none());
     let overloaded_resp = build_service_unavailable_response(&png_tile_req);
     assert_eq!(overloaded_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_claude_model_selection_and_effort_flags() {
+    let tmp = unique_temp_dir("ai_model_effort");
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Claude 5.5, 5, and custom dated snapshot models forward cleanly via --model & --effort
+    for (model_id, effort) in [
+        ("claude-sonnet-5-5", Some("high")),
+        ("claude-opus-5-5", Some("xhigh")),
+        ("claude-sonnet-5", Some("medium")),
+        ("claude-opus-5", None),
+        ("claude-sonnet-4-5-20250929", Some("low")),
+    ] {
+        let resp = run_personal_ai_cli_with_policy(
+            &PersonalAiCliRequest {
+                tool: "claude".to_string(),
+                prompt: "Evaluate blot saturation".to_string(),
+                system_prompt: None,
+                model: Some(model_id.to_string()),
+                effort: effort.map(str::to_string),
+                privacy_tier: PrivacyTier::OpenLocalDefault,
+                has_image_attachment: false,
+                image_path: None,
+                timeout_ms: None,
+                dry_run: true,
+            },
+            PrivacyTier::OpenLocalDefault,
+            Some(&tmp),
+        )
+        .unwrap();
+        assert!(
+            resp.args.windows(2).any(|w| w == ["--model", model_id]),
+            "Expected --model {model_id} in {:?}",
+            resp.args
+        );
+        if let Some(e) = effort {
+            assert!(
+                resp.args.windows(2).any(|w| w == ["--effort", e]),
+                "Expected --effort {e} in {:?}",
+                resp.args
+            );
+        } else {
+            assert!(!resp.args.iter().any(|a| a == "--effort"));
+        }
+    }
+
+    // 2. Codex forwards model + -c model_reasoning_effort="<e>"
+    let codex_resp = run_personal_ai_cli_with_policy(
+        &PersonalAiCliRequest {
+            tool: "codex".to_string(),
+            prompt: "Summarize colocalization".to_string(),
+            system_prompt: None,
+            model: Some("gpt-5.4".to_string()),
+            effort: Some("minimal".to_string()),
+            privacy_tier: PrivacyTier::OpenLocalDefault,
+            has_image_attachment: false,
+            image_path: None,
+            timeout_ms: None,
+            dry_run: true,
+        },
+        PrivacyTier::OpenLocalDefault,
+        Some(&tmp),
+    )
+    .unwrap();
+    assert!(codex_resp
+        .args
+        .windows(2)
+        .any(|w| w == ["--model", "gpt-5.4"]));
+    assert!(codex_resp
+        .args
+        .windows(2)
+        .any(|w| w == ["-c", "model_reasoning_effort=\"minimal\""]));
+
+    // 3. Reject unsupported Claude effort (`minimal`), shell-injected model, and Gemini CLI effort
+    for (tool, model, effort) in [
+        ("claude", Some("claude-sonnet-5-5"), Some("minimal")),
+        ("claude", Some("opus; rm -rf /"), None),
+        ("gemini", Some("gemini-4-neon"), Some("high")),
+    ] {
+        let err = run_personal_ai_cli_with_policy(
+            &PersonalAiCliRequest {
+                tool: tool.to_string(),
+                prompt: "Hello".to_string(),
+                system_prompt: None,
+                model: model.map(str::to_string),
+                effort: effort.map(str::to_string),
+                privacy_tier: PrivacyTier::OpenLocalDefault,
+                has_image_attachment: false,
+                image_path: None,
+                timeout_ms: None,
+                dry_run: true,
+            },
+            PrivacyTier::OpenLocalDefault,
+            Some(&tmp),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DesktopError::BadRequest(_)),
+            "Expected BadRequest for tool={tool}, model={model:?}, effort={effort:?}, got {err:?}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

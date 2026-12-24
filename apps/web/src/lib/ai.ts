@@ -1,5 +1,7 @@
-import type { AiProviderConfig, PrivacyTier } from '@pixelogy/data'
+import type { AiEffortLevel, AiProviderConfig, PrivacyTier } from '@pixelogy/data'
 import {
+  CLI_EFFORT_OPTIONS,
+  DIRECT_API_EFFORT_OPTIONS,
   PixelogyAiClient,
   buildAnalysisCoachPrompt,
   buildAnnotatedPreviewMeta,
@@ -9,6 +11,8 @@ import {
   buildNlRecipePrompt,
   buildResolveFindingPrompt,
   enforcePrivacyShield,
+  isSafeAiModelId,
+  normalizeEffortForOptions,
   parseCopilotTurnResponse,
   probeLocalModels,
   probePersonalCliBridge,
@@ -311,12 +315,21 @@ export function buildSessionCopilotContext(
   return sanitizeCopilotContext(context, privacyTier)
 }
 
-function buildProviderConfig(provider: string, model: string, privacyTier: PrivacyTier): AiProviderConfig {
+function buildProviderConfig(
+  provider: string,
+  model: string,
+  privacyTier: PrivacyTier,
+  effort?: AiEffortLevel,
+): AiProviderConfig {
+  const trimmedModel = model.trim()
   if (Object.hasOwn(personalClis, provider)) {
+    const cli = personalClis[provider]!
+    const normalizedEffort = normalizeEffortForOptions(CLI_EFFORT_OPTIONS[cli], effort)
     return {
       mode: 'cli_subscription_bridge',
-      cli: personalClis[provider]!,
-      model: model || undefined,
+      cli,
+      model: trimmedModel || undefined,
+      effort: normalizedEffort !== 'default' ? normalizedEffort : undefined,
       privacyTier,
     }
   }
@@ -325,7 +338,7 @@ function buildProviderConfig(provider: string, model: string, privacyTier: Priva
       mode: 'local_endpoint',
       runtime: provider === 'Ollama' ? 'ollama' : provider === 'vLLM' ? 'vllm' : 'lm_studio',
       baseUrl: local[provider]!,
-      model,
+      model: trimmedModel,
       numCtx: 16384,
       visionCapable: true,
       privacyTier,
@@ -339,10 +352,12 @@ function buildProviderConfig(provider: string, model: string, privacyTier: Priva
         : provider === 'Google Gemini'
           ? 'gemini'
           : 'openrouter'
+  const normalizedEffort = normalizeEffortForOptions(DIRECT_API_EFFORT_OPTIONS[directProvider], effort)
   return {
     mode: 'direct_api',
     provider: directProvider,
-    model,
+    model: trimmedModel,
+    effort: normalizedEffort !== 'default' ? normalizedEffort : undefined,
     baseUrl: undefined,
     maxVisionDimPx: 512,
     privacyTier,
@@ -371,12 +386,13 @@ export async function chat(
   png: string | undefined,
   signal: AbortSignal,
   metadataContext?: Record<string, unknown>,
-  options?: { systemPrompt?: string; maxTokens?: number },
+  options?: { systemPrompt?: string; maxTokens?: number; effort?: AiEffortLevel },
 ) {
   const privacyTier = toPrivacyTier(privacy)
   const isLocal = Object.hasOwn(local, provider)
   const isCli = Object.hasOwn(personalClis, provider)
   const isCloud = Object.hasOwn(cloud, provider)
+  const trimmedModel = model.trim()
 
   if (!isLocal && !isCli && !isCloud) {
     throw Error('Provider blocked by privacy setting.')
@@ -386,8 +402,13 @@ export async function chat(
   if (privacy === 'Metrics only' && png) {
     throw Error('PRIVACY_PIXEL_REDACTED: Image pixels blocked under Metrics-Only Redaction.')
   }
+  if (trimmedModel && !isSafeAiModelId(trimmedModel)) {
+    throw Error(
+      'Invalid model ID. Start with a letter or digit and use only letters, digits, or . _ : / @ -',
+    )
+  }
 
-  const providerConfig = buildProviderConfig(provider, model, privacyTier)
+  const providerConfig = buildProviderConfig(provider, trimmedModel, privacyTier, options?.effort)
   const base64Only = png ? (png.includes(',') ? png.split(',')[1] : png) : undefined
 
   // Enforce @pixelogy/core 3-Tier Privacy Shield before any network request or CLI spawn
@@ -402,12 +423,15 @@ export async function chat(
   const safeMeta = metadataContext && scrubPhiMetadata(metadataContext)
   if (isCli && isTauriDesktop()) {
     signal.throwIfAborted()
+    const cli = personalClis[provider]!
+    const normalizedEffort = normalizeEffortForOptions(CLI_EFFORT_OPTIONS[cli], options?.effort)
     const reply = await invokeRunPersonalAiCli({
-      tool: personalClis[provider]!,
+      tool: cli,
       prompt: scrubbedPrompt + (safeMeta ? '\n[Metadata Context]\n' + JSON.stringify(safeMeta) : ''),
       system_prompt: scrubbedSystem,
       privacy_tier: privacyTier,
-      model: model || undefined,
+      model: trimmedModel || undefined,
+      effort: normalizedEffort !== 'default' ? normalizedEffort : undefined,
     })
     signal.throwIfAborted()
     if (!reply?.executed || reply.exit_code !== 0 || !reply.stdout.trim()) {

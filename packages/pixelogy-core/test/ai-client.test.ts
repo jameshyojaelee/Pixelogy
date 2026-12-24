@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CLI_MODEL_PRESETS,
+  DIRECT_API_DEFAULT_MODELS,
+  DIRECT_API_MODEL_PRESETS,
   FetchLike,
   FirewallViolationError,
   MIN_LOCAL_NUM_CTX,
@@ -8,6 +11,8 @@ import {
   PrivacyPixelRedactedError,
   buildAnnotatedPreviewMeta,
   enforcePrivacyShield,
+  getClaudeScienceNotice,
+  isSafeAiModelId,
   parseAiRecipeProposal,
   probeLocalModels,
   probePersonalCliBridge,
@@ -686,5 +691,142 @@ Here is your quantitative blot proposal:
       await c.complete({ prompt: 'hi' });
     }
     expect(directRedirects).toEqual(['error', 'error', 'error', 'error']);
+  });
+
+  it('exposes Claude 5.5, Claude 5, and Claude 4 presets, flags 5.6/unpinned science warnings, and forwards model + effort', async () => {
+    const claudeCliValues = CLI_MODEL_PRESETS.claude.map((p) => p.value);
+    expect(claudeCliValues).toContain('claude-sonnet-5-5');
+    expect(claudeCliValues).toContain('claude-opus-5-5');
+    expect(claudeCliValues).toContain('claude-haiku-5-5');
+    expect(claudeCliValues).toContain('claude-opus-5');
+    expect(claudeCliValues).toContain('claude-sonnet-5');
+    expect(claudeCliValues).toContain('claude-sonnet-4-5');
+    expect(claudeCliValues).toContain('claude-opus-5-6');
+    expect(claudeCliValues).toContain('claude-sonnet-5-6');
+
+    const anthropicValues = DIRECT_API_MODEL_PRESETS.anthropic.map((p) => p.value);
+    expect(DIRECT_API_DEFAULT_MODELS.anthropic).toBe('claude-sonnet-5-5');
+    expect(anthropicValues).toContain('claude-sonnet-5-5');
+    expect(anthropicValues).toContain('claude-opus-5-5');
+    expect(anthropicValues).toContain('claude-sonnet-5');
+    expect(anthropicValues).toContain('claude-opus-5');
+
+    // Science notice triggers for Claude 5.6 and unpinned Claude CLI defaults/aliases, never for 5.5 / 5
+    expect(getClaudeScienceNotice('anthropic', 'claude-opus-5-6')?.severity).toBe('warn');
+    expect(getClaudeScienceNotice('openrouter', 'anthropic/claude-sonnet-5-6')?.severity).toBe('warn');
+    expect(getClaudeScienceNotice('claude', '')?.severity).toBe('info');
+    expect(getClaudeScienceNotice('Claude CLI (Sub)', 'opus')?.severity).toBe('info');
+    expect(getClaudeScienceNotice('claude', 'claude-sonnet-5-5')).toBeNull();
+    expect(getClaudeScienceNotice('claude', 'claude-opus-5')).toBeNull();
+    expect(getClaudeScienceNotice('anthropic', 'claude-opus-5-5')).toBeNull();
+    expect(getClaudeScienceNotice('openai', 'gpt-5.4')).toBeNull();
+
+    // Model ID safety validation blocks leading-dash option injection and shell metacharacters
+    expect(isSafeAiModelId('claude-sonnet-5-5')).toBe(true);
+    expect(isSafeAiModelId('anthropic/claude-opus-5-5')).toBe(true);
+    expect(isSafeAiModelId('qwen2.5vl:7b')).toBe(true);
+    expect(isSafeAiModelId('--dangerously-skip-permissions')).toBe(false);
+    expect(isSafeAiModelId('opus; rm -rf /')).toBe(false);
+    expect(isSafeAiModelId('')).toBe(false);
+
+    // Forward pinned Claude 5.5 model + effort on CLI bridge and Direct APIs
+    const sentPayloads: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const mockFetch = createMockFetch((url, init) => {
+      sentPayloads.push({
+        url,
+        body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+      });
+      if (url.includes('/api/ai-cli')) return { body: { text: 'CLI 5.5 ok' } };
+      if (url.includes('anthropic')) return { body: { content: [{ type: 'text', text: 'Anthropic 5.5 ok' }] } };
+      if (url.includes('googleapis')) {
+        return {
+          body: {
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { text: 'internal reasoning', thought: true },
+                    { text: 'Gemini visible ok' },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+      }
+      return { body: { choices: [{ message: { content: 'OpenAI ok' } }] } };
+    });
+
+    const cli55 = new PixelogyAiClient({
+      provider: {
+        mode: 'cli_subscription_bridge',
+        cli: 'claude',
+        model: 'claude-sonnet-5-5',
+        effort: 'high',
+        privacyTier: 'open_local_default',
+      },
+      fetchImpl: mockFetch,
+    });
+    await cli55.complete({ prompt: 'Evaluate western blot lanes' });
+    expect(sentPayloads[0]!.body).toMatchObject({
+      tool: 'claude',
+      model: 'claude-sonnet-5-5',
+      effort: 'high',
+    });
+
+    const anthropic55 = new PixelogyAiClient({
+      provider: {
+        mode: 'direct_api',
+        provider: 'anthropic',
+        model: 'claude-opus-5-5',
+        effort: 'xhigh',
+        privacyTier: 'open_local_default',
+        maxVisionDimPx: 512,
+      },
+      apiKey: 'sk-ant-test',
+      fetchImpl: mockFetch,
+    });
+    await anthropic55.complete({ prompt: 'Quantify colocalization' });
+    expect(sentPayloads[1]!.body).toMatchObject({
+      model: 'claude-opus-5-5',
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'xhigh' },
+    });
+
+    const openaiEffort = new PixelogyAiClient({
+      provider: {
+        mode: 'direct_api',
+        provider: 'openai',
+        model: 'gpt-5.4',
+        effort: 'medium',
+        privacyTier: 'open_local_default',
+        maxVisionDimPx: 512,
+      },
+      apiKey: 'sk-oai-test',
+      fetchImpl: mockFetch,
+    });
+    await openaiEffort.complete({ prompt: 'Check saturation' });
+    expect(sentPayloads[2]!.body).toMatchObject({
+      model: 'gpt-5.4',
+      reasoning_effort: 'medium',
+    });
+
+    const geminiEffort = new PixelogyAiClient({
+      provider: {
+        mode: 'direct_api',
+        provider: 'gemini',
+        model: 'gemini-4-neon',
+        effort: 'high',
+        privacyTier: 'open_local_default',
+        maxVisionDimPx: 512,
+      },
+      apiKey: 'gem-test',
+      fetchImpl: mockFetch,
+    });
+    const gemRes = await geminiEffort.complete({ prompt: 'Draft methods' });
+    expect(gemRes.text).toBe('Gemini visible ok');
+    expect(sentPayloads[3]!.body['generationConfig']).toEqual({
+      thinkingConfig: { thinkingLevel: 'HIGH' },
+    });
   });
 });

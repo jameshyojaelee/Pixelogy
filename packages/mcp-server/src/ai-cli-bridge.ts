@@ -127,9 +127,25 @@ export const AiCliAttachmentSchema = z.object({
 });
 export type AiCliAttachment = z.infer<typeof AiCliAttachmentSchema>;
 
+export const SupportedAiCliEffortSchema = z.enum([
+  'default',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
+export type SupportedAiCliEffort = z.infer<typeof SupportedAiCliEffortSchema>;
+
+const CLAUDE_ALLOWED_EFFORTS = new Set<string>(['low', 'medium', 'high', 'xhigh', 'max']);
+const CODEX_ALLOWED_EFFORTS = new Set<string>(['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
 export const AiCliPromptRequestSchema = z
   .object({
-    cli: SupportedAiCliSchema,
+    cli: SupportedAiCliSchema.optional(),
+    /** Wire alias matching Tauri desktop `PersonalAiCliRequest.tool` and `PixelogyAiClient`. */
+    tool: SupportedAiCliSchema.optional(),
     prompt: z.string().min(1).max(64_000),
     systemPrompt: z.string().max(16_000).optional(),
     /** Snake-case alias matching Tauri desktop `PersonalAiCliRequest.system_prompt`. */
@@ -141,7 +157,12 @@ export const AiCliPromptRequestSchema = z
         'Model identifier must start with alphanumeric and contain only [A-Za-z0-9._:/@-].',
       )
       .optional(),
+    effort: SupportedAiCliEffortSchema.optional(),
     privacyTier: z
+      .enum(['open_local_default', 'metrics_only_redaction', 'airgapped_local_only'])
+      .optional(),
+    /** Snake-case alias matching Tauri desktop `PersonalAiCliRequest.privacy_tier`. */
+    privacy_tier: z
       .enum(['open_local_default', 'metrics_only_redaction', 'airgapped_local_only'])
       .optional(),
     imagePreviewBase64: z.string().optional(),
@@ -149,11 +170,49 @@ export const AiCliPromptRequestSchema = z
     attachments: z.array(AiCliAttachmentSchema).default([]),
     timeoutMs: z.number().int().min(1000).max(120_000).default(30_000),
   })
+  .superRefine((data, ctx) => {
+    const resolvedCli = data.cli ?? data.tool;
+    if (!resolvedCli) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['cli'],
+        message: 'Either "cli" or "tool" must be provided (claude, codex, gemini, ollama).',
+      });
+      return;
+    }
+    if (data.effort && data.effort !== 'default') {
+      if (resolvedCli === 'claude' && !CLAUDE_ALLOWED_EFFORTS.has(data.effort)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['effort'],
+          message: `Unsupported Claude CLI effort "${data.effort}". Allowed: low, medium, high, xhigh, max.`,
+        });
+      } else if (resolvedCli === 'codex' && !CODEX_ALLOWED_EFFORTS.has(data.effort)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['effort'],
+          message: `Unsupported Codex CLI effort "${data.effort}". Allowed: minimal, low, medium, high, xhigh, max.`,
+        });
+      } else if (resolvedCli === 'gemini' || resolvedCli === 'ollama') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['effort'],
+          message: `CLI "${resolvedCli}" does not support a reasoning effort flag.`,
+        });
+      }
+    }
+  })
   .transform((data) => {
+    const resolvedCli = (data.cli ?? data.tool)!;
     const resolvedSystemPrompt = data.systemPrompt ?? data.system_prompt;
+    const resolvedPrivacyTier = data.privacyTier ?? data.privacy_tier;
+    const resolvedEffort = data.effort && data.effort !== 'default' ? data.effort : undefined;
     return {
       ...data,
+      cli: resolvedCli,
       ...(resolvedSystemPrompt !== undefined ? { systemPrompt: resolvedSystemPrompt } : {}),
+      ...(resolvedPrivacyTier !== undefined ? { privacyTier: resolvedPrivacyTier } : {}),
+      ...(resolvedEffort !== undefined ? { effort: resolvedEffort } : { effort: undefined }),
     };
   });
 export type AiCliPromptRequest = z.infer<typeof AiCliPromptRequestSchema>;
@@ -557,6 +616,7 @@ export function buildSafeCliPromptInput(req: AiCliPromptRequest, scrub = false):
 export function buildSafeCliArgv(
   req: Pick<AiCliPromptRequest, 'cli' | 'model'> & Partial<AiCliPromptRequest>,
 ): string[] {
+  const effort = req.effort;
   switch (req.cli) {
     case 'claude': {
       const args = [
@@ -569,6 +629,9 @@ export function buildSafeCliArgv(
         'plan',
       ];
       if (req.model) args.push('--model', req.model);
+      if (effort && CLAUDE_ALLOWED_EFFORTS.has(effort)) {
+        args.push('--effort', effort);
+      }
       return args;
     }
     case 'codex': {
@@ -579,6 +642,9 @@ export function buildSafeCliArgv(
         '--skip-git-repo-check',
       ];
       if (req.model) args.push('--model', req.model);
+      if (effort && CODEX_ALLOWED_EFFORTS.has(effort)) {
+        args.push('-c', `model_reasoning_effort="${effort}"`);
+      }
       args.push('-'); // Explicitly read prompt from stdin
       return args;
     }

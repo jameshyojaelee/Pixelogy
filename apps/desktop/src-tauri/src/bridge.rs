@@ -412,6 +412,9 @@ pub struct PersonalAiCliRequest {
     /// Optional model name (validated alphanumeric-leading identifier).
     #[serde(default)]
     pub model: Option<String>,
+    /// Optional allowlisted reasoning effort level (`low`..`max` for claude, `minimal`..`max` for codex).
+    #[serde(default)]
+    pub effort: Option<String>,
     /// Requested privacy tier (combined monotonically with authoritative server `PrivacyState`).
     #[serde(default = "default_request_privacy_tier", alias = "privacyTier")]
     pub privacy_tier: PrivacyTier,
@@ -2249,7 +2252,7 @@ impl Drop for EphemeralSandboxDir {
     }
 }
 
-/// Validate AI model identifier against `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$` (blocks leading `-` flag injection).
+/// Validate AI model identifier against `^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$` (blocks leading `-` flag injection).
 pub fn validate_model_name(raw: &str) -> Result<String, DesktopError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
@@ -2264,12 +2267,55 @@ pub fn validate_model_name(raw: &str) -> Result<String, DesktopError> {
             "Invalid AI model name '{trimmed}': must start with an ASCII letter or digit"
         )));
     }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-')) {
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '-')) {
         return Err(DesktopError::BadRequest(format!(
             "Invalid AI model name '{trimmed}': contains disallowed characters"
         )));
     }
     Ok(trimmed.to_string())
+}
+
+/// Strictly validate optional CLI reasoning effort against per-tool allowlists.
+pub fn validate_cli_effort(
+    tool: &str,
+    effort: Option<&str>,
+) -> Result<Option<&'static str>, DesktopError> {
+    let Some(raw) = effort.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let normalized = raw.to_ascii_lowercase();
+    if normalized == "default" {
+        return Ok(None);
+    }
+    match tool {
+        "claude" => match normalized.as_str() {
+            "low" => Ok(Some("low")),
+            "medium" => Ok(Some("medium")),
+            "high" => Ok(Some("high")),
+            "xhigh" => Ok(Some("xhigh")),
+            "max" => Ok(Some("max")),
+            other => Err(DesktopError::BadRequest(format!(
+                "Unsupported Claude CLI effort '{other}'. Allowed: low, medium, high, xhigh, max."
+            ))),
+        },
+        "codex" => match normalized.as_str() {
+            "minimal" => Ok(Some("minimal")),
+            "low" => Ok(Some("low")),
+            "medium" => Ok(Some("medium")),
+            "high" => Ok(Some("high")),
+            "xhigh" => Ok(Some("xhigh")),
+            "max" => Ok(Some("max")),
+            other => Err(DesktopError::BadRequest(format!(
+                "Unsupported Codex CLI effort '{other}'. Allowed: minimal, low, medium, high, xhigh, max."
+            ))),
+        },
+        "gemini" | "ollama" => Err(DesktopError::BadRequest(format!(
+            "CLI '{tool}' does not support a reasoning effort flag. Leave effort on default."
+        ))),
+        other => Err(DesktopError::BadRequest(format!(
+            "Unsupported AI CLI tool '{other}'. Allowed: claude, codex, gemini, ollama."
+        ))),
+    }
 }
 
 /// Detect embedded `data:image/...` URIs or large base64 image payloads in prompt text
@@ -2616,6 +2662,7 @@ pub fn run_personal_ai_cli_with_policy(
         Some(m) if !m.trim().is_empty() => Some(validate_model_name(m)?),
         _ => None,
     };
+    let validated_effort = validate_cli_effort(&tool, req.effort.as_deref())?;
 
     // Enforce monotonic strictest privacy tier (client can NEVER downgrade server policy)
     let effective_tier = PrivacyTier::strictest(server_tier, req.privacy_tier);
@@ -2724,6 +2771,10 @@ pub fn run_personal_ai_cli_with_policy(
                 a.push("--model".to_string());
                 a.push(m.clone());
             }
+            if let Some(e) = validated_effort {
+                a.push("--effort".to_string());
+                a.push(e.to_string());
+            }
             a
         }
         "codex" => {
@@ -2736,6 +2787,10 @@ pub fn run_personal_ai_cli_with_policy(
             if let Some(ref m) = validated_model {
                 a.push("--model".to_string());
                 a.push(m.clone());
+            }
+            if let Some(e) = validated_effort {
+                a.push("-c".to_string());
+                a.push(format!("model_reasoning_effort=\"{e}\""));
             }
             a.push("-".to_string());
             a

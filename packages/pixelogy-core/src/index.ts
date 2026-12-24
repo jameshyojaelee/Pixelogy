@@ -6,5 +6,6 @@ export * from './bridges/sigcurve.js';
 export * from './bridges/flowcyto.js';
 export * from './bridges/pstash.js';
 export * from './ai/client.js';
+export * from './ai/models.js';
 export * from './models/catalog.js';
 export * from './models/onnx-runner.js';

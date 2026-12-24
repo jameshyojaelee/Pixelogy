@@ -13,6 +13,27 @@ export const PrivacyTierSchema = z.enum([
 ]);
 export type PrivacyTier = z.infer<typeof PrivacyTierSchema>;
 
+export const AiEffortLevelSchema = z.enum([
+  'default',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
+export type AiEffortLevel = z.infer<typeof AiEffortLevelSchema>;
+
+/**
+ * Option-injection-safe AI model identifier regex:
+ * must begin with an ASCII letter or digit and contain only [A-Za-z0-9._:/@-] (1..=128 chars).
+ */
+export const SAFE_AI_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/;
+
+export function isSafeAiModelId(model: string): boolean {
+  return SAFE_AI_MODEL_ID_RE.test(model.trim());
+}
+
 function hasValidOptionalPort(parsed: URL, rawUrl: string): boolean {
   // Reject explicit ':0' (which URL() may normalize to '' or '0' depending on scheme)
   const authority = rawUrl.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '').split(/[/?#]/)[0] ?? '';
@@ -146,12 +167,14 @@ export const AiProviderConfigSchema = z
       cli: z.enum(['claude', 'codex', 'gemini', 'ollama']),
       binaryPath: z.string().min(1).optional(),
       model: z.string().min(1).optional(),
+      effort: AiEffortLevelSchema.optional(),
       privacyTier: PrivacyTierSchema.default('open_local_default'),
     }),
     z.object({
       mode: z.literal('direct_api'),
       provider: z.enum(['anthropic', 'openai', 'gemini', 'openrouter']),
       model: z.string().min(1),
+      effort: AiEffortLevelSchema.optional(),
       baseUrl: HttpsOrLoopbackHttpUrlSchema.optional(),
       apiKeyEnvVar: z.string().min(1).optional(),
       maxVisionDimPx: z.union([z.literal(512), z.literal(768), z.literal(1024)]).default(768),
