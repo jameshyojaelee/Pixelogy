@@ -93,12 +93,10 @@ pub fn estimate_item_bytes(input: &str) -> u64 {
                         && head[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
                         && &head[12..16] == b"IHDR"
                     {
-                        let w = u64::from(u32::from_be_bytes([
-                            head[16], head[17], head[18], head[19],
-                        ]));
-                        let h = u64::from(u32::from_be_bytes([
-                            head[20], head[21], head[22], head[23],
-                        ]));
+                        let w =
+                            u64::from(u32::from_be_bytes([head[16], head[17], head[18], head[19]]));
+                        let h =
+                            u64::from(u32::from_be_bytes([head[20], head[21], head[22], head[23]]));
                         let bit_depth = head[24];
                         let color_type = head[25];
                         let spp: u64 = match color_type {
@@ -360,7 +358,11 @@ pub fn run_batch_cohort_with_options(
     Ok((summary, exit_code))
 }
 
-fn make_error_result(global_index: usize, item: &BatchManifestItem, e: CliError) -> BatchItemResult {
+fn make_error_result(
+    global_index: usize,
+    item: &BatchManifestItem,
+    e: CliError,
+) -> BatchItemResult {
     BatchItemResult {
         global_index,
         id: item.id.clone(),

@@ -41,8 +41,7 @@ pub(crate) fn is_structural_svs_pyramid_level(
     // Aspect ratio parity against Level 0 (<= 5% relative tolerance or <= 1.5 px integer-rounding slack).
     let expected_w_from_y =
         f64::from(base.width) * (f64::from(ifd.height) / f64::from(base.height));
-    let expected_h_from_x =
-        f64::from(base.height) * (f64::from(ifd.width) / f64::from(base.width));
+    let expected_h_from_x = f64::from(base.height) * (f64::from(ifd.width) / f64::from(base.width));
     if !expected_w_from_y.is_finite() || !expected_h_from_x.is_finite() {
         return false;
     }
@@ -191,7 +190,8 @@ pub fn decode_svs(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
     } else {
         1.0
     };
-    let downsampled_fallback = chosen_level > 0 || chosen_ifd.width != base.width || chosen_ifd.height != base.height;
+    let downsampled_fallback =
+        chosen_level > 0 || chosen_ifd.width != base.width || chosen_ifd.height != base.height;
 
     if chosen_ifd.width != base.width || chosen_ifd.height != base.height {
         if let (Some(sx), true) = (calibration.size_x, chosen_ifd.width > 0) {
@@ -252,13 +252,24 @@ pub fn decode_svs(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
     );
     metadata.insert(
         "svs.downsampled_fallback".to_string(),
-        if downsampled_fallback { "true" } else { "false" }.to_string(),
+        if downsampled_fallback {
+            "true"
+        } else {
+            "false"
+        }
+        .to_string(),
     );
     if let Some(base_um) = base_calibration_um {
-        metadata.insert("svs.full_res_um_per_px".to_string(), format!("{base_um:.6}"));
+        metadata.insert(
+            "svs.full_res_um_per_px".to_string(),
+            format!("{base_um:.6}"),
+        );
     }
     if let Some(eff_um) = calibration.size_x {
-        metadata.insert("svs.effective_um_per_px".to_string(), format!("{eff_um:.6}"));
+        metadata.insert(
+            "svs.effective_um_per_px".to_string(),
+            format!("{eff_um:.6}"),
+        );
     }
     metadata.insert("svs.full_res_width".to_string(), base.width.to_string());
     metadata.insert("svs.full_res_height".to_string(), base.height.to_string());

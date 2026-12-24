@@ -3092,7 +3092,13 @@ fn test_svs_structural_pyramid_rejects_blank_description_barcode_and_untiled_wsi
         TiffWritePage::from_u8(160, 120, 3, &vec![210u8; 160 * 120 * 3], None).unwrap();
 
     let svs_bytes = encode_tiff_pages(
-        &[base, untiled_thumb, valid_lvl1, blank_barcode, untiled_macro],
+        &[
+            base,
+            untiled_thumb,
+            valid_lvl1,
+            blank_barcode,
+            untiled_macro,
+        ],
         false,
     )
     .unwrap();
@@ -3107,15 +3113,21 @@ fn test_svs_structural_pyramid_rejects_blank_description_barcode_and_untiled_wsi
     assert_eq!(dec.pyramid_levels[0].ifd_index, Some(0));
     assert_eq!(dec.pyramid_levels[1].ifd_index, Some(2));
     assert_eq!(
-        dec.metadata.get("svs.downsampled_fallback").map(String::as_str),
+        dec.metadata
+            .get("svs.downsampled_fallback")
+            .map(String::as_str),
         Some("false")
     );
     assert_eq!(
-        dec.metadata.get("svs.downsample_factor").map(String::as_str),
+        dec.metadata
+            .get("svs.downsample_factor")
+            .map(String::as_str),
         Some("1.000000")
     );
     assert_eq!(
-        dec.metadata.get("svs.effective_um_per_px").map(String::as_str),
+        dec.metadata
+            .get("svs.effective_um_per_px")
+            .map(String::as_str),
         Some("0.500000")
     );
 

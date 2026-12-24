@@ -958,8 +958,14 @@ fn test_p0_px_calibration_honesty_stain_default_recipe_and_batch_overlays() {
     assert_eq!(hist_default.status.code(), Some(EXIT_OK));
     let hist_json: serde_json::Value = serde_json::from_slice(&hist_default.stdout).unwrap();
     assert!(hist_json["um_per_px"].is_null());
-    assert_eq!(hist_json["calibration_source"].as_str(), Some("uncalibrated"));
-    assert_eq!(hist_json["metrics"]["preset"]["preset"].as_str(), Some("he"));
+    assert_eq!(
+        hist_json["calibration_source"].as_str(),
+        Some("uncalibrated")
+    );
+    assert_eq!(
+        hist_json["metrics"]["preset"]["preset"].as_str(),
+        Some("he")
+    );
     assert!(hist_json["metrics"]["tissue_area_mm2"].is_null());
     assert!(hist_json["metrics"]["nuclei_per_mm2"].is_null());
 

@@ -6,7 +6,6 @@ use clap::ValueEnum;
 use pixelogy_codecs::types::{
     DecodedImage, DecodedImageSummary, DetectedFormat, ImagePlane, PixelBuffer,
 };
-use pixelogy_export::PanelRasterBuffer;
 use pixelogy_engine::assays::{
     quantify_clonogenic_plate_with_mask, quantify_scratch_wound_series, quantify_spheroid,
     ColonyAssayParams, ScratchWoundParams, WellSpec,
@@ -35,6 +34,7 @@ use pixelogy_engine::microscopy::{
 };
 use pixelogy_engine::provenance::{hash_bytes_sha256, hash_decoded_image, RawProvenance};
 use pixelogy_engine::spatial::{compute_ripley_k_l, extract_cell_table};
+use pixelogy_export::PanelRasterBuffer;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -148,23 +148,17 @@ pub fn apply_recipe_file(
             recipe_path.display()
         ))
     })?;
-    let steps = val
-        .get("steps")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| {
-            CliError::UsageOrSchema(format!(
-                "Recipe '{}' must contain a 'steps' array",
-                recipe_path.display()
-            ))
-        })?;
+    let steps = val.get("steps").and_then(|v| v.as_array()).ok_or_else(|| {
+        CliError::UsageOrSchema(format!(
+            "Recipe '{}' must contain a 'steps' array",
+            recipe_path.display()
+        ))
+    })?;
 
     for (idx, step) in steps.iter().enumerate() {
-        let op = step
-            .get("op")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                CliError::UsageOrSchema(format!("Recipe step[{idx}] is missing string field 'op'"))
-            })?;
+        let op = step.get("op").and_then(|v| v.as_str()).ok_or_else(|| {
+            CliError::UsageOrSchema(format!("Recipe step[{idx}] is missing string field 'op'"))
+        })?;
         if !SUPPORTED_HPC_RECIPE_OPS.contains(&op) {
             return Err(CliError::UsageOrSchema(format!(
                 "UNSUPPORTED_RECIPE_STEP: recipe step[{idx}] op '{op}' is not supported by pixelogy-hpc. Supported ops: {}",
@@ -257,7 +251,11 @@ fn write_mask_and_overlay(
         .copied()
         .filter(|v| v.is_finite())
         .fold(1.0_f64, f64::max);
-    let scale = if max_val <= 255.0 { 1.0 } else { 255.0 / max_val };
+    let scale = if max_val <= 255.0 {
+        1.0
+    } else {
+        255.0 / max_val
+    };
     for i in 0..n {
         if spp >= 3 && i * spp + 2 < flat.len() {
             rgb[i * 3] = (flat[i * spp] * scale).clamp(0.0, 255.0) as u8;
@@ -601,10 +599,7 @@ pub fn run_quantification_with_options(
     // `auto_contrast_bounds` takes percentiles in [0.0, 100.0] (1st to 99th percentile).
     let plane0_auto_contrast = auto_contrast_bounds(&p0.pixels, 1.0, 99.0);
     let plane0_saturation = detect_plane_saturation(p0);
-    let calibrated_um_per_px = img
-        .calibration
-        .size_x
-        .filter(|&v| v.is_finite() && v > 0.0);
+    let calibrated_um_per_px = img.calibration.size_x.filter(|&v| v.is_finite() && v > 0.0);
     let calibration_source = if calibrated_um_per_px.is_some() {
         if img.calibration.source.trim().is_empty() {
             "embedded_metadata".to_string()
@@ -737,14 +732,7 @@ pub fn run_quantification_with_options(
             let label_bytes: Vec<u8> = nuc_labels.iter().flat_map(|v| v.to_le_bytes()).collect();
             let ring_nonzero = rings.iter().filter(|&&v| v > 0).count();
             if let Some(prefix) = &resolved_opts.mask_output_prefix {
-                mask_artifacts = Some(write_mask_and_overlay(
-                    prefix,
-                    p0,
-                    &nuc_labels,
-                    None,
-                    w,
-                    h,
-                )?);
+                mask_artifacts = Some(write_mask_and_overlay(prefix, p0, &nuc_labels, None, w, h)?);
             }
             let physical_metrics = match calibrated_um_per_px {
                 Some(um) => {
@@ -799,8 +787,7 @@ pub fn run_quantification_with_options(
             if let Some(h_max) = resolved_opts.nuclei_h_maxima_h {
                 seg_params.h_maxima_h = h_max;
             }
-            let (nuc_labels, nuc_count) =
-                segment_nuclei_watershed(seg_plane, sw, sh, &seg_params)?;
+            let (nuc_labels, nuc_count) = segment_nuclei_watershed(seg_plane, sw, sh, &seg_params)?;
             if let Some(prefix) = &resolved_opts.mask_output_prefix {
                 mask_artifacts = Some(write_mask_and_overlay(
                     prefix,
@@ -988,14 +975,8 @@ pub fn run_quantification_with_options(
         }
         QuantMode::Spheroid => {
             let gray = plane_to_grayscale_f64(&p0.pixels, w, h, p0.samples_per_pixel);
-            let report = quantify_spheroid(
-                &gray,
-                None,
-                None,
-                w,
-                h,
-                calibrated_um_per_px.unwrap_or(1.0),
-            )?;
+            let report =
+                quantify_spheroid(&gray, None, None, w, h, calibrated_um_per_px.unwrap_or(1.0))?;
             let mut val = serde_json::to_value(report)?;
             if let Some(obj) = val.as_object_mut() {
                 obj.insert(
