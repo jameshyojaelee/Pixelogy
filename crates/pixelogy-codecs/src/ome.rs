@@ -729,7 +729,10 @@ pub(crate) fn open_regular_file_no_follow(
     if lmeta.file_type().is_symlink() {
         return Err(CodecError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("SYMLINK_REFUSED: Refusing to open symlink: {}", path.display()),
+            format!(
+                "SYMLINK_REFUSED: Refusing to open symlink: {}",
+                path.display()
+            ),
         )));
     }
     let mut opts = std::fs::OpenOptions::new();
@@ -746,7 +749,10 @@ pub(crate) fn open_regular_file_no_follow(
             target_os = "netbsd"
         ))]
         const NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
-        #[cfg(all(target_os = "linux", not(any(target_arch = "arm", target_arch = "aarch64"))))]
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "arm", target_arch = "aarch64"))
+        ))]
         const NOFOLLOW_NONBLOCK: i32 = 0x20000 | 0x0800;
         #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
         const NOFOLLOW_NONBLOCK: i32 = 0x10000 | 0x0800;
@@ -875,29 +881,28 @@ pub fn decode_ome_tiff_path(path: &std::path::Path) -> Result<DecodedImage, Code
             if !companion_cache.contains_key(safe_base) {
                 let sibling_path = parent_dir.join(safe_base);
                 let remaining = MAX_DECODED_IMAGE_BYTES.saturating_sub(companion_raw_bytes_loaded);
-                let loaded_opt = if let Ok(sib_bytes) =
-                    read_bounded_regular_file(&sibling_path, remaining)
-                {
-                    if let Ok(canon_sibling) = std::fs::canonicalize(&sibling_path) {
-                        if canon_sibling.starts_with(&canon_parent) {
-                            match TiffDocument::parse(&sib_bytes) {
-                                Ok(sib_doc) => {
-                                    companion_raw_bytes_loaded =
-                                        companion_raw_bytes_loaded.saturating_add(sib_bytes.len());
-                                    loaded_companions.push(safe_base.to_string());
-                                    Some((sib_bytes, sib_doc))
+                let loaded_opt =
+                    if let Ok(sib_bytes) = read_bounded_regular_file(&sibling_path, remaining) {
+                        if let Ok(canon_sibling) = std::fs::canonicalize(&sibling_path) {
+                            if canon_sibling.starts_with(&canon_parent) {
+                                match TiffDocument::parse(&sib_bytes) {
+                                    Ok(sib_doc) => {
+                                        companion_raw_bytes_loaded = companion_raw_bytes_loaded
+                                            .saturating_add(sib_bytes.len());
+                                        loaded_companions.push(safe_base.to_string());
+                                        Some((sib_bytes, sib_doc))
+                                    }
+                                    Err(_) => None,
                                 }
-                                Err(_) => None,
+                            } else {
+                                None
                             }
                         } else {
                             None
                         }
                     } else {
                         None
-                    }
-                } else {
-                    None
-                };
+                    };
                 if loaded_opt.is_none() && !missing_companions.iter().any(|x| x == safe_base) {
                     missing_companions.push(safe_base.to_string());
                 }

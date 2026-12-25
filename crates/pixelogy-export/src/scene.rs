@@ -1139,7 +1139,11 @@ impl ScaleBarLayout {
     pub(crate) fn format_label(&self) -> String {
         let len = self.display_length;
         if (len - len.round()).abs() < 1e-6 {
-            format!("{} {}", len.round() as i64, self.display_unit.display_suffix())
+            format!(
+                "{} {}",
+                len.round() as i64,
+                self.display_unit.display_suffix()
+            )
         } else {
             let trimmed = format!("{:.3}", len);
             let trimmed = trimmed.trim_end_matches('0').trim_end_matches('.');

@@ -101,10 +101,7 @@ fn ome_xml_rejects_non_physical_or_non_positive_calibration_and_converts_nm() {
 #[cfg(unix)]
 #[test]
 fn ome_and_pyramid_path_readers_refuse_symlinks_via_o_nofollow() {
-    let dir = std::env::temp_dir().join(format!(
-        "pixelogy_loop6_codec_sym_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("pixelogy_loop6_codec_sym_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 

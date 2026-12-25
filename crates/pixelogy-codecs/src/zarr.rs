@@ -461,8 +461,7 @@ where
     let size_y_phys = valid_scaled(y_idx, space_unit_to_um_factor(&axes[y_idx].unit));
     let size_z_phys =
         axis_z.and_then(|zi| valid_scaled(zi, space_unit_to_um_factor(&axes[zi].unit)));
-    let time_inc_s =
-        axis_t.and_then(|ti| valid_scaled(ti, time_unit_to_s_factor(&axes[ti].unit)));
+    let time_inc_s = axis_t.and_then(|ti| valid_scaled(ti, time_unit_to_s_factor(&axes[ti].unit)));
     let is_calibrated = size_x_phys.is_some() || size_y_phys.is_some();
 
     let calibration = PhysicalCalibration {

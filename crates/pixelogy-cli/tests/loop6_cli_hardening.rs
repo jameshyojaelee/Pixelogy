@@ -43,11 +43,20 @@ fn uncalibrated_spheroid_colony_and_objects3d_never_fabricate_physical_units() {
         }
     }
     let tif_2d = tmp.join("uncal_2d.tif");
-    std::fs::write(&tif_2d, encode_tiff_u16(w as u32, h as u32, 1, &plane, None).unwrap())
-        .unwrap();
+    std::fs::write(
+        &tif_2d,
+        encode_tiff_u16(w as u32, h as u32, 1, &plane, None).unwrap(),
+    )
+    .unwrap();
 
     let sph = Command::new(hpc_bin())
-        .args(["quantify", tif_2d.to_str().unwrap(), "--mode", "spheroid", "--json"])
+        .args([
+            "quantify",
+            tif_2d.to_str().unwrap(),
+            "--mode",
+            "spheroid",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert_eq!(sph.status.code(), Some(EXIT_OK));
@@ -64,7 +73,13 @@ fn uncalibrated_spheroid_colony_and_objects3d_never_fabricate_physical_units() {
     assert!(sph_json["metrics"]["area_um2"].is_null());
 
     let col = Command::new(hpc_bin())
-        .args(["quantify", tif_2d.to_str().unwrap(), "--mode", "colony", "--json"])
+        .args([
+            "quantify",
+            tif_2d.to_str().unwrap(),
+            "--mode",
+            "colony",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert_eq!(col.status.code(), Some(EXIT_OK));
@@ -132,9 +147,7 @@ fn v2_commands_refuse_heavily_downsampled_svs_wsi_fallback() {
         photometric: 2,
         compression: 7, // JPEG tag so tiny dummy tile payload writes in 3 bytes
         predictor: 1,
-        description: Some(
-            "Aperio Image Library v12.0|MPP = 0.50|AppMag = 20".to_string(),
-        ),
+        description: Some("Aperio Image Library v12.0|MPP = 0.50|AppMag = 20".to_string()),
         raw_strip_data: Vec::new(),
         tile_size: Some((20_000, 20_000)),
         tiles: Some(vec![vec![0xFF, 0xD8, 0xFF, 0xD9]]),
@@ -159,7 +172,11 @@ fn v2_commands_refuse_heavily_downsampled_svs_wsi_fallback() {
     };
 
     let svs_path = tmp.join("slide.svs");
-    std::fs::write(&svs_path, encode_tiff_pages(&[base_page, overview], false).unwrap()).unwrap();
+    std::fs::write(
+        &svs_path,
+        encode_tiff_pages(&[base_page, overview], false).unwrap(),
+    )
+    .unwrap();
 
     let ihc = Command::new(hpc_bin())
         .args([
