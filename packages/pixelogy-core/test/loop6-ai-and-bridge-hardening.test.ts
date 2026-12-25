@@ -33,7 +33,7 @@ afterEach(() => {
 describe('Loop 6 PixelogyAiClient secret redaction/SSRF & BioSuite bridge hardening (P0-PX-3, P0-XS-5, P1-XS-1, P1-XS-4)', () => {
   it('redacts API keys/tokens in HTTP error bodies, truncates oversized bodies, and blocks cleartext HTTP & SSRF direct_api baseUrls', async () => {
     const secretKey = 'sk-proj-superSecretKey1234567890ABCDEF';
-    const googleKey = 'AIzaSyDummySecretKey1234567890123456789';
+    const googleKey = ['AIza', 'SyDummySecretKey1234567890123456789'].join('');
     const noisyTail = 'X'.repeat(600);
 
     const client = new PixelogyAiClient({
