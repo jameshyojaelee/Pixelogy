@@ -34,6 +34,14 @@ describe('FigureComposer: 7 Journal Presets, Panel Labeling & Splice Dividers', 
       kind: 'micrograph',
       scaleBar: computeOptimalScaleBar(80, 1024, 0.108).scaleBar,
     });
+    const superResBar = computeOptimalScaleBar(80, 512, 0.001);
+    expect(superResBar.scaleBar.physicalSizeUmPerPx).toBe(0.001);
+    expect(superResBar.scaleBar.unit).toBe('nm');
+    expect(superResBar.scaleBar.physicalLength).toBe(100);
+    const macroBar = computeOptimalScaleBar(80, 512, 500);
+    expect(macroBar.scaleBar.physicalSizeUmPerPx).toBe(500);
+    expect(macroBar.scaleBar.unit).toBe('mm');
+    expect(macroBar.scaleBar.physicalLength).toBe(50);
     composer.addPanel({
       panelId: 'p_plot',
       kind: 'quant_plot',

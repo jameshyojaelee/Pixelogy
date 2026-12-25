@@ -329,13 +329,46 @@ export const osiCaptureLabImage = (
   },
 ) => invokeOsiPlatform<LabImageCaptureResult | null>('capture_lab_image', { options })
 
+export interface OsiHandoffV2CalibrationInput {
+  status: 'measured' | 'bound' | 'refused'
+  umPerPx: number | null
+  renderedWidthPx?: number
+  renderedHeightPx?: number
+  umPerExportedPx?: number
+}
+
+export interface OsiHandoffV2StyleContractInput {
+  paletteId: string
+  fontFloorPt: number
+  journalPreset?: string
+}
+
+export interface OsiHandoffV2ProvenanceInput {
+  sourceSha256: string | null
+  rawInputSha256s: string[]
+  reproScriptSha256?: string
+}
+
 export const osiCreateHandoff = (input: {
+  protocol?: 'osi-handoff-v2'
+  schemaVersion?: 'osi-handoff-v2'
+  payloadContract?:
+    | 'osi.panel.svg/1'
+    | 'osi.panel.svg-raster/1'
+    | 'osi.panel.png/1'
+    | 'osi.table/1'
+    | 'osi.plate/1'
+    | 'osi.roi/1'
+    | 'osi.design/1'
   fromStudio: string
   toStudio: string
   mimeType: string
   label: string
   fileName: string
   bytesBase64: string
+  calibration?: OsiHandoffV2CalibrationInput
+  styleContract?: OsiHandoffV2StyleContractInput
+  provenance?: OsiHandoffV2ProvenanceInput
   metadata?: Record<string, unknown>
 }) => invokeOsiPlatform<HandoffPayload>('create_handoff', { input })
 

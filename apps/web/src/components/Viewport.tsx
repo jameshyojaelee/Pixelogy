@@ -140,6 +140,71 @@ export interface PreviewRenderMetadata {
   calibrationSource: 'embedded_metadata' | 'user_calibrated' | 'uncalibrated'
 }
 
+export interface CalibratedScaleBarSelection {
+  um: number
+  barPx: number
+  label: string
+}
+
+/**
+ * Dynamically select a 1 / 2 / 5 × 10^k calibrated scale bar covering super-resolution EM (nm)
+ * through macroscopic whole-slide scans (cm), strictly honoring exact 1:1 metrology:
+ * NEVER clamps `barPx` independently of `um`; returns `null` when no clean bar fits.
+ */
+export function selectCalibratedScaleBar(
+  widthPx: number,
+  umPerExportedPx: number,
+): CalibratedScaleBarSelection | null {
+  if (
+    !Number.isFinite(widthPx) ||
+    widthPx <= 0 ||
+    !Number.isFinite(umPerExportedPx) ||
+    umPerExportedPx <= 0
+  ) {
+    return null
+  }
+  const minBarPx = 12
+  const maxBarPx = widthPx * 0.45
+  if (maxBarPx < minBarPx) return null
+
+  const targetUm = widthPx * 0.22 * umPerExportedPx
+  const minUm = minBarPx * umPerExportedPx
+  const maxUm = maxBarPx * umPerExportedPx
+  const minExp = Math.max(-6, Math.floor(Math.log10(minUm)) - 1)
+  const maxExp = Math.min(8, Math.ceil(Math.log10(maxUm)) + 1)
+
+  let bestUm: number | null = null
+  let bestDiff = Infinity
+  for (let exp = minExp; exp <= maxExp; exp += 1) {
+    const base = Math.pow(10, exp)
+    for (const mult of [1, 2, 5]) {
+      const cand = Number((mult * base).toPrecision(12))
+      if (!(cand > 0) || !Number.isFinite(cand)) continue
+      const pxLen = cand / umPerExportedPx
+      if (pxLen < minBarPx || pxLen > maxBarPx) continue
+      const diff = Math.abs(Math.log10(cand / Math.max(1e-12, targetUm)))
+      if (diff < bestDiff) {
+        bestDiff = diff
+        bestUm = cand
+      }
+    }
+  }
+  if (bestUm === null) return null
+
+  const barPx = bestUm / umPerExportedPx
+  let label: string
+  if (bestUm < 1) {
+    label = `${Number((bestUm * 1000).toPrecision(6))} nm`
+  } else if (bestUm >= 10000) {
+    label = `${Number((bestUm / 10000).toPrecision(6))} cm`
+  } else if (bestUm >= 1000) {
+    label = `${Number((bestUm / 1000).toPrecision(6))} mm`
+  } else {
+    label = `${Number(bestUm.toPrecision(6))} µm`
+  }
+  return { um: bestUm, barPx, label }
+}
+
 export async function previewWithMetadata(
   d: Dataset,
   s: Stage,
@@ -222,23 +287,11 @@ export async function previewWithMetadata(
         h + 14,
       )
       if (umPerExportedPx !== null) {
-        const niceSteps = [0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000]
-        const targetUm = w * 0.22 * umPerExportedPx
-        let chosenUm = niceSteps[0]!
-        let bestDiff = Infinity
-        for (const cand of niceSteps) {
-          const pxLen = cand / umPerExportedPx
-          if (pxLen < 12 || pxLen > w * 0.45) continue
-          const diff = Math.abs(Math.log(cand / Math.max(1e-9, targetUm)))
-          if (diff < bestDiff) {
-            bestDiff = diff
-            chosenUm = cand
-          }
+        const chosen = selectCalibratedScaleBar(w, umPerExportedPx)
+        if (chosen) {
+          g.fillRect(6, h + 25, chosen.barPx, 2)
+          g.fillText(chosen.label, 12 + chosen.barPx, h + 30)
         }
-        const barPx = Math.max(8, Math.min(w * 0.45, chosenUm / umPerExportedPx))
-        g.fillRect(6, h + 25, barPx, 2)
-        const label = chosenUm >= 1000 ? `${chosenUm / 1000} mm` : `${chosenUm} µm`
-        g.fillText(label, 12 + barPx, h + 30)
       } else {
         g.fillText('UNCALIBRATED (px only)', 6, h + 30)
       }

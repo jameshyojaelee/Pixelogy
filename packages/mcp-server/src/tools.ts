@@ -1563,8 +1563,13 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           sentences.push(
             `Quantitative bio-image analysis was performed in Pixelogy v0.2.0 (${preset.displayName} preset, privacy tier: ${policy.tier}) on ${assets.length} loaded asset(s) (${modalities || 'unspecified modality'}).`,
           );
+          const hasLossyOrDownsampled = assets.some(
+            (a) => a.format === 'jpeg' || a.metadata['svs.downsampled_fallback'] === true,
+          );
           sentences.push(
-            `Raw sensor pixel arrays were verified by SHA-256 cryptographic hashing and kept immutable throughout analysis.`,
+            hasLossyOrDownsampled
+              ? `Loaded image pixel arrays were verified by SHA-256 cryptographic hashing and kept immutable throughout analysis (note: one or more loaded assets originated from lossy JPEG or downsampled whole-slide overview tiers rather than uncompressed raw sensor planes).`
+              : `Raw sensor pixel arrays were verified by SHA-256 cryptographic hashing and kept immutable throughout analysis.`,
           );
           const nonAuditOps = executedOps.filter((o) => o.tool !== 'run_reviewer2_audit');
           if (nonAuditOps.length > 0) {

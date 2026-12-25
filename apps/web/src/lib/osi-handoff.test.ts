@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest'
-import { buildQuantificationCsv, csvEscape } from './osi-handoff'
+import { describe, expect, it, vi } from 'vitest'
+import { buildQuantificationCsv, csvEscape, handoffCsvToSigCurve } from './osi-handoff'
+import { selectCalibratedScaleBar } from '../components/Viewport'
 import { initial, modes, type Dataset } from './model'
 import type { Session } from '../studio'
 
@@ -91,7 +92,7 @@ describe('osi-handoff (P0-PX-6 & OSI v2 contracts)', () => {
 
     const pkg = buildQuantificationCsv(v)
     expect(pkg.tableJson.protocol).toBe('osi-handoff-v2')
-    expect(pkg.tableJson.payloadContract).toBe('osi.table.measurements/1')
+    expect(pkg.tableJson.payloadContract).toBe('osi.table/1')
     expect(pkg.tableJson.um_per_px).toBe(0.5)
     expect(pkg.tableJson.styleContract.paletteId).toBe('okabe-ito')
     expect(pkg.csv).toContain('um_per_px')
@@ -162,5 +163,82 @@ describe('osi-handoff (P0-PX-6 & OSI v2 contracts)', () => {
     const mm2Row = pkg.tableJson.rows.find((r) => r.Metric === 'tissue_area_mm2')
     expect(mm2Row?.Numeric_Value).toBeNull()
     expect(mm2Row?.Status).toBe('refused')
+  })
+
+  it('Loop 11 P0-PX-11-3: selectCalibratedScaleBar handles super-res nm through macro cm without clamping lies', () => {
+    // Super-res: 0.001 um/px across 512 px -> 0.512 um FOV; exact 100 nm = 100 px (NEVER 230.4 px labeled 0.5 um!)
+    const superRes = selectCalibratedScaleBar(512, 0.001)
+    expect(superRes).not.toBeNull()
+    expect(superRes!.label).toBe('100 nm')
+    expect(superRes!.barPx).toBeCloseTo(100, 6)
+    expect(superRes!.barPx * 0.001).toBeCloseTo(superRes!.um, 9)
+
+    // Macro: 500 um/px across 512 px -> 256 mm FOV; exact 5 cm = 100 px (NEVER 8 px labeled 0.5 um!)
+    const macro = selectCalibratedScaleBar(512, 500)
+    expect(macro).not.toBeNull()
+    expect(macro!.label).toBe('5 cm')
+    expect(macro!.barPx).toBeCloseTo(100, 6)
+    expect(macro!.barPx * 500).toBeCloseTo(macro!.um, 6)
+
+    // Impossible width (10 px -> maxBarPx 4.5 < 12) must refuse by returning null
+    expect(selectCalibratedScaleBar(10, 0.5)).toBeNull()
+    expect(selectCalibratedScaleBar(512, 0)).toBeNull()
+    expect(selectCalibratedScaleBar(512, Number.NaN)).toBeNull()
+  })
+
+  it('Loop 11 P0-PX-11-3: handoffCsvToSigCurve emits top-level osi-handoff-v2 osi.table/1 contract fields', async () => {
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === 'plugin:osi-platform|create_handoff') {
+        return {
+          handoffId: 'h-123',
+          fromStudio: 'pixelogy',
+          toStudio: 'sigcurve',
+          mimeType: 'text/csv',
+          label: 'test',
+          fileName: 'histology_sample-quant.csv',
+          filePath: '/tmp/test.csv',
+          createdAtIso: '2026-12-25T15:00:00Z',
+        }
+      }
+      return null
+    })
+    const openStudio = vi.fn(async () => {})
+    const prevWindow = (globalThis as { window?: unknown }).window
+    ;(globalThis as { window?: unknown }).window = {
+      __OSI_HOST__: {
+        schemaVersion: 1,
+        hostVersion: '0.2.0',
+        platform: 'macos',
+        studioSlug: 'pixelogy',
+        vaultRoot: '/tmp/vault',
+        safeAreaInsets: { top: 0, right: 0, bottom: 0, left: 0 },
+        applePencilConnected: false,
+        returnToHub: () => {},
+        openStudio,
+      },
+      __TAURI__: { core: { invoke } },
+    }
+    try {
+      const v = makeSession({ pixelSize: 0.25 })
+      await handoffCsvToSigCurve(v)
+      expect(invoke).toHaveBeenCalledWith(
+        'plugin:osi-platform|create_handoff',
+        expect.objectContaining({
+          input: expect.objectContaining({
+            protocol: 'osi-handoff-v2',
+            schemaVersion: 'osi-handoff-v2',
+            payloadContract: 'osi.table/1',
+            calibration: { status: 'measured', umPerPx: 0.25 },
+            styleContract: { paletteId: 'okabe-ito', fontFloorPt: 7 },
+            provenance: {
+              sourceSha256: 'a'.repeat(64),
+              rawInputSha256s: ['a'.repeat(64)],
+            },
+          }),
+        }),
+      )
+    } finally {
+      ;(globalThis as { window?: unknown }).window = prevWindow
+    }
   })
 })

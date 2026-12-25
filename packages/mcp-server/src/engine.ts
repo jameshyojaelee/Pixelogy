@@ -38,6 +38,7 @@ import {
   OsiHandoffError,
   buildOsiPanelSvgHandoffBundle,
   canonicalJson,
+  computeOptimalScaleBar,
   renderBlotLaneProfileSvg,
   renderFigureSceneVectorSvg,
   sanitizeOsiHandoffLabel,
@@ -1790,27 +1791,42 @@ function evaluateBlotDensitometryMetrology(
       const xStart = Math.max(0, Math.min(width - 1, cand.xStartPx));
       const xEnd = Math.max(xStart + 1, Math.min(width, cand.xEndPx));
 
-      // Collect local off-band flanking background pixels immediately above & below band
+      // Collect local off-band flanking background pixels AND row averages immediately above & below band
       const flankSpan = Math.max(6, yEnd - yStart + 1);
       const fy0 = Math.max(0, yStart - flankSpan);
       const fy1 = Math.min(height - 1, yEnd + flankSpan);
       const flankPixels: number[] = [];
+      const flankRowMeans: number[] = [];
       for (let fy = fy0; fy <= fy1; fy += 1) {
         if (fy >= yStart && fy <= yEnd) continue;
         if (mask[fy] === 1) continue;
+        let fRowSum = 0;
+        let fRowCnt = 0;
         for (let fx = xStart; fx < xEnd; fx += 1) {
           const fv = plane[fy * width + fx]!;
-          if (Number.isFinite(fv)) flankPixels.push(fv);
+          if (Number.isFinite(fv)) {
+            flankPixels.push(fv);
+            fRowSum += fv;
+            fRowCnt += 1;
+          }
         }
+        if (fRowCnt > 0) flankRowMeans.push(fRowSum / fRowCnt);
       }
       // Fallback 1: all non-band rows in the lane
       if (flankPixels.length < 8) {
         for (let fy = 0; fy < height; fy += 1) {
           if (mask[fy] === 1) continue;
+          let fRowSum = 0;
+          let fRowCnt = 0;
           for (let fx = xStart; fx < xEnd; fx += 1) {
             const fv = plane[fy * width + fx]!;
-            if (Number.isFinite(fv)) flankPixels.push(fv);
+            if (Number.isFinite(fv)) {
+              flankPixels.push(fv);
+              fRowSum += fv;
+              fRowCnt += 1;
+            }
           }
+          if (fRowCnt > 0) flankRowMeans.push(fRowSum / fRowCnt);
         }
       }
       // Fallback 2: lowest-20% pixels of the lane if bands span the entire lane height
@@ -1828,24 +1844,25 @@ function evaluateBlotDensitometryMetrology(
       }
 
       const flankStats = computeMeanAndSampleSd(flankPixels);
+      const rowFlankStats = computeMeanAndSampleSd(flankRowMeans);
+      const laneBandWidthPx = Math.max(1, xEnd - xStart);
       const backgroundNoiseSd = Number(
         (backgroundMethod === 'roi' ? roiBgNoiseSd : flankStats.sd).toFixed(4),
       );
 
       let rawSum = 0;
       let bgSum = 0;
-      let bgSubSum = 0;
       let sat = 0;
       let clippedPx = 0;
       let totalPx = 0;
       let rowPeakRaw = Number.NEGATIVE_INFINITY;
       let hasFiniteRow = false;
-      let rowPeakNet = 0;
+      let rowPeakNet = Number.NEGATIVE_INFINITY;
       let bestPeakY = cand.yCenterPx;
 
       for (let py = yStart; py <= yEnd; py += 1) {
         let rowRaw = 0;
-        let rowNet = 0;
+        let rowBg = 0;
         let rowCount = 0;
         for (let px = xStart; px < xEnd; px += 1) {
           const v = plane[py * width + px]!;
@@ -1853,21 +1870,18 @@ function evaluateBlotDensitometryMetrology(
           const b = getPixelBg(lIdx, px, py, flankStats.mean);
           rawSum += v;
           bgSum += b;
-          const diff = v - b;
-          if (diff < 0) {
+          if (v < b) {
             clippedPx += 1;
-          } else {
-            bgSubSum += diff;
-            rowNet += diff;
           }
           rowRaw += v;
+          rowBg += b;
           rowCount += 1;
           if (isIntegerSensor && v >= detectorCeiling) sat += 1;
           totalPx += 1;
         }
         if (rowCount > 0) {
           const rMeanRaw = rowRaw / rowCount;
-          const rMeanNet = rowNet / rowCount;
+          const rMeanNet = (rowRaw - rowBg) / rowCount;
           if (!hasFiniteRow || rMeanRaw > rowPeakRaw) {
             rowPeakRaw = rMeanRaw;
             hasFiniteRow = true;
@@ -1882,7 +1896,12 @@ function evaluateBlotDensitometryMetrology(
       }
       if (!hasFiniteRow) {
         rowPeakRaw = 0;
+        rowPeakNet = 0;
       }
+
+      // Signed integrated net density (zero per-pixel noise rectification bias!)
+      const signedNetSum = rawSum - bgSum;
+      const netDensity = Math.max(0, Math.round(signedNetSum));
 
       const denomPx = Math.max(1, totalPx);
       const localBgMean = Number((bgSum / denomPx).toFixed(4));
@@ -1905,6 +1924,19 @@ function evaluateBlotDensitometryMetrology(
             ? Math.max(1e-6, Math.abs(localBgMean) * 1e-6)
             : 1 / Math.sqrt(12);
 
+      // Row-profile noise SD matching rowPeakRaw / rowPeakNet units (row average across laneBandWidthPx)
+      const expectedRowNoiseFromPx = backgroundNoiseSd / Math.sqrt(laneBandWidthPx);
+      const empiricalRowNoiseSd =
+        backgroundMethod === 'roi'
+          ? expectedRowNoiseFromPx
+          : flankRowMeans.length >= 4 && rowFlankStats.sd > 1e-9
+            ? rowFlankStats.sd
+            : expectedRowNoiseFromPx;
+      const effRowNoiseFloor =
+        empiricalRowNoiseSd > 1e-9
+          ? empiricalRowNoiseSd
+          : effNoiseFloor / Math.sqrt(laneBandWidthPx);
+
       // IUPAC / QUAREP-LiMi limit-of-detection SNR: measure net signal above the unbiased
       // local blank mean (or higher subtracted background under oversubtraction) so lower-envelope
       // morphological floors on noisy blots never inflate SNR by +3*sigma on blank/faint bands!
@@ -1912,17 +1944,19 @@ function evaluateBlotDensitometryMetrology(
       const unbiasedPeakNet = Math.max(0, Math.min(rowPeakNet, rowPeakRaw - effectiveBlankMean));
       const unbiasedIntegratedNet = Math.max(
         0,
-        Math.min(bgSubSum, rawSum - effectiveBlankMean * totalPx),
+        Math.min(Math.max(0, signedNetSum), rawSum - effectiveBlankMean * totalPx),
       );
 
       const peakSnr =
         unbiasedPeakNet <= 0
           ? 0
-          : Number(Math.min(1e6, unbiasedPeakNet / effNoiseFloor).toFixed(4));
+          : Number(Math.min(1e6, unbiasedPeakNet / effRowNoiseFloor).toFixed(4));
       const integratedSnr =
         unbiasedIntegratedNet <= 0 || totalPx === 0
           ? 0
-          : Number(Math.min(1e6, unbiasedIntegratedNet / (effNoiseFloor * Math.sqrt(totalPx))).toFixed(4));
+          : Number(
+              Math.min(1e6, unbiasedIntegratedNet / (effNoiseFloor * Math.sqrt(totalPx))).toFixed(4),
+            );
       const snr = peakSnr;
       const lowSnr = snr < minSnrThreshold;
 
@@ -1936,14 +1970,34 @@ function evaluateBlotDensitometryMetrology(
           (rawPeakExcessAboveFlank > 3 * Math.max(1, flankStats.sd) &&
             rowPeakNet < 0.5 * rawPeakExcessAboveFlank));
 
+      // Distinguish unbiased estimators (local_flanking / lane_median / roi) from lower-envelope
+      // rolling_ball: symmetric zero-mean noise naturally has ~20-50% of pixels below an unbiased
+      // mean/median background, which is NOT oversubtraction! Flag unbiased oversubtraction only when
+      // the subtracted background significantly exceeds the local blank mean, net density is
+      // significantly negative, or a real signal above blank is collapsed to zero.
       const laneClipFrac = lane.backgroundClippedFraction ?? 0;
-      const falseZeroCollapse = Math.round(bgSubSum) <= 0 && Math.round(rawSum) > 0;
-      const backgroundOversubtracted =
-        backgroundClippedFraction >= 0.05 ||
-        laneClipFrac >= 0.25 ||
-        falseZeroCollapse ||
-        rollingBallSelfSubtracted ||
-        upstreamOversubtracted;
+      const isUnbiasedEstimator =
+        backgroundMethod === 'local_flanking' ||
+        backgroundMethod === 'lane_median' ||
+        backgroundMethod === 'roi';
+      const flankMeanSe =
+        flankPixels.length > 0 ? effNoiseFloor / Math.sqrt(flankPixels.length) : effNoiseFloor;
+      const bgExceedsFlank = localBgMean > flankStats.mean + Math.max(1e-6, 2 * flankMeanSe);
+      const significantNegativeNet =
+        signedNetSum < -Math.max(1e-6, 2 * effNoiseFloor * Math.sqrt(denomPx));
+      const hasSignalAboveFlank =
+        rawBandMean > flankStats.mean + Math.max(1e-6, 2 * (effNoiseFloor / Math.sqrt(denomPx)));
+      const falseZeroCollapse =
+        netDensity <= 0 &&
+        Math.round(rawSum) > 0 &&
+        (isUnbiasedEstimator ? hasSignalAboveFlank || bgExceedsFlank || significantNegativeNet : true);
+      const backgroundOversubtracted = isUnbiasedEstimator
+        ? bgExceedsFlank || significantNegativeNet || falseZeroCollapse || upstreamOversubtracted
+        : backgroundClippedFraction >= 0.05 ||
+          laneClipFrac >= 0.25 ||
+          falseZeroCollapse ||
+          rollingBallSelfSubtracted ||
+          upstreamOversubtracted;
 
       const bandFlags: BlotBandQcFlag[] = [];
       if (lowSnr) {
@@ -1973,7 +2027,7 @@ function evaluateBlotDensitometryMetrology(
         yEndPx: yEnd,
         peakIntensity: Number(rowPeakRaw.toFixed(2)),
         integratedDensity: Math.round(rawSum),
-        backgroundSubtractedDensity: Math.round(bgSubSum),
+        backgroundSubtractedDensity: netDensity,
         saturatedPixels: sat,
         saturatedFraction: Number((sat / denomPx).toFixed(6)),
         localBackgroundMean: localBgMean,
@@ -2513,15 +2567,52 @@ export async function quantifyBlotBandsWasm(
           saturatedFraction: Number((laneSat / Math.max(1, lanePx)).toFixed(6)),
         });
 
-        for (const pk of entry.peaks) {
-          candidates.push({
-            laneIdx0: idx,
-            yCenterPx: pk.center_y,
-            yStartPx: Math.max(0, Math.floor(pk.cluster_y_start)),
-            yEndPx: Math.min(height - 1, Math.ceil(pk.cluster_y_end)),
-            xStartPx: xStart,
-            xEndPx: xEnd,
-          });
+        // Partition multi-peak cluster spans at inter-peak valleys so adjacent bands in the same
+        // cluster NEVER double-count shared pixels!
+        const laneRowMean = new Float64Array(height);
+        for (let y = 0; y < height; y += 1) {
+          let rSum = 0;
+          let rCnt = 0;
+          for (let x = xStart; x < xEnd; x += 1) {
+            const v = plane[y * width + x] ?? 0;
+            if (Number.isFinite(v)) {
+              rSum += v;
+              rCnt += 1;
+            }
+          }
+          laneRowMean[y] = rCnt > 0 ? rSum / rCnt : 0;
+        }
+        const sortedPeaks = entry.peaks.slice().sort((a, b) => a.center_y - b.center_y);
+        const laneSpans: CandidateBandSpan[] = sortedPeaks.map((pk) => ({
+          laneIdx0: idx,
+          yCenterPx: pk.center_y,
+          yStartPx: Math.max(0, Math.floor(pk.cluster_y_start)),
+          yEndPx: Math.min(height - 1, Math.ceil(pk.cluster_y_end)),
+          xStartPx: xStart,
+          xEndPx: xEnd,
+        }));
+        for (let p = 0; p < laneSpans.length - 1; p += 1) {
+          const left = laneSpans[p]!;
+          const right = laneSpans[p + 1]!;
+          if (left.yEndPx >= right.yStartPx) {
+            const lo = Math.max(left.yStartPx, Math.floor(left.yCenterPx));
+            const hi = Math.min(right.yEndPx, Math.ceil(right.yCenterPx));
+            let valleyY = Math.floor((lo + hi) / 2);
+            if (hi > lo + 1) {
+              let minVal = Number.POSITIVE_INFINITY;
+              for (let y = lo + 1; y < hi; y += 1) {
+                if (laneRowMean[y]! < minVal) {
+                  minVal = laneRowMean[y]!;
+                  valleyY = y;
+                }
+              }
+            }
+            left.yEndPx = Math.max(left.yStartPx, Math.min(valleyY, right.yEndPx - 1));
+            right.yStartPx = Math.min(right.yEndPx, left.yEndPx + 1);
+          }
+        }
+        for (const span of laneSpans) {
+          candidates.push(span);
         }
       }
     }
@@ -4265,6 +4356,10 @@ export class PixelogyMcpState {
       .map((a) => ({
         assetId: a.assetId,
         sha256: a.sha256,
+        workingPlanesSha256:
+          typeof a.metadata['pixelogy.working_planes_sha256'] === 'string'
+            ? a.metadata['pixelogy.working_planes_sha256']
+            : null,
         modality: a.modality,
         width: a.width,
         height: a.height,
@@ -4412,9 +4507,13 @@ export class PixelogyMcpState {
         params.label ?? `${asset.channels[ch] ?? 'Blot'} Lane Densitometry Profile`,
         `${asset.assetId} Lane Densitometry Profile`,
       );
+      const svgWidthPx = 560;
+      const svgHeightPx = 40 + quant.laneProfiles.length * 104 + 30;
       const svg = renderBlotLaneProfileSvg({
         title: safeLabelForRender,
         lanes: quant.laneProfiles,
+        widthPx: svgWidthPx,
+        laneRowHeightPx: 104,
         journalPreset,
         fontFloorPt: Math.max(7, preset.minFontPt),
       });
@@ -4444,8 +4543,8 @@ export class PixelogyMcpState {
         rawInputSha256s: [asset.sha256],
         umPerPx,
         calibrationStatusWhenPresent: statusWhenCalibrated,
-        renderedWidthPx: asset.width,
-        renderedHeightPx: asset.height,
+        renderedWidthPx: svgWidthPx,
+        renderedHeightPx: svgHeightPx,
         styleContract: {
           paletteId: 'okabe-ito',
           fontFloorPt: Math.max(7, preset.minFontPt),
@@ -4474,8 +4573,12 @@ export class PixelogyMcpState {
     }
 
     const panelUmPerPx: Record<string, number> = Object.create(null) as Record<string, number>;
+    const panelSourceWidthPx: Record<string, number> = Object.create(null) as Record<string, number>;
     for (const p of fig.panels) {
       const src = p.sourceAssetId ? this.assets.get(p.sourceAssetId) : undefined;
+      if (src) {
+        panelSourceWidthPx[p.panelId] = src.width;
+      }
       if (
         src &&
         src.modality !== 'western_blot' &&
@@ -4487,7 +4590,7 @@ export class PixelogyMcpState {
         panelUmPerPx[p.panelId] = src.pixelSizeUm;
       }
     }
-    const svg = renderFigureSceneVectorSvg(fig, { panelUmPerPx });
+    const svg = renderFigureSceneVectorSvg(fig, { panelUmPerPx, panelSourceWidthPx });
     const linkedAssets = fig.panels
       .map((p) => (p.sourceAssetId ? this.assets.get(p.sourceAssetId) : undefined))
       .filter((a): a is LoadedImageAsset => a !== undefined);
@@ -4601,24 +4704,9 @@ export class PixelogyMcpState {
         asset.pixelSizeUm > 0;
       let scaleBar: FigureSceneIR['panels'][number]['scaleBar'] = undefined;
       if (hasCalibration) {
-        const fovUm = asset.width * asset.pixelSizeUm!;
-        const niceCandidates = [1, 2, 5, 10, 20, 25, 50, 100, 200, 500, 1000];
-        let barUm = niceCandidates[0]!;
-        for (const cand of niceCandidates) {
-          if (cand <= fovUm * 0.35) barUm = cand;
-        }
-        if (fovUm * 0.35 < 1) {
-          barUm = Number(Math.max(0.1, fovUm * 0.25).toPrecision(2));
-        }
-        scaleBar = {
-          physicalLength: barUm,
-          unit: 'um' as const,
-          barHeightMm: 0.8,
-          position: 'bottom_right' as const,
-          colorHex: '#FFFFFF',
-          showLabel: true,
-          fontPt: preset.minFontPt,
-        };
+        scaleBar = computeOptimalScaleBar(panelW, asset.width, asset.pixelSizeUm!, {
+          fontPt: Math.max(7, preset.minFontPt),
+        }).scaleBar;
       }
       return {
         panelId: `panel_${label}`,
@@ -4923,6 +5011,7 @@ export function applyPreprocessingStepToAsset(
   let sumAfter = 0;
   let totalElems = 0;
   let bgClippedPixels = 0;
+  let rollingBallSelfSubtracted = false;
   const hash = crypto.createHash('sha256');
 
   for (let c = 0; c < asset.planes.length; c += 1) {
@@ -4952,9 +5041,42 @@ export function applyPreprocessingStepToAsset(
           : typeof params.radius === 'number' && Number.isFinite(params.radius) && params.radius > 0
             ? params.radius
             : 25;
-      // Estimate smooth low-frequency background field via wide separable morphological/Gaussian envelope
-      const bgField = separableGaussian2d(srcPlane, Math.max(1.5, radius * 0.5));
       const lightBg = params.lightBackground === true;
+      const presmooth = params.presmooth !== false;
+      // Estimate true lower-envelope (or upper-envelope for lightBackground) background via
+      // morphological rolling-ball opening instead of Gaussian blur (prevents bright-band halos
+      // from clipping 70%+ of clean Western blot pixels!)
+      let bgField: Float64Array;
+      if (lightBg) {
+        const negSrc = new Float64Array(n);
+        for (let i = 0; i < n; i += 1) negSrc[i] = -(srcPlane[i] ?? 0);
+        const negBg = computeRollingOpeningBackground2d(negSrc, width, height, radius, presmooth);
+        bgField = new Float64Array(n);
+        for (let i = 0; i < n; i += 1) bgField[i] = -negBg[i]!;
+      } else {
+        bgField = computeRollingOpeningBackground2d(srcPlane, width, height, radius, presmooth);
+      }
+
+      // Detect rolling-ball self-subtraction when radius is too small and rides up into bright bands/features
+      const refRadius = Math.min(48, Math.max(20, Math.round(Math.min(width, height) * 0.25)));
+      if (!lightBg && radius < refRadius) {
+        const refBg = computeRollingOpeningBackground2d(srcPlane, width, height, refRadius, false);
+        let signalAboveRef = 0;
+        let signalEaten = 0;
+        for (let i = 0; i < n; i += 1) {
+          const raw = srcPlane[i] ?? 0;
+          const rb = refBg[i]!;
+          const sig = Math.max(0, raw - rb);
+          signalAboveRef += sig;
+          if (sig > 0) {
+            signalEaten += Math.max(0, Math.min(raw, bgField[i]!) - rb);
+          }
+        }
+        if (signalAboveRef > 0 && signalEaten / signalAboveRef >= 0.35) {
+          rollingBallSelfSubtracted = true;
+        }
+      }
+
       for (let i = 0; i < n; i += 1) {
         const raw = srcPlane[i] ?? 0;
         const bg = bgField[i]!;
@@ -5009,9 +5131,15 @@ export function applyPreprocessingStepToAsset(
       ? Number((bgClippedPixels / denom).toFixed(6))
       : 0;
   const backgroundOversubtracted =
-    op === 'preprocess.subtractBackground' && backgroundClippedFraction >= 0.25;
+    op === 'preprocess.subtractBackground' &&
+    (backgroundClippedFraction >= 0.25 || rollingBallSelfSubtracted);
   const nextMetadata: Record<string, unknown> = {
     ...asset.metadata,
+    'pixelogy.raw_asset_sha256':
+      typeof asset.metadata['pixelogy.raw_asset_sha256'] === 'string'
+        ? asset.metadata['pixelogy.raw_asset_sha256']
+        : asset.sha256,
+    'pixelogy.working_planes_sha256': workingPlanesSha256,
     ...(op === 'preprocess.subtractBackground'
       ? {
           'pixelogy.upstream_bg_clipped_fraction': Math.max(

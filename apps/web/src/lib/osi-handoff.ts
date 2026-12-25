@@ -44,7 +44,7 @@ export interface NumericMeasurementRow {
 
 export interface QuantificationTableJson {
   protocol: 'osi-handoff-v2'
-  payloadContract: 'osi.table.measurements/1'
+  payloadContract: 'osi.table/1'
   fileName: string
   sourceImage: string
   sourceSha256: string | null
@@ -175,7 +175,7 @@ function buildNumericSummaryRows(
 
 /**
  * Build a machine-readable, formula-safe quantification CSV and companion `.table.json`
- * (`osi.table.measurements/1`) strictly separated from formatted UI display text (P0-PX-6).
+ * (`osi.table/1`) strictly separated from formatted UI display text (P0-PX-6 / P0-PX-11-3).
  */
 export function buildQuantificationCsv(v: Session): QuantificationCsvPackage {
   const { d, s, ch } = v
@@ -295,7 +295,7 @@ export function buildQuantificationCsv(v: Session): QuantificationCsvPackage {
       rowCount: jsonRows.length,
       tableJson: {
         protocol: 'osi-handoff-v2',
-        payloadContract: 'osi.table.measurements/1',
+        payloadContract: 'osi.table/1',
         fileName,
         sourceImage: d.name,
         sourceSha256: d.sha256 ?? null,
@@ -373,7 +373,7 @@ export function buildQuantificationCsv(v: Session): QuantificationCsvPackage {
       rowCount: cells.length,
       tableJson: {
         protocol: 'osi-handoff-v2',
-        payloadContract: 'osi.table.measurements/1',
+        payloadContract: 'osi.table/1',
         fileName,
         sourceImage: d.name,
         sourceSha256: d.sha256 ?? null,
@@ -450,7 +450,7 @@ export function buildQuantificationCsv(v: Session): QuantificationCsvPackage {
     rowCount: numericRows.length,
     tableJson: {
       protocol: 'osi-handoff-v2',
-      payloadContract: 'osi.table.measurements/1',
+      payloadContract: 'osi.table/1',
       fileName,
       sourceImage: d.name,
       sourceSha256: d.sha256 ?? null,
@@ -471,16 +471,39 @@ export function buildQuantificationCsv(v: Session): QuantificationCsvPackage {
 export async function handoffCsvToSigCurve(v: Session): Promise<{ handoffId: string; fileName: string }> {
   const pkg = buildQuantificationCsv(v)
   const bytes = new TextEncoder().encode(pkg.csv)
+  const calibration =
+    pkg.tableJson.um_per_px !== null
+      ? {
+          status:
+            pkg.tableJson.calibrationSource === 'user_calibrated'
+              ? ('bound' as const)
+              : ('measured' as const),
+          umPerPx: pkg.tableJson.um_per_px,
+        }
+      : {
+          status: 'refused' as const,
+          umPerPx: null,
+        }
+  const provenance = {
+    sourceSha256: v.d.sha256 ?? null,
+    rawInputSha256s: v.d.sha256 ? [v.d.sha256] : [],
+  }
   const payload = await osiCreateHandoff({
+    protocol: 'osi-handoff-v2',
+    schemaVersion: 'osi-handoff-v2',
+    payloadContract: 'osi.table/1',
     fromStudio: 'pixelogy',
     toStudio: 'sigcurve',
     mimeType: 'text/csv',
     label: `${v.d.name} · Quantification (${pkg.rowCount} rows)`,
     fileName: pkg.fileName,
     bytesBase64: bytesToBase64(bytes),
+    calibration,
+    styleContract: pkg.tableJson.styleContract,
+    provenance,
     metadata: {
       protocol: 'osi-handoff-v2',
-      payloadContract: 'osi.table.measurements/1',
+      payloadContract: 'osi.table/1',
       sourceImage: v.d.name,
       mode: v.d.mode,
       sha256: v.d.sha256 ?? null,
@@ -505,8 +528,32 @@ export async function handoffCsvToSigCurve(v: Session): Promise<{ handoffId: str
 }
 
 /**
- * Render a calibrated scale-bar PNG directly from native planes with exact rendered pixel geometry
- * and `umPerExportedPx` (preventing 2x scale-bar errors when previews are downsized for FigSmith).
+ * Render an unannotated, native-aspect panel PNG directly from native planes with exact rendered
+ * pixel dimensions (`contentRect === { x: 0, y: 0, width: w, height: h }`, zero 36 px dark footer
+ * and zero burned-in raster scale bar) for FigSmith `osi.panel.png/1` handoff.
+ */
+export async function renderCleanCalibratedPanelPng(v: Session): Promise<{
+  fileName: string
+  bytes: Uint8Array
+  meta: PreviewRenderMetadata
+}> {
+  const maxDim = Math.min(2048, Math.max(v.d.width, v.d.height))
+  const meta = await previewWithMetadata(
+    v.d,
+    { ...v.s, projection: 'Slice' },
+    maxDim,
+    false,
+    [],
+    stainPlane(v),
+  )
+  const bytes = base64ToBytes(meta.dataUrl)
+  const base = safeBaseName(v.d.name)
+  const suffix = meta.umPerPx !== null ? 'calibrated-panel' : 'uncalibrated-panel'
+  return { fileName: `${base}-${suffix}.png`, bytes, meta }
+}
+
+/**
+ * Render an annotated snapshot PNG (for standalone OS Share Sheet export) directly from native planes.
  */
 export async function renderCalibratedScaleBarPng(v: Session): Promise<{
   fileName: string
@@ -524,29 +571,64 @@ export async function renderCalibratedScaleBarPng(v: Session): Promise<{
   )
   const bytes = base64ToBytes(meta.dataUrl)
   const base = safeBaseName(v.d.name)
-  return { fileName: `${base}-calibrated-scalebar.png`, bytes, meta }
+  const suffix = meta.umPerPx !== null ? 'calibrated-scalebar' : 'uncalibrated-snapshot'
+  return { fileName: `${base}-${suffix}.png`, bytes, meta }
 }
 
 /**
- * 1-tap OpenScienceInfra Handoff (`osi-handoff-v2`): Send calibrated scale-bar PNG to FigSmith
- * with canonical `um_per_px`, `umPerExportedPx`, actual rendered dimensions, and `contentRect`.
+ * 1-tap OpenScienceInfra Handoff (`osi-handoff-v2`): Send clean, unannotated native-aspect PNG
+ * (zero 36 px footer, zero duplicate baked scale bar) to FigSmith with top-level `osi-handoff-v2`
+ * `payloadContract`, `calibration`, `styleContract`, and `provenance`.
  */
 export async function handoffCalibratedImageToFigSmith(
   v: Session,
 ): Promise<{ handoffId: string; fileName: string }> {
-  const { fileName, bytes, meta } = await renderCalibratedScaleBarPng(v)
+  const { fileName, bytes, meta } = await renderCleanCalibratedPanelPng(v)
+  const isCalibrated = meta.umPerPx !== null && meta.umPerExportedPx !== null
+  const calibration = isCalibrated
+    ? {
+        status:
+          meta.calibrationSource === 'user_calibrated'
+            ? ('bound' as const)
+            : ('measured' as const),
+        umPerPx: meta.umPerPx!,
+        renderedWidthPx: meta.renderedWidthPx,
+        renderedHeightPx: meta.renderedHeightPx,
+        umPerExportedPx: meta.umPerExportedPx!,
+      }
+    : {
+        status: 'refused' as const,
+        umPerPx: null,
+        renderedWidthPx: meta.renderedWidthPx,
+        renderedHeightPx: meta.renderedHeightPx,
+      }
+  const styleContract = { paletteId: 'okabe-ito' as const, fontFloorPt: 7 as const }
+  const provenance = {
+    sourceSha256: v.d.sha256 ?? null,
+    rawInputSha256s: v.d.sha256 ? [v.d.sha256] : [],
+  }
+  const label = isCalibrated
+    ? `${v.d.name} · Calibrated Panel`
+    : `${v.d.name} · Uncalibrated Panel (px only)`
+
   const payload = await osiCreateHandoff({
+    protocol: 'osi-handoff-v2',
+    schemaVersion: 'osi-handoff-v2',
+    payloadContract: 'osi.panel.png/1',
     fromStudio: 'pixelogy',
     toStudio: 'figsmith',
     mimeType: 'image/png',
-    label: `${v.d.name} · Calibrated Scale Bar`,
+    label,
     fileName,
     bytesBase64: bytesToBase64(bytes),
+    calibration,
+    styleContract,
+    provenance,
     metadata: {
       protocol: 'osi-handoff-v2',
       payloadContract: 'osi.panel.png/1',
       sourceImage: v.d.name,
-      // Actual exported PNG pixel dimensions & source-to-render transform (P0-PX-6)
+      // Clean native-aspect exported PNG pixel dimensions (no 36px footer, no baked scale bar)
       widthPx: meta.renderedWidthPx,
       heightPx: meta.renderedHeightPx,
       renderedWidthPx: meta.renderedWidthPx,
@@ -555,12 +637,11 @@ export async function handoffCalibratedImageToFigSmith(
       sourceHeightPx: meta.sourceHeightPx,
       contentRect: meta.contentRect,
       scale: meta.scale,
-      // Canonical OSI v2 spatial calibration fields
       um_per_px: meta.umPerPx,
       umPerPx: meta.umPerPx,
       umPerExportedPx: meta.umPerExportedPx,
       calibrationSource: meta.calibrationSource,
-      styleContract: { paletteId: 'okabe-ito', fontFloorPt: 7 },
+      styleContract,
       sha256: v.d.sha256 ?? null,
       ruo: true,
     },

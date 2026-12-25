@@ -425,6 +425,7 @@ export function buildHonestOsiCalibration(params: {
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const XLINK_NS = 'http://www.w3.org/1999/xlink';
+const XML_NS = 'http://www.w3.org/XML/1998/namespace';
 const MAX_SVG_DEPTH = 128;
 const MAX_SVG_NODES = 500_000;
 const MAX_USE_EXPANSION_NODES = 1_000_000;
@@ -582,6 +583,7 @@ interface SvgAstAttr {
   name: string;
   prefix: string;
   localName: string;
+  namespace?: string;
   value: string;
 }
 
@@ -595,6 +597,7 @@ interface SvgAstElement {
   tag: string;
   prefix: string;
   localName: string;
+  namespace?: string;
   attrs: SvgAstAttr[];
   children: Array<SvgAstElement | SvgAstText>;
 }
@@ -654,42 +657,61 @@ function assertValidXml10Text(str: string, context: string): void {
 }
 
 function unescapeXmlEntities(raw: string): string {
-  return raw.replace(
-    /&(?:#(\d{1,8})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z][A-Za-z0-9]{0,31}));/g,
-    (_match, dec: string | undefined, hex: string | undefined, named: string | undefined) => {
-      if (dec !== undefined) {
-        const cp = Number.parseInt(dec, 10);
-        if (!Number.isFinite(cp) || !isValidXml10CodePoint(cp)) {
-          throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', `Invalid XML 1.0 numeric character reference &#${dec};`);
-        }
-        return String.fromCodePoint(cp);
+  // Reject ANY bare/unescaped '&' or invalid XML entity reference (matching Rust roxmltree)
+  let out = '';
+  let last = 0;
+  let amp = raw.indexOf('&', last);
+  while (amp >= 0) {
+    out += raw.slice(last, amp);
+    const semi = raw.indexOf(';', amp + 1);
+    if (semi < 0) {
+      throw new OsiHandoffError(
+        'HANDOFF_SVG_FIREWALL',
+        'SVG contains bare unescaped "&" without terminating ";".',
+      );
+    }
+    const token = raw.slice(amp + 1, semi);
+    if (token.startsWith('#x') || token.startsWith('#X')) {
+      const hex = token.slice(2);
+      if (!/^[0-9a-fA-F]{1,6}$/.test(hex)) {
+        throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', `Invalid XML hex character reference &${token};`);
       }
-      if (hex !== undefined) {
-        const cp = Number.parseInt(hex, 16);
-        if (!Number.isFinite(cp) || !isValidXml10CodePoint(cp)) {
-          throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', `Invalid XML 1.0 hex character reference &#x${hex};`);
-        }
-        return String.fromCodePoint(cp);
+      const cp = Number.parseInt(hex, 16);
+      if (!Number.isFinite(cp) || !isValidXml10CodePoint(cp)) {
+        throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', `Invalid XML 1.0 hex character reference &${token};`);
       }
-      switch (named) {
-        case 'amp':
-          return '&';
-        case 'lt':
-          return '<';
-        case 'gt':
-          return '>';
-        case 'quot':
-          return '"';
-        case 'apos':
-          return "'";
-        default:
-          throw new OsiHandoffError(
-            'HANDOFF_SVG_FIREWALL',
-            `SVG contains unsupported or custom XML entity "&${named ?? ''};"`,
-          );
+      out += String.fromCodePoint(cp);
+    } else if (token.startsWith('#')) {
+      const dec = token.slice(1);
+      if (!/^\d{1,8}$/.test(dec)) {
+        throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', `Invalid XML numeric character reference &${token};`);
       }
-    },
-  );
+      const cp = Number.parseInt(dec, 10);
+      if (!Number.isFinite(cp) || !isValidXml10CodePoint(cp)) {
+        throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', `Invalid XML 1.0 numeric character reference &${token};`);
+      }
+      out += String.fromCodePoint(cp);
+    } else if (token === 'amp') {
+      out += '&';
+    } else if (token === 'lt') {
+      out += '<';
+    } else if (token === 'gt') {
+      out += '>';
+    } else if (token === 'quot') {
+      out += '"';
+    } else if (token === 'apos') {
+      out += "'";
+    } else {
+      throw new OsiHandoffError(
+        'HANDOFF_SVG_FIREWALL',
+        `SVG contains bare "&" or unsupported XML entity "&${token};".`,
+      );
+    }
+    last = semi + 1;
+    amp = raw.indexOf('&', last);
+  }
+  out += raw.slice(last);
+  return out;
 }
 
 function splitQName(qname: string): { prefix: string; localName: string } {
@@ -783,7 +805,9 @@ function parseSvgXmlAst(svg: string): SvgAstElement {
     return svg.slice(start, pos);
   };
 
-  const parseOpeningTag = (): { elem: SvgAstElement; selfClosing: boolean } => {
+  const parseOpeningTag = (
+    parentNs: ReadonlyMap<string, string>,
+  ): { elem: SvgAstElement; selfClosing: boolean; nsMap: Map<string, string> } => {
     if (svg[pos] !== '<') {
       throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', `Expected '<' at byte offset ${pos}.`);
     }
@@ -797,7 +821,10 @@ function parseSvgXmlAst(svg: string): SvgAstElement {
       throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', 'SVG exceeds 500,000 XML node limit.');
     }
     const { prefix, localName } = splitQName(tag);
-    const attrs: SvgAstAttr[] = [];
+    if (prefix === 'xmlns' || localName.includes(':')) {
+      throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', `Invalid XML qualified name <${tag}>.`);
+    }
+    const rawAttrs: Array<{ name: string; prefix: string; localName: string; value: string }> = [];
     const seenAttrs = new Set<string>();
     let selfClosing = false;
     let closed = false;
@@ -850,7 +877,10 @@ function parseSvgXmlAst(svg: string): SvgAstElement {
       const normVal = unescapeXmlEntities(rawVal.replace(/\r\n|\r|\n|\t/g, ' '));
       pos = valEnd + 1;
       const parts = splitQName(attrName);
-      attrs.push({
+      if (parts.localName.includes(':')) {
+        throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', `Invalid XML attribute QName "${attrName}".`);
+      }
+      rawAttrs.push({
         name: attrName,
         prefix: parts.prefix,
         localName: parts.localName,
@@ -862,16 +892,70 @@ function parseSvgXmlAst(svg: string): SvgAstElement {
       throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', `Unterminated opening tag <${tag}>.`);
     }
 
+    // Resolve scoped XML Namespaces 1.0 bindings matching Rust roxmltree
+    const nsMap = new Map<string, string>(parentNs);
+    for (const a of rawAttrs) {
+      if (a.name === 'xmlns') {
+        if (a.value === '') {
+          nsMap.delete('');
+        } else {
+          nsMap.set('', a.value);
+        }
+      } else if (a.prefix === 'xmlns') {
+        if (a.localName === '' || a.value === '') {
+          throw new OsiHandoffError(
+            'HANDOFF_SVG_FIREWALL',
+            `Invalid XML namespace declaration "${a.name}" on <${tag}>.`,
+          );
+        }
+        nsMap.set(a.localName, a.value);
+      }
+    }
+
+    let elemNs: string | undefined;
+    if (prefix === '') {
+      elemNs = nsMap.get('');
+    } else {
+      elemNs = nsMap.get(prefix);
+      if (elemNs === undefined) {
+        throw new OsiHandoffError(
+          'HANDOFF_SVG_FIREWALL',
+          `Undeclared XML namespace prefix "${prefix}" on <${tag}>.`,
+        );
+      }
+    }
+
+    const attrs: SvgAstAttr[] = [];
+    for (const a of rawAttrs) {
+      if (a.name === 'xmlns' || a.prefix === 'xmlns') {
+        attrs.push({ ...a, namespace: undefined });
+        continue;
+      }
+      let attrNs: string | undefined;
+      if (a.prefix !== '') {
+        attrNs = nsMap.get(a.prefix);
+        if (attrNs === undefined) {
+          throw new OsiHandoffError(
+            'HANDOFF_SVG_FIREWALL',
+            `Undeclared XML namespace prefix "${a.prefix}" on attribute "${a.name}".`,
+          );
+        }
+      }
+      attrs.push({ ...a, namespace: attrNs });
+    }
+
     return {
       elem: {
         kind: 'element',
         tag,
         prefix,
         localName,
+        namespace: elemNs,
         attrs,
         children: [],
       },
       selfClosing,
+      nsMap,
     };
   };
 
@@ -879,11 +963,14 @@ function parseSvgXmlAst(svg: string): SvgAstElement {
     throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', 'Empty or non-XML SVG document.');
   }
 
-  const rootOpen = parseOpeningTag();
+  const initialNs = new Map<string, string>([['xml', XML_NS]]);
+  const rootOpen = parseOpeningTag(initialNs);
   let rootElem = rootOpen.elem;
 
   if (!rootOpen.selfClosing) {
-    const stack: SvgAstElement[] = [rootElem];
+    const stack: Array<{ elem: SvgAstElement; nsMap: Map<string, string> }> = [
+      { elem: rootElem, nsMap: rootOpen.nsMap },
+    ];
     while (stack.length > 0) {
       if (stack.length > MAX_SVG_DEPTH + 1) {
         throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', `SVG nesting exceeds maximum depth (${MAX_SVG_DEPTH}).`);
@@ -891,10 +978,11 @@ function parseSvgXmlAst(svg: string): SvgAstElement {
       if (pos >= len) {
         throw new OsiHandoffError(
           'HANDOFF_SVG_FIREWALL',
-          `Unclosed XML element <${stack[stack.length - 1]!.tag}>.`,
+          `Unclosed XML element <${stack[stack.length - 1]!.elem.tag}>.`,
         );
       }
-      const top = stack[stack.length - 1]!;
+      const topFrame = stack[stack.length - 1]!;
+      const top = topFrame.elem;
       if (svg.startsWith('</', pos)) {
         pos += 2;
         const closeName = readName();
@@ -931,10 +1019,10 @@ function parseSvgXmlAst(svg: string): SvgAstElement {
       } else if (svg.startsWith('<!', pos)) {
         throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', 'SVG contains forbidden XML declaration inside body.');
       } else if (svg[pos] === '<') {
-        const childOpen = parseOpeningTag();
+        const childOpen = parseOpeningTag(topFrame.nsMap);
         top.children.push(childOpen.elem);
         if (!childOpen.selfClosing) {
-          stack.push(childOpen.elem);
+          stack.push({ elem: childOpen.elem, nsMap: childOpen.nsMap });
         }
       } else {
         const nextLt = svg.indexOf('<', pos);
@@ -1022,7 +1110,7 @@ const OSI_NUMERIC_GEOM_ATTRS = new Set([
 
 function isOsiSafeValue(name: string, value: string): boolean {
   if (
-    /[\\:;@!<{}`]/.test(value) ||
+    /[\\:;@!<{}]/.test(value) ||
     CONTROL_CHAR_RE.test(value) ||
     value.includes('/*') ||
     (value.includes('/') && name !== 'font') ||
@@ -1131,9 +1219,14 @@ function parseOsiStylesheet(css: string, rules: OsiCssRule[]): void {
   }
 }
 
-function getAttrValue(elem: SvgAstElement, localName: string, prefix = ''): string | undefined {
+function getAttrValue(
+  elem: SvgAstElement,
+  localName: string,
+  namespace?: string,
+): string | undefined {
   for (const a of elem.attrs) {
-    if (a.prefix === prefix && a.localName === localName) return a.value;
+    if (a.name === 'xmlns' || a.prefix === 'xmlns') continue;
+    if (a.namespace === namespace && a.localName === localName) return a.value;
   }
   return undefined;
 }
@@ -1281,12 +1374,14 @@ function sanitizePngBytes(bytes: Uint8Array): Uint8Array | null {
       const colorType = bytes[pos + 17]!;
       const channels =
         colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 3 ? 1 : colorType === 4 ? 2 : colorType === 6 ? 4 : 0;
-      if (w === 0 || h === 0 || channels === 0) return null;
+      if (w === 0 || h === 0 || w > 65535 || h > 65535 || channels === 0) return null;
       const bytesPerRow = Math.ceil((w * channels * bitDepth) / 8) + 1;
       if (bytesPerRow * h > 32 * 1024 * 1024) return null;
       first = false;
+    } else if (kind === 'IHDR') {
+      return null;
     }
-    if (kind === 'IDAT') sawIdat = true;
+    if (kind === 'IDAT' && len > 0) sawIdat = true;
     if (kept.has(kind)) {
       const slice = bytes.subarray(pos, end);
       chunks.push(slice);
@@ -1307,6 +1402,114 @@ function sanitizePngBytes(bytes: Uint8Array): Uint8Array | null {
   return null;
 }
 
+/** Exact port of `osi-core/src/svg_firewall.rs::sanitize_jpeg_bytes`. */
+function sanitizeJpegBytes(bytes: Uint8Array): Uint8Array | null {
+  if (bytes.byteLength > 16 * 1024 * 1024 || bytes.byteLength < 4) return null;
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+
+  const chunks: Uint8Array[] = [new Uint8Array([0xff, 0xd8])];
+  let total = 2;
+  const pushBytes = (arr: Uint8Array) => {
+    chunks.push(arr);
+    total += arr.byteLength;
+  };
+  let pos = 2;
+  let sawSof = false;
+  let sawSos = false;
+
+  while (pos < bytes.byteLength) {
+    if (bytes[pos] !== 0xff) return null;
+    while (pos < bytes.byteLength && bytes[pos] === 0xff) {
+      pos += 1;
+    }
+    if (pos >= bytes.byteLength) return null;
+    const marker = bytes[pos]!;
+    pos += 1;
+    if (marker === 0x00 || marker === 0xd8) return null;
+    if (marker === 0xd9) {
+      if (!sawSof || !sawSos || pos !== bytes.byteLength) return null;
+      pushBytes(new Uint8Array([0xff, 0xd9]));
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        out.set(c, off);
+        off += c.byteLength;
+      }
+      return out;
+    }
+    if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
+      pushBytes(new Uint8Array([0xff, marker]));
+      continue;
+    }
+    if (pos + 2 > bytes.byteLength) return null;
+    const segLen = (bytes[pos]! << 8) | bytes[pos + 1]!;
+    if (segLen < 2 || pos + segLen > bytes.byteLength) return null;
+    const segData = bytes.subarray(pos + 2, pos + segLen);
+    if (
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      sawSof = true;
+    }
+
+    if (marker === 0xfe || (marker >= 0xe1 && marker <= 0xef)) {
+      // Strip comment and APP1..APP15 (EXIF, XMP, IPTC, ICC, vendor metadata) segments.
+      pos += segLen;
+    } else if (marker === 0xe0) {
+      // Keep only a clean 14-byte JFIF density header (with 0x0 thumbnail).
+      if (
+        segData.byteLength >= 14 &&
+        segData[0] === 0x4a &&
+        segData[1] === 0x46 &&
+        segData[2] === 0x49 &&
+        segData[3] === 0x46 &&
+        segData[4] === 0x00
+      ) {
+        const jfif = new Uint8Array(18);
+        jfif.set([0xff, 0xe0, 0x00, 0x10], 0);
+        jfif.set(segData.subarray(0, 12), 4);
+        jfif[16] = 0x00;
+        jfif[17] = 0x00;
+        pushBytes(jfif);
+      }
+      pos += segLen;
+    } else if (marker === 0xda) {
+      sawSos = true;
+      pushBytes(new Uint8Array([0xff, marker]));
+      pushBytes(bytes.subarray(pos, pos + segLen));
+      pos += segLen;
+      const scanStart = pos;
+      while (pos < bytes.byteLength) {
+        if (bytes[pos] !== 0xff) {
+          pos += 1;
+          continue;
+        }
+        const ffPos = pos;
+        let look = pos + 1;
+        while (look < bytes.byteLength && bytes[look] === 0xff) {
+          look += 1;
+        }
+        if (look >= bytes.byteLength) return null;
+        const nextMarker = bytes[look]!;
+        if (nextMarker === 0x00 || (nextMarker >= 0xd0 && nextMarker <= 0xd7)) {
+          pos = look + 1;
+        } else {
+          pos = ffPos;
+          break;
+        }
+      }
+      pushBytes(bytes.subarray(scanStart, pos));
+    } else {
+      pushBytes(new Uint8Array([0xff, marker]));
+      pushBytes(bytes.subarray(pos, pos + segLen));
+      pos += segLen;
+    }
+  }
+  return null;
+}
+
 function sanitizeRasterDataUri(uri: string): string {
   const compact = uri.replace(/[ \t\r\n]+/g, '');
   if (compact.startsWith('data:image/png;base64,')) {
@@ -1319,6 +1522,17 @@ function sanitizeRasterDataUri(uri: string): string {
       );
     }
     return `data:image/png;base64,${encodeBase64Std(clean)}`;
+  }
+  if (compact.startsWith('data:image/jpeg;base64,')) {
+    const raw = decodeBase64Std(compact.slice('data:image/jpeg;base64,'.length));
+    const clean = raw ? sanitizeJpegBytes(raw) : null;
+    if (!clean) {
+      throw new OsiHandoffError(
+        'HANDOFF_SVG_FIREWALL',
+        'SVG <image> JPEG data URI is malformed or exceeds 16 MiB.',
+      );
+    }
+    return `data:image/jpeg;base64,${encodeBase64Std(clean)}`;
   }
   throw new OsiHandoffError(
     'HANDOFF_SVG_FIREWALL',
@@ -1352,17 +1566,10 @@ export function sanitizeOsiSvg(svgInput: string | Uint8Array): SanitizedOsiSvgRe
   }
 
   const root = parseSvgXmlAst(svgText);
-  if (root.localName !== 'svg' || (root.prefix !== '' && root.prefix !== 'svg')) {
+  if (root.localName !== 'svg' || (root.namespace !== undefined && root.namespace !== SVG_NS)) {
     throw new OsiHandoffError(
       'HANDOFF_SVG_FIREWALL',
-      `SVG root element must be <svg>, received <${root.tag}>.`,
-    );
-  }
-  const rootXmlns = getAttrValue(root, 'xmlns');
-  if (rootXmlns !== undefined && rootXmlns !== SVG_NS) {
-    throw new OsiHandoffError(
-      'HANDOFF_SVG_FIREWALL',
-      `SVG root xmlns must be "${SVG_NS}", received "${rootXmlns}".`,
+      `SVG root element must be <svg> in "${SVG_NS}", received <${root.tag}>.`,
     );
   }
 
@@ -1413,7 +1620,7 @@ export function sanitizeOsiSvg(svgInput: string | Uint8Array): SanitizedOsiSvgRe
     }
 
     // Non-SVG namespace elements: recursively refuse active/unsupported elements or event handlers, skip inert editor metadata
-    if (node.prefix !== '' && node.prefix !== 'svg') {
+    if (node.namespace !== undefined && node.namespace !== SVG_NS) {
       assertNoActivePayloadInDroppedSubtree(node, depth);
       return;
     }
@@ -1445,7 +1652,7 @@ export function sanitizeOsiSvg(svgInput: string | Uint8Array): SanitizedOsiSvgRe
       return;
     }
 
-    if (!OSI_SVG_ELEMENTS.has(tag)) {
+    if (tag !== 'a' && !OSI_SVG_ELEMENTS.has(tag)) {
       throw new OsiHandoffError(
         'HANDOFF_SVG_FIREWALL',
         `SVG contains unknown or unsupported element <${node.tag}>.`,
@@ -1464,12 +1671,12 @@ export function sanitizeOsiSvg(svgInput: string | Uint8Array): SanitizedOsiSvgRe
       if (a.name === 'xmlns' || a.prefix === 'xmlns') {
         continue;
       }
-      if (a.prefix !== '') {
-        if (a.prefix === 'xml' && a.localName === 'space' && a.value === 'preserve') {
+      if (a.namespace !== undefined) {
+        if (a.namespace === XML_NS && a.localName === 'space' && a.value === 'preserve') {
           continue;
         }
-        if (a.prefix === 'xlink' && a.localName === 'href') {
-          if (tag !== 'use' && tag !== 'image') {
+        if (a.namespace === XLINK_NS && a.localName === 'href') {
+          if (tag !== 'use' && tag !== 'image' && tag !== 'a') {
             throw new OsiHandoffError(
               'HANDOFF_SVG_FIREWALL',
               `xlink:href is not permitted on <${tag}>.`,
@@ -1481,7 +1688,7 @@ export function sanitizeOsiSvg(svgInput: string | Uint8Array): SanitizedOsiSvgRe
       }
 
       if (a.name === 'href') {
-        if (tag !== 'use' && tag !== 'image') {
+        if (tag !== 'use' && tag !== 'image' && tag !== 'a') {
           throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', `href is not permitted on <${tag}>.`);
         }
         continue;
@@ -1502,7 +1709,7 @@ export function sanitizeOsiSvg(svgInput: string | Uint8Array): SanitizedOsiSvgRe
     }
 
     if (tag === 'image') {
-      const rawHref = getAttrValue(node, 'href') ?? getAttrValue(node, 'href', 'xlink') ?? '';
+      const rawHref = getAttrValue(node, 'href') ?? getAttrValue(node, 'href', XLINK_NS) ?? '';
       cleanImageUris.set(node, sanitizeRasterDataUri(rawHref));
       hasRaster = true;
     }
@@ -1550,10 +1757,13 @@ export function sanitizeOsiSvg(svgInput: string | Uint8Array): SanitizedOsiSvgRe
   let totalUseNodes = 0;
   const out: string[] = [];
 
-  const emit = (node: SvgAstElement, depth: number): void => {
-    if (node.prefix !== '' && node.prefix !== 'svg') return;
-    const name = node.localName;
-    if (OSI_SVG_NON_VISUAL_INERT.has(name)) return;
+  const emit = (node: SvgAstElement, depth: number, parentLocalName?: string): void => {
+    if (node.namespace !== undefined && node.namespace !== SVG_NS) return;
+    const origTag = node.localName;
+    if (OSI_SVG_NON_VISUAL_INERT.has(origTag)) return;
+
+    const inText = parentLocalName === 'text' || parentLocalName === 'tspan';
+    const name = origTag === 'a' ? (inText ? 'tspan' : 'g') : origTag;
 
     let resolvedHref: string | undefined;
     if (name === 'image') {
@@ -1562,7 +1772,7 @@ export function sanitizeOsiSvg(svgInput: string | Uint8Array): SanitizedOsiSvgRe
         throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', 'Invalid <image> href.');
       }
     } else if (name === 'use') {
-      const rawHref = getAttrValue(node, 'href') ?? getAttrValue(node, 'href', 'xlink') ?? '';
+      const rawHref = getAttrValue(node, 'href') ?? getAttrValue(node, 'href', XLINK_NS) ?? '';
       const targetId = rawHref.startsWith('#') ? rawHref.slice(1) : '';
       if (!isOsiLocalId(targetId) || duplicateIds.has(targetId)) {
         throw new OsiHandoffError(
@@ -1608,11 +1818,11 @@ export function sanitizeOsiSvg(svgInput: string | Uint8Array): SanitizedOsiSvgRe
 
     let inlineStyle = '';
     for (const a of node.attrs) {
-      if (a.prefix === 'xml' && a.localName === 'space' && a.value === 'preserve') {
+      if (a.namespace === XML_NS && a.localName === 'space' && a.value === 'preserve') {
         out.push(' xml:space="preserve"');
         continue;
       }
-      if (a.name === 'xmlns' || a.prefix !== '') {
+      if (a.name === 'xmlns' || a.prefix === 'xmlns' || a.namespace !== undefined) {
         continue;
       }
       if (a.name === 'style') {
@@ -1642,7 +1852,7 @@ export function sanitizeOsiSvg(svgInput: string | Uint8Array): SanitizedOsiSvgRe
     const keepText = name === 'text' || name === 'tspan';
     for (const child of node.children) {
       if (child.kind === 'element') {
-        emit(child, depth + 1);
+        emit(child, depth + 1, origTag);
       } else if (keepText) {
         out.push(escapeOsiSvg(child.value));
       }
@@ -1650,7 +1860,7 @@ export function sanitizeOsiSvg(svgInput: string | Uint8Array): SanitizedOsiSvgRe
     out.push(`</${name}>`);
   };
 
-  emit(root, 0);
+  emit(root, 0, undefined);
   const cleanSvg = out.join('');
   return {
     cleanSvg,
@@ -2211,7 +2421,8 @@ export function renderBlotLaneProfileSvg(input: RenderBlotLaneProfileSvgInput): 
   const plotW = Math.max(120, width - padLeft - padRight);
 
   // Global finite intensity ceiling across all lanes for locked comparison Y-scaling
-  let globalMax = 1;
+  // (dynamically computed from data so float32 OD profiles with max < 1 are never squashed!)
+  let globalMax = 0;
   let maxMigrationLen = 2;
   for (const lane of input.lanes) {
     if (!Number.isFinite(lane.laneIndex)) {
@@ -2272,6 +2483,9 @@ export function renderBlotLaneProfileSvg(input: RenderBlotLaneProfileSvgInput): 
         if (bv > globalMax) globalMax = bv;
       }
     }
+  }
+  if (!(globalMax > 0)) {
+    globalMax = 1;
   }
 
   const blueHex = OKABE_ITO_PALETTE[5]?.hex ?? '#0072B2'; // Okabe-Ito Blue (raw signal)
@@ -2416,8 +2630,12 @@ export function renderBlotLaneProfileSvg(input: RenderBlotLaneProfileSvgInput): 
   // Migration X-axis footer
   const axisY = height - 10;
   const unitText = input.yAxisUnitLabel ?? 'Raw ADU';
+  const maxScaleText =
+    globalMax >= 100
+      ? String(Math.round(globalMax))
+      : String(Number(globalMax.toPrecision(3)));
   els.push(
-    `<text x="${fmtCoord(padLeft + plotW / 2)}" y="${axisY}" text-anchor="middle" font-family="${fontStack}" font-size="${fmtCoord(baseFontPx)}" fill="#334155">${escapeOsiSvg(`Migration Position (0..${maxMigrationLen - 1} px) - Locked Scale Max ${Math.round(globalMax)} ${unitText}`)}</text>`,
+    `<text x="${fmtCoord(padLeft + plotW / 2)}" y="${axisY}" text-anchor="middle" font-family="${fontStack}" font-size="${fmtCoord(baseFontPx)}" fill="#334155">${escapeOsiSvg(`Migration Position (0..${maxMigrationLen - 1} px) - Locked Scale Max ${maxScaleText} ${unitText}`)}</text>`,
   );
   els.push('</svg>');
 
@@ -2434,7 +2652,10 @@ export function renderBlotLaneProfileSvg(input: RenderBlotLaneProfileSvgInput): 
  */
 export function renderFigureSceneVectorSvg(
   sceneInput: FigureSceneIR,
-  options?: { panelUmPerPx?: Record<string, number> },
+  options?: {
+    panelUmPerPx?: Record<string, number>;
+    panelSourceWidthPx?: Record<string, number>;
+  },
 ): string {
   const scene = FigureSceneIRSchema.parse(sceneInput);
   const preset = JOURNAL_PRESETS[scene.journalPreset];
@@ -2503,22 +2724,34 @@ export function renderFigureSceneVectorSvg(
       els.push('</g>');
     }
 
-    // Calibrated scale bar: ONLY rendered when verified physical `panelUmPerPx` calibration exists!
-    // NEVER fabricates a 20%-width placeholder bar on uncalibrated panels, and NEVER clamps `barW`
-    // without updating the physical length label to the exact 1:1 calibrated geometry.
-    const panelUm =
+    // Calibrated scale bar: ONLY rendered when BOTH verified physical `um/px` calibration AND
+    // explicit source FOV pixel width (`sourceCropPx.width` or `options.panelSourceWidthPx`) exist!
+    // NEVER fabricates a 20%-width placeholder bar, NEVER infers FOV pixels from `effectiveDpi`,
+    // and NEVER clamps `barW` without updating the physical length label to the exact 1:1 calibrated geometry.
+    const optUm =
       options?.panelUmPerPx && Object.hasOwn(options.panelUmPerPx, panel.panelId)
         ? options.panelUmPerPx[panel.panelId]
         : undefined;
+    const panelUm = optUm ?? panel.scaleBar?.physicalSizeUmPerPx;
+    const optWidthPx =
+      options?.panelSourceWidthPx && Object.hasOwn(options.panelSourceWidthPx, panel.panelId)
+        ? options.panelSourceWidthPx[panel.panelId]
+        : undefined;
+    const cropWidthPx =
+      panel.sourceCropPx?.width ??
+      (typeof optWidthPx === 'number' && Number.isFinite(optWidthPx) && optWidthPx > 0
+        ? optWidthPx
+        : undefined);
     if (
       panel.scaleBar &&
       typeof panelUm === 'number' &&
       Number.isFinite(panelUm) &&
-      panelUm > 0
+      panelUm > 0 &&
+      typeof cropWidthPx === 'number' &&
+      Number.isFinite(cropWidthPx) &&
+      cropWidthPx > 0
     ) {
       const sb = panel.scaleBar;
-      const cropWidthPx =
-        panel.sourceCropPx?.width ?? panel.effectiveDpi * (b.widthMm / 25.4);
       const fovUm = cropWidthPx * panelUm;
       const minBarMm = 1.5;
       const maxBarMm = b.widthMm - 3;
@@ -2550,12 +2783,15 @@ export function renderFigureSceneVectorSvg(
         const minAllowedUm = fovUm * (minBarMm / b.widthMm);
         const maxAllowedUm = fovUm * (maxBarMm / b.widthMm);
         const clampedTargetUm = Math.min(maxAllowedUm, Math.max(minAllowedUm, reqBarUm));
+        const minExp = Math.max(-6, Math.floor(Math.log10(minAllowedUm)) - 1);
+        const maxExp = Math.min(8, Math.ceil(Math.log10(maxAllowedUm)) + 1);
 
         const candidatesUm: number[] = [];
-        for (let exp = -3; exp <= 5; exp += 1) {
+        for (let exp = minExp; exp <= maxExp; exp += 1) {
           const base = Math.pow(10, exp);
           for (const mult of [1, 2, 5]) {
             const cUm = Number((mult * base).toPrecision(12));
+            if (!(cUm > 0) || !Number.isFinite(cUm)) continue;
             const cMm = b.widthMm * (cUm / fovUm);
             if (cMm >= minBarMm && cMm <= maxBarMm) {
               candidatesUm.push(cUm);
@@ -2591,11 +2827,19 @@ export function renderFigureSceneVectorSvg(
       }
 
       const barH = Math.max(0.4, sb.barHeightMm);
-      const bx =
-        sb.position.includes('left') ? b.xMm + 1.5 : b.xMm + b.widthMm - chosenBarW - 1.5;
-      const by =
-        sb.position.includes('top') ? b.yMm + 1.5 : b.yMm + b.heightMm - barH - 1.5;
       const sbFontMm = ptToMm(Math.max(7, sb.fontPt));
+      let bx: number;
+      let by: number;
+      let labelY: number;
+      if (sb.position === 'external_below') {
+        bx = b.xMm + b.widthMm - chosenBarW;
+        by = b.yMm + b.heightMm + 1.2;
+        labelY = by + barH + sbFontMm + 0.6;
+      } else {
+        bx = sb.position.includes('left') ? b.xMm + 1.5 : b.xMm + b.widthMm - chosenBarW - 1.5;
+        by = sb.position.includes('top') ? b.yMm + 1.5 : b.yMm + b.heightMm - barH - 1.5;
+        labelY = by - 0.6;
+      }
       const barHex = sb.colorHex.toUpperCase() === '#FFFFFF' ? '#0F172A' : sb.colorHex;
       els.push(`<g id="scalebar-${safeId}">`);
       els.push(
@@ -2603,7 +2847,7 @@ export function renderFigureSceneVectorSvg(
       );
       if (sb.showLabel) {
         els.push(
-          `<text x="${fmtCoord(bx + chosenBarW / 2)}" y="${fmtCoord(by - 0.6)}" text-anchor="middle" font-family="${fontStack}" font-size="${fmtCoord(sbFontMm)}" fill="${escapeOsiSvg(barHex)}">${escapeOsiSvg(`${chosenDisplayLen} ${chosenDisplayUnit}`)}</text>`,
+          `<text x="${fmtCoord(bx + chosenBarW / 2)}" y="${fmtCoord(labelY)}" text-anchor="middle" font-family="${fontStack}" font-size="${fmtCoord(sbFontMm)}" fill="${escapeOsiSvg(barHex)}">${escapeOsiSvg(`${chosenDisplayLen} ${chosenDisplayUnit}`)}</text>`,
         );
       }
       els.push('</g>');

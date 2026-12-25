@@ -283,7 +283,10 @@ describe('Loop 9 spec-locked osi.panel.svg/1 & osi-handoff-v2 exporter', () => {
       ],
       annotations: [],
     });
-    const figSvg = renderFigureSceneVectorSvg(figCalibrated, { panelUmPerPx: { p_a: 0.108 } });
+    const figSvg = renderFigureSceneVectorSvg(figCalibrated, {
+      panelUmPerPx: { p_a: 0.108 },
+      panelSourceWidthPx: { p_a: 1024 },
+    });
     const figSanitized = sanitizeOsiSvg(figSvg);
     expect(figSanitized.cleanSvg).toBe(figSvg);
     expect(figSanitized.hasRaster).toBe(false);
@@ -444,5 +447,159 @@ describe('Loop 9 spec-locked osi.panel.svg/1 & osi-handoff-v2 exporter', () => {
         umPerPx: null,
       }),
     ).toThrow(OsiHandoffError);
+  });
+
+  it('Loop 11 P0-PX-11-5: matches Rust osi-core::svg_firewall::sanitize_svg across all 5 divergent cases (cleanSha256 parity)', () => {
+    // 1. spoofed_svg_prefix: xmlns:svg bound to foreign URI must strip <svg:rect> (matches osi-core cleanSha256)
+    const spoofed =
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:svg="http://example.com/not-svg"><svg:rect x="0" y="0" width="10" height="10"/></svg>';
+    const spoofedRes = sanitizeOsiSvg(spoofed);
+    const expectedEmptySvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"></svg>';
+    expect(spoofedRes.cleanSvg).toBe(expectedEmptySvg);
+    expect(spoofedRes.cleanSha256).toBe(sha256Hex(expectedEmptySvg));
+
+    // 2. custom_prefix_valid: <s:svg xmlns:s="http://www.w3.org/2000/svg"><s:rect .../></s:svg>
+    const customPrefix =
+      '<s:svg xmlns:s="http://www.w3.org/2000/svg"><s:rect x="0" y="0" width="10" height="10"/></s:svg>';
+    const unprefixed =
+      '<svg xmlns="http://www.w3.org/2000/svg"><rect x="0" y="0" width="10" height="10"/></svg>';
+    const customRes = sanitizeOsiSvg(customPrefix);
+    const unprefixedRes = sanitizeOsiSvg(unprefixed);
+    expect(customRes.cleanSvg).toBe(unprefixedRes.cleanSvg);
+    expect(customRes.cleanSha256).toBe(unprefixedRes.cleanSha256);
+
+    // 3. bare_ampersand_text: unescaped '&' in XML text MUST throw (matching roxmltree)
+    expect(() =>
+      sanitizeOsiSvg('<svg xmlns="http://www.w3.org/2000/svg"><text>A & B</text></svg>'),
+    ).toThrow(OsiHandoffError);
+    expect(() =>
+      sanitizeOsiSvg('<svg xmlns="http://www.w3.org/2000/svg"><text x="1 & 2">ok</text></svg>'),
+    ).toThrow(OsiHandoffError);
+
+    // 4. jpeg_image: valid minimal JPEG with APP1 EXIF & COM metadata stripped -> accepted in svg-raster/1, refused in svg/1
+    // Construct a minimal structurally valid JPEG: SOI + APP1(EXIF) + COM + SOF0 + SOS + scan + EOI
+    const jpegWithMeta = Uint8Array.from([
+      0xff, 0xd8, // SOI
+      0xff, 0xe1, 0x00, 0x08, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, // APP1 Exif (must be stripped!)
+      0xff, 0xfe, 0x00, 0x05, 0x50, 0x48, 0x49, // COM "PHI" (must be stripped!)
+      0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, // SOF0
+      0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, // SOS
+      0x7f, // scan payload
+      0xff, 0xd9, // EOI
+    ]);
+    const expectedCleanJpeg = Uint8Array.from([
+      0xff, 0xd8,
+      0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+      0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00,
+      0x7f,
+      0xff, 0xd9,
+    ]);
+    const jpegB64 = Buffer.from(jpegWithMeta).toString('base64');
+    const cleanJpegB64 = Buffer.from(expectedCleanJpeg).toString('base64');
+    const jpegSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image x="0" y="0" width="10" height="10" href="data:image/jpeg;base64,${jpegB64}"/></svg>`;
+    const jpegRes = sanitizeOsiSvg(jpegSvg);
+    expect(jpegRes.hasRaster).toBe(true);
+    expect(jpegRes.cleanSvg).toContain(`xlink:href="data:image/jpeg;base64,${cleanJpegB64}"`);
+    expect(() =>
+      buildOsiPanelSvgHandoffBundle({
+        svg: jpegSvg,
+        payloadContract: OSI_PANEL_SVG_V1_CONTRACT,
+        label: 'JPEG refused in vector-only',
+        sourceSha256: 'a'.repeat(64),
+        umPerPx: null,
+      }),
+    ).toThrow(OsiHandoffError);
+    const jpegRasterBundle = buildOsiPanelSvgHandoffBundle({
+      svg: jpegSvg,
+      payloadContract: OSI_PANEL_SVG_RASTER_V1_CONTRACT,
+      label: 'JPEG allowed in svg-raster',
+      sourceSha256: 'a'.repeat(64),
+      umPerPx: 0.25,
+    });
+    expect(jpegRasterBundle.cleanSha256).toBe(jpegRes.cleanSha256);
+
+    // 5. anchor_element: <a> unwraps to <g> outside <text> and <tspan> inside <text>, dropping href/xlink:href
+    const anchorSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg"><a href="#x"><rect x="0" y="0" width="10" height="10"/></a></svg>';
+    const anchorRes = sanitizeOsiSvg(anchorSvg);
+    expect(anchorRes.cleanSvg).toBe(
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><g><rect x="0" y="0" width="10" height="10"></rect></g></svg>',
+    );
+    const textAnchorSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="5"><a href="https://example.com">Label</a></text></svg>';
+    const textAnchorRes = sanitizeOsiSvg(textAnchorSvg);
+    expect(textAnchorRes.cleanSvg).toBe(
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><text x="1" y="5"><tspan>Label</tspan></text></svg>',
+    );
+  });
+
+  it('Loop 11 P0-PX-11-2 & P1-PX-11-6 & P2-PX-11-7: refuses effectiveDpi fallback, honors external_below, and preserves float32 OD scaling', () => {
+    // 1. renderFigureSceneVectorSvg must NEVER infer FOV pixels from effectiveDpi=300
+    const sceneNoCrop = FigureSceneIRSchema.parse({
+      schemaVersion: 'figure-scene-ir-v1',
+      figureId: 'fig_confocal',
+      title: 'Confocal Scale Check',
+      journalPreset: 'nature',
+      widthMm: 89,
+      heightMm: 65,
+      targetDpi: 300,
+      backgroundColorHex: '#FFFFFF',
+      colorProfile: 'sRGB_IEC61966_2_1',
+      editableText: true,
+      losslessOnly: true,
+      panels: [
+        {
+          panelId: 'p_conf',
+          label: 'a',
+          kind: 'micrograph',
+          boundsMm: { xMm: 4, yMm: 10, widthMm: 81, heightMm: 50 },
+          effectiveDpi: 300,
+          scaleBar: {
+            physicalLength: 10,
+            unit: 'um',
+            physicalSizeUmPerPx: 0.325,
+            barHeightMm: 0.8,
+            position: 'external_below',
+            colorHex: '#000000',
+            showLabel: true,
+            fontPt: 7,
+          },
+          spliceMarkers: [],
+          kdaTicks: [],
+        },
+      ],
+      annotations: [],
+    });
+
+    // Without sourceCropPx OR panelSourceWidthPx, scale bar MUST be omitted (never 2.6051 mm from effectiveDpi=300!)
+    const noWidthSvg = renderFigureSceneVectorSvg(sceneNoCrop);
+    expect(noWidthSvg).not.toContain('scalebar-');
+
+    // With explicit panelSourceWidthPx: 128 -> FOV = 41.6 um -> 10 um = exact 19.4712 mm across 81 mm panel!
+    const exactSvg = renderFigureSceneVectorSvg(sceneNoCrop, {
+      panelSourceWidthPx: { p_conf: 128 },
+    });
+    expect(exactSvg).toContain('width="19.4712"');
+    expect(exactSvg).toContain('>10 um</text>');
+    // external_below places bar y at b.yMm + b.heightMm + 1.2 = 61.2 mm (strictly below panel bottom 60 mm!)
+    expect(exactSvg).toContain('y="61.2"');
+
+    // 2. renderBlotLaneProfileSvg must scale float32 OD profiles (< 1.0) to full plot height (never squashed to max 1)
+    const odSvg = renderBlotLaneProfileSvg({
+      title: 'Float32 Optical Density',
+      yAxisUnitLabel: 'OD',
+      lanes: [
+        {
+          laneIndex: 1,
+          label: 'OD Lane',
+          rawProfile: [0.01, 0.02, 0.15, 0.02, 0.01],
+        },
+      ],
+    });
+    expect(odSvg).toContain('Locked Scale Max 0.15 OD');
+    expect(odSvg).not.toContain('Locked Scale Max 1 ');
+    // Peak value 0.15 should reach topY = 48 (40 header + 8 margin), NOT squashed around y = 118!
+    expect(odSvg).toContain(',48 ');
   });
 });

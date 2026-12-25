@@ -124,16 +124,20 @@ pub fn export_svg(
     assets: &ExportAssets,
     options: &ExportOptions,
 ) -> ExportResult<String> {
-    export_svg_internal(scene, assets, options, false)
+    export_svg_internal(scene, assets, options, false, false)
 }
 
 /// Internal SVG serializer with optional vector-stroke text fallback (used by `tiff_pace`
-/// when rasterizing on fontless hosts so text labels are never silently omitted).
+/// when rasterizing on fontless hosts so text labels are never silently omitted) and
+/// optional `vector_overlay_only` mode (omits opaque background and attached panel `<image>`
+/// rasters so archival 16-bit TIFF export can composite native 16-bit rasters directly and
+/// alpha-blend crisp vector overlays on top without 8-bit quantization loss).
 pub(crate) fn export_svg_internal(
     scene: &FigureSceneIR,
     assets: &ExportAssets,
     _options: &ExportOptions,
     vector_text_fallback: bool,
+    vector_overlay_only: bool,
 ) -> ExportResult<String> {
     validate_scene(scene)?;
     let spec = journal_preset_spec(scene.journal_preset);
@@ -150,14 +154,16 @@ pub(crate) fn export_svg_internal(
     );
     let _ = writeln!(svg, "  <title>{}</title>", escape_xml(&scene.title));
 
-    // Background opaque plate
-    let _ = writeln!(svg, r#"  <g id="background">"#);
-    let _ = writeln!(
-        svg,
-        r#"    <rect x="0" y="0" width="{w:.3}" height="{h:.3}" fill="{}" />"#,
-        escape_xml(&scene.background_color_hex)
-    );
-    let _ = writeln!(svg, "  </g>");
+    // Background opaque plate (omitted in vector_overlay_only mode so overlay pixmap stays transparent)
+    if !vector_overlay_only {
+        let _ = writeln!(svg, r#"  <g id="background">"#);
+        let _ = writeln!(
+            svg,
+            r#"    <rect x="0" y="0" width="{w:.3}" height="{h:.3}" fill="{}" />"#,
+            escape_xml(&scene.background_color_hex)
+        );
+        let _ = writeln!(svg, "  </g>");
+    }
 
     // Image panels + splice dividers + kDa/bp ticks + scale bars
     let _ = writeln!(svg, r#"  <g id="panels">"#);
@@ -174,17 +180,19 @@ pub(crate) fn export_svg_internal(
         let resolved_raster = assets.resolve_for_panel(panel);
         let raster_width_px = resolved_raster.as_ref().map(|r| r.dimensions().0);
         if let Some(raster) = &resolved_raster {
-            let png_bytes = raster.to_lossless_png()?;
-            let b64 = BASE64_STANDARD.encode(&png_bytes);
-            let rendering = match panel.interpolation {
-                InterpolationMode::Nearest => "pixelated",
-                InterpolationMode::Bilinear | InterpolationMode::Lanczos3 => "auto",
-            };
-            let _ = writeln!(
-                svg,
-                r#"      <image x="{:.3}" y="{:.3}" width="{:.3}" height="{:.3}" preserveAspectRatio="none" image-rendering="{rendering}" href="data:image/png;base64,{b64}" />"#,
-                b.x_mm, b.y_mm, b.width_mm, b.height_mm
-            );
+            if !vector_overlay_only {
+                let png_bytes = raster.to_lossless_png()?;
+                let b64 = BASE64_STANDARD.encode(&png_bytes);
+                let rendering = match panel.interpolation {
+                    InterpolationMode::Nearest => "pixelated",
+                    InterpolationMode::Bilinear | InterpolationMode::Lanczos3 => "auto",
+                };
+                let _ = writeln!(
+                    svg,
+                    r#"      <image x="{:.3}" y="{:.3}" width="{:.3}" height="{:.3}" preserveAspectRatio="none" image-rendering="{rendering}" href="data:image/png;base64,{b64}" />"#,
+                    b.x_mm, b.y_mm, b.width_mm, b.height_mm
+                );
+            }
         } else {
             // Crisp placeholder frame when exporting pure vector layout without pixel buffers
             let _ = writeln!(
@@ -293,8 +301,15 @@ pub(crate) fn export_svg_internal(
 
         // Calibrated vector scale bar
         if let Some(sb) = &panel.scale_bar {
-            let (bx, by, bar_w, bar_h, lx, ly) =
-                compute_scale_bar_layout(panel, sb, raster_width_px);
+            let layout = compute_scale_bar_layout(panel, sb, raster_width_px)?;
+            let (bx, by, bar_w, bar_h, lx, ly) = (
+                layout.bar_x_mm,
+                layout.bar_y_mm,
+                layout.bar_w_mm,
+                layout.bar_h_mm,
+                layout.label_x_mm,
+                layout.label_y_mm,
+            );
             let _ = writeln!(svg, r#"      <g id="scale-bar-{pid}">"#);
             if let Some(pill) = &sb.pill_background_hex {
                 let pill_pad = 1.0;
@@ -328,15 +343,7 @@ pub(crate) fn export_svg_internal(
                 escape_xml(&sb.color_hex)
             );
             if sb.show_label {
-                let lbl = if (sb.physical_length - sb.physical_length.round()).abs() < 1e-6 {
-                    format!(
-                        "{} {}",
-                        sb.physical_length.round() as i64,
-                        sb.unit.display_suffix()
-                    )
-                } else {
-                    format!("{:.1} {}", sb.physical_length, sb.unit.display_suffix())
-                };
+                let lbl = layout.format_label();
                 let f_mm = pt_to_mm(sb.font_pt);
                 let font_stack = font_stack_for_preset(spec.primary_font, scene.journal_preset);
                 write_svg_text_or_path(

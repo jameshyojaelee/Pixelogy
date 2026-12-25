@@ -256,6 +256,7 @@ export const OKABE_ITO_PALETTE = [
 export const ScaleBarSpecSchema = z.object({
   physicalLength: z.number().positive(),
   unit: z.enum(['nm', 'um', 'mm']),
+  physicalSizeUmPerPx: z.number().finite().positive().optional(),
   barHeightMm: z.number().positive().default(0.8),
   position: z.enum(['bottom_right', 'bottom_left', 'top_right', 'top_left', 'external_below']).default('bottom_right'),
   colorHex: z.string().regex(/^#[0-9A-Fa-f]{6}$/).default('#FFFFFF'),

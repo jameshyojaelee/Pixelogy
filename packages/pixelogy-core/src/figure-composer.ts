@@ -259,33 +259,62 @@ export function computeOptimalScaleBar(
   physicalSizeUmPerPx: number,
   options?: { colorHex?: string; fontPt?: number; position?: ScaleBarSpec['position'] },
 ): { scaleBar: ScaleBarSpec; barWidthMm: number; fractionOfPanel: number } {
-  if (panelWidthMm <= 0 || cropWidthPx <= 0 || physicalSizeUmPerPx <= 0) {
-    throw new RangeError('panelWidthMm, cropWidthPx, and physicalSizeUmPerPx must be positive numbers.');
+  if (
+    !Number.isFinite(panelWidthMm) ||
+    panelWidthMm <= 0 ||
+    !Number.isFinite(cropWidthPx) ||
+    cropWidthPx <= 0 ||
+    !Number.isFinite(physicalSizeUmPerPx) ||
+    physicalSizeUmPerPx <= 0
+  ) {
+    throw new RangeError(
+      'panelWidthMm, cropWidthPx, and physicalSizeUmPerPx must be finite positive numbers.',
+    );
   }
 
   const fovUm = cropWidthPx * physicalSizeUmPerPx;
+  const minBarMm = 0.5;
+  const maxBarMm = panelWidthMm * 0.9;
+  if (maxBarMm < minBarMm) {
+    throw new RangeError(
+      `panelWidthMm (${panelWidthMm} mm) is too narrow to render a calibrated scale bar (>= ${minBarMm} mm).`,
+    );
+  }
   const targetUm = fovUm * 0.16;
-  const candidatesUm = [
-    0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000,
-  ];
+  const minUm = fovUm * (minBarMm / panelWidthMm);
+  const maxUm = fovUm * (maxBarMm / panelWidthMm);
+  const minExp = Math.floor(Math.log10(minUm)) - 1;
+  const maxExp = Math.ceil(Math.log10(maxUm)) + 1;
 
-  let bestUm = candidatesUm[0]!;
+  let bestUm: number | null = null;
   let bestDelta = Infinity;
-  for (const candidate of candidatesUm) {
-    const delta = Math.abs(Math.log10(candidate / targetUm));
-    if (delta < bestDelta) {
-      bestDelta = delta;
-      bestUm = candidate;
+  for (let exp = minExp; exp <= maxExp; exp += 1) {
+    const base = Math.pow(10, exp);
+    for (const mult of [1, 2, 5]) {
+      const candidate = Number((mult * base).toPrecision(12));
+      if (!(candidate > 0) || !Number.isFinite(candidate)) continue;
+      const candMm = panelWidthMm * (candidate / fovUm);
+      if (candMm < minBarMm || candMm > maxBarMm) continue;
+      const delta = Math.abs(Math.log10(candidate / targetUm));
+      if (delta < bestDelta) {
+        bestDelta = delta;
+        bestUm = candidate;
+      }
     }
   }
+  if (bestUm === null) {
+    throw new RangeError(
+      `FOV (${fovUm} um across ${panelWidthMm} mm) has no representable 1/2/5 calibrated scale bar in [${minBarMm}, ${maxBarMm}] mm.`,
+    );
+  }
 
-  let physicalLength = bestUm;
+  let physicalLength = Number(bestUm.toPrecision(6));
   let unit: ScaleBarSpec['unit'] = 'um';
   if (bestUm < 1) {
-    physicalLength = Math.round(bestUm * 1000);
+    physicalLength = Number((bestUm * 1000).toPrecision(6));
     unit = 'nm';
   } else if (bestUm >= 1000) {
-    physicalLength = bestUm / 1000;
+    physicalLength = Number((bestUm / 1000).toPrecision(6));
     unit = 'mm';
   }
 
@@ -296,6 +325,7 @@ export function computeOptimalScaleBar(
     scaleBar: {
       physicalLength,
       unit,
+      physicalSizeUmPerPx,
       barHeightMm: 0.8,
       position: options?.position ?? 'bottom_right',
       colorHex: options?.colorHex ?? '#FFFFFF',

@@ -18,8 +18,8 @@ use tiff::tags::{ResolutionUnit, Tag, Type};
 
 use crate::error::{ExportError, ExportResult};
 use crate::scene::{
-    journal_preset_spec, load_default_system_font, parse_hex_rgba, pt_to_mm, validate_scene,
-    ExportAssets, ExportOptions, FigureAnnotation, FigureSceneIR, JournalPresetId, RectMm,
+    journal_preset_spec, load_default_system_font, parse_hex_rgba, validate_scene, ExportAssets,
+    ExportOptions, FigureSceneIR, InterpolationMode, JournalPresetId,
 };
 use crate::svg::export_svg_internal;
 
@@ -84,20 +84,42 @@ pub fn build_srgb_icc_profile() -> Vec<u8> {
     cprt.extend_from_slice(&[0u8; 4]);
     cprt.extend_from_slice(cprt_str);
 
-    // D50-adapted Bradford sRGB primaries & D50 illuminant whitepoint (exact ICC sRGB v2 values)
+    // D50-adapted Bradford sRGB primaries, D65 display whitepoint, and Bradford chromatic
+    // adaptation matrix (`chad`) mapping D65 -> D50 PCS (0.9642, 1.0000, 0.8249).
     let wtpt = make_xyz(0.95045, 1.00000, 1.08905);
     let r_xyz = make_xyz(0.43607, 0.22249, 0.01392);
     let g_xyz = make_xyz(0.38515, 0.71687, 0.09708);
     let b_xyz = make_xyz(0.14307, 0.06061, 0.71410);
 
-    // Curve tag (`curv`) with u8Fixed8 gamma 2.2 (single entry = 0x0233 = 563 / 256 ~ 2.1992)
-    let mut trc = Vec::with_capacity(14);
+    // Chromatic adaptation tag (`chad`, s15Fixed16ArrayType): exact Bradford D65 -> D50 3x3 matrix
+    let chad_matrix: [f64; 9] = [
+        1.047886, 0.022919, -0.050216, 0.029582, 0.990484, -0.017079, -0.009252, 0.015073, 0.751678,
+    ];
+    let mut chad = Vec::with_capacity(8 + 36);
+    chad.extend_from_slice(b"sf32");
+    chad.extend_from_slice(&[0u8; 4]);
+    for v in chad_matrix {
+        chad.extend_from_slice(&s15f16(v));
+    }
+
+    // Exact IEC 61966-2.1 piecewise sRGB TRC (`curv` 1024-entry LUT preserving linear toe c <= 0.04045)
+    const TRC_ENTRIES: usize = 1024;
+    let mut trc = Vec::with_capacity(12 + 2 * TRC_ENTRIES);
     trc.extend_from_slice(b"curv");
     trc.extend_from_slice(&[0u8; 4]);
-    trc.extend_from_slice(&1u32.to_be_bytes());
-    trc.extend_from_slice(&0x0233u16.to_be_bytes());
+    trc.extend_from_slice(&(TRC_ENTRIES as u32).to_be_bytes());
+    for i in 0..TRC_ENTRIES {
+        let c = (i as f64) / ((TRC_ENTRIES - 1) as f64);
+        let lin = if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        };
+        let y = (lin * 65535.0).round().clamp(0.0, 65535.0) as u16;
+        trc.extend_from_slice(&y.to_be_bytes());
+    }
 
-    let unique_tags: [(&[u8; 4], Vec<u8>); 7] = [
+    let unique_tags: [(&[u8; 4], Vec<u8>); 8] = [
         (b"desc", desc),
         (b"wtpt", wtpt),
         (b"rXYZ", r_xyz),
@@ -105,10 +127,11 @@ pub fn build_srgb_icc_profile() -> Vec<u8> {
         (b"bXYZ", b_xyz),
         (b"rTRC", trc),
         (b"cprt", cprt),
+        (b"chad", chad),
     ];
 
-    // Tag table has 9 entries (gTRC & bTRC share rTRC payload offset)
-    let tag_count: u32 = 9;
+    // Tag table has 10 entries (gTRC & bTRC share rTRC payload offset)
+    let tag_count: u32 = 10;
     let table_size = 4 + (tag_count as usize) * 12;
     let mut cur_offset = 128 + table_size;
 
@@ -152,7 +175,7 @@ pub fn build_srgb_icc_profile() -> Vec<u8> {
 
     // Tag table
     profile.extend_from_slice(&tag_count.to_be_bytes());
-    let table_entries: [(&[u8; 4], usize); 9] = [
+    let table_entries: [(&[u8; 4], usize); 10] = [
         (b"desc", 0),
         (b"wtpt", 1),
         (b"rXYZ", 2),
@@ -162,6 +185,7 @@ pub fn build_srgb_icc_profile() -> Vec<u8> {
         (b"gTRC", 5),
         (b"bTRC", 5),
         (b"cprt", 6),
+        (b"chad", 7),
     ];
     for (sig, idx) in table_entries {
         let (off, len) = offsets[idx];
@@ -259,28 +283,7 @@ pub fn export_lzw_tiff(
     }
 
     let use_vector_text_fallback = usvg_opt.fontdb.is_empty();
-    let svg_str = export_svg_internal(scene, assets, options, use_vector_text_fallback)?;
-
-    let tree = usvg::Tree::from_str(&svg_str, &usvg_opt)
-        .map_err(|e| ExportError::RenderError(format!("usvg parse error: {e}")))?;
-
-    let mut pixmap = tiny_skia::Pixmap::new(px_w, px_h).ok_or_else(|| {
-        ExportError::RenderError(format!("cannot allocate {}x{} pixmap", px_w, px_h))
-    })?;
-
     let bg = parse_hex_rgba(&scene.background_color_hex);
-    pixmap.fill(tiny_skia::Color::from_rgba8(bg[0], bg[1], bg[2], 255));
-
-    let sx = (px_w as f32) / tree.size().width();
-    let sy = (px_h as f32) / tree.size().height();
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(sx, sy),
-        &mut pixmap.as_mut(),
-    );
-
-    // Flatten premultiplied RGBA onto opaque background into strictly 3-channel no-alpha RGB!
-    let rgba = pixmap.data();
     let icc = build_srgb_icc_profile();
     let desc = format!(
         "Pixelogy Publication Figure | id={} | preset={:?} | dpi={} | lossless=LZW+Predictor2 | alpha=none",
@@ -294,15 +297,64 @@ pub fn export_lzw_tiff(
         .with_predictor(Predictor::Horizontal);
 
     if options.bit_depth_16 {
-        let mut rgb16 = Vec::with_capacity((px_w as usize) * (px_h as usize) * 3);
-        for chunk in rgba.chunks_exact(4) {
-            let (r, g, b) = flatten_premul_rgb8(chunk, bg);
-            rgb16.push((r as u16) * 257);
-            rgb16.push((g as u16) * 257);
-            rgb16.push((b as u16) * 257);
+        // Archival 16-bit pipeline:
+        // 1. Initialize opaque 16-bit canvas with scene background.
+        // 2. Composite ALL attached panel rasters natively in 16-bit in z-order (never skipping
+        //    calibrated panels with scale bars, splice dividers, kDa ticks, or annotations!).
+        // 3. Render a transparent vector-only SVG overlay via resvg and alpha-composite it in
+        //    16-bit on top of the native 16-bit panel pixels.
+        let svg_overlay =
+            export_svg_internal(scene, assets, options, use_vector_text_fallback, true)?;
+        let tree = usvg::Tree::from_str(&svg_overlay, &usvg_opt)
+            .map_err(|e| ExportError::RenderError(format!("usvg parse error: {e}")))?;
+
+        let mut overlay_pixmap = tiny_skia::Pixmap::new(px_w, px_h).ok_or_else(|| {
+            ExportError::RenderError(format!("cannot allocate {}x{} pixmap", px_w, px_h))
+        })?;
+        let sx = (px_w as f32) / tree.size().width();
+        let sy = (px_h as f32) / tree.size().height();
+        resvg::render(
+            &tree,
+            tiny_skia::Transform::from_scale(sx, sy),
+            &mut overlay_pixmap.as_mut(),
+        );
+
+        let bg_r16 = (bg[0] as u16) * 257;
+        let bg_g16 = (bg[1] as u16) * 257;
+        let bg_b16 = (bg[2] as u16) * 257;
+        let mut rgb16 = vec![0u16; total_px * 3];
+        for px in rgb16.chunks_exact_mut(3) {
+            px[0] = bg_r16;
+            px[1] = bg_g16;
+            px[2] = bg_b16;
         }
-        // Preserve native 16-bit panel data inside panel rectangles when 16-bit buffers are attached
+
+        // Composite all panel rasters at full native 16-bit fidelity
         composite_native_16bit_panels(scene, assets, px_w, px_h, &mut rgb16);
+
+        // Alpha-composite premultiplied RGBA8 vector overlays (scale bars, splice lines, kDa ticks,
+        // labels, annotations) on top of 16-bit panel pixels without quantizing uncovered pixels
+        let overlay_rgba = overlay_pixmap.data();
+        for (i, chunk) in overlay_rgba.chunks_exact(4).enumerate() {
+            let a = chunk[3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let d_idx = i * 3;
+            if a == 255 {
+                rgb16[d_idx] = (chunk[0] as u16) * 257;
+                rgb16[d_idx + 1] = (chunk[1] as u16) * 257;
+                rgb16[d_idx + 2] = (chunk[2] as u16) * 257;
+            } else {
+                let inv_a = 255 - a;
+                for c in 0..3 {
+                    let src16 = (chunk[c] as u32) * 257;
+                    let dst16 = rgb16[d_idx + c] as u32;
+                    let blended = src16 + (dst16 * inv_a + 127) / 255;
+                    rgb16[d_idx + c] = blended.min(65535) as u16;
+                }
+            }
+        }
 
         let mut img = encoder
             .new_image::<RGB16>(px_w, px_h)
@@ -323,7 +375,26 @@ pub fn export_lzw_tiff(
         img.write_data(&rgb16)
             .map_err(|e| ExportError::TiffError(e.to_string()))?;
     } else {
-        let mut rgb8 = Vec::with_capacity((px_w as usize) * (px_h as usize) * 3);
+        let svg_str =
+            export_svg_internal(scene, assets, options, use_vector_text_fallback, false)?;
+        let tree = usvg::Tree::from_str(&svg_str, &usvg_opt)
+            .map_err(|e| ExportError::RenderError(format!("usvg parse error: {e}")))?;
+
+        let mut pixmap = tiny_skia::Pixmap::new(px_w, px_h).ok_or_else(|| {
+            ExportError::RenderError(format!("cannot allocate {}x{} pixmap", px_w, px_h))
+        })?;
+        pixmap.fill(tiny_skia::Color::from_rgba8(bg[0], bg[1], bg[2], 255));
+
+        let sx = (px_w as f32) / tree.size().width();
+        let sy = (px_h as f32) / tree.size().height();
+        resvg::render(
+            &tree,
+            tiny_skia::Transform::from_scale(sx, sy),
+            &mut pixmap.as_mut(),
+        );
+
+        let rgba = pixmap.data();
+        let mut rgb8 = Vec::with_capacity(total_px * 3);
         for chunk in rgba.chunks_exact(4) {
             let (r, g, b) = flatten_premul_rgb8(chunk, bg);
             rgb8.push(r);
@@ -367,91 +438,24 @@ fn flatten_premul_rgb8(premul: &[u8], bg: [u8; 4]) -> (u8, u8, u8) {
     (r, g, b)
 }
 
-fn rects_intersect(a: RectMm, b: RectMm) -> bool {
-    a.x_mm < b.x_mm + b.width_mm
-        && a.x_mm + a.width_mm > b.x_mm
-        && a.y_mm < b.y_mm + b.height_mm
-        && a.y_mm + a.height_mm > b.y_mm
-}
-
-fn annotation_bounds_mm(ann: &FigureAnnotation) -> RectMm {
-    match ann {
-        FigureAnnotation::Text {
-            x_mm,
-            y_mm,
-            text,
-            font_pt,
-            layer_group,
-            ..
-        } => {
-            let h = pt_to_mm(*font_pt).max(1.0);
-            let w = (text.chars().count().max(1) as f64) * h * 0.7;
-            let x_left = if layer_group == "source_data_lanes" {
-                *x_mm - 0.5 * w - 0.5
-            } else {
-                *x_mm - 0.5
-            };
-            RectMm {
-                x_mm: x_left,
-                y_mm: *y_mm - h - 0.5,
-                width_mm: w + 1.0,
-                height_mm: h * 1.4 + 1.0,
-            }
-        }
-        FigureAnnotation::Line {
-            x1_mm,
-            y1_mm,
-            x2_mm,
-            y2_mm,
-            stroke_pt,
-            arrow_head,
-            ..
-        } => {
-            let pad = pt_to_mm(*stroke_pt).max(0.5) + if *arrow_head { 2.5 } else { 0.5 };
-            let min_x = x1_mm.min(*x2_mm) - pad;
-            let min_y = y1_mm.min(*y2_mm) - pad;
-            let max_x = x1_mm.max(*x2_mm) + pad;
-            let max_y = y1_mm.max(*y2_mm) + pad;
-            RectMm {
-                x_mm: min_x,
-                y_mm: min_y,
-                width_mm: (max_x - min_x).max(0.5),
-                height_mm: (max_y - min_y).max(0.5),
-            }
-        }
-        FigureAnnotation::Rect {
-            bounds_mm,
-            stroke_pt,
-            ..
-        } => {
-            let pad = pt_to_mm(*stroke_pt).max(0.5);
-            RectMm {
-                x_mm: bounds_mm.x_mm - pad,
-                y_mm: bounds_mm.y_mm - pad,
-                width_mm: bounds_mm.width_mm + 2.0 * pad,
-                height_mm: bounds_mm.height_mm + 2.0 * pad,
-            }
-        }
-        FigureAnnotation::ExcludedLaneX {
-            x_mm,
-            y_mm,
-            font_pt,
-            ..
-        } => {
-            let h = pt_to_mm(*font_pt).max(1.0);
-            RectMm {
-                x_mm: *x_mm - h,
-                y_mm: *y_mm - h * 1.2,
-                width_mm: h * 2.0,
-                height_mm: h * 1.6,
-            }
-        }
+#[inline]
+fn lanczos3_kernel(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 1e-12 {
+        1.0
+    } else if ax >= 3.0 {
+        0.0
+    } else {
+        let px = std::f64::consts::PI * ax;
+        let px3 = px / 3.0;
+        (px.sin() / px) * (px3.sin() / px3)
     }
 }
 
-/// When exporting archival 16-bit LZW TIFFs with native 16-bit panel rasters and no
-/// overlapping annotations, later panels, splice markers, or scale bars inside the panel,
-/// preserve full 16-bit precision using unclamped source mapping for off-canvas clipping.
+/// Composite ALL attached panel rasters onto the 16-bit canvas in panel z-order at native
+/// 16-bit fidelity (honoring `source_crop_px` and `Nearest` / `Bilinear` / `Lanczos3`).
+/// Vector overlays (`scale_bar`, `splice_markers`, `kda_ticks`, annotations, labels) are
+/// alpha-composited on top afterward, so calibrated/annotated panels NEVER drop to 8-bit!
 fn composite_native_16bit_panels(
     scene: &FigureSceneIR,
     assets: &ExportAssets,
@@ -459,92 +463,15 @@ fn composite_native_16bit_panels(
     px_h: u32,
     rgb16: &mut [u16],
 ) {
-    let spec = journal_preset_spec(scene.journal_preset);
-    let has_explicit_panel_labels = scene.annotations.iter().any(|ann| {
-        matches!(
-            ann,
-            FigureAnnotation::Text { layer_group, .. } if layer_group == "panel_labels"
-        )
-    });
-
-    // Collect bounding boxes of auto-emitted panel labels and every panel's kDa ticks
-    // so native 16-bit panel compositing never erases vector overlays rendered on top.
-    let mut overlay_boxes: Vec<RectMm> = Vec::new();
-    if !has_explicit_panel_labels {
-        let lbl_h = pt_to_mm(spec.panel_label_pt).max(1.0);
-        for (idx, p) in scene.panels.iter().enumerate() {
-            let lbl_len = if p.label.is_empty() {
-                crate::scene::format_panel_label(idx, scene.journal_preset)
-                    .chars()
-                    .count()
-            } else {
-                p.label.chars().count()
-            }
-            .max(1);
-            let lx = (p.bounds_mm.x_mm - 3.5).max(0.5);
-            let ly = (p.bounds_mm.y_mm + 2.5).max(2.0);
-            let lbl_w = (lbl_len as f64) * lbl_h * 0.7;
-            overlay_boxes.push(RectMm {
-                x_mm: lx - 0.5,
-                y_mm: ly - lbl_h - 0.5,
-                width_mm: lbl_w + 1.0,
-                height_mm: lbl_h * 1.4 + 1.0,
-            });
-        }
-    }
-    let tick_font_mm = pt_to_mm(spec.min_font_pt.clamp(6.0, 8.0));
-    for p in &scene.panels {
-        let pb = p.bounds_mm;
-        for tick in &p.kda_ticks {
-            let ty = pb.y_mm + tick.y_offset_mm;
-            let val_str = if (tick.value - tick.value.round()).abs() < 1e-6 {
-                format!("{} {}", tick.value.round() as i64, tick.unit.as_str())
-            } else {
-                format!("{:.1} {}", tick.value, tick.unit.as_str())
-            };
-            let text_w = (val_str.chars().count().max(1) as f64) * tick_font_mm * 0.7;
-            let x_left = pb.x_mm - 2.0 - text_w - 0.5;
-            let x_right = pb.x_mm + 0.5;
-            overlay_boxes.push(RectMm {
-                x_mm: x_left,
-                y_mm: ty - tick_font_mm * 0.9 - 0.5,
-                width_mm: (x_right - x_left).max(1.0),
-                height_mm: tick_font_mm * 1.8 + 1.0,
-            });
-        }
-    }
-
-    for (panel_idx, panel) in scene.panels.iter().enumerate() {
-        if !panel.splice_markers.is_empty() || panel.scale_bar.is_some() {
-            continue;
-        }
-        let b = panel.bounds_mm;
-        // Skip overwriting if any annotation, auto-label, kDa tick, or subsequent panel intersects this panel
-        if scene
-            .annotations
-            .iter()
-            .any(|ann| rects_intersect(b, annotation_bounds_mm(ann)))
-            || overlay_boxes.iter().any(|&ob| rects_intersect(b, ob))
-            || scene.panels[(panel_idx + 1)..]
-                .iter()
-                .any(|later| rects_intersect(b, later.bounds_mm))
-        {
-            continue;
-        }
+    for panel in &scene.panels {
         let Some(raster) = assets.resolve_for_panel(panel) else {
             continue;
         };
-        if !matches!(
-            raster,
-            crate::scene::PanelRasterBuffer::Rgb16 { .. }
-                | crate::scene::PanelRasterBuffer::Gray16 { .. }
-        ) {
-            continue;
-        }
         let (sw, sh, src16) = raster.to_rgb16();
         if sw == 0 || sh == 0 {
             continue;
         }
+        let b = panel.bounds_mm;
         // Compute unclamped panel pixel extent so partially off-canvas panels clip cleanly without squishing
         let fx0 = (b.x_mm / scene.width_mm) * (px_w as f64);
         let fy0 = (b.y_mm / scene.height_mm) * (px_h as f64);
@@ -567,48 +494,90 @@ fn composite_native_16bit_panels(
         if cx0 >= cx1 || cy0 >= cy1 {
             continue;
         }
-        let use_bilinear = panel.interpolation != crate::scene::InterpolationMode::Nearest;
         let sw_u = sw as usize;
         let sh_u = sh as usize;
-        for py in cy0..cy1 {
-            let v_norm = (((py as f64) + 0.5) - fy0) / fh;
-            let dst_row = (py * px_w) as usize;
-            if !use_bilinear {
-                let sy =
-                    ((v_norm * (sh as f64)).floor() as isize).clamp(0, (sh - 1) as isize) as usize;
-                for px in cx0..cx1 {
-                    let u_norm = (((px as f64) + 0.5) - fx0) / fw;
-                    let sx = ((u_norm * (sw as f64)).floor() as isize).clamp(0, (sw - 1) as isize)
-                        as usize;
-                    let s_idx = (sy * sw_u + sx) * 3;
-                    let d_idx = (dst_row + (px as usize)) * 3;
-                    rgb16[d_idx] = src16[s_idx];
-                    rgb16[d_idx + 1] = src16[s_idx + 1];
-                    rgb16[d_idx + 2] = src16[s_idx + 2];
+        match panel.interpolation {
+            InterpolationMode::Nearest => {
+                for py in cy0..cy1 {
+                    let v_norm = (((py as f64) + 0.5) - fy0) / fh;
+                    let sy = ((v_norm * (sh as f64)).floor() as isize)
+                        .clamp(0, (sh - 1) as isize) as usize;
+                    let dst_row = (py * px_w) as usize;
+                    for px in cx0..cx1 {
+                        let u_norm = (((px as f64) + 0.5) - fx0) / fw;
+                        let sx = ((u_norm * (sw as f64)).floor() as isize)
+                            .clamp(0, (sw - 1) as isize) as usize;
+                        let s_idx = (sy * sw_u + sx) * 3;
+                        let d_idx = (dst_row + (px as usize)) * 3;
+                        rgb16[d_idx] = src16[s_idx];
+                        rgb16[d_idx + 1] = src16[s_idx + 1];
+                        rgb16[d_idx + 2] = src16[s_idx + 2];
+                    }
                 }
-            } else {
-                let fy = (v_norm * (sh as f64) - 0.5).clamp(0.0, (sh - 1) as f64);
-                let y0 = (fy.floor() as usize).min(sh_u - 1);
-                let y1 = (y0 + 1).min(sh_u - 1);
-                let wy = fy - (y0 as f64);
-                let wy0 = 1.0 - wy;
-                for px in cx0..cx1 {
-                    let u_norm = (((px as f64) + 0.5) - fx0) / fw;
-                    let fx = (u_norm * (sw as f64) - 0.5).clamp(0.0, (sw - 1) as f64);
-                    let x0 = (fx.floor() as usize).min(sw_u - 1);
-                    let x1 = (x0 + 1).min(sw_u - 1);
-                    let wx = fx - (x0 as f64);
-                    let wx0 = 1.0 - wx;
-                    let i00 = (y0 * sw_u + x0) * 3;
-                    let i10 = (y0 * sw_u + x1) * 3;
-                    let i01 = (y1 * sw_u + x0) * 3;
-                    let i11 = (y1 * sw_u + x1) * 3;
-                    let d_idx = (dst_row + (px as usize)) * 3;
-                    for c in 0..3 {
-                        let top = (src16[i00 + c] as f64) * wx0 + (src16[i10 + c] as f64) * wx;
-                        let bot = (src16[i01 + c] as f64) * wx0 + (src16[i11 + c] as f64) * wx;
-                        rgb16[d_idx + c] =
-                            (top * wy0 + bot * wy).round().clamp(0.0, 65535.0) as u16;
+            }
+            InterpolationMode::Bilinear => {
+                for py in cy0..cy1 {
+                    let v_norm = (((py as f64) + 0.5) - fy0) / fh;
+                    let fy = (v_norm * (sh as f64) - 0.5).clamp(0.0, (sh - 1) as f64);
+                    let y0 = (fy.floor() as usize).min(sh_u - 1);
+                    let y1 = (y0 + 1).min(sh_u - 1);
+                    let wy = fy - (y0 as f64);
+                    let wy0 = 1.0 - wy;
+                    let dst_row = (py * px_w) as usize;
+                    for px in cx0..cx1 {
+                        let u_norm = (((px as f64) + 0.5) - fx0) / fw;
+                        let fx = (u_norm * (sw as f64) - 0.5).clamp(0.0, (sw - 1) as f64);
+                        let x0 = (fx.floor() as usize).min(sw_u - 1);
+                        let x1 = (x0 + 1).min(sw_u - 1);
+                        let wx = fx - (x0 as f64);
+                        let wx0 = 1.0 - wx;
+                        let i00 = (y0 * sw_u + x0) * 3;
+                        let i10 = (y0 * sw_u + x1) * 3;
+                        let i01 = (y1 * sw_u + x0) * 3;
+                        let i11 = (y1 * sw_u + x1) * 3;
+                        let d_idx = (dst_row + (px as usize)) * 3;
+                        for c in 0..3 {
+                            let top = (src16[i00 + c] as f64) * wx0 + (src16[i10 + c] as f64) * wx;
+                            let bot = (src16[i01 + c] as f64) * wx0 + (src16[i11 + c] as f64) * wx;
+                            rgb16[d_idx + c] =
+                                (top * wy0 + bot * wy).round().clamp(0.0, 65535.0) as u16;
+                        }
+                    }
+                }
+            }
+            InterpolationMode::Lanczos3 => {
+                for py in cy0..cy1 {
+                    let v_norm = (((py as f64) + 0.5) - fy0) / fh;
+                    let fy = (v_norm * (sh as f64) - 0.5).clamp(0.0, (sh - 1) as f64);
+                    let iy_min = (fy.floor() as isize - 2).max(0);
+                    let iy_max = (fy.floor() as isize + 3).min((sh - 1) as isize);
+                    let dst_row = (py * px_w) as usize;
+                    for px in cx0..cx1 {
+                        let u_norm = (((px as f64) + 0.5) - fx0) / fw;
+                        let fx = (u_norm * (sw as f64) - 0.5).clamp(0.0, (sw - 1) as f64);
+                        let ix_min = (fx.floor() as isize - 2).max(0);
+                        let ix_max = (fx.floor() as isize + 3).min((sw - 1) as isize);
+                        let mut acc = [0.0_f64; 3];
+                        let mut wsum = 0.0_f64;
+                        for sy in iy_min..=iy_max {
+                            let wy = lanczos3_kernel(fy - (sy as f64));
+                            let row_off = (sy as usize) * sw_u;
+                            for sx in ix_min..=ix_max {
+                                let w = wy * lanczos3_kernel(fx - (sx as f64));
+                                let s_idx = (row_off + (sx as usize)) * 3;
+                                acc[0] += (src16[s_idx] as f64) * w;
+                                acc[1] += (src16[s_idx + 1] as f64) * w;
+                                acc[2] += (src16[s_idx + 2] as f64) * w;
+                                wsum += w;
+                            }
+                        }
+                        let d_idx = (dst_row + (px as usize)) * 3;
+                        if wsum.abs() > 1e-12 {
+                            for c in 0..3 {
+                                rgb16[d_idx + c] =
+                                    (acc[c] / wsum).round().clamp(0.0, 65535.0) as u16;
+                            }
+                        }
                     }
                 }
             }

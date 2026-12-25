@@ -168,7 +168,8 @@ fn adv_export_external_below_scale_bar_label_sits_below_bar() {
     let sb = ScaleBarSpec {
         physical_length: 20.0,
         unit: ScaleBarUnit::Um,
-        physical_size_um_per_px: Some(0.5),
+        // 32 px * 2.0 um/px = 64 um FOV -> 20 um bar is exact 9.375 mm (fits cleanly in 30 mm panel!)
+        physical_size_um_per_px: Some(2.0),
         bar_height_mm: 0.8,
         position: ScaleBarPosition::ExternalBelow,
         color_hex: "#000000".into(),
@@ -359,4 +360,287 @@ fn adv_export_zero_dim_membrane_pkg_version_and_tiff_64m_cap_without_preflight()
     )
     .expect_err("100M px raster must be capped even with enforce_journal_preflight=false");
     assert!(oom_err.to_string().contains("64000000"));
+}
+
+#[test]
+fn loop11_p0_tiff_8bit_and_16bit_render_real_pixels_and_preserve_16bit_with_scalebar_and_splice() {
+    use pixelogy_export::scene::{SpliceMarkerSpec, SpliceMarkerStyle};
+    use pixelogy_export::{build_srgb_icc_profile, export_tiff_pace_8bit};
+    use std::collections::BTreeSet;
+
+    // Construct a 64x64 16-bit ramp with 4096 distinct levels (0..65520 step 16)
+    let w = 64u32;
+    let h = 64u32;
+    let gray16: Vec<u16> = (0..(w * h)).map(|i| ((i * 16) as u16).min(65535)).collect();
+    let mut rgb16 = Vec::with_capacity((w * h * 3) as usize);
+    for &v in &gray16 {
+        rgb16.push(v);
+        rgb16.push(v / 2);
+        rgb16.push(65535 - v);
+    }
+    let gray8: Vec<u8> = (0..(w * h))
+        .map(|i| ((i * 255) / (w * h - 1)) as u8)
+        .collect();
+
+    let make_scene_with_panel = |with_overlays: bool| FigureSceneIR {
+        schema_version: "figure-scene-ir-v1".into(),
+        figure_id: "loop11_tiff_pixels".into(),
+        title: "Pixel Verification".into(),
+        journal_preset: JournalPresetId::Plos,
+        width_mm: 25.4, // 300x300 px @ 300 DPI
+        height_mm: 25.4,
+        target_dpi: 300,
+        background_color_hex: "#000000".into(),
+        color_profile: "sRGB_IEC61966_2_1".into(),
+        editable_text: true,
+        lossless_only: true,
+        panels: vec![FigurePanel {
+            panel_id: "p_ramp".into(),
+            label: "A".into(),
+            kind: FigurePanelKind::Micrograph,
+            bounds_mm: RectMm {
+                x_mm: 2.0,
+                y_mm: 2.0,
+                width_mm: 21.4,
+                height_mm: 21.4,
+            },
+            source_asset_id: None,
+            display_group_id: None,
+            source_crop_px: None,
+            channel_indices: vec![0],
+            z_index: 0,
+            t_index: 0,
+            interpolation: InterpolationMode::Bilinear,
+            effective_dpi: 300.0,
+            inset_parent_id: None,
+            scale_bar: if with_overlays {
+                Some(ScaleBarSpec {
+                    physical_length: 10.0,
+                    unit: ScaleBarUnit::Um,
+                    physical_size_um_per_px: Some(0.5), // 64 px * 0.5 = 32 um FOV -> 10 um = 6.688 mm
+                    bar_height_mm: 0.9,
+                    position: ScaleBarPosition::BottomRight,
+                    color_hex: "#FFFFFF".into(),
+                    pill_background_hex: None,
+                    show_label: true,
+                    font_pt: 7.0,
+                })
+            } else {
+                None
+            },
+            splice_markers: if with_overlays {
+                vec![SpliceMarkerSpec {
+                    after_lane_index: 2,
+                    x_offset_mm: 10.0,
+                    style: SpliceMarkerStyle::WhiteGap2pt,
+                    cross_gel: false,
+                }]
+            } else {
+                Vec::new()
+            },
+            kda_ticks: Vec::new(),
+            layer_group: "panels".into(),
+        }],
+        annotations: if with_overlays {
+            vec![FigureAnnotation::Text {
+                id: "ann_over".into(),
+                x_mm: 4.0,
+                y_mm: 6.0,
+                text: "GFP".into(),
+                font_family: "Arial".into(),
+                font_pt: 8.0,
+                bold: true,
+                color_hex: "#FFFFFF".into(),
+                layer_group: "annotations".into(),
+            }]
+        } else {
+            Vec::new()
+        },
+        legend_draft: None,
+    };
+
+    // 1. PLOS-PACE 8-bit LZW TIFF MUST render non-blank pixels for Gray16, Rgb16, AND Gray8!
+    for (name, buf) in [
+        (
+            "Gray16",
+            PanelRasterBuffer::Gray16 {
+                width: w,
+                height: h,
+                data: gray16.clone(),
+            },
+        ),
+        (
+            "Rgb16",
+            PanelRasterBuffer::Rgb16 {
+                width: w,
+                height: h,
+                data: rgb16.clone(),
+            },
+        ),
+        (
+            "Gray8",
+            PanelRasterBuffer::Gray8 {
+                width: w,
+                height: h,
+                data: gray8,
+            },
+        ),
+    ] {
+        let mut assets = ExportAssets::new();
+        assets.insert("p_ramp", buf);
+        let scene = make_scene_with_panel(false);
+        let tif8 = export_tiff_pace_8bit(&scene, &assets, 300).unwrap();
+        let mut dec = tiff::decoder::Decoder::new(std::io::Cursor::new(&tif8)).unwrap();
+        let tiff::decoder::DecodingResult::U8(vals) = dec.read_image().unwrap() else {
+            panic!("{name}: expected U8 TIFF");
+        };
+        let nonzero_px = vals
+            .chunks_exact(3)
+            .filter(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
+            .count();
+        let unique_r: BTreeSet<u8> = vals.chunks_exact(3).map(|px| px[0]).collect();
+        assert!(
+            nonzero_px > 40_000,
+            "{name} PLOS-PACE 8-bit TIFF rendered blank panel! nonzero_px={nonzero_px}"
+        );
+        assert!(
+            unique_r.len() >= 200,
+            "{name} PLOS-PACE 8-bit TIFF missing gradient levels! unique_R={}",
+            unique_r.len()
+        );
+    }
+
+    // 2. Archival 16-bit TIFF WITH scale bar + splice marker + overlapping annotation MUST:
+    //    (a) retain native 16-bit dynamic range (unique_R >= 3000, non_257_px > 0)
+    //    (b) ALSO composite the crisp white scale bar and splice marker on top!
+    let mut assets16 = ExportAssets::new();
+    assets16.insert(
+        "p_ramp",
+        PanelRasterBuffer::Gray16 {
+            width: w,
+            height: h,
+            data: gray16,
+        },
+    );
+    let scene16 = make_scene_with_panel(true);
+    let tif16 = export_tiff_archival_16bit(&scene16, &assets16, 300).unwrap();
+    let mut dec16 = tiff::decoder::Decoder::new(std::io::Cursor::new(&tif16)).unwrap();
+    let tiff::decoder::DecodingResult::U16(vals16) = dec16.read_image().unwrap() else {
+        panic!("expected U16 TIFF");
+    };
+    let nonzero_px16 = vals16
+        .chunks_exact(3)
+        .filter(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
+        .count();
+    let unique_r16: BTreeSet<u16> = vals16.chunks_exact(3).map(|px| px[0]).collect();
+    let non_257_px = vals16
+        .chunks_exact(3)
+        .filter(|px| px[0] % 257 != 0)
+        .count();
+    let pure_white_px = vals16
+        .chunks_exact(3)
+        .filter(|px| px[0] == 65535 && px[1] == 65535 && px[2] == 65535)
+        .count();
+    assert!(nonzero_px16 > 40_000, "16-bit TIFF panel blank!");
+    assert!(
+        unique_r16.len() >= 3000,
+        "16-bit TIFF with scale bar lost 16-bit dynamic range! unique_R={}",
+        unique_r16.len()
+    );
+    assert!(
+        non_257_px > 30_000,
+        "16-bit TIFF with scale bar was quantized to 8-bit! non_257_px={non_257_px}"
+    );
+    assert!(
+        pure_white_px > 500,
+        "16-bit TIFF missing white vector scale bar/splice overlay! pure_white_px={pure_white_px}"
+    );
+
+    // 3. sRGB ICC profile uses 1024-entry piecewise IEC 61966-2.1 TRC + Bradford `chad` tag
+    let icc = build_srgb_icc_profile();
+    assert!(
+        icc.len() > 2000,
+        "ICC profile must contain 1024-entry piecewise TRC"
+    );
+    assert!(
+        icc.windows(4).any(|w| w == b"chad"),
+        "ICC profile must include Bradford chad chromatic adaptation tag"
+    );
+}
+
+#[test]
+fn loop11_p0_scale_bar_refuses_uncalibrated_and_never_clamps_without_updating_label() {
+    use pixelogy_export::{export_pdf, ExportError};
+
+    let (mut scene, assets) = base_micrograph_scene(JournalPresetId::Nature);
+    scene.width_mm = 100.0;
+    scene.height_mm = 60.0;
+    scene.panels[0].bounds_mm = RectMm {
+        x_mm: 10.0,
+        y_mm: 10.0,
+        width_mm: 80.0,
+        height_mm: 40.0,
+    };
+
+    // 1. Uncalibrated panel (`physical_size_um_per_px: None`) MUST return PreflightError (never 18% bar)
+    scene.panels[0].scale_bar = Some(ScaleBarSpec {
+        physical_length: 50.0,
+        unit: ScaleBarUnit::Um,
+        physical_size_um_per_px: None,
+        bar_height_mm: 0.8,
+        position: ScaleBarPosition::BottomRight,
+        color_hex: "#FFFFFF".into(),
+        pill_background_hex: None,
+        show_label: true,
+        font_pt: 7.0,
+    });
+    assert!(matches!(
+        export_svg(&scene, &assets, &ExportOptions::default()),
+        Err(ExportError::PreflightError(_))
+    ));
+    assert!(matches!(
+        export_pdf(&scene, &assets, &ExportOptions::default()),
+        Err(ExportError::PreflightError(_))
+    ));
+
+    // 2. Missing FOV pixel width (no raster attached AND no source_crop_px) MUST also return PreflightError
+    scene.panels[0].scale_bar.as_mut().unwrap().physical_size_um_per_px = Some(0.5);
+    assert!(matches!(
+        export_svg(&scene, &ExportAssets::new(), &ExportOptions::default()),
+        Err(ExportError::PreflightError(_))
+    ));
+
+    // 3. 62.5x silent clamping lie repro: 1000 px * 10 um/px = 10,000 um FOV on 80 mm panel,
+    //    requested 1 um -> raw_w = 0.008 mm (< 0.5 mm). Must auto-select exact 100 um (0.800 mm)
+    //    and update printed label to "100 µm" — NEVER emit width="0.500" labeled "1 µm"!
+    scene.panels[0].source_crop_px = Some(SourceCropPx {
+        x: 0.0,
+        y: 0.0,
+        width: 1000.0,
+        height: 500.0,
+    });
+    scene.panels[0].scale_bar = Some(ScaleBarSpec {
+        physical_length: 1.0,
+        unit: ScaleBarUnit::Um,
+        physical_size_um_per_px: Some(10.0),
+        bar_height_mm: 0.8,
+        position: ScaleBarPosition::BottomRight,
+        color_hex: "#FFFFFF".into(),
+        pill_background_hex: None,
+        show_label: true,
+        font_pt: 7.0,
+    });
+    let svg = export_svg(&scene, &assets, &ExportOptions::default()).unwrap();
+    assert!(
+        svg.contains(r#"width="0.800""#),
+        "expected exact 0.800 mm bar for 100 um on 10,000 um / 80 mm panel, got:\n{svg}"
+    );
+    assert!(
+        svg.contains(">100 \u{00B5}m</text>"),
+        "expected updated 100 µm label matching 0.800 mm bar"
+    );
+    assert!(
+        !svg.contains(">1 \u{00B5}m</text>") && !svg.contains(r#"width="0.500""#),
+        "must never emit clamped 0.500 mm bar labeled 1 µm"
+    );
 }

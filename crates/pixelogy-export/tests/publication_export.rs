@@ -424,7 +424,8 @@ fn reg_export_p0_non_ascii_hex_sha_and_narrow_scale_bar_no_panic() {
         .expect("valid membrane");
     assert!(!sheet.annotations.is_empty());
 
-    // 3. Narrow 3mm panel with scale bar must not panic AND calibrated scale bar scales accurately
+    // 3. Uncalibrated scale bar (physical_size_um_per_px: None) MUST be refused (never fabricated 18%),
+    //    and narrow 3mm panel with calibrated scale bar must not panic and must preserve exact 1:1 metrology
     let (mut scene, assets) = make_sample_scene(JournalPresetId::Nature);
     scene.panels[1].bounds_mm = RectMm {
         x_mm: 49.0,
@@ -443,8 +444,25 @@ fn reg_export_p0_non_ascii_hex_sha_and_narrow_scale_bar_no_panic() {
         show_label: true,
         font_pt: 7.0,
     });
+    assert!(
+        matches!(
+            export_svg(&scene, &assets, &ExportOptions::default()),
+            Err(ExportError::PreflightError(_))
+        ),
+        "uncalibrated scale bar must be refused, never fabricated at 18%"
+    );
+    assert!(
+        matches!(
+            export_pdf(&scene, &assets, &ExportOptions::default()),
+            Err(ExportError::PreflightError(_))
+        ),
+        "PDF exporter must also refuse uncalibrated scale bar"
+    );
+    // Calibrated narrow 3mm panel (240 px * 0.25 um/px = 60 um FOV; 20 um bar = exact 1.000 mm in [0.5, 2.7] mm)
+    scene.panels[1].scale_bar.as_mut().unwrap().physical_size_um_per_px = Some(0.25);
     let svg_narrow = export_svg(&scene, &assets, &ExportOptions::default()).unwrap();
     assert!(svg_narrow.contains("scale-bar-panel_blot_16"));
+    assert!(svg_narrow.contains(r#"width="1.000""#));
     let pdf_narrow = export_pdf(&scene, &assets, &ExportOptions::default()).unwrap();
     assert!(pdf_narrow.starts_with(b"%PDF-"));
 

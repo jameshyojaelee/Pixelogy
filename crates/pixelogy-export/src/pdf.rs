@@ -341,12 +341,11 @@ fn render_scene_page(
 
         // Calibrated vector scale bar
         if let Some(sb) = &panel.scale_bar {
-            let (bx_mm, by_mm, bw_mm, bh_mm, lx_mm, ly_mm) =
-                compute_scale_bar_layout(panel, sb, raster_width_px);
-            let bx = mm_to_pt(bx_mm) as f32;
-            let by = mm_to_pt(by_mm) as f32;
-            let bw = mm_to_pt(bw_mm) as f32;
-            let bh = mm_to_pt(bh_mm) as f32;
+            let layout = compute_scale_bar_layout(panel, sb, raster_width_px)?;
+            let bx = mm_to_pt(layout.bar_x_mm) as f32;
+            let by = mm_to_pt(layout.bar_y_mm) as f32;
+            let bw = mm_to_pt(layout.bar_w_mm) as f32;
+            let bh = mm_to_pt(layout.bar_h_mm) as f32;
             if let Some(pill_hex) = &sb.pill_background_hex {
                 let mut prgba = parse_hex_rgba(pill_hex);
                 if prgba[3] == 255 {
@@ -384,18 +383,10 @@ fn render_scene_page(
                 None,
             );
             if sb.show_label {
-                let lbl = if (sb.physical_length - sb.physical_length.round()).abs() < 1e-6 {
-                    format!(
-                        "{} {}",
-                        sb.physical_length.round() as i64,
-                        sb.unit.display_suffix()
-                    )
-                } else {
-                    format!("{:.1} {}", sb.physical_length, sb.unit.display_suffix())
-                };
+                let lbl = layout.format_label();
                 let fs = sb.font_pt as f32;
-                let lx = (mm_to_pt(lx_mm) as f32) - (lbl.len() as f32) * fs * 0.27;
-                let ly = mm_to_pt(ly_mm) as f32;
+                let lx = (mm_to_pt(layout.label_x_mm) as f32) - (lbl.len() as f32) * fs * 0.27;
+                let ly = mm_to_pt(layout.label_y_mm) as f32;
                 draw_label_text(&mut surface, fonts, lx, ly, fs, &lbl, true, bar_rgba);
             }
         }

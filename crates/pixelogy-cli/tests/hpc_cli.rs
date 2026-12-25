@@ -278,6 +278,7 @@ fn test_cli_parallel_sharded_batch_and_figure_export() {
             "label": "a",
             "kind": "micrograph",
             "boundsMm": { "xMm": 6.0, "yMm": 6.0, "widthMm": 40.0, "heightMm": 30.0 },
+            "sourceCropPx": { "x": 0.0, "y": 0.0, "width": 512.0, "height": 384.0 },
             "channelIndices": [0],
             "zIndex": 0,
             "tIndex": 0,
@@ -286,6 +287,7 @@ fn test_cli_parallel_sharded_batch_and_figure_export() {
             "scaleBar": {
                 "physicalLength": 10.0,
                 "unit": "um",
+                "physicalSizeUmPerPx": 0.1,
                 "position": "bottom_right",
                 "barHeightMm": 0.8,
                 "colorHex": "#FFFFFF",

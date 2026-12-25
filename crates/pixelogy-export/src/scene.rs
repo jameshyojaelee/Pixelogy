@@ -1122,14 +1122,46 @@ pub struct ExportOptions {
     pub enforce_journal_preflight: bool,
 }
 
-/// Helper computing scale-bar geometry `(bar_x_mm, bar_y_mm, bar_w_mm, bar_h_mm, label_x_mm, label_y_mm)`
-/// inside a panel rectangle. Uses exact physical calibration when `sb.physical_size_um_per_px`
-/// and FOV width (crop or raster width) are available, and never panics on narrow panels.
+/// Calibrated vector scale-bar layout and verified display label returned by `compute_scale_bar_layout`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ScaleBarLayout {
+    pub bar_x_mm: f64,
+    pub bar_y_mm: f64,
+    pub bar_w_mm: f64,
+    pub bar_h_mm: f64,
+    pub label_x_mm: f64,
+    pub label_y_mm: f64,
+    pub display_length: f64,
+    pub display_unit: ScaleBarUnit,
+}
+
+impl ScaleBarLayout {
+    pub(crate) fn format_label(&self) -> String {
+        let len = self.display_length;
+        if (len - len.round()).abs() < 1e-6 {
+            format!("{} {}", len.round() as i64, self.display_unit.display_suffix())
+        } else {
+            let trimmed = format!("{:.3}", len);
+            let trimmed = trimmed.trim_end_matches('0').trim_end_matches('.');
+            format!("{} {}", trimmed, self.display_unit.display_suffix())
+        }
+    }
+}
+
+/// Compute strictly calibrated scale-bar geometry inside a panel rectangle.
+///
+/// Guarantees:
+/// - **Refuses (`PreflightError`)** whenever `sb.physical_size_um_per_px` or FOV pixel width
+///   (`source_crop_px.width` or attached raster width) is absent — NEVER fabricates an 18% bar!
+/// - **Never silently clamps `bar_w` independently of `display_length`**: if the requested physical
+///   length falls outside printable bounds `[0.5 mm, 0.90 * panel_width_mm]`, selects a clean
+///   `1 / 2 / 5 × 10^k` calibrated length whose exact 1:1 physical width fits in bounds and
+///   returns the updated `(bar_w_mm, display_length, display_unit)` tuple (or errors if none fits).
 pub(crate) fn compute_scale_bar_layout(
     panel: &FigurePanel,
     sb: &ScaleBarSpec,
     raster_width_px: Option<u32>,
-) -> (f64, f64, f64, f64, f64, f64) {
+) -> ExportResult<ScaleBarLayout> {
     let b = panel.bounds_mm;
     let bar_um = match sb.unit {
         ScaleBarUnit::Nm => sb.physical_length * 1e-3,
@@ -1142,21 +1174,88 @@ pub(crate) fn compute_scale_bar_layout(
         .filter(|&w| w.is_finite() && w > 0.0)
         .or_else(|| raster_width_px.filter(|&w| w > 0).map(|w| w as f64));
 
-    let bar_w = match (sb.physical_size_um_per_px, fov_width_px) {
-        (Some(um_per_px), Some(w_px))
-            if um_per_px.is_finite() && um_per_px > 0.0 && bar_um.is_finite() && bar_um > 0.0 =>
-        {
-            let fov_um = w_px * um_per_px;
-            let raw_w = b.width_mm * (bar_um / fov_um);
-            let max_w = (b.width_mm * 0.90).max(0.05);
-            let min_w = 0.5_f64.min(max_w);
-            raw_w.clamp(min_w, max_w)
+    let um_per_px = sb
+        .physical_size_um_per_px
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .ok_or_else(|| {
+            ExportError::PreflightError(format!(
+                "Panel '{}' specifies a scale bar without verified physicalSizeUmPerPx calibration (uncalibrated scale bar fabrication is refused)",
+                panel.panel_id
+            ))
+        })?;
+    let w_px = fov_width_px.ok_or_else(|| {
+        ExportError::PreflightError(format!(
+            "Panel '{}' specifies a scale bar without verified FOV pixel width (sourceCropPx or attached raster required; uncalibrated scale bar fabrication is refused)",
+            panel.panel_id
+        ))
+    })?;
+    if !bar_um.is_finite() || bar_um <= 0.0 {
+        return Err(ExportError::PreflightError(format!(
+            "Panel '{}' has non-positive or non-finite scale bar physical length",
+            panel.panel_id
+        )));
+    }
+
+    let fov_um = w_px * um_per_px;
+    if !fov_um.is_finite() || fov_um <= 0.0 {
+        return Err(ExportError::PreflightError(format!(
+            "Panel '{}' has invalid physical FOV ({fov_um} um)",
+            panel.panel_id
+        )));
+    }
+
+    let max_w = b.width_mm * 0.90;
+    let min_w = 0.5_f64;
+    if !max_w.is_finite() || max_w < min_w {
+        return Err(ExportError::PreflightError(format!(
+            "Panel '{}' width ({:.3} mm) is too narrow to render a calibrated scale bar (>= {:.1} mm)",
+            panel.panel_id, b.width_mm, min_w
+        )));
+    }
+
+    let raw_w = b.width_mm * (bar_um / fov_um);
+    let (bar_w, display_length, display_unit) = if raw_w >= min_w && raw_w <= max_w {
+        (raw_w, sb.physical_length, sb.unit)
+    } else {
+        // Auto-select a clean 1 / 2 / 5 × 10^k calibrated length whose exact width fits in [min_w, max_w]
+        let min_um = fov_um * (min_w / b.width_mm);
+        let max_um = fov_um * (max_w / b.width_mm);
+        let target_um = bar_um.clamp(min_um, max_um);
+        let min_exp = (min_um.log10().floor() as i32) - 1;
+        let max_exp = (max_um.log10().ceil() as i32) + 1;
+
+        let mut best: Option<(f64, f64, f64)> = None; // (log_diff, cand_um, cand_w_mm)
+        for exp in min_exp..=max_exp {
+            let base = 10_f64.powi(exp);
+            for mult in [1.0_f64, 2.0_f64, 5.0_f64] {
+                let cand_um = mult * base;
+                if !cand_um.is_finite() || cand_um <= 0.0 {
+                    continue;
+                }
+                let cand_w = b.width_mm * (cand_um / fov_um);
+                if cand_w < min_w || cand_w > max_w {
+                    continue;
+                }
+                let diff = (cand_um / target_um).log10().abs();
+                if best.is_none_or(|(b_diff, _, _)| diff < b_diff) {
+                    best = Some((diff, cand_um, cand_w));
+                }
+            }
         }
-        _ => {
-            let max_w = (b.width_mm * 0.45).max(0.05);
-            let min_w = 3.0_f64.min(max_w);
-            (b.width_mm * 0.18).clamp(min_w, max_w)
-        }
+        let (_, chosen_um, chosen_w) = best.ok_or_else(|| {
+            ExportError::PreflightError(format!(
+                "Panel '{}' FOV ({fov_um:.4} um across {:.2} mm) has no representable calibrated 1/2/5 scale bar in [{min_w:.2}, {max_w:.2}] mm",
+                panel.panel_id, b.width_mm
+            ))
+        })?;
+        let (disp_len, disp_unit) = if chosen_um < 1.0 {
+            ((chosen_um * 1e3 * 1e6).round() / 1e6, ScaleBarUnit::Nm)
+        } else if chosen_um >= 1000.0 {
+            ((chosen_um * 1e-3 * 1e6).round() / 1e6, ScaleBarUnit::Mm)
+        } else {
+            ((chosen_um * 1e6).round() / 1e6, ScaleBarUnit::Um)
+        };
+        (chosen_w, disp_len, disp_unit)
     };
 
     let max_h = (b.height_mm * 0.35).clamp(0.05, 3.0);
@@ -1189,7 +1288,16 @@ pub(crate) fn compute_scale_bar_layout(
         ScaleBarPosition::ExternalBelow => by + bar_h + pt_to_mm(font_pt) + 0.6,
         _ => by - 0.8,
     };
-    (bx, by, bar_w, bar_h, label_x, label_y)
+    Ok(ScaleBarLayout {
+        bar_x_mm: bx,
+        bar_y_mm: by,
+        bar_w_mm: bar_w,
+        bar_h_mm: bar_h,
+        label_x_mm: label_x,
+        label_y_mm: label_y,
+        display_length,
+        display_unit,
+    })
 }
 
 /// Probe standard OS system fonts (Arial / Helvetica / Liberation Sans / DejaVu Sans) on native targets.
