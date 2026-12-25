@@ -282,13 +282,27 @@ type Request = {
 }
 type Reply = { executed: boolean; exit_code: number | null; stdout: string; stderr: string }
 
+export interface PersonalAiStreamEvent {
+  requestId: string
+  kind: 'status' | 'tool_start' | 'delta' | 'done' | 'error'
+  phase?: string | null
+  tool?: string | null
+  text?: string | null
+}
+
+export const listenPersonalAiStream = (handler: (ev: PersonalAiStreamEvent) => void) =>
+  isOsiMobileHost()
+    ? Promise.resolve(() => {})
+    : listenOsiEvent<PersonalAiStreamEvent>('pixelogy://ai-stream', handler)
+
 export const invokeDetectExternalTools = () =>
   isOsiMobileHost() ? Promise.resolve(null) : invoke<Tools>('detect_external_tools')
-export const invokeRunPersonalAiCli = (request: Request) =>
+export const invokeRunPersonalAiCli = (request: Request, requestId?: string) =>
   isOsiMobileHost()
     ? Promise.resolve(null)
     : invoke<Reply>('run_personal_ai_cli', {
         request: { ...request, has_image_attachment: false, image_path: null },
+        ...(requestId ? { requestId } : {}),
       })
 export const invokeGetPrivacyTier = () => invoke<PrivacyTier>('get_privacy_tier')
 export const invokeSetPrivacyTier = (tier: PrivacyTier) => invoke<PrivacyTier>('set_privacy_tier', { tier })

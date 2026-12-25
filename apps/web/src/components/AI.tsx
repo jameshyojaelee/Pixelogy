@@ -1,5 +1,5 @@
 import { Proposal } from './Proposal'
-import { isTauriDesktop } from '../lib/desktop-bridge'
+import { isTauriDesktop, listenPersonalAiStream } from '../lib/desktop-bridge'
 import { mergedMeasures } from '../lib/results'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { motion } from 'framer-motion'
@@ -1302,16 +1302,63 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
   const [png, setPng] = useState(''),
     [vision, setVision] = useState(false),
     [busy, setBusy] = useState(false),
+    [streamPhase, setStreamPhase] = useState('Thinking…'),
+    [streamText, setStreamText] = useState(''),
+    [elapsedMs, setElapsedMs] = useState(0),
     [customCopilotModel, setCustomCopilotModel] = useState(false)
+  const activeReqIdRef = useRef<string | null>(null)
+  const streamReplyRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     setCustomCopilotModel(false)
   }, [provider])
 
+  useEffect(() => {
+    if (!isTauriDesktop()) return
+    let disposed = false
+    let unlisten: (() => void) | null = null
+    void listenPersonalAiStream((ev) => {
+      if (disposed || !activeReqIdRef.current || ev.requestId !== activeReqIdRef.current) return
+      if (ev.kind === 'status' && ev.phase) {
+        setStreamPhase(ev.phase)
+      } else if (ev.kind === 'tool_start') {
+        setStreamPhase(ev.tool ? `Running ${ev.tool}…` : (ev.phase ?? 'Running tool…'))
+      } else if (ev.kind === 'delta' && ev.text) {
+        setStreamPhase('Responding…')
+        setStreamText((prev) => prev + ev.text)
+      }
+    }).then((fn) => {
+      if (disposed) fn()
+      else unlisten = fn
+    })
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!busy) {
+      setElapsedMs(0)
+      return
+    }
+    const started = performance.now()
+    setElapsedMs(0)
+    const id = window.setInterval(() => {
+      setElapsedMs(Math.max(0, performance.now() - started))
+    }, 100)
+    return () => window.clearInterval(id)
+  }, [busy])
+
   const latestAnswer = useRef<HTMLDivElement>(null)
   useEffect(() => {
     latestAnswer.current?.scrollIntoView({ block: 'nearest' })
   }, [turns])
+  useEffect(() => {
+    if (busy && streamText) {
+      streamReplyRef.current?.scrollIntoView({ block: 'nearest' })
+    }
+  }, [busy, streamText])
   const allow = u.privacy !== 'Metrics only' && !isPersonalCli && !guided && !u.privacyBusy
   const request = useRef<AbortController | null>(null)
   const handledQuestion = useRef<Studio['question']>(undefined)
@@ -1378,6 +1425,10 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
                 ? buildNlRecipePrompt(ctx, extra?.instruction ?? displayLabel, privacyTier)
                 : buildAnalysisCoachPrompt(ctx, privacyTier)
 
+    const reqId = `px-wf-${Date.now().toString(36)}`
+    activeReqIdRef.current = reqId
+    setStreamText('')
+    setStreamPhase('Thinking…')
     setBusy(true)
     const controller = new AbortController()
     request.current = controller
@@ -1397,7 +1448,7 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
         vision && allow ? png : undefined,
         controller.signal,
         undefined,
-        { systemPrompt: bundle.systemPrompt, maxTokens: 1600, effort: u.effort },
+        { systemPrompt: bundle.systemPrompt, maxTokens: 1600, effort: u.effort, requestId: reqId },
       )
       const parsed = parseCopilotTurnResponse(raw)
       if (parsed.draftText && !parsed.draftText.text.includes('[N = ? biological replicates]')) {
@@ -1409,6 +1460,8 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
       const fallback = e instanceof Error ? e.message : 'Request failed.'
       setTurns((prev) => [...prev, { role: 'assistant', text: fallback }])
     } finally {
+      activeReqIdRef.current = null
+      setStreamText('')
       setBusy(false)
     }
   }
@@ -1470,6 +1523,10 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
           .map(([k, value]) => k + ' ' + value)
           .join(' · ')
     } else {
+      const reqId = `px-chat-${Date.now().toString(36)}`
+      activeReqIdRef.current = reqId
+      setStreamText('')
+      setStreamPhase('Thinking…')
       setBusy(true)
       const controller = new AbortController()
       request.current = controller
@@ -1487,7 +1544,7 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
           vision && allow ? png : undefined,
           controller.signal,
           facts,
-          { effort: u.effort },
+          { effort: u.effort, requestId: reqId },
         )
         const parsedTurn = parseCopilotTurnResponse(raw)
         answer = parsedTurn.summary
@@ -1497,6 +1554,8 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
       } catch (e) {
         answer = e instanceof Error ? e.message : 'Request failed.'
       } finally {
+        activeReqIdRef.current = null
+        setStreamText('')
         setBusy(false)
       }
     }
@@ -1870,7 +1929,35 @@ export function Copilot({ u, v }: { u: Studio; v?: Session }) {
               Review SigCurve handoff
             </button>
           )}
-          {busy && <small role="status">Waiting for {provider}…</small>}
+          {busy && (() => {
+            const trimmedStream = streamText.trimStart()
+            const isStructuredStream = trimmedStream.startsWith('{') || trimmedStream.startsWith('```')
+            const phaseLabel =
+              isStructuredStream && streamText.length > 0
+                ? `Formatting structured response (${streamText.length} chars)…`
+                : streamPhase
+            return (
+              <div className="stack" style={{ gap: 8 }}>
+                <div className="ai-thinking-bar" role="status" aria-live="polite">
+                  <span className="ai-thinking-dots" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
+                  </span>
+                  <span className="ai-thinking-phase">
+                    <strong>{provider}</strong> · {phaseLabel}
+                  </span>
+                  <span className="ai-thinking-timer mono">{(elapsedMs / 1000).toFixed(1)}s</span>
+                </div>
+                {streamText && !isStructuredStream && (
+                  <div ref={streamReplyRef} className="reply ai-reply-streaming">
+                    {streamText}
+                    <span className="ai-stream-cursor" aria-hidden="true" />
+                  </div>
+                )}
+              </div>
+            )
+          })()}
           <small>
             {u.privacy} ·{' '}
             {guided

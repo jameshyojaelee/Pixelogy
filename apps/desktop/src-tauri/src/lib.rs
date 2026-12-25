@@ -43,9 +43,10 @@ impl LastExportDir {
 pub mod commands {
     use crate::bridge::{
         default_pixelogy_dir, detect_external_tools_for_tier, ensure_mcp_token,
-        run_personal_ai_cli_with_policy, sanitize_export_filename, validate_export_base64_len,
-        write_export_bytes_to_picked_path, DesktopRuntimeInfo, ExternalToolsReport,
-        PersonalAiCliRequest, PersonalAiCliResponse, PrivacyState, PrivacyTier, SaveExportResponse,
+        run_personal_ai_cli_with_policy_streaming, sanitize_export_filename,
+        validate_export_base64_len, write_export_bytes_to_picked_path, DesktopRuntimeInfo,
+        ExternalToolsReport, PersonalAiCliRequest, PersonalAiCliResponse, PersonalAiStreamEvent,
+        PrivacyState, PrivacyTier, SaveExportResponse,
     };
     use crate::error::DesktopError;
     use crate::models::{
@@ -276,13 +277,27 @@ pub mod commands {
 
     #[tauri::command]
     pub async fn run_personal_ai_cli(
+        window: tauri::WebviewWindow,
         privacy: State<'_, PrivacyState>,
         request: PersonalAiCliRequest,
+        request_id: Option<String>,
     ) -> Result<PersonalAiCliResponse, DesktopError> {
+        use std::sync::Arc;
+        use tauri::Emitter as _;
         let server_tier = privacy.get()?;
         let audit_dir = default_pixelogy_dir()?;
+        let stream_window = window.clone();
+        let on_event: Arc<dyn Fn(PersonalAiStreamEvent) + Send + Sync> = Arc::new(move |ev| {
+            let _ = stream_window.emit("pixelogy://ai-stream", ev);
+        });
         tauri::async_runtime::spawn_blocking(move || {
-            run_personal_ai_cli_with_policy(&request, server_tier, Some(&audit_dir))
+            run_personal_ai_cli_with_policy_streaming(
+                &request,
+                server_tier,
+                Some(&audit_dir),
+                request_id.as_deref(),
+                Some(on_event),
+            )
         })
         .await
         .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?

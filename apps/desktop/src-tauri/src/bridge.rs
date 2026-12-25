@@ -3,7 +3,7 @@ use base64::Engine as _;
 use pixelogy_codecs::bridge::{detect_bioformats2raw, ExternalBridgeStatus};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -2610,12 +2610,435 @@ fn verify_ollama_model_cached_locally(
     Ok(())
 }
 
+/// Live streaming progress / token event emitted by `run_personal_ai_cli`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalAiStreamEvent {
+    pub request_id: String,
+    /// `"status"` | `"tool_start"` | `"delta"` | `"done"` | `"error"`
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+enum ClaudeStreamLine {
+    TextDelta(String),
+    ThinkingDelta,
+    ToolUseStart(String),
+    AssistantSnapshot(String),
+    Result(String),
+    Control,
+    PlainText,
+}
+
+fn parse_claude_stream_line(raw_line: &str) -> ClaudeStreamLine {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
+        return ClaudeStreamLine::PlainText;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return ClaudeStreamLine::PlainText;
+    };
+    let Some(frame_type) = val.get("type").and_then(|v| v.as_str()) else {
+        return ClaudeStreamLine::PlainText;
+    };
+    match frame_type {
+        "stream_event" => {
+            let Some(event) = val.get("event") else {
+                return ClaudeStreamLine::Control;
+            };
+            match event.get("type").and_then(|v| v.as_str()) {
+                Some("content_block_delta") => {
+                    let Some(delta) = event.get("delta") else {
+                        return ClaudeStreamLine::Control;
+                    };
+                    match delta.get("type").and_then(|v| v.as_str()) {
+                        Some("text_delta") => delta
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| ClaudeStreamLine::TextDelta(s.to_string()))
+                            .unwrap_or(ClaudeStreamLine::Control),
+                        Some("thinking_delta") => ClaudeStreamLine::ThinkingDelta,
+                        _ => ClaudeStreamLine::Control,
+                    }
+                }
+                Some("content_block_start") => {
+                    let Some(cb) = event.get("content_block") else {
+                        return ClaudeStreamLine::Control;
+                    };
+                    if cb.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
+                        if let Some(name) = cb.get("name").and_then(|v| v.as_str()) {
+                            if !name.is_empty() {
+                                return ClaudeStreamLine::ToolUseStart(name.to_string());
+                            }
+                        }
+                    }
+                    ClaudeStreamLine::Control
+                }
+                _ => ClaudeStreamLine::Control,
+            }
+        }
+        "assistant" => {
+            if let Some(blocks) = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_array())
+            {
+                let mut combined = String::new();
+                for block in blocks {
+                    if block.get("type").and_then(|v| v.as_str()) == Some("text") {
+                        if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                            combined.push_str(text);
+                        }
+                    }
+                }
+                if !combined.is_empty() {
+                    return ClaudeStreamLine::AssistantSnapshot(combined);
+                }
+            }
+            ClaudeStreamLine::Control
+        }
+        "result" => ClaudeStreamLine::Result(
+            val.get("result")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        ),
+        "system" | "user" | "rate_limit_event" => ClaudeStreamLine::Control,
+        _ => ClaudeStreamLine::PlainText,
+    }
+}
+
+fn push_bounded_str(out: &mut String, piece: &str, max_bytes: usize) {
+    if piece.is_empty() {
+        return;
+    }
+    let remaining = max_bytes.saturating_sub(out.len());
+    if remaining == 0 {
+        return;
+    }
+    if piece.len() <= remaining {
+        out.push_str(piece);
+    } else {
+        let mut end = remaining;
+        while end > 0 && !piece.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push_str(&piece[..end]);
+    }
+}
+
+fn read_streaming_cli_stdout<R: Read + Send + 'static>(
+    reader: R,
+    max_bytes: usize,
+    claude_ndjson: bool,
+    scrub_paths: bool,
+    request_id: String,
+    on_event: Option<Arc<dyn Fn(PersonalAiStreamEvent) + Send + Sync>>,
+) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    let _ = thread::spawn(move || {
+        let mut buf_reader = BufReader::new(reader);
+        let mut raw_line = String::new();
+        let mut streamed = String::new();
+        let mut plain = String::new();
+        let mut saw_claude_frame = false;
+        let mut saw_text_delta = false;
+        let mut needs_turn_break = false;
+        let mut in_thinking = false;
+        let mut last_assistant: Option<String> = None;
+        let mut final_result: Option<String> = None;
+
+        let sanitize = |s: &str| -> String {
+            if scrub_paths {
+                scrub_local_paths(s)
+            } else {
+                s.to_string()
+            }
+        };
+        let emit = |ev: PersonalAiStreamEvent| {
+            if let Some(cb) = &on_event {
+                cb(ev);
+            }
+        };
+
+        loop {
+            raw_line.clear();
+            match buf_reader.read_line(&mut raw_line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if claude_ndjson {
+                        match parse_claude_stream_line(&raw_line) {
+                            ClaudeStreamLine::TextDelta(delta) => {
+                                saw_claude_frame = true;
+                                saw_text_delta = true;
+                                in_thinking = false;
+                                let safe = sanitize(&delta);
+                                let mut emit_chunk = String::new();
+                                if needs_turn_break
+                                    && !streamed.is_empty()
+                                    && !streamed.ends_with('\n')
+                                {
+                                    push_bounded_str(&mut streamed, "\n\n", max_bytes);
+                                    emit_chunk.push_str("\n\n");
+                                }
+                                needs_turn_break = false;
+                                push_bounded_str(&mut streamed, &safe, max_bytes);
+                                emit_chunk.push_str(&safe);
+                                if !emit_chunk.is_empty() {
+                                    emit(PersonalAiStreamEvent {
+                                        request_id: request_id.clone(),
+                                        kind: "delta".to_string(),
+                                        phase: Some("Responding…".to_string()),
+                                        tool: None,
+                                        text: Some(emit_chunk),
+                                    });
+                                }
+                            }
+                            ClaudeStreamLine::ThinkingDelta => {
+                                saw_claude_frame = true;
+                                if !in_thinking {
+                                    in_thinking = true;
+                                    emit(PersonalAiStreamEvent {
+                                        request_id: request_id.clone(),
+                                        kind: "status".to_string(),
+                                        phase: Some("Reasoning…".to_string()),
+                                        tool: None,
+                                        text: None,
+                                    });
+                                }
+                            }
+                            ClaudeStreamLine::ToolUseStart(name) => {
+                                saw_claude_frame = true;
+                                in_thinking = false;
+                                needs_turn_break = true;
+                                let clean_name = name
+                                    .strip_prefix("mcp__pixelogy__")
+                                    .unwrap_or(&name)
+                                    .to_string();
+                                emit(PersonalAiStreamEvent {
+                                    request_id: request_id.clone(),
+                                    kind: "tool_start".to_string(),
+                                    phase: Some(format!("Running {clean_name}…")),
+                                    tool: Some(clean_name),
+                                    text: None,
+                                });
+                            }
+                            ClaudeStreamLine::AssistantSnapshot(text) => {
+                                saw_claude_frame = true;
+                                last_assistant = Some(sanitize(&text));
+                            }
+                            ClaudeStreamLine::Result(text) => {
+                                saw_claude_frame = true;
+                                if !text.is_empty() {
+                                    final_result = Some(sanitize(&text));
+                                }
+                            }
+                            ClaudeStreamLine::Control => {
+                                saw_claude_frame = true;
+                            }
+                            ClaudeStreamLine::PlainText => {
+                                let safe = sanitize(&raw_line);
+                                push_bounded_str(&mut plain, &safe, max_bytes);
+                                if !saw_claude_frame && !safe.is_empty() {
+                                    emit(PersonalAiStreamEvent {
+                                        request_id: request_id.clone(),
+                                        kind: "delta".to_string(),
+                                        phase: Some("Responding…".to_string()),
+                                        tool: None,
+                                        text: Some(safe),
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        let safe = sanitize(&raw_line);
+                        push_bounded_str(&mut plain, &safe, max_bytes);
+                        if !safe.is_empty() {
+                            emit(PersonalAiStreamEvent {
+                                request_id: request_id.clone(),
+                                kind: "delta".to_string(),
+                                phase: Some("Responding…".to_string()),
+                                tool: None,
+                                text: Some(safe),
+                            });
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+
+        let assembled = if claude_ndjson && saw_claude_frame {
+            if !saw_text_delta {
+                if let Some(ref res) = final_result {
+                    if !res.is_empty() {
+                        emit(PersonalAiStreamEvent {
+                            request_id: request_id.clone(),
+                            kind: "delta".to_string(),
+                            phase: Some("Responding…".to_string()),
+                            tool: None,
+                            text: Some(res.clone()),
+                        });
+                    }
+                } else if let Some(ref snap) = last_assistant {
+                    if !snap.is_empty() {
+                        emit(PersonalAiStreamEvent {
+                            request_id: request_id.clone(),
+                            kind: "delta".to_string(),
+                            phase: Some("Responding…".to_string()),
+                            tool: None,
+                            text: Some(snap.clone()),
+                        });
+                    }
+                }
+            }
+            if !streamed.trim().is_empty() {
+                streamed
+            } else if let Some(res) = final_result.filter(|s| !s.trim().is_empty()) {
+                res
+            } else {
+                last_assistant.unwrap_or_default()
+            }
+        } else {
+            plain
+        };
+        let _ = tx.send(assembled);
+    });
+    rx
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_command_streaming(
+    cmd: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    max_output_bytes: usize,
+    claude_ndjson: bool,
+    scrub_paths: bool,
+    request_id: &str,
+    on_event: Option<Arc<dyn Fn(PersonalAiStreamEvent) + Send + Sync>>,
+) -> Result<(Option<i32>, String, String), DesktopError> {
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    if let Some(cb) = &on_event {
+        cb(PersonalAiStreamEvent {
+            request_id: request_id.to_string(),
+            kind: "status".to_string(),
+            phase: Some("Thinking…".to_string()),
+            tool: None,
+            text: None,
+        });
+    }
+
+    if let Some(data) = stdin_bytes {
+        let owned = data.to_vec();
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = thread::spawn(move || {
+                let _ = stdin.write_all(&owned);
+            });
+        }
+    }
+
+    let req_id_owned = request_id.to_string();
+    let stream_cb = on_event.clone();
+    let stdout_rx = child.stdout.take().map(|s| {
+        read_streaming_cli_stdout(
+            s,
+            max_output_bytes,
+            claude_ndjson,
+            scrub_paths,
+            req_id_owned,
+            stream_cb,
+        )
+    });
+    let stderr_rx = child
+        .stderr
+        .take()
+        .map(|s| read_bounded_stream(s, max_output_bytes));
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if start.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(cb) = &on_event {
+                    cb(PersonalAiStreamEvent {
+                        request_id: request_id.to_string(),
+                        kind: "done".to_string(),
+                        phase: None,
+                        tool: None,
+                        text: None,
+                    });
+                }
+                return Err(DesktopError::ToolError(format!(
+                    "Subprocess timed out after {}s",
+                    timeout.as_secs_f32()
+                )));
+            }
+            None => thread::sleep(Duration::from_millis(10)),
+        }
+    };
+
+    let pipe_grace = Duration::from_secs(2);
+    let stdout = stdout_rx
+        .and_then(|rx| rx.recv_timeout(pipe_grace).ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_rx
+        .and_then(|rx| rx.recv_timeout(pipe_grace).ok())
+        .unwrap_or_default();
+
+    if let Some(cb) = &on_event {
+        cb(PersonalAiStreamEvent {
+            request_id: request_id.to_string(),
+            kind: "done".to_string(),
+            phase: None,
+            tool: None,
+            text: None,
+        });
+    }
+
+    Ok((
+        status.code(),
+        stdout,
+        String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    ))
+}
+
 /// Safely invoke a user's personal AI CLI while enforcing the authoritative server-side
 /// `server_tier` monotonically combined with `req.privacy_tier` (`PrivacyTier::strictest`).
 pub fn run_personal_ai_cli_with_policy(
     req: &PersonalAiCliRequest,
     server_tier: PrivacyTier,
     audit_dir: Option<&Path>,
+) -> Result<PersonalAiCliResponse, DesktopError> {
+    run_personal_ai_cli_with_policy_streaming(req, server_tier, audit_dir, None, None)
+}
+
+/// Streaming variant of [`run_personal_ai_cli_with_policy`] that uses Claude CLI's
+/// `--output-format stream-json --verbose --include-partial-messages` and forwards live
+/// thinking/tool/token events to `on_event` (honoring `MetricsOnlyRedaction` path scrubbing).
+pub fn run_personal_ai_cli_with_policy_streaming(
+    req: &PersonalAiCliRequest,
+    server_tier: PrivacyTier,
+    audit_dir: Option<&Path>,
+    request_id: Option<&str>,
+    on_event: Option<Arc<dyn Fn(PersonalAiStreamEvent) + Send + Sync>>,
 ) -> Result<PersonalAiCliResponse, DesktopError> {
     let tool = req.tool.trim().to_ascii_lowercase();
     let is_local_tool = tool == "ollama";
@@ -2901,9 +3324,21 @@ pub fn run_personal_ai_cli_with_policy(
         None
     };
 
+    let mut exec_args = args.clone();
+    if tool == "claude" {
+        if let Some(pos) = exec_args
+            .windows(2)
+            .position(|w| w == ["--output-format", "json"])
+        {
+            exec_args[pos + 1] = "stream-json".to_string();
+            exec_args.insert(pos + 2, "--verbose".to_string());
+            exec_args.insert(pos + 3, "--include-partial-messages".to_string());
+        }
+    }
+
     let (exe, pre_args) = resolve_command_for_spawn(&bin)?;
     let mut cmd = Command::new(&exe);
-    cmd.args(&pre_args).args(&args);
+    cmd.args(&pre_args).args(&exec_args);
     if let Some(ref cwd_guard) = _sandbox_cwd {
         cmd.current_dir(cwd_guard.path());
     }
@@ -2916,11 +3351,19 @@ pub fn run_personal_ai_cli_with_policy(
         .map(|ms| Duration::from_millis(ms.clamp(5_000, 120_000)))
         .unwrap_or(AI_CLI_TIMEOUT);
 
-    let (exit_code, raw_stdout, stderr) = run_command_bounded(
+    let req_id_str = request_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("pixelogy-cli-stream");
+    let (exit_code, raw_stdout, stderr) = run_command_streaming(
         &mut cmd,
         Some(stdin_prompt.as_bytes()),
         timeout,
         MAX_CLI_OUTPUT_BYTES,
+        tool == "claude",
+        should_scrub_paths,
+        req_id_str,
+        on_event,
     )?;
 
     let stdout = if tool == "claude" {
@@ -2958,4 +3401,48 @@ pub fn run_personal_ai_cli(
     audit_dir: Option<&Path>,
 ) -> Result<PersonalAiCliResponse, DesktopError> {
     run_personal_ai_cli_with_policy(req, req.privacy_tier, audit_dir)
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn claude_stream_json_emits_thinking_and_scrubs_paths_in_metrics_only() {
+        let ndjson = concat!(
+            "{\"type\":\"system\",\"subtype\":\"init\"}\n",
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"analyzing blot\"}}}\n",
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Checked /Users/alice/patient_blot.tif cleanly.\"}}}\n",
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Checked /Users/alice/patient_blot.tif cleanly.\"}\n"
+        );
+        let events = Arc::new(Mutex::new(Vec::<PersonalAiStreamEvent>::new()));
+        let sink = Arc::clone(&events);
+        let rx = read_streaming_cli_stdout(
+            std::io::Cursor::new(ndjson.as_bytes().to_vec()),
+            MAX_CLI_OUTPUT_BYTES,
+            true,
+            true,
+            "px-req-1".to_string(),
+            Some(Arc::new(move |ev| {
+                sink.lock().unwrap().push(ev);
+            })),
+        );
+        let assembled = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(assembled, "Checked [REDACTED_PATH] cleanly.");
+        assert!(!assembled.contains("patient_blot.tif"));
+
+        let captured = events.lock().unwrap();
+        assert!(captured.iter().all(|e| e.request_id == "px-req-1"));
+        assert!(captured
+            .iter()
+            .any(|e| e.kind == "status" && e.phase.as_deref() == Some("Reasoning…")));
+        assert!(captured
+            .iter()
+            .any(|e| e.kind == "delta"
+                && e.text.as_deref() == Some("Checked [REDACTED_PATH] cleanly.")));
+        assert!(captured
+            .iter()
+            .all(|e| !e.text.as_deref().unwrap_or("").contains("patient_blot.tif")));
+    }
 }

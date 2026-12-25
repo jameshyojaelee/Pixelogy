@@ -386,7 +386,7 @@ export async function chat(
   png: string | undefined,
   signal: AbortSignal,
   metadataContext?: Record<string, unknown>,
-  options?: { systemPrompt?: string; maxTokens?: number; effort?: AiEffortLevel },
+  options?: { systemPrompt?: string; maxTokens?: number; effort?: AiEffortLevel; requestId?: string },
 ) {
   const privacyTier = toPrivacyTier(privacy)
   const isLocal = Object.hasOwn(local, provider)
@@ -425,14 +425,17 @@ export async function chat(
     signal.throwIfAborted()
     const cli = personalClis[provider]!
     const normalizedEffort = normalizeEffortForOptions(CLI_EFFORT_OPTIONS[cli], options?.effort)
-    const reply = await invokeRunPersonalAiCli({
-      tool: cli,
-      prompt: scrubbedPrompt + (safeMeta ? '\n[Metadata Context]\n' + JSON.stringify(safeMeta) : ''),
-      system_prompt: scrubbedSystem,
-      privacy_tier: privacyTier,
-      model: trimmedModel || undefined,
-      effort: normalizedEffort !== 'default' ? normalizedEffort : undefined,
-    })
+    const reply = await invokeRunPersonalAiCli(
+      {
+        tool: cli,
+        prompt: scrubbedPrompt + (safeMeta ? '\n[Metadata Context]\n' + JSON.stringify(safeMeta) : ''),
+        system_prompt: scrubbedSystem,
+        privacy_tier: privacyTier,
+        model: trimmedModel || undefined,
+        effort: normalizedEffort !== 'default' ? normalizedEffort : undefined,
+      },
+      options?.requestId,
+    )
     signal.throwIfAborted()
     if (!reply?.executed || reply.exit_code !== 0 || !reply.stdout.trim()) {
       throw Error('Desktop CLI failed. Check that you are signed in and retry.')
