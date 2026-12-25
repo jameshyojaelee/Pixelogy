@@ -12,6 +12,7 @@ import {
   isHttpsOrLoopbackHttpUrl,
 } from '@pixelogy/data';
 import { canonicalJson, sha256Hex } from '../utils/hash.js';
+import { sanitizeOsiHandoffLabel } from './osi-svg-handoff.js';
 
 // ---------------------------------------------------------------------------
 // Constants & Errors
@@ -635,10 +636,10 @@ export function buildOsiHandoffV2TableBundle(params: {
   const csvBytes = new TextEncoder().encode(csv);
   const rawSha256 = sha256Hex(csvBytes);
 
-  const safeLabel = params.aggregation.payload.studyTitle
-    .replace(/[\x00-\x1f\x7f]/g, ' ')
-    .replace(/^(?:\/|~\/|[A-Za-z]:[\\/]).*/, 'Pixelogy Measurements')
-    .slice(0, 512);
+  const safeLabel = sanitizeOsiHandoffLabel(
+    params.aggregation.payload.studyTitle,
+    'Pixelogy Measurements',
+  );
   const fileName = params.fileName ?? 'measurements.csv';
   if (
     !fileName ||

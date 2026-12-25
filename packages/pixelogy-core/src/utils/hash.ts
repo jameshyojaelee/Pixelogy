@@ -109,31 +109,71 @@ export function sha256Hex(input: string | Uint8Array): string {
   return hex;
 }
 
+function hasLoneUtf16Surrogate(str: string): boolean {
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Deterministic canonical JSON stringification with recursively sorted object keys.
+ * Deterministic RFC 8785 (JCS) canonical JSON stringification with UTF-16 code-unit
+ * sorted object keys, `-0 -> 0`, and strict rejection of non-finite numbers, lone
+ * UTF-16 surrogates, undefined array elements, functions, symbols, and BigInts.
  */
 export function canonicalJson(value: unknown): string {
+  if (value === null) return 'null';
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) {
       throw new Error('RFC 8785 canonicalJson forbids NaN and Infinity.');
     }
     return Object.is(value, -0) ? '0' : JSON.stringify(value);
   }
-  if (value === null || typeof value !== 'object') {
+  if (typeof value === 'string') {
+    if (hasLoneUtf16Surrogate(value)) {
+      throw new Error('RFC 8785 canonicalJson forbids unpaired UTF-16 surrogates.');
+    }
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
-    return `[${value.map((item) => (item === undefined ? 'null' : canonicalJson(item))).join(',')}]`;
+    const items = new Array<string>(value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      if (value[i] === undefined) {
+        throw new Error(`RFC 8785 canonicalJson forbids undefined array element at index ${i}.`);
+      }
+      items[i] = canonicalJson(value[i]);
+    }
+    return `[${items.join(',')}]`;
   }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  const parts: string[] = [];
-  for (const key of keys) {
-    const v = obj[key];
-    if (v === undefined) continue;
-    parts.push(`${JSON.stringify(key)}:${canonicalJson(v)}`);
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const parts: string[] = [];
+    for (const key of keys) {
+      if (hasLoneUtf16Surrogate(key)) {
+        throw new Error('RFC 8785 canonicalJson forbids unpaired UTF-16 surrogates in object keys.');
+      }
+      const v = obj[key];
+      if (v === undefined) continue;
+      parts.push(`${JSON.stringify(key)}:${canonicalJson(v)}`);
+    }
+    return `{${parts.join(',')}}`;
   }
-  return `{${parts.join(',')}}`;
+  throw new Error(`RFC 8785 canonicalJson cannot serialize value of type "${typeof value}".`);
+}
+
+export const rfc8785CanonicalJson = canonicalJson;
+
+export function rfc8785Sha256(value: unknown): string {
+  return sha256Hex(canonicalJson(value));
 }
 
 export function deepClone<T>(value: T): T {

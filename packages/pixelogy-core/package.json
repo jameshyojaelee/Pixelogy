@@ -43,6 +43,10 @@
       "types": "./dist/bridges/pstash.d.ts",
       "default": "./dist/bridges/pstash.js"
     },
+    "./bridges/osi-svg-handoff": {
+      "types": "./dist/bridges/osi-svg-handoff.d.ts",
+      "default": "./dist/bridges/osi-svg-handoff.js"
+    },
     "./ai/client": {
       "types": "./dist/ai/client.d.ts",
       "default": "./dist/ai/client.js"

@@ -34,6 +34,17 @@ import {
   type SigCurveHandoffV1,
   type TypedPixelArray,
 } from '@pixelogy/data';
+import {
+  OsiHandoffError,
+  buildOsiPanelSvgHandoffBundle,
+  canonicalJson,
+  renderBlotLaneProfileSvg,
+  renderFigureSceneVectorSvg,
+  sha256Hex,
+  type LaneProfileCurveSpec,
+  type OsiHandoffV2Calibration,
+  type OsiPanelSvgHandoffBundle,
+} from '@pixelogy/core';
 import { type PreviewLutName } from './png.js';
 import {
   redactFilePath,
@@ -116,6 +127,42 @@ export interface HistogramMetrics {
   bins: number[];
 }
 
+export type BlotBandQcFlag =
+  | 'LOW_BAND_SNR'
+  | 'BACKGROUND_OVERSUBTRACTION'
+  | 'SATURATED_BAND';
+
+export type BlotBackgroundMethod =
+  | 'rolling_ball'
+  | 'lane_median'
+  | 'roi'
+  | 'local_flanking';
+
+export interface BlotBackgroundRoi {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface BlotBandRoiSpec {
+  laneIndex: number;
+  yStartPx: number;
+  yEndPx: number;
+  xStartPx?: number;
+  xEndPx?: number;
+}
+
+export interface BlotQuantifyOptions {
+  backgroundMethod?: BlotBackgroundMethod;
+  backgroundRadiusPx?: number;
+  backgroundPresetPresmooth?: boolean;
+  backgroundRoi?: BlotBackgroundRoi;
+  roiStatistic?: 'mean' | 'median';
+  bandRois?: BlotBandRoiSpec[];
+  minSnrThreshold?: number;
+}
+
 export interface DetectedLane {
   laneIndex: number;
   xCenterPx: number;
@@ -125,6 +172,8 @@ export interface DetectedLane {
   meanIntensity: number;
   totalSignal: number;
   saturatedFraction: number;
+  backgroundClippedPixels?: number;
+  backgroundClippedFraction?: number;
 }
 
 export interface QuantifiedBand {
@@ -138,7 +187,46 @@ export interface QuantifiedBand {
   backgroundSubtractedDensity: number;
   saturatedPixels: number;
   saturatedFraction: number;
+  localBackgroundMean: number;
+  backgroundNoiseSd: number;
+  snr: number;
+  peakSnr: number;
+  integratedSnr: number;
+  lowSnr: boolean;
+  backgroundClippedPixels: number;
+  backgroundClippedFraction: number;
+  backgroundOversubtracted: boolean;
+  qcFlags: BlotBandQcFlag[];
   estimatedMw?: number;
+}
+
+export interface BlotQuantifySummary {
+  lanes: DetectedLane[];
+  bands: QuantifiedBand[];
+  laneProfiles: LaneProfileCurveSpec[];
+  engine: 'pixelogy_wasm';
+  backgroundMethod: BlotBackgroundMethod;
+  minSnrThreshold: number;
+  anyLowSnr: boolean;
+  lowSnrBandCount: number;
+  backgroundClippedPixels: number;
+  backgroundClippedFraction: number;
+  maxBandBackgroundClippedFraction: number;
+  anyBackgroundOversubtracted: boolean;
+  qcFlags: BlotBandQcFlag[];
+  warnings: string[];
+}
+
+export interface Reviewer2AuditRecord {
+  runId: string;
+  journalProfile: JournalPresetId;
+  verdict: IntegrityVerdict;
+  workspaceFingerprint: string;
+  auditedAssetIds: string[];
+  auditedAssetSha256s: Record<string, string>;
+  auditedFigureIds: string[];
+  figureFingerprints: Record<string, string>;
+  emptyWorkspace: boolean;
 }
 
 export interface PendingDisplayProposal {
@@ -1179,34 +1267,222 @@ export function detectBlotLanes(
   return lanes;
 }
 
-export function quantifyBlotBands(
-  asset: LoadedImageAsset,
-  channelIndex = 0,
-  lanes?: DetectedLane[],
-): QuantifiedBand[] {
-  const plane = asset.planes[Math.max(0, Math.min(asset.planes.length - 1, channelIndex))]!;
-  const { width, height, detectorCeiling } = asset;
-  const activeLanes = lanes && lanes.length > 0 ? lanes : detectBlotLanes(asset, channelIndex);
-  const bands: QuantifiedBand[] = [];
+function computeMeanAndSampleSd(values: readonly number[]): { mean: number; sd: number } {
+  const n = values.length;
+  if (n === 0) return { mean: 0, sd: 0 };
+  let sum = 0;
+  for (let i = 0; i < n; i += 1) {
+    sum += values[i]!;
+  }
+  const mean = sum / n;
+  if (n < 2) return { mean, sd: 0 };
+  let ss = 0;
+  let comp = 0;
+  for (let i = 0; i < n; i += 1) {
+    const d = values[i]! - mean;
+    const term = d * d;
+    const t = ss + term;
+    comp += Math.abs(ss) >= Math.abs(term) ? (ss - t) + term : (term - t) + ss;
+    ss = t;
+  }
+  const variance = Math.max(0, (ss + comp) / (n - 1));
+  return { mean, sd: Math.sqrt(variance) };
+}
 
-  for (const lane of activeLanes) {
+function computeMedianFinite(values: readonly number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = Float64Array.from(values);
+  sorted.sort();
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1
+    ? sorted[mid]!
+    : 0.5 * (sorted[mid - 1]! + sorted[mid]!);
+}
+
+function slidingExtrema1d(
+  src: Float64Array,
+  radius: number,
+  mode: 'min' | 'max',
+  out: Float64Array,
+): void {
+  const n = src.length;
+  if (n === 0) return;
+  const r = Math.max(1, Math.min(n, Math.round(radius)));
+  const dq = new Int32Array(n);
+  let head = 0;
+  let tail = 0;
+
+  // Prime window [0, min(n - 1, r - 1)]
+  const initEnd = Math.min(n - 1, r - 1);
+  for (let i = 0; i <= initEnd; i += 1) {
+    const val = src[i]!;
+    while (
+      tail > head &&
+      (mode === 'min' ? src[dq[tail - 1]!]! >= val : src[dq[tail - 1]!]! <= val)
+    ) {
+      tail -= 1;
+    }
+    dq[tail] = i;
+    tail += 1;
+  }
+
+  for (let i = 0; i < n; i += 1) {
+    const addIdx = i + r;
+    if (addIdx < n) {
+      const val = src[addIdx]!;
+      while (
+        tail > head &&
+        (mode === 'min' ? src[dq[tail - 1]!]! >= val : src[dq[tail - 1]!]! <= val)
+      ) {
+        tail -= 1;
+      }
+      dq[tail] = addIdx;
+      tail += 1;
+    }
+    const minValidIdx = i - r;
+    while (tail > head && dq[head]! < minValidIdx) {
+      head += 1;
+    }
+    out[i] = src[dq[head]!]!;
+  }
+}
+
+function computeRollingOpeningBackground2d(
+  plane: ArrayLike<number>,
+  width: number,
+  height: number,
+  radiusPx: number,
+  presmooth = false,
+): Float64Array {
+  const n = width * height;
+  const clean = new Float64Array(n);
+  let finiteCount = 0;
+  let finiteSum = 0;
+  let minV = Number.POSITIVE_INFINITY;
+  let maxV = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < n; i += 1) {
+    const v = plane[i]!;
+    if (Number.isFinite(v)) {
+      finiteCount += 1;
+      finiteSum += v;
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+  }
+  const fallbackVal = finiteCount > 0 ? finiteSum / finiteCount : 0;
+  for (let i = 0; i < n; i += 1) {
+    const v = plane[i]!;
+    clean[i] = Number.isFinite(v) ? v : fallbackVal;
+  }
+  if (!Number.isFinite(minV) || maxV <= minV) {
+    return clean;
+  }
+
+  let work = clean;
+  if (presmooth && width >= 2 && height >= 2) {
+    work = new Float64Array(n);
+    for (let y = 0; y < height; y += 1) {
+      const y0 = Math.max(0, y - 1);
+      const y1 = Math.min(height - 1, y + 1);
+      for (let x = 0; x < width; x += 1) {
+        const x0 = Math.max(0, x - 1);
+        const x1 = Math.min(width - 1, x + 1);
+        let s = 0;
+        let cnt = 0;
+        for (let yy = y0; yy <= y1; yy += 1) {
+          for (let xx = x0; xx <= x1; xx += 1) {
+            s += clean[yy * width + xx]!;
+            cnt += 1;
+          }
+        }
+        work[y * width + x] = s / cnt;
+      }
+    }
+  }
+
+  const r = Math.max(1, Math.round(radiusPx));
+  const tmp = new Float64Array(n);
+  const rowIn = new Float64Array(width);
+  const rowOut = new Float64Array(width);
+  for (let y = 0; y < height; y += 1) {
+    const off = y * width;
+    for (let x = 0; x < width; x += 1) rowIn[x] = work[off + x]!;
+    slidingExtrema1d(rowIn, r, 'min', rowOut);
+    for (let x = 0; x < width; x += 1) tmp[off + x] = rowOut[x]!;
+  }
+
+  const eroded = new Float64Array(n);
+  const colIn = new Float64Array(height);
+  const colOut = new Float64Array(height);
+  for (let x = 0; x < width; x += 1) {
+    for (let y = 0; y < height; y += 1) colIn[y] = tmp[y * width + x]!;
+    slidingExtrema1d(colIn, r, 'min', colOut);
+    for (let y = 0; y < height; y += 1) eroded[y * width + x] = colOut[y]!;
+  }
+
+  for (let y = 0; y < height; y += 1) {
+    const off = y * width;
+    for (let x = 0; x < width; x += 1) rowIn[x] = eroded[off + x]!;
+    slidingExtrema1d(rowIn, r, 'max', rowOut);
+    for (let x = 0; x < width; x += 1) tmp[off + x] = rowOut[x]!;
+  }
+
+  const opened = new Float64Array(n);
+  for (let x = 0; x < width; x += 1) {
+    for (let y = 0; y < height; y += 1) colIn[y] = tmp[y * width + x]!;
+    slidingExtrema1d(colIn, r, 'max', colOut);
+    for (let y = 0; y < height; y += 1) opened[y * width + x] = colOut[y]!;
+  }
+
+  return opened;
+}
+
+interface CandidateBandSpan {
+  laneIdx0: number;
+  yCenterPx: number;
+  yStartPx: number;
+  yEndPx: number;
+  xStartPx: number;
+  xEndPx: number;
+}
+
+function detect1dFallbackBandSpans(
+  plane: ArrayLike<number>,
+  width: number,
+  height: number,
+  lanes: readonly DetectedLane[],
+): CandidateBandSpan[] {
+  const spans: CandidateBandSpan[] = [];
+  for (let lIdx = 0; lIdx < lanes.length; lIdx += 1) {
+    const lane = lanes[lIdx]!;
     const profile = new Float64Array(height);
     for (let y = 0; y < height; y += 1) {
       let rowSum = 0;
       let count = 0;
       for (let x = lane.xStartPx; x < lane.xEndPx; x += 1) {
-        rowSum += plane[y * width + x] ?? 0;
-        count += 1;
+        const v = plane[y * width + x]!;
+        if (Number.isFinite(v)) {
+          rowSum += v;
+          count += 1;
+        }
       }
-      profile[y] = rowSum / Math.max(1, count);
+      profile[y] = count > 0 ? rowSum / count : 0;
     }
 
-    // Estimate local baseline as 15th percentile of lane vertical profile
     const sorted = Array.from(profile).sort((a, b) => a - b);
     const baseline = sorted[Math.floor(sorted.length * 0.15)] ?? 0;
-    const threshold = baseline + Math.max(1200, (sorted[sorted.length - 1]! - baseline) * 0.15);
+    const dynRange = Math.max(0, (sorted[sorted.length - 1] ?? baseline) - baseline);
+    // Estimate row-to-row noise via MAD of first differences so low-bit-depth / faint bands are still localized
+    const diffs: number[] = [];
+    for (let y = 1; y < height; y += 1) {
+      diffs.push(Math.abs(profile[y]! - profile[y - 1]!));
+    }
+    const rowNoise = Math.max(1e-6, (computeMedianFinite(diffs) * 1.4826) / Math.SQRT2);
+    const minProminence = Math.max(rowNoise * 3.5, Math.min(1200, dynRange * 0.15));
+    if (dynRange <= 0 || dynRange < rowNoise * 2.5) continue;
+    const threshold = baseline + minProminence;
+    const edgeFloor = baseline + Math.max(rowNoise * 1.2, minProminence * 0.33);
 
-    let bandIndex = 0;
     let y = 2;
     while (y < height - 2) {
       if (
@@ -1215,35 +1491,16 @@ export function quantifyBlotBands(
         profile[y]! >= profile[y + 1]!
       ) {
         let yStart = y;
-        while (yStart > 0 && profile[yStart]! > baseline + 400) yStart -= 1;
+        while (yStart > 0 && profile[yStart]! > edgeFloor) yStart -= 1;
         let yEnd = y;
-        while (yEnd < height - 1 && profile[yEnd]! > baseline + 400) yEnd += 1;
-
-        let rawSum = 0;
-        let bgSubSum = 0;
-        let sat = 0;
-        let totalPx = 0;
-        for (let py = yStart; py <= yEnd; py += 1) {
-          for (let px = lane.xStartPx; px < lane.xEndPx; px += 1) {
-            const v = plane[py * width + px] ?? 0;
-            rawSum += v;
-            bgSubSum += Math.max(0, v - baseline);
-            if (v >= detectorCeiling) sat += 1;
-            totalPx += 1;
-          }
-        }
-        bandIndex += 1;
-        bands.push({
-          laneIndex: lane.laneIndex,
-          bandIndex,
+        while (yEnd < height - 1 && profile[yEnd]! > edgeFloor) yEnd += 1;
+        spans.push({
+          laneIdx0: lIdx,
           yCenterPx: y,
           yStartPx: yStart,
           yEndPx: yEnd,
-          peakIntensity: Number(profile[y]!.toFixed(2)),
-          integratedDensity: Math.round(rawSum),
-          backgroundSubtractedDensity: Math.round(bgSubSum),
-          saturatedPixels: sat,
-          saturatedFraction: Number((sat / Math.max(1, totalPx)).toFixed(6)),
+          xStartPx: lane.xStartPx,
+          xEndPx: lane.xEndPx,
         });
         y = yEnd + 2;
       } else {
@@ -1251,7 +1508,539 @@ export function quantifyBlotBands(
       }
     }
   }
-  return bands;
+  return spans;
+}
+
+function evaluateBlotDensitometryMetrology(
+  asset: LoadedImageAsset,
+  plane: ArrayLike<number>,
+  lanesIn: readonly DetectedLane[],
+  rawCandidates: readonly CandidateBandSpan[],
+  options?: BlotQuantifyOptions,
+): Omit<BlotQuantifySummary, 'engine'> {
+  const { width, height, detectorCeiling, dtype } = asset;
+  const n = width * height;
+  let finitePlaneCount = 0;
+  for (let i = 0; i < n; i += 1) {
+    if (Number.isFinite(plane[i]!)) finitePlaneCount += 1;
+  }
+  if (finitePlaneCount === 0) {
+    throw new Error('INVALID_PIXEL_DATA: Blot image plane contains zero finite pixels.');
+  }
+
+  const backgroundMethod: BlotBackgroundMethod = options?.backgroundMethod ?? 'rolling_ball';
+  const minSnrThreshold = options?.minSnrThreshold ?? 3.0;
+  if (typeof minSnrThreshold !== 'number' || !Number.isFinite(minSnrThreshold) || minSnrThreshold < 0) {
+    throw new Error(
+      `INVALID_SNR_THRESHOLD: minSnrThreshold (${String(minSnrThreshold)}) must be a finite non-negative number.`,
+    );
+  }
+
+  if (options?.backgroundRadiusPx !== undefined) {
+    if (
+      typeof options.backgroundRadiusPx !== 'number' ||
+      !Number.isFinite(options.backgroundRadiusPx) ||
+      options.backgroundRadiusPx <= 0
+    ) {
+      throw new Error(
+        `INVALID_BACKGROUND_RADIUS: backgroundRadiusPx (${String(options.backgroundRadiusPx)}) must be a finite positive number (> 0).`,
+      );
+    }
+  }
+
+  // Upstream preprocessing underflow inheritance (`apply_recipe` -> `preprocess.subtractBackground`)
+  const upstreamClippedRaw = Number(asset.metadata['pixelogy.upstream_bg_clipped_fraction'] ?? 0);
+  const upstreamClippedFrac =
+    Number.isFinite(upstreamClippedRaw) && upstreamClippedRaw > 0
+      ? Math.min(1, upstreamClippedRaw)
+      : 0;
+  const upstreamOversubtracted = asset.metadata['pixelogy.upstream_bg_oversubtracted'] === true;
+
+  // Validate explicit bandRois if supplied
+  let activeCandidates: CandidateBandSpan[] = [...rawCandidates];
+  if (options?.bandRois !== undefined) {
+    if (!Array.isArray(options.bandRois) || options.bandRois.length === 0) {
+      throw new Error('INVALID_BAND_ROI: bandRois must be a non-empty array when provided.');
+    }
+    activeCandidates = options.bandRois.map((roi, idx) => {
+      if (
+        !Number.isInteger(roi.laneIndex) ||
+        roi.laneIndex < 1 ||
+        roi.laneIndex > lanesIn.length
+      ) {
+        throw new Error(
+          `INVALID_BAND_ROI: bandRois[${idx}].laneIndex (${String(roi.laneIndex)}) is out of range 1..${lanesIn.length}.`,
+        );
+      }
+      const lane = lanesIn[roi.laneIndex - 1]!;
+      const y0 = Math.floor(roi.yStartPx);
+      const y1 = Math.ceil(roi.yEndPx);
+      if (
+        !Number.isFinite(roi.yStartPx) ||
+        !Number.isFinite(roi.yEndPx) ||
+        y0 < 0 ||
+        y1 >= height ||
+        y0 > y1
+      ) {
+        throw new Error(
+          `INVALID_BAND_ROI: bandRois[${idx}] y range [${String(roi.yStartPx)}, ${String(roi.yEndPx)}] is out of bounds 0..${height - 1}.`,
+        );
+      }
+      const x0 = roi.xStartPx !== undefined ? Math.floor(roi.xStartPx) : lane.xStartPx;
+      const x1 = roi.xEndPx !== undefined ? Math.ceil(roi.xEndPx) : lane.xEndPx;
+      if (
+        !Number.isFinite(x0) ||
+        !Number.isFinite(x1) ||
+        x0 < 0 ||
+        x1 > width ||
+        x0 >= x1
+      ) {
+        throw new Error(
+          `INVALID_BAND_ROI: bandRois[${idx}] x range [${String(roi.xStartPx)}, ${String(roi.xEndPx)}] is out of bounds 0..${width}.`,
+        );
+      }
+      return {
+        laneIdx0: roi.laneIndex - 1,
+        yCenterPx: Number(((y0 + y1) / 2).toFixed(2)),
+        yStartPx: y0,
+        yEndPx: y1,
+        xStartPx: x0,
+        xEndPx: x1,
+      };
+    });
+  }
+
+  // Construct background estimator field & optional ROI statistics
+  let roiBgScalar = 0;
+  let roiBgNoiseSd = 0;
+  let rollingBgField: Float64Array | null = null;
+  const laneMedians = new Float64Array(lanesIn.length);
+  const laneP15s = new Float64Array(lanesIn.length);
+
+  for (let l = 0; l < lanesIn.length; l += 1) {
+    const lane = lanesIn[l]!;
+    const laneVals: number[] = [];
+    for (let y = 0; y < height; y += 1) {
+      for (let x = lane.xStartPx; x < lane.xEndPx; x += 1) {
+        const v = plane[y * width + x]!;
+        if (Number.isFinite(v)) laneVals.push(v);
+      }
+    }
+    laneMedians[l] = computeMedianFinite(laneVals);
+    if (laneVals.length > 0) {
+      const s = Float64Array.from(laneVals);
+      s.sort();
+      laneP15s[l] = s[Math.floor((s.length - 1) * 0.15)] ?? 0;
+    }
+  }
+
+  if (backgroundMethod === 'roi') {
+    const roi = options?.backgroundRoi;
+    if (!roi) {
+      throw new Error(
+        'INVALID_BACKGROUND_ROI: backgroundRoi ({ x, y, width, height }) is required when backgroundMethod is "roi".',
+      );
+    }
+    if (
+      !Number.isInteger(roi.x) ||
+      !Number.isInteger(roi.y) ||
+      !Number.isInteger(roi.width) ||
+      !Number.isInteger(roi.height) ||
+      roi.x < 0 ||
+      roi.y < 0 ||
+      roi.width < 1 ||
+      roi.height < 1 ||
+      roi.x + roi.width > width ||
+      roi.y + roi.height > height
+    ) {
+      throw new Error(
+        `INVALID_BACKGROUND_ROI: backgroundRoi (${JSON.stringify(roi)}) exceeds image bounds ${width}x${height}.`,
+      );
+    }
+    const roiPixels: number[] = [];
+    for (let y = roi.y; y < roi.y + roi.height; y += 1) {
+      for (let x = roi.x; x < roi.x + roi.width; x += 1) {
+        const v = plane[y * width + x]!;
+        if (Number.isFinite(v)) roiPixels.push(v);
+      }
+    }
+    if (roiPixels.length === 0) {
+      throw new Error('INVALID_BACKGROUND_ROI: backgroundRoi contains zero finite pixels.');
+    }
+    const stats = computeMeanAndSampleSd(roiPixels);
+    roiBgScalar = options?.roiStatistic === 'median' ? computeMedianFinite(roiPixels) : stats.mean;
+    roiBgNoiseSd = stats.sd;
+  } else if (backgroundMethod === 'rolling_ball') {
+    const radius =
+      options?.backgroundRadiusPx ??
+      Math.min(40, Math.max(8, Math.min(width, height) * 0.25));
+    const presmooth =
+      options?.backgroundPresetPresmooth === true ||
+      (options?.backgroundRadiusPx !== undefined && options.backgroundRadiusPx < 4);
+    rollingBgField = computeRollingOpeningBackground2d(plane, width, height, radius, presmooth);
+  }
+
+  // Group candidate bands per lane and build occupied band-row masks for clean flanking noise estimation
+  const byLane = new Map<number, CandidateBandSpan[]>();
+  const bandRowMaskByLane: Uint8Array[] = Array.from(
+    { length: lanesIn.length },
+    () => new Uint8Array(height),
+  );
+  for (const cand of activeCandidates) {
+    const list = byLane.get(cand.laneIdx0) ?? [];
+    list.push(cand);
+    byLane.set(cand.laneIdx0, list);
+    const mask = bandRowMaskByLane[cand.laneIdx0];
+    if (mask) {
+      for (let y = Math.max(0, cand.yStartPx); y <= Math.min(height - 1, cand.yEndPx); y += 1) {
+        mask[y] = 1;
+      }
+    }
+  }
+
+  const getPixelBg = (laneIdx0: number, x: number, y: number, flankMeanFallback: number): number => {
+    if (backgroundMethod === 'roi') return roiBgScalar;
+    if (backgroundMethod === 'lane_median') return laneMedians[laneIdx0] ?? 0;
+    if (backgroundMethod === 'local_flanking') return flankMeanFallback;
+    return rollingBgField ? rollingBgField[y * width + x]! : flankMeanFallback;
+  };
+
+  // Compute lane-level background clipping & 1D profiles
+  const lanes: DetectedLane[] = [];
+  const laneProfiles: LaneProfileCurveSpec[] = [];
+  let totalLanePixels = 0;
+  let totalLaneClippedPixels = 0;
+
+  for (let lIdx = 0; lIdx < lanesIn.length; lIdx += 1) {
+    const srcLane = lanesIn[lIdx]!;
+    const rawProf = new Float64Array(height);
+    const baseProf = new Float64Array(height);
+    const defaultFlank = laneP15s[lIdx] ?? 0;
+    let laneClip = 0;
+    let laneFinite = 0;
+
+    for (let y = 0; y < height; y += 1) {
+      let rowRaw = 0;
+      let rowBg = 0;
+      let rowCnt = 0;
+      for (let x = srcLane.xStartPx; x < srcLane.xEndPx; x += 1) {
+        const v = plane[y * width + x]!;
+        if (!Number.isFinite(v)) continue;
+        const b = getPixelBg(lIdx, x, y, defaultFlank);
+        rowRaw += v;
+        rowBg += b;
+        rowCnt += 1;
+        laneFinite += 1;
+        if (b > v) laneClip += 1;
+      }
+      rawProf[y] = rowCnt > 0 ? Number((rowRaw / rowCnt).toFixed(4)) : 0;
+      baseProf[y] = rowCnt > 0 ? Number((rowBg / rowCnt).toFixed(4)) : 0;
+    }
+
+    const localLaneClipFrac = laneFinite > 0 ? laneClip / laneFinite : 0;
+    const effLaneClipFrac = Number(Math.max(localLaneClipFrac, upstreamClippedFrac).toFixed(6));
+    const effLaneClipPx = Math.max(laneClip, Math.round(effLaneClipFrac * laneFinite));
+    totalLanePixels += laneFinite;
+    totalLaneClippedPixels += effLaneClipPx;
+
+    lanes.push({
+      ...srcLane,
+      backgroundClippedPixels: effLaneClipPx,
+      backgroundClippedFraction: effLaneClipFrac,
+    });
+    laneProfiles.push({
+      laneIndex: srcLane.laneIndex,
+      label: `Lane ${srcLane.laneIndex}`,
+      rawProfile: Array.from(rawProf),
+      baselineProfile: Array.from(baseProf),
+      bands: [],
+      backgroundClippedFraction: effLaneClipFrac,
+    });
+  }
+
+  const isIntegerSensor = dtype === 'uint8' || dtype === 'uint16';
+  const bands: QuantifiedBand[] = [];
+  const qcFlagSet = new Set<BlotBandQcFlag>();
+  const warnings: string[] = [];
+
+  for (let lIdx = 0; lIdx < lanes.length; lIdx += 1) {
+    const lane = lanes[lIdx]!;
+    const laneCands = (byLane.get(lIdx) ?? []).slice().sort((a, b) => a.yCenterPx - b.yCenterPx);
+    const mask = bandRowMaskByLane[lIdx]!;
+
+    for (let bIdx = 0; bIdx < laneCands.length; bIdx += 1) {
+      const cand = laneCands[bIdx]!;
+      const yStart = Math.max(0, Math.min(height - 1, cand.yStartPx));
+      const yEnd = Math.max(yStart, Math.min(height - 1, cand.yEndPx));
+      const xStart = Math.max(0, Math.min(width - 1, cand.xStartPx));
+      const xEnd = Math.max(xStart + 1, Math.min(width, cand.xEndPx));
+
+      // Collect local off-band flanking background pixels immediately above & below band
+      const flankSpan = Math.max(6, yEnd - yStart + 1);
+      const fy0 = Math.max(0, yStart - flankSpan);
+      const fy1 = Math.min(height - 1, yEnd + flankSpan);
+      const flankPixels: number[] = [];
+      for (let fy = fy0; fy <= fy1; fy += 1) {
+        if (fy >= yStart && fy <= yEnd) continue;
+        if (mask[fy] === 1) continue;
+        for (let fx = xStart; fx < xEnd; fx += 1) {
+          const fv = plane[fy * width + fx]!;
+          if (Number.isFinite(fv)) flankPixels.push(fv);
+        }
+      }
+      // Fallback 1: all non-band rows in the lane
+      if (flankPixels.length < 8) {
+        for (let fy = 0; fy < height; fy += 1) {
+          if (mask[fy] === 1) continue;
+          for (let fx = xStart; fx < xEnd; fx += 1) {
+            const fv = plane[fy * width + fx]!;
+            if (Number.isFinite(fv)) flankPixels.push(fv);
+          }
+        }
+      }
+      // Fallback 2: lowest-20% pixels of the lane if bands span the entire lane height
+      if (flankPixels.length < 4) {
+        const allLanePx: number[] = [];
+        for (let fy = 0; fy < height; fy += 1) {
+          for (let fx = xStart; fx < xEnd; fx += 1) {
+            const fv = plane[fy * width + fx]!;
+            if (Number.isFinite(fv)) allLanePx.push(fv);
+          }
+        }
+        allLanePx.sort((a, b) => a - b);
+        const takeCount = Math.max(1, Math.ceil(allLanePx.length * 0.2));
+        for (let i = 0; i < takeCount; i += 1) flankPixels.push(allLanePx[i]!);
+      }
+
+      const flankStats = computeMeanAndSampleSd(flankPixels);
+      const backgroundNoiseSd = Number(
+        (backgroundMethod === 'roi' ? roiBgNoiseSd : flankStats.sd).toFixed(4),
+      );
+
+      let rawSum = 0;
+      let bgSum = 0;
+      let bgSubSum = 0;
+      let sat = 0;
+      let clippedPx = 0;
+      let totalPx = 0;
+      let rowPeakRaw = 0;
+      let rowPeakNet = 0;
+      let bestPeakY = cand.yCenterPx;
+
+      for (let py = yStart; py <= yEnd; py += 1) {
+        let rowRaw = 0;
+        let rowNet = 0;
+        let rowCount = 0;
+        for (let px = xStart; px < xEnd; px += 1) {
+          const v = plane[py * width + px]!;
+          if (!Number.isFinite(v)) continue;
+          const b = getPixelBg(lIdx, px, py, flankStats.mean);
+          rawSum += v;
+          bgSum += b;
+          const diff = v - b;
+          if (diff < 0) {
+            clippedPx += 1;
+          } else {
+            bgSubSum += diff;
+            rowNet += diff;
+          }
+          rowRaw += v;
+          rowCount += 1;
+          if (isIntegerSensor && v >= detectorCeiling) sat += 1;
+          totalPx += 1;
+        }
+        if (rowCount > 0) {
+          const rMeanRaw = rowRaw / rowCount;
+          const rMeanNet = rowNet / rowCount;
+          if (rMeanRaw > rowPeakRaw) {
+            rowPeakRaw = rMeanRaw;
+            if (options?.bandRois !== undefined) {
+              bestPeakY = py;
+            }
+          }
+          if (rMeanNet > rowPeakNet) {
+            rowPeakNet = rMeanNet;
+          }
+        }
+      }
+
+      const denomPx = Math.max(1, totalPx);
+      const localBgMean = Number((bgSum / denomPx).toFixed(4));
+      const rawBandMean = rawSum / denomPx;
+      const localClipFrac = clippedPx / denomPx;
+      const backgroundClippedFraction = Number(
+        Math.max(localClipFrac, upstreamClippedFrac).toFixed(6),
+      );
+      const backgroundClippedPixels = Math.max(
+        clippedPx,
+        Math.round(backgroundClippedFraction * totalPx),
+      );
+
+      // Quantization noise floor (1 / sqrt(12) LSB for integer ADC; relative epsilon for float32)
+      // prevents 0/0 = NaN or x/0 = Infinity on noiseless synthetic profiles while reporting true SD=0.
+      const effNoiseFloor =
+        backgroundNoiseSd > 1e-9
+          ? backgroundNoiseSd
+          : dtype === 'float32'
+            ? Math.max(1e-6, Math.abs(localBgMean) * 1e-6)
+            : 1 / Math.sqrt(12);
+
+      // IUPAC / QUAREP-LiMi limit-of-detection SNR: measure net signal above the unbiased
+      // local blank mean (or higher subtracted background under oversubtraction) so lower-envelope
+      // morphological floors on noisy blots never inflate SNR by +3*sigma on blank/faint bands!
+      const effectiveBlankMean = Math.max(flankStats.mean, localBgMean);
+      const unbiasedPeakNet = Math.max(0, Math.min(rowPeakNet, rowPeakRaw - effectiveBlankMean));
+      const unbiasedIntegratedNet = Math.max(
+        0,
+        Math.min(bgSubSum, rawSum - effectiveBlankMean * totalPx),
+      );
+
+      const peakSnr =
+        unbiasedPeakNet <= 0
+          ? 0
+          : Number(Math.min(1e6, unbiasedPeakNet / effNoiseFloor).toFixed(4));
+      const integratedSnr =
+        unbiasedIntegratedNet <= 0 || totalPx === 0
+          ? 0
+          : Number(Math.min(1e6, unbiasedIntegratedNet / (effNoiseFloor * Math.sqrt(totalPx))).toFixed(4));
+      const snr = peakSnr;
+      const lowSnr = snr < minSnrThreshold;
+
+      // Detect rolling-ball self-subtraction when too-small radius rides up inside a >3-sigma band
+      const rawExcessAboveFlank = rawBandMean - flankStats.mean;
+      const rawPeakExcessAboveFlank = rowPeakRaw - flankStats.mean;
+      const rollingBallSelfSubtracted =
+        backgroundMethod === 'rolling_ball' &&
+        ((rawExcessAboveFlank > 3 * Math.max(1, flankStats.sd) &&
+          localBgMean > flankStats.mean + 0.35 * rawExcessAboveFlank) ||
+          (rawPeakExcessAboveFlank > 3 * Math.max(1, flankStats.sd) &&
+            rowPeakNet < 0.5 * rawPeakExcessAboveFlank));
+
+      const laneClipFrac = lane.backgroundClippedFraction ?? 0;
+      const falseZeroCollapse = Math.round(bgSubSum) <= 0 && Math.round(rawSum) > 0;
+      const backgroundOversubtracted =
+        backgroundClippedFraction >= 0.05 ||
+        laneClipFrac >= 0.25 ||
+        falseZeroCollapse ||
+        rollingBallSelfSubtracted ||
+        upstreamOversubtracted;
+
+      const bandFlags: BlotBandQcFlag[] = [];
+      if (lowSnr) {
+        bandFlags.push('LOW_BAND_SNR');
+        qcFlagSet.add('LOW_BAND_SNR');
+        warnings.push(
+          `LOW_BAND_SNR: Lane ${lane.laneIndex} band ${bIdx + 1} has SNR=${snr.toFixed(2)} (< ${minSnrThreshold.toFixed(1)} limit; local background noise SD=${backgroundNoiseSd.toFixed(2)}).`,
+        );
+      }
+      if (backgroundOversubtracted) {
+        bandFlags.push('BACKGROUND_OVERSUBTRACTION');
+        qcFlagSet.add('BACKGROUND_OVERSUBTRACTION');
+        warnings.push(
+          `BACKGROUND_OVERSUBTRACTION: Lane ${lane.laneIndex} band ${bIdx + 1} suffered background underflow/oversubtraction (method=${backgroundMethod}, bandClippedFraction=${backgroundClippedFraction.toFixed(3)}, laneClippedFraction=${laneClipFrac.toFixed(3)}), risking false-zero or downward-biased density.`,
+        );
+      }
+      if (sat > 0) {
+        bandFlags.push('SATURATED_BAND');
+        qcFlagSet.add('SATURATED_BAND');
+      }
+
+      const bandRecord: QuantifiedBand = {
+        laneIndex: lane.laneIndex,
+        bandIndex: bIdx + 1,
+        yCenterPx: Number(bestPeakY.toFixed(2)),
+        yStartPx: yStart,
+        yEndPx: yEnd,
+        peakIntensity: Number(rowPeakRaw.toFixed(2)),
+        integratedDensity: Math.round(rawSum),
+        backgroundSubtractedDensity: Math.round(bgSubSum),
+        saturatedPixels: sat,
+        saturatedFraction: Number((sat / denomPx).toFixed(6)),
+        localBackgroundMean: localBgMean,
+        backgroundNoiseSd,
+        snr,
+        peakSnr,
+        integratedSnr,
+        lowSnr,
+        backgroundClippedPixels,
+        backgroundClippedFraction,
+        backgroundOversubtracted,
+        qcFlags: bandFlags,
+      };
+      bands.push(bandRecord);
+      laneProfiles[lIdx]!.bands!.push({
+        bandIndex: bandRecord.bandIndex,
+        yCenterPx: bandRecord.yCenterPx,
+        yStartPx: bandRecord.yStartPx,
+        yEndPx: bandRecord.yEndPx,
+        peakIntensity: bandRecord.peakIntensity,
+        backgroundSubtractedDensity: bandRecord.backgroundSubtractedDensity,
+        snr: bandRecord.snr,
+        lowSnr: bandRecord.lowSnr,
+        backgroundClippedFraction: bandRecord.backgroundClippedFraction,
+        backgroundOversubtracted: bandRecord.backgroundOversubtracted,
+        saturatedPixels: bandRecord.saturatedPixels,
+      });
+    }
+
+    // If zero bands were found in a lane that suffered heavy background clipping (>= 25%), flag lane-level oversubtraction!
+    const laneClipFrac = lane.backgroundClippedFraction ?? 0;
+    if (laneCands.length === 0 && (laneClipFrac >= 0.25 || upstreamOversubtracted)) {
+      qcFlagSet.add('BACKGROUND_OVERSUBTRACTION');
+      warnings.push(
+        `BACKGROUND_OVERSUBTRACTION: Lane ${lane.laneIndex} has ${(laneClipFrac * 100).toFixed(1)}% pixels clipped to 0 by ${backgroundMethod} background subtraction with 0 surviving bands (potential false-zero wipeout).`,
+      );
+    }
+  }
+
+  const overallClipFrac = Number(
+    Math.max(
+      upstreamClippedFrac,
+      totalLanePixels > 0 ? totalLaneClippedPixels / totalLanePixels : 0,
+    ).toFixed(6),
+  );
+  const maxBandClipFrac = bands.reduce(
+    (acc, b) => Math.max(acc, b.backgroundClippedFraction),
+    0,
+  );
+  const lowSnrBandCount = bands.filter((b) => b.lowSnr).length;
+  const anyLowSnr = lowSnrBandCount > 0;
+  const anyBackgroundOversubtracted =
+    qcFlagSet.has('BACKGROUND_OVERSUBTRACTION') ||
+    bands.some((b) => b.backgroundOversubtracted) ||
+    overallClipFrac >= 0.25;
+  if (anyBackgroundOversubtracted) {
+    qcFlagSet.add('BACKGROUND_OVERSUBTRACTION');
+  }
+
+  return {
+    lanes,
+    bands,
+    laneProfiles,
+    backgroundMethod,
+    minSnrThreshold,
+    anyLowSnr,
+    lowSnrBandCount,
+    backgroundClippedPixels: totalLaneClippedPixels,
+    backgroundClippedFraction: overallClipFrac,
+    maxBandBackgroundClippedFraction: Number(maxBandClipFrac.toFixed(6)),
+    anyBackgroundOversubtracted,
+    qcFlags: Array.from(qcFlagSet),
+    warnings,
+  };
+}
+
+export function quantifyBlotBands(
+  asset: LoadedImageAsset,
+  channelIndex = 0,
+  lanes?: DetectedLane[],
+  options?: BlotQuantifyOptions,
+): QuantifiedBand[] {
+  const ch = Math.max(0, Math.min(asset.planes.length - 1, channelIndex));
+  const plane = asset.planes[ch]!;
+  const activeLanes = lanes && lanes.length > 0 ? lanes : detectBlotLanes(asset, ch);
+  const candidates = detect1dFallbackBandSpans(plane, asset.width, asset.height, activeLanes);
+  return evaluateBlotDensitometryMetrology(asset, plane, activeLanes, candidates, options).bands;
 }
 
 export function calibrateMolecularWeight(params: {
@@ -1592,7 +2381,8 @@ export async function detectBlotLanesWasm(
     const step = width / expectedLaneCount;
     params.lane_tracking = {
       initial_centers_x: Array.from({ length: expectedLaneCount }, (_, i) => (i + 0.5) * step),
-      lane_width_px: Math.max(4, Math.min(width, step * 0.78)),
+      lane_width_px: Math.max(4, Math.min(width, step * 0.72)),
+      max_lateral_shift_px: Math.max(2, Math.min(8, Math.floor(step * 0.12))),
     };
   }
   let report;
@@ -1641,92 +2431,96 @@ export async function quantifyBlotBandsWasm(
   channelIndex = 0,
   expectedLaneCount?: number,
   allowDownsampledWsi = false,
-): Promise<{ lanes: DetectedLane[]; bands: QuantifiedBand[]; engine: 'pixelogy_wasm' }> {
+  options?: BlotQuantifyOptions,
+): Promise<BlotQuantifySummary> {
   assertWsiNotHeavilyDownsampled(asset, 'blot band quantification', allowDownsampledWsi);
   const ch = Math.max(0, Math.min(asset.planes.length - 1, channelIndex));
   const plane = asset.planes[ch]!;
   const { width, height, detectorCeiling } = asset;
+
+  // Localize lanes & peaks on raw plane with safe structural radius so oversubtracted
+  // background options (ROI / lane_median / tiny radius) never erase bands before underflow audit!
+  const detectionRadius = Math.min(40, Math.max(4, Math.min(width, height) * 0.25));
   const params: Record<string, unknown> = {
-    background_radius_px: Math.min(40, Math.max(4, Math.min(width, height) * 0.25)),
+    background_radius_px: detectionRadius,
   };
   if (typeof expectedLaneCount === 'number' && Number.isInteger(expectedLaneCount) && expectedLaneCount >= 1) {
     const step = width / expectedLaneCount;
     params.lane_tracking = {
       initial_centers_x: Array.from({ length: expectedLaneCount }, (_, i) => (i + 0.5) * step),
-      lane_width_px: Math.max(4, Math.min(width, step * 0.78)),
+      lane_width_px: Math.max(4, Math.min(width, step * 0.72)),
+      max_lateral_shift_px: Math.max(2, Math.min(8, Math.floor(step * 0.12))),
     };
   }
-  let report;
+
+  let baseLanes: DetectedLane[] = [];
+  let candidates: CandidateBandSpan[] = [];
   try {
-    report = await runBlotDensitometryWasm(plane, width, height, params);
-  } catch {
-    const fallbackLanes = detectBlotLanes(asset, ch, expectedLaneCount);
-    return { lanes: fallbackLanes, bands: quantifyBlotBands(asset, ch, fallbackLanes), engine: 'pixelogy_wasm' };
-  }
-  const lanes: DetectedLane[] = [];
-  const bands: QuantifiedBand[] = [];
+    const report = await runBlotDensitometryWasm(plane, width, height, params);
+    if (report.lanes.length === 0) {
+      baseLanes = detectBlotLanes(asset, ch, expectedLaneCount);
+      candidates = detect1dFallbackBandSpans(plane, width, height, baseLanes);
+    } else {
+      for (let idx = 0; idx < report.lanes.length; idx += 1) {
+        const entry = report.lanes[idx]!;
+        const cx =
+          entry.lane.spine_x.length > 0
+            ? entry.lane.spine_x.reduce((a, b) => a + b, 0) / entry.lane.spine_x.length
+            : entry.lane.initial_center_x;
+        const halfW = Math.max(2, entry.lane.lane_width_px / 2);
+        const xStart = Math.max(0, Math.floor(cx - halfW));
+        const xEnd = Math.min(width, Math.ceil(cx + halfW));
+        let laneSum = 0;
+        let laneSat = 0;
+        let lanePx = 0;
+        for (let y = 0; y < height; y += 1) {
+          for (let x = xStart; x < xEnd; x += 1) {
+            const v = plane[y * width + x] ?? 0;
+            if (!Number.isFinite(v)) continue;
+            laneSum += v;
+            if (v >= detectorCeiling) laneSat += 1;
+            lanePx += 1;
+          }
+        }
+        baseLanes.push({
+          laneIndex: idx + 1,
+          xCenterPx: Number(cx.toFixed(2)),
+          xStartPx: xStart,
+          xEndPx: xEnd,
+          widthPx: Math.max(1, xEnd - xStart),
+          meanIntensity: Number((laneSum / Math.max(1, lanePx)).toFixed(2)),
+          totalSignal: Math.round(entry.total_integrated_area || laneSum),
+          saturatedFraction: Number((laneSat / Math.max(1, lanePx)).toFixed(6)),
+        });
 
-  for (let idx = 0; idx < report.lanes.length; idx += 1) {
-    const entry = report.lanes[idx]!;
-    const cx =
-      entry.lane.spine_x.length > 0
-        ? entry.lane.spine_x.reduce((a, b) => a + b, 0) / entry.lane.spine_x.length
-        : entry.lane.initial_center_x;
-    const halfW = Math.max(2, entry.lane.lane_width_px / 2);
-    const xStart = Math.max(0, Math.floor(cx - halfW));
-    const xEnd = Math.min(width, Math.ceil(cx + halfW));
-    let laneSum = 0;
-    let laneSat = 0;
-    let lanePx = 0;
-    for (let y = 0; y < height; y += 1) {
-      for (let x = xStart; x < xEnd; x += 1) {
-        const v = plane[y * width + x] ?? 0;
-        laneSum += v;
-        if (v >= detectorCeiling) laneSat += 1;
-        lanePx += 1;
-      }
-    }
-    lanes.push({
-      laneIndex: idx + 1,
-      xCenterPx: Number(cx.toFixed(2)),
-      xStartPx: xStart,
-      xEndPx: xEnd,
-      widthPx: Math.max(1, xEnd - xStart),
-      meanIntensity: Number((laneSum / Math.max(1, lanePx)).toFixed(2)),
-      totalSignal: Math.round(entry.total_integrated_area || laneSum),
-      saturatedFraction: Number((laneSat / Math.max(1, lanePx)).toFixed(6)),
-    });
-
-    entry.peaks.forEach((pk, bi) => {
-      const yStart = Math.max(0, Math.floor(pk.cluster_y_start));
-      const yEnd = Math.min(height - 1, Math.ceil(pk.cluster_y_end));
-      let rawSum = 0;
-      let sat = 0;
-      let totalPx = 0;
-      for (let py = yStart; py <= yEnd; py += 1) {
-        for (let px = xStart; px < xEnd; px += 1) {
-          const v = plane[py * width + px] ?? 0;
-          rawSum += v;
-          if (v >= detectorCeiling) sat += 1;
-          totalPx += 1;
+        for (const pk of entry.peaks) {
+          candidates.push({
+            laneIdx0: idx,
+            yCenterPx: pk.center_y,
+            yStartPx: Math.max(0, Math.floor(pk.cluster_y_start)),
+            yEndPx: Math.min(height - 1, Math.ceil(pk.cluster_y_end)),
+            xStartPx: xStart,
+            xEndPx: xEnd,
+          });
         }
       }
-      bands.push({
-        laneIndex: idx + 1,
-        bandIndex: bi + 1,
-        yCenterPx: Number(pk.center_y.toFixed(2)),
-        yStartPx: yStart,
-        yEndPx: yEnd,
-        peakIntensity: Number(pk.amplitude.toFixed(2)),
-        integratedDensity: Math.round(rawSum),
-        backgroundSubtractedDensity: Math.round(pk.area),
-        saturatedPixels: sat,
-        saturatedFraction: Number((sat / Math.max(1, totalPx)).toFixed(6)),
-      });
-    });
+    }
+  } catch {
+    baseLanes = detectBlotLanes(asset, ch, expectedLaneCount);
+    candidates = detect1dFallbackBandSpans(plane, width, height, baseLanes);
   }
 
-  return { lanes, bands, engine: 'pixelogy_wasm' };
+  const metrology = evaluateBlotDensitometryMetrology(
+    asset,
+    plane,
+    baseLanes,
+    candidates,
+    options,
+  );
+  return {
+    ...metrology,
+    engine: 'pixelogy_wasm',
+  };
 }
 
 export async function computeColocalizationMetricsWasm(
@@ -3066,6 +3860,7 @@ export class PixelogyMcpState {
   readonly recipes = new Map<string, RecipeV1>();
   readonly figures = new Map<string, FigureSceneIR>();
   readonly auditReports = new Map<string, IntegrityVerdict>();
+  readonly auditRecords = new Map<string, Reviewer2AuditRecord>();
   readonly tables = new Map<string, Record<string, unknown>>();
   readonly executedOperations: Array<{
     tool: string;
@@ -3416,6 +4211,13 @@ export class PixelogyMcpState {
       steps: [],
     };
 
+    const currentFp = this.computeWorkspaceAuditFingerprint();
+    const lastRec = this.lastAuditRunId ? this.auditRecords.get(this.lastAuditRunId) : undefined;
+    const freshVerdict =
+      lastRec && !lastRec.emptyWorkspace && lastRec.workspaceFingerprint === currentFp
+        ? lastRec.verdict
+        : undefined;
+
     return PixelogyWorkspaceV1Schema.parse({
       schema_version: 'bioimg-workspace-v1',
       workspace_id: 'ws_pixelogy_mcp_active',
@@ -3433,8 +4235,290 @@ export class PixelogyMcpState {
       overlays: this.overlays,
       figures: Array.from(this.figures.values()),
       audit_log: [],
-      integrity_verdict: this.lastAuditRunId ? this.auditReports.get(this.lastAuditRunId) : undefined,
+      integrity_verdict: freshVerdict,
     });
+  }
+
+  computeWorkspaceAuditFingerprint(): string {
+    const assetsSnapshot = Array.from(this.assets.values())
+      .sort((a, b) => (a.assetId < b.assetId ? -1 : a.assetId > b.assetId ? 1 : 0))
+      .map((a) => ({
+        assetId: a.assetId,
+        sha256: a.sha256,
+        modality: a.modality,
+        width: a.width,
+        height: a.height,
+        bitDepth: a.bitDepth,
+        dtype: a.dtype,
+        detectorCeiling: a.detectorCeiling,
+        pixelSizeUm: a.pixelSizeUm,
+        calibrationSource: a.calibrationSource,
+      }));
+    const figuresSnapshot = Array.from(this.figures.values())
+      .sort((a, b) => (a.figureId < b.figureId ? -1 : a.figureId > b.figureId ? 1 : 0));
+    const displayGroupsSnapshot = Array.from(this.displayGroups.values())
+      .sort((a, b) => (a.group_id < b.group_id ? -1 : a.group_id > b.group_id ? 1 : 0));
+    const recipesSnapshot = Array.from(this.recipes.values())
+      .sort((a, b) => (a.recipeId < b.recipeId ? -1 : a.recipeId > b.recipeId ? 1 : 0))
+      .map((r) => ({ recipeId: r.recipeId, steps: r.steps }));
+    const overlaysSnapshot = this.overlays.map((o) => ({
+      overlay_id: o.overlay_id,
+      asset_id: o.asset_id,
+      kind: o.kind,
+      status: o.status,
+      geometry_px: o.geometry_px,
+    }));
+
+    return sha256Hex(
+      canonicalJson({
+        assets: assetsSnapshot,
+        figures: figuresSnapshot,
+        displayGroups: displayGroupsSnapshot,
+        recipes: recipesSnapshot,
+        overlays: overlaysSnapshot,
+        cvdMode: this.cvdMode,
+        activeLut: this.activeLut,
+        hiloEnabled: this.hiloEnabled,
+      }),
+    );
+  }
+
+  recordReviewer2Audit(
+    runId: string,
+    journalProfile: JournalPresetId,
+    verdict: IntegrityVerdict,
+  ): Reviewer2AuditRecord {
+    const auditedAssetIds = Array.from(this.assets.keys()).sort();
+    const auditedAssetSha256s: Record<string, string> = Object.create(null) as Record<string, string>;
+    for (const id of auditedAssetIds) {
+      const a = this.assets.get(id);
+      if (a) auditedAssetSha256s[id] = a.sha256;
+    }
+    const auditedFigureIds = Array.from(this.figures.keys()).sort();
+    const figureFingerprints: Record<string, string> = Object.create(null) as Record<string, string>;
+    for (const fid of auditedFigureIds) {
+      const f = this.figures.get(fid);
+      if (f) figureFingerprints[fid] = sha256Hex(canonicalJson(f));
+    }
+    const record: Reviewer2AuditRecord = {
+      runId,
+      journalProfile,
+      verdict,
+      workspaceFingerprint: this.computeWorkspaceAuditFingerprint(),
+      auditedAssetIds,
+      auditedAssetSha256s,
+      auditedFigureIds,
+      figureFingerprints,
+      emptyWorkspace: auditedAssetIds.length === 0 && auditedFigureIds.length === 0,
+    };
+    this.auditReports.set(runId, verdict);
+    this.auditRecords.set(runId, record);
+    this.lastAuditRunId = runId;
+    return record;
+  }
+
+  /**
+   * Return the most recent `Reviewer2AuditRecord` ONLY if `run_reviewer2_audit` has
+   * genuinely executed on the current active workspace and target figure under `journalProfile`.
+   * Returns `undefined` if no audit ran, if the audit ran on an empty workspace, if any
+   * asset/figure/display/recipe/overlay changed afterward, or if `figureId` was not audited.
+   */
+  findCurrentReviewer2Audit(
+    journalProfile: JournalPresetId,
+    figureId?: string,
+  ): Reviewer2AuditRecord | undefined {
+    if (this.assets.size === 0 && this.figures.size === 0) {
+      return undefined;
+    }
+    const currentFp = this.computeWorkspaceAuditFingerprint();
+    const records = Array.from(this.auditRecords.values());
+    for (let i = records.length - 1; i >= 0; i -= 1) {
+      const rec = records[i]!;
+      if (rec.emptyWorkspace) continue;
+      if (rec.journalProfile !== journalProfile) continue;
+      if (rec.workspaceFingerprint !== currentFp) continue;
+      if (figureId !== undefined) {
+        const fig = this.figures.get(figureId);
+        if (!fig) return undefined;
+        const figFp = sha256Hex(canonicalJson(fig));
+        if (
+          !rec.auditedFigureIds.includes(figureId) ||
+          !Object.hasOwn(rec.figureFingerprints, figureId) ||
+          rec.figureFingerprints[figureId] !== figFp
+        ) {
+          continue;
+        }
+      }
+      return rec;
+    }
+    return undefined;
+  }
+
+  async exportOsiPanelSvgHandoff(params: {
+    mode?: 'lane_profile' | 'figure_scene';
+    assetId?: string;
+    figureId?: string;
+    channelIndex?: number;
+    expectedLaneCount?: number;
+    allowDownsampledWsi?: boolean;
+    blotOptions?: BlotQuantifyOptions;
+    journalPreset?: JournalPresetId;
+    toApp?: string;
+    label?: string;
+    fileName?: string;
+    handoffId?: string;
+    artifactId?: string;
+    createdAtIso?: string;
+  }): Promise<OsiPanelSvgHandoffBundle & { mode: 'lane_profile' | 'figure_scene' }> {
+    const mode =
+      params.mode ??
+      (params.assetId !== undefined && params.figureId === undefined
+        ? 'lane_profile'
+        : 'figure_scene');
+    const journalPreset = params.journalPreset ?? 'nature';
+    const preset = JOURNAL_PRESETS[journalPreset];
+
+    if (mode === 'lane_profile') {
+      const asset = this.getAsset(params.assetId);
+      const ch = typeof params.channelIndex === 'number' ? Math.floor(params.channelIndex) : 0;
+      const quant = await quantifyBlotBandsWasm(
+        asset,
+        ch,
+        params.expectedLaneCount,
+        params.allowDownsampledWsi === true,
+        params.blotOptions,
+      );
+      const svg = renderBlotLaneProfileSvg({
+        title: params.label ?? `${asset.channels[ch] ?? 'Blot'} Lane Densitometry Profile`,
+        lanes: quant.laneProfiles,
+        journalPreset,
+        fontFloorPt: Math.max(7, preset.minFontPt),
+      });
+      // Blots/gels and uncalibrated assets honestly report calibration.status = "refused" (umPerPx = null);
+      // only physically calibrated assets with finite positive pixelSizeUm report "measured" / "bound".
+      const isBlotOrGel = asset.modality === 'western_blot' || asset.modality === 'dna_gel';
+      const umPerPx =
+        !isBlotOrGel &&
+        typeof asset.pixelSizeUm === 'number' &&
+        Number.isFinite(asset.pixelSizeUm) &&
+        asset.pixelSizeUm > 0
+          ? asset.pixelSizeUm
+          : null;
+      const statusWhenCalibrated =
+        asset.calibrationSource === 'user_calibrated' ? 'bound' : 'measured';
+
+      const safeAssetSlug =
+        asset.assetId.replace(/[^A-Za-z0-9_-]/g, '_').replace(/^[._-]+/, '') || 'blot';
+      const bundle = buildOsiPanelSvgHandoffBundle({
+        svg,
+        fromApp: 'pixelogy',
+        toApp: params.toApp ?? 'figsmith',
+        payloadContract: 'osi.panel.svg/1',
+        label: params.label ?? `${asset.assetId} Lane Densitometry Profile`,
+        fileName: params.fileName ?? `${safeAssetSlug}-lane-profile.svg`,
+        sourceSha256: asset.sha256,
+        rawInputSha256s: [asset.sha256],
+        umPerPx,
+        calibrationStatusWhenPresent: statusWhenCalibrated,
+        renderedWidthPx: asset.width,
+        renderedHeightPx: asset.height,
+        styleContract: {
+          paletteId: 'okabe-ito',
+          fontFloorPt: Math.max(7, preset.minFontPt),
+          journalPreset,
+        },
+        handoffId: params.handoffId,
+        artifactId: params.artifactId,
+        createdAtIso: params.createdAtIso,
+      });
+      return { ...bundle, mode: 'lane_profile' };
+    }
+
+    // mode === 'figure_scene'
+    let fig: FigureSceneIR | undefined;
+    if (params.figureId !== undefined) {
+      fig = this.figures.get(params.figureId);
+      if (!fig) {
+        throw new Error(
+          `FIGURE_NOT_FOUND: Figure "${params.figureId}" not found in workspace (silent fallback to previous figure is disabled).`,
+        );
+      }
+    } else {
+      fig =
+        Array.from(this.figures.values()).at(-1) ??
+        this.composeFigureScene({ title: 'Figure 1', journalPreset });
+    }
+
+    const panelUmPerPx: Record<string, number> = Object.create(null) as Record<string, number>;
+    for (const p of fig.panels) {
+      const src = p.sourceAssetId ? this.assets.get(p.sourceAssetId) : undefined;
+      if (
+        src &&
+        src.modality !== 'western_blot' &&
+        src.modality !== 'dna_gel' &&
+        typeof src.pixelSizeUm === 'number' &&
+        Number.isFinite(src.pixelSizeUm) &&
+        src.pixelSizeUm > 0
+      ) {
+        panelUmPerPx[p.panelId] = src.pixelSizeUm;
+      }
+    }
+    const svg = renderFigureSceneVectorSvg(fig, { panelUmPerPx });
+    const linkedAssets = fig.panels
+      .map((p) => (p.sourceAssetId ? this.assets.get(p.sourceAssetId) : undefined))
+      .filter((a): a is LoadedImageAsset => a !== undefined);
+    const rawShaSet = Array.from(new Set(linkedAssets.map((a) => a.sha256)));
+    const figIrSha = sha256Hex(canonicalJson(fig));
+    const sourceSha256 = rawShaSet[0] ?? figIrSha;
+
+    // Honest figure calibration: only "measured"/"bound" when every panel links to a non-blot asset
+    // sharing the same verified positive physical umPerPx; otherwise "refused" with umPerPx = null.
+    let sharedUmPerPx: number | null = null;
+    let statusWhenCalibrated: 'measured' | 'bound' = 'measured';
+    if (linkedAssets.length > 0 && linkedAssets.length === fig.panels.length) {
+      const first = linkedAssets[0]!;
+      const validAll = linkedAssets.every(
+        (a) =>
+          a.modality !== 'western_blot' &&
+          a.modality !== 'dna_gel' &&
+          typeof a.pixelSizeUm === 'number' &&
+          Number.isFinite(a.pixelSizeUm) &&
+          a.pixelSizeUm > 0 &&
+          Math.abs(a.pixelSizeUm - (first.pixelSizeUm ?? 0)) <= 1e-9,
+      );
+      if (validAll && first.pixelSizeUm !== null) {
+        sharedUmPerPx = first.pixelSizeUm;
+        if (linkedAssets.some((a) => a.calibrationSource === 'user_calibrated')) {
+          statusWhenCalibrated = 'bound';
+        }
+      }
+    }
+
+    const figPreset = JOURNAL_PRESETS[fig.journalPreset];
+    const safeFigSlug =
+      fig.figureId.replace(/[^A-Za-z0-9_-]/g, '_').replace(/^[._-]+/, '') || 'figure';
+    const bundle = buildOsiPanelSvgHandoffBundle({
+      svg,
+      fromApp: 'pixelogy',
+      toApp: params.toApp ?? 'figsmith',
+      payloadContract: 'osi.panel.svg/1',
+      label: params.label ?? fig.title,
+      fileName: params.fileName ?? `${safeFigSlug}-panel.svg`,
+      sourceSha256,
+      rawInputSha256s: rawShaSet.length > 0 ? rawShaSet : [figIrSha],
+      reproScriptSha256: figIrSha,
+      umPerPx: sharedUmPerPx,
+      calibrationStatusWhenPresent: statusWhenCalibrated,
+      styleContract: {
+        paletteId: 'okabe-ito',
+        fontFloorPt: Math.max(7, figPreset.minFontPt),
+        journalPreset: fig.journalPreset,
+      },
+      handoffId: params.handoffId,
+      artifactId: params.artifactId,
+      createdAtIso: params.createdAtIso,
+    });
+    return { ...bundle, mode: 'figure_scene' };
   }
 
   composeFigureScene(params: {
@@ -3731,6 +4815,9 @@ export function applyPreprocessingStepToAsset(
   meanIntensityBefore: number;
   meanIntensityAfter: number;
   workingPlanesSha256: string;
+  backgroundClippedPixels: number;
+  backgroundClippedFraction: number;
+  backgroundOversubtracted: boolean;
 } {
   const { width, height, dtype } = asset;
   const n = width * height;
@@ -3811,6 +4898,7 @@ export function applyPreprocessingStepToAsset(
   let sumBefore = 0;
   let sumAfter = 0;
   let totalElems = 0;
+  let bgClippedPixels = 0;
   const hash = crypto.createHash('sha256');
 
   for (let c = 0; c < asset.planes.length; c += 1) {
@@ -3847,10 +4935,12 @@ export function applyPreprocessingStepToAsset(
         const raw = srcPlane[i] ?? 0;
         const bg = bgField[i]!;
         if (lightBg) {
+          if (raw > bg) bgClippedPixels += 1;
           transformed[i] = Math.max(0, bg - raw);
         } else if (dtype === 'float32' || dtype === 'int16') {
           transformed[i] = raw - bg;
         } else {
+          if (bg > raw) bgClippedPixels += 1;
           transformed[i] = Math.max(0, raw - bg);
         }
       }
@@ -3890,14 +4980,38 @@ export function applyPreprocessingStepToAsset(
 
   const denom = Math.max(1, totalElems);
   const workingPlanesSha256 = hash.digest('hex');
+  const backgroundClippedFraction =
+    op === 'preprocess.subtractBackground'
+      ? Number((bgClippedPixels / denom).toFixed(6))
+      : 0;
+  const backgroundOversubtracted =
+    op === 'preprocess.subtractBackground' && backgroundClippedFraction >= 0.25;
+  const nextMetadata: Record<string, unknown> = {
+    ...asset.metadata,
+    ...(op === 'preprocess.subtractBackground'
+      ? {
+          'pixelogy.upstream_bg_clipped_fraction': Math.max(
+            Number(asset.metadata['pixelogy.upstream_bg_clipped_fraction'] ?? 0) || 0,
+            backgroundClippedFraction,
+          ),
+          'pixelogy.upstream_bg_oversubtracted':
+            asset.metadata['pixelogy.upstream_bg_oversubtracted'] === true ||
+            backgroundOversubtracted,
+        }
+      : {}),
+  };
   return {
     derivedAsset: {
       ...asset,
       planes: newPlanes,
+      metadata: nextMetadata,
     },
     meanIntensityBefore: Number((sumBefore / denom).toFixed(4)),
     meanIntensityAfter: Number((sumAfter / denom).toFixed(4)),
     workingPlanesSha256,
+    backgroundClippedPixels: bgClippedPixels,
+    backgroundClippedFraction,
+    backgroundOversubtracted,
   };
 }
 

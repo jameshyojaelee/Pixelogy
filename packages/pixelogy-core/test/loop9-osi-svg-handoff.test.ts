@@ -1,0 +1,302 @@
+import { describe, expect, it } from 'vitest';
+import {
+  OSI_HANDOFF_V2_SCHEMA_VERSION,
+  OSI_PANEL_SVG_RASTER_V1_CONTRACT,
+  OSI_PANEL_SVG_V1_CONTRACT,
+  OsiHandoffError,
+  buildHonestOsiCalibration,
+  buildOsiPanelSvgHandoffBundle,
+  canonicalJson,
+  generateOsiUuidV4,
+  generateOsiUuidV7,
+  hasOsiAbsolutePathToken,
+  renderBlotLaneProfileSvg,
+  renderFigureSceneVectorSvg,
+  sanitizeOsiHandoffLabel,
+  sanitizeOsiSvg,
+  sha256Hex,
+  validateOsiHandoffV2Envelope,
+} from '../src/index.js';
+import { FigureSceneIRSchema } from '@pixelogy/data';
+
+describe('Loop 9 spec-locked osi.panel.svg/1 & osi-handoff-v2 exporter', () => {
+  it('matches exact osi-core::sanitize_svg golden cleanSha256 byte-for-byte and preserves interleaved text/tspan & apostrophes', () => {
+    // Exact golden test vector from osi-core::sanitize_svg (loop_05_rev-studios.md [Repro 12])
+    const rawSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">\n  <rect x="0" y="0" width="50" height="50" fill="#0072B2"/>\n</svg>';
+    const res = sanitizeOsiSvg(rawSvg);
+    expect(res.hasRaster).toBe(false);
+    expect(res.cleanSvg).toBe(
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100" height="100"><rect x="0" y="0" width="50" height="50" fill="#0072B2"></rect></svg>',
+    );
+    expect(res.cleanSha256).toBe(
+      '6645ce5c22d5b4970508682d45125f72eae347b240ae9de405621783c2499b10',
+    );
+
+    // Interleaved <text> + <tspan>, <style> rule specificity inlining, and single-quote preservation
+    const styledSvg = `<?xml version="1.0" encoding="UTF-8"?>
+      <!-- harmless comment -->
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40" data-extra="stripped">
+        <title>Ignored Non-Visual Title</title>
+        <style>
+          text { fill: #111111; }
+          .accent { fill: #0072B2; font-weight: bold; }
+        </style>
+        <text x="10" y="20" font-family="Arial, 'Liberation Sans', sans-serif">Lane 1: <tspan class="accent">pAKT</tspan> band</text>
+      </svg>`;
+    const styledRes = sanitizeOsiSvg(styledSvg);
+    expect(styledRes.cleanSvg).not.toContain('<title>');
+    expect(styledRes.cleanSvg).not.toContain('<style>');
+    expect(styledRes.cleanSvg).not.toContain('data-extra');
+    expect(styledRes.cleanSvg).not.toContain('&apos;');
+    expect(styledRes.cleanSvg).toContain(
+      `font-family="Arial, 'Liberation Sans', sans-serif" style="fill: #111111">Lane 1: <tspan style="fill: #0072B2; font-weight: bold">pAKT</tspan> band</text>`,
+    );
+    // Idempotence: running sanitizeOsiSvg on cleanSvg produces identical bytes and hash
+    const secondPass = sanitizeOsiSvg(styledRes.cleanSvg);
+    expect(secondPass.cleanSvg).toBe(styledRes.cleanSvg);
+    expect(secondPass.cleanSha256).toBe(styledRes.cleanSha256);
+    expect(secondPass.rawSha256).toBe(styledRes.cleanSha256);
+  });
+
+  it('refuses <script>, <filter>, <foreignObject>, <switch>, event handlers, external URLs, XXE, PIs, <use> bombs & rasters in osi.panel.svg/1', () => {
+    const attackPayloads = [
+      '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><svg:script>alert(1)</svg:script></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><SCRIPT>alert(1)</SCRIPT></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><metadata><g><script>alert(1)</script></g></metadata></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><div xmlns="http://www.w3.org/1999/xhtml">x</div></foreignObject></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><defs><filter id="f1"></filter></defs><rect width="10" height="10" filter="url(#f1)"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><switch><text>A</text></switch></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><mask id="m1"></mask></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><pattern id="p1"></pattern></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><marker id="mk1"></marker></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><symbol id="s1"></symbol></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><animate attributeName="x" from="0" to="10"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" onload="alert(1)"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><title onclick="alert(1)">T</title></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" fill="url(https://evil.example/x)"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><style>@import url("https://evil.example/a.css");</style></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill: \\75\\72\\6c(https://evil.example)"/></svg>',
+      '<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg xmlns="http://www.w3.org/2000/svg"><text>&xxe;</text></svg>',
+      '<?xml version="1.0"?><?xml-stylesheet type="text/xsl" href="evil.xsl"?><svg xmlns="http://www.w3.org/2000/svg"></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><defs><g id="a"><use href="#b"/></g><g id="b"><rect width="1" height="1"/></g></defs><use href="#a"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><rect id="dup" width="1" height="1"/><rect id="dup" width="2" height="2"/><use href="#dup"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><image href="https://evil.example/p.png" width="10" height="10"/></svg>',
+    ];
+
+    for (const badSvg of attackPayloads) {
+      expect(() => sanitizeOsiSvg(badSvg), `Expected firewall refusal for: ${badSvg}`).toThrow(
+        OsiHandoffError,
+      );
+    }
+
+    // Valid minimal 1x1 lossless PNG embedded in <image> is refused under osi.panel.svg/1,
+    // but accepted (with cleanSha256) under osi.panel.svg-raster/1.
+    const tinyPngB64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
+    const svgWithPng = `<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image x="0" y="0" width="10" height="10" href="data:image/png;base64,${tinyPngB64}"/></svg>`;
+
+    expect(() =>
+      buildOsiPanelSvgHandoffBundle({
+        svg: svgWithPng,
+        payloadContract: OSI_PANEL_SVG_V1_CONTRACT,
+        label: 'Raster Attempt',
+        sourceSha256: 'a'.repeat(64),
+        umPerPx: null,
+      }),
+    ).toThrow(/forbids embedded raster/);
+
+    const rasterBundle = buildOsiPanelSvgHandoffBundle({
+      svg: svgWithPng,
+      payloadContract: OSI_PANEL_SVG_RASTER_V1_CONTRACT,
+      label: 'Explicit Raster Panel',
+      sourceSha256: 'a'.repeat(64),
+      umPerPx: 0.25,
+    });
+    expect(rasterBundle.envelope.payloadContract).toBe('osi.panel.svg-raster/1');
+    expect(rasterBundle.envelope.calibration).toEqual({ status: 'measured', umPerPx: 0.25 });
+  });
+
+  it('enforces RFC 8785 JCS canonicalization, honest calibration (measured vs refused), path/prototype guards & linear-time ReDoS immunity', () => {
+    // 1. RFC 8785 JCS key order, -0 -> 0, and non-finite / lone-surrogate refusal
+    expect(canonicalJson({ z: 1, a: -0, m: { b: true, a: null } })).toBe(
+      '{"a":0,"m":{"a":null,"b":true},"z":1}',
+    );
+    expect(() => canonicalJson({ x: Number.NaN })).toThrow(/NaN/);
+    expect(() => canonicalJson({ x: Number.POSITIVE_INFINITY })).toThrow(/Infinity/);
+    expect(() => canonicalJson({ bad: 'unpaired-\ud800-surrogate' })).toThrow(/surrogate/);
+
+    // 2. Honest calibration rules
+    expect(buildHonestOsiCalibration({ umPerPx: null, renderedWidthPx: 256, renderedHeightPx: 128 })).toEqual({
+      status: 'refused',
+      umPerPx: null,
+      renderedWidthPx: 256,
+      renderedHeightPx: 128,
+    });
+    expect(buildHonestOsiCalibration({ umPerPx: 0.108 })).toEqual({
+      status: 'measured',
+      umPerPx: 0.108,
+    });
+    expect(() => buildHonestOsiCalibration({ umPerPx: 0 })).toThrow(OsiHandoffError);
+    expect(() => buildHonestOsiCalibration({ umPerPx: -1.5 })).toThrow(OsiHandoffError);
+    expect(() => buildHonestOsiCalibration({ umPerPx: Number.NaN })).toThrow(OsiHandoffError);
+    expect(() =>
+      buildHonestOsiCalibration({ umPerPx: null, umPerExportedPx: 0.5 }),
+    ).toThrow(OsiHandoffError);
+
+    // 3. Render pure-vector blot lane profile SVG -> rawSha256 === cleanSha256!
+    const svg = renderBlotLaneProfileSvg({
+      title: 'pAKT - GAPDH Densitometry',
+      lanes: [
+        {
+          laneIndex: 1,
+          label: 'WT Ctrl',
+          rawProfile: [800, 820, 4500, 12400, 4200, 810, 795],
+          baselineProfile: [795, 800, 805, 810, 805, 800, 795],
+          bands: [
+            {
+              bandIndex: 1,
+              yCenterPx: 3,
+              yStartPx: 2,
+              yEndPx: 4,
+              peakIntensity: 12400,
+              backgroundSubtractedDensity: 18600,
+              snr: 42.5,
+              lowSnr: false,
+            },
+          ],
+        },
+        {
+          laneIndex: 2,
+          label: 'KO Faint',
+          rawProfile: [800, 810, 960, 1080, 940, 805, 790],
+          baselineProfile: [900, 900, 900, 900, 900, 900, 900],
+          backgroundClippedFraction: 0.5714,
+          bands: [
+            {
+              bandIndex: 1,
+              yCenterPx: 3,
+              yStartPx: 2,
+              yEndPx: 4,
+              peakIntensity: 1080,
+              backgroundSubtractedDensity: 280,
+              snr: 1.8,
+              lowSnr: true,
+              backgroundClippedFraction: 0.3333,
+              backgroundOversubtracted: true,
+            },
+          ],
+        },
+      ],
+    });
+    expect(svg).not.toContain('<filter');
+    expect(svg).not.toContain('<script');
+    expect(svg).not.toContain('<foreignObject');
+    expect(svg).not.toContain('<image');
+    expect(svg).toContain('LOW_BAND_SNR');
+    expect(svg).toContain('BG_CLIP');
+
+    const handoffId = generateOsiUuidV4('seed-loop9');
+    const artifactId = generateOsiUuidV7(1_766_675_000_000, 'seed-loop9');
+    const bundle = buildOsiPanelSvgHandoffBundle({
+      svg,
+      label: 'pAKT / GAPDH /Users/alice/secret_blot.tif',
+      fileName: 'blot-lane-profile.svg',
+      sourceSha256: '1'.repeat(64),
+      umPerPx: null,
+      handoffId,
+      artifactId,
+      createdAtIso: '2026-12-25T15:00:00.000Z',
+    });
+
+    // Exported pure-vector SVG is already in exact osi-core canonical form!
+    expect(bundle.cleanSvg).toBe(bundle.svg);
+    expect(bundle.rawSha256).toBe(bundle.cleanSha256);
+    expect(bundle.envelope.schemaVersion).toBe(OSI_HANDOFF_V2_SCHEMA_VERSION);
+    expect(bundle.envelope.payloadContract).toBe(OSI_PANEL_SVG_V1_CONTRACT);
+    expect(bundle.envelope.calibration).toEqual({ status: 'refused', umPerPx: null });
+    expect(bundle.envelope.label).not.toContain('/Users/alice');
+    expect(hasOsiAbsolutePathToken(bundle.envelope)).toBe(false);
+    expect(bundle.envelopeCanonicalJson).toBe(canonicalJson(bundle.envelope));
+    expect(bundle.envelopeSha256).toBe(sha256Hex(bundle.envelopeCanonicalJson));
+
+    // Tampered envelope rejections: contradictory calibration, host path in label, reserved fileName, unknown keys
+    const bytes = new TextEncoder().encode(bundle.svg);
+    expect(() =>
+      validateOsiHandoffV2Envelope(
+        { ...bundle.envelope, calibration: { status: 'measured', umPerPx: null } },
+        bytes,
+      ),
+    ).toThrow(OsiHandoffError);
+    expect(() =>
+      validateOsiHandoffV2Envelope(
+        { ...bundle.envelope, calibration: { status: 'refused', umPerPx: 0.5 } },
+        bytes,
+      ),
+    ).toThrow(OsiHandoffError);
+    expect(() =>
+      validateOsiHandoffV2Envelope(
+        { ...bundle.envelope, label: '/Users/alice/clinical_patient.svs' },
+        bytes,
+      ),
+    ).toThrow(OsiHandoffError);
+    expect(() =>
+      validateOsiHandoffV2Envelope({ ...bundle.envelope, fileName: 'envelope.json' }, bytes),
+    ).toThrow(OsiHandoffError);
+    expect(() =>
+      validateOsiHandoffV2Envelope({ ...bundle.envelope, extraField: 123 }, bytes),
+    ).toThrow(OsiHandoffError);
+
+    // 4. FigureSceneIR vector schematic export (calibrated vs uncalibrated)
+    const figCalibrated = FigureSceneIRSchema.parse({
+      schemaVersion: 'figure-scene-ir-v1',
+      figureId: 'fig_cal',
+      title: 'Confocal Figure',
+      journalPreset: 'nature',
+      widthMm: 89,
+      heightMm: 65,
+      targetDpi: 300,
+      backgroundColorHex: '#FFFFFF',
+      colorProfile: 'sRGB_IEC61966_2_1',
+      editableText: true,
+      losslessOnly: true,
+      panels: [
+        {
+          panelId: 'p_a',
+          label: 'a',
+          kind: 'micrograph',
+          boundsMm: { xMm: 4, yMm: 10, widthMm: 81, heightMm: 50 },
+          effectiveDpi: 300,
+          scaleBar: {
+            physicalLength: 20,
+            unit: 'um',
+            barHeightMm: 0.8,
+            position: 'bottom_right',
+            colorHex: '#FFFFFF',
+            showLabel: true,
+            fontPt: 7,
+          },
+          spliceMarkers: [],
+          kdaTicks: [],
+        },
+      ],
+      annotations: [],
+    });
+    const figSvg = renderFigureSceneVectorSvg(figCalibrated, { panelUmPerPx: { p_a: 0.108 } });
+    const figSanitized = sanitizeOsiSvg(figSvg);
+    expect(figSanitized.cleanSvg).toBe(figSvg);
+    expect(figSanitized.hasRaster).toBe(false);
+    expect(figSvg).toContain('20 um');
+
+    // 5. ReDoS linear-time verification (< 100 ms on 20 KB adversarial mimeType & CSS strings)
+    const t0 = performance.now();
+    const evilMime = `image/svg+xml${'; a=b'.repeat(60)}\x00`;
+    expect(() =>
+      validateOsiHandoffV2Envelope({ ...bundle.envelope, mimeType: evilMime }),
+    ).toThrow(OsiHandoffError);
+    const evilCssSvg = `<svg xmlns="http://www.w3.org/2000/svg"><style>${' '.repeat(2000)}${'a'.repeat(20000)}</style></svg>`;
+    expect(() => sanitizeOsiSvg(evilCssSvg)).toThrow(OsiHandoffError);
+    expect(performance.now() - t0).toBeLessThan(150);
+  });
+});

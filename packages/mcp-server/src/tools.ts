@@ -34,8 +34,12 @@ import {
   sniffFormatPath,
   transpileRecipeToCode,
   validateRecipeStrict,
+  type BlotBackgroundMethod,
+  type BlotBandRoiSpec,
+  type BlotQuantifyOptions,
   type FixtureId,
 } from './engine.js';
+import { OsiHandoffError } from '@pixelogy/core';
 import { renderAnnotatedPreviewPng, type PreviewLutName } from './png.js';
 import {
   PRIVACY_PIXEL_REDACTED,
@@ -927,17 +931,57 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         name: 'quantify_bands',
         title: 'Quantify Western Blot / Gel Bands',
         description:
-          'Detect and integrate band densities across lanes using local baseline subtraction on immutable raw pixel arrays.',
+          'Detect and integrate band densities across lanes on immutable raw pixel arrays with per-band local background noise SD, SNR (flagging LOW_BAND_SNR < 3.0), and background-oversubtraction underflow guardrails.',
         inputSchema: objSchema({
           assetId: { type: 'string' },
           channelIndex: { type: 'integer', minimum: 0, default: 0 },
           expectedLaneCount: { type: 'integer', minimum: 1, maximum: 24 },
           allowDownsampledWsi: { type: 'boolean' },
+          backgroundMethod: {
+            type: 'string',
+            enum: ['rolling_ball', 'lane_median', 'roi', 'local_flanking'],
+            default: 'rolling_ball',
+          },
+          backgroundRadiusPx: { type: 'number', minimum: 0.5, maximum: 512 },
+          backgroundRoi: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['x', 'y', 'width', 'height'],
+            properties: {
+              x: { type: 'integer', minimum: 0 },
+              y: { type: 'integer', minimum: 0 },
+              width: { type: 'integer', minimum: 1 },
+              height: { type: 'integer', minimum: 1 },
+            },
+          },
+          roiStatistic: { type: 'string', enum: ['mean', 'median'], default: 'mean' },
+          bandRois: {
+            type: 'array',
+            minItems: 1,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['laneIndex', 'yStartPx', 'yEndPx'],
+              properties: {
+                laneIndex: { type: 'integer', minimum: 1 },
+                yStartPx: { type: 'number', minimum: 0 },
+                yEndPx: { type: 'number', minimum: 0 },
+                xStartPx: { type: 'number', minimum: 0 },
+                xEndPx: { type: 'number', minimum: 1 },
+              },
+            },
+          },
+          minSnrThreshold: { type: 'number', minimum: 0, default: 3.0 },
         }),
         outputSchema: objSchema({
           assetId: { type: 'string' },
           bandCount: { type: 'number' },
           anySaturated: { type: 'boolean' },
+          anyLowSnr: { type: 'boolean' },
+          lowSnrBandCount: { type: 'number' },
+          backgroundClippedFraction: { type: 'number' },
+          anyBackgroundOversubtracted: { type: 'boolean' },
+          qcFlags: { type: 'array' },
           bands: { type: 'array' },
         }),
         annotations: {
@@ -952,23 +996,69 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         const ch = typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 0;
         const expected =
           typeof args.expectedLaneCount === 'number' ? Math.floor(args.expectedLaneCount) : undefined;
-        const { bands, engine } = await quantifyBlotBandsWasm(
+        const blotOptions: BlotQuantifyOptions = {
+          ...(typeof args.backgroundMethod === 'string'
+            ? { backgroundMethod: args.backgroundMethod as BlotBackgroundMethod }
+            : {}),
+          ...(typeof args.backgroundRadiusPx === 'number'
+            ? { backgroundRadiusPx: args.backgroundRadiusPx }
+            : {}),
+          ...(args.backgroundRoi && typeof args.backgroundRoi === 'object'
+            ? {
+                backgroundRoi: args.backgroundRoi as {
+                  x: number;
+                  y: number;
+                  width: number;
+                  height: number;
+                },
+              }
+            : {}),
+          ...(args.roiStatistic === 'median' || args.roiStatistic === 'mean'
+            ? { roiStatistic: args.roiStatistic }
+            : {}),
+          ...(Array.isArray(args.bandRois)
+            ? { bandRois: args.bandRois as BlotBandRoiSpec[] }
+            : {}),
+          ...(typeof args.minSnrThreshold === 'number'
+            ? { minSnrThreshold: args.minSnrThreshold }
+            : {}),
+        };
+        const res = await quantifyBlotBandsWasm(
           asset,
           ch,
           expected,
           args.allowDownsampledWsi === true,
+          blotOptions,
         );
         const tableId = `blot_bands_${asset.assetId}`;
-        state.tables.set(tableId, { tableId, assetId: asset.assetId, bands });
+        state.tables.set(tableId, {
+          tableId,
+          assetId: asset.assetId,
+          bands: res.bands,
+          lanes: res.lanes,
+          qcFlags: res.qcFlags,
+          warnings: res.warnings,
+        });
         return {
           imageSha256: asset.sha256,
           structuredContent: {
             assetId: asset.assetId,
-            engine,
+            engine: res.engine,
             tableId,
-            bandCount: bands.length,
-            anySaturated: bands.some((b) => b.saturatedPixels > 0),
-            bands,
+            bandCount: res.bands.length,
+            anySaturated: res.bands.some((b) => b.saturatedPixels > 0),
+            backgroundMethod: res.backgroundMethod,
+            minSnrThreshold: res.minSnrThreshold,
+            anyLowSnr: res.anyLowSnr,
+            lowSnrBandCount: res.lowSnrBandCount,
+            backgroundClippedPixels: res.backgroundClippedPixels,
+            backgroundClippedFraction: res.backgroundClippedFraction,
+            maxBandBackgroundClippedFraction: res.maxBandBackgroundClippedFraction,
+            anyBackgroundOversubtracted: res.anyBackgroundOversubtracted,
+            qcFlags: res.qcFlags,
+            warnings: res.warnings,
+            lanes: res.lanes,
+            bands: res.bands,
             metrologyQc: computeAssetMetrologyQc(asset),
           },
         };
@@ -1391,8 +1481,7 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         const ws = state.buildWorkspaceSnapshot(policy);
         const verdict = runReviewer2AuditOnWorkspace(ws, journal);
         const runId = `audit_${crypto.randomBytes(4).toString('hex')}`;
-        state.auditReports.set(runId, verdict);
-        state.lastAuditRunId = runId;
+        state.recordReviewer2Audit(runId, journal, verdict);
         return {
           structuredContent: {
             runId,
@@ -1413,11 +1502,16 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
             enum: ['nature', 'cell', 'science', 'jbc', 'embo', 'elife', 'plos'],
             default: 'nature',
           },
+          figureId: {
+            type: 'string',
+            description: 'Optional target figureId to verify figure-level Reviewer #2 audit provenance.',
+          },
         }),
         outputSchema: objSchema({
           journalProfile: { type: 'string' },
           methodsText: { type: 'string' },
           assetHashes: { type: 'array' },
+          reviewer2AuditExecuted: { type: 'boolean' },
         }),
         annotations: {
           readOnlyHint: true,
@@ -1427,27 +1521,43 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         },
       },
       handler: (args, { state, policy }) => {
-        // P0-PX-3: Build Methods text STRICTLY from actual executed session ledger events!
-        // Never fabricate claims that analyses or Reviewer #2 audits ran on an empty session.
+        // Build Methods text STRICTLY from actual executed session ledger events AND
+        // state-fingerprint-bound Reviewer #2 audit records. NEVER claim 11-rule Reviewer #2
+        // screening ran when run_reviewer2_audit was not executed on the active workspace/figure!
         const journal = JournalPresetIdSchema.parse(args.journalProfile ?? 'nature');
         const preset = JOURNAL_PRESETS[journal];
+        const targetFigureId = typeof args.figureId === 'string' ? args.figureId : undefined;
+        if (targetFigureId !== undefined && !state.figures.has(targetFigureId)) {
+          throw new Error(
+            `FIGURE_NOT_FOUND: Figure "${targetFigureId}" not found in workspace.`,
+          );
+        }
+
         const assets = Array.from(state.assets.values());
         const hashes = assets.map((a) => ({ assetId: a.assetId, sha256: a.sha256 }));
         const executedOps = state.executedOperations.filter(
-          (op) => op.tool !== 'generate_methods_text' && op.tool !== 'get_privacy_policy' && op.tool !== 'list_fixtures',
+          (op) =>
+            op.tool !== 'generate_methods_text' &&
+            op.tool !== 'get_privacy_policy' &&
+            op.tool !== 'list_fixtures',
         );
-        const auditRuns = Array.from(state.auditReports.entries());
-        const reviewer2AuditExecuted = auditRuns.length > 0;
+        const totalAuditRuns = state.auditRecords.size;
+        const matchingAudit = state.findCurrentReviewer2Audit(journal, targetFigureId);
+        const reviewer2AuditExecuted = matchingAudit !== undefined;
+        const reviewer2AuditStale = !reviewer2AuditExecuted && totalAuditRuns > 0;
         const figureCount = state.figures.size;
 
         const sentences: string[] = [];
-        if (assets.length === 0 && executedOps.length === 0) {
+        if (assets.length === 0 && figureCount === 0) {
           sentences.push(
             `No bio-imaging assets have been loaded and no quantitative operations have been executed in this Pixelogy v0.2.0 session (${preset.displayName} target preset, privacy tier: ${policy.tier}).`,
           );
           sentences.push(
-            `No Reviewer #2 integrity audit has been executed in this session.`,
+            `No Reviewer #2 integrity audit has been executed on active image data in this session.`,
           );
+          if (executedOps.length === 0) {
+            sentences[1] = 'No Reviewer #2 integrity audit has been executed in this session.';
+          }
         } else {
           const modalities = Array.from(new Set(assets.map((a) => a.modality))).join(', ');
           sentences.push(
@@ -1456,20 +1566,28 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           sentences.push(
             `Raw sensor pixel arrays were verified by SHA-256 cryptographic hashing and kept immutable throughout analysis.`,
           );
-          if (executedOps.length > 0) {
-            const toolList = Array.from(new Set(executedOps.map((o) => o.tool))).join(', ');
+          const nonAuditOps = executedOps.filter((o) => o.tool !== 'run_reviewer2_audit');
+          if (nonAuditOps.length > 0) {
+            const toolList = Array.from(new Set(nonAuditOps.map((o) => o.tool))).join(', ');
             sentences.push(
-              `Executed session operations (${executedOps.length}): ${toolList}.`,
+              `Executed session operations (${nonAuditOps.length}): ${toolList}.`,
             );
           } else {
             sentences.push(`No quantitative analysis operations have been executed yet.`);
           }
-          if (reviewer2AuditExecuted) {
-            const lastAudit = state.lastAuditRunId
-              ? state.auditReports.get(state.lastAuditRunId)
-              : auditRuns.at(-1)?.[1];
+          if (reviewer2AuditExecuted && matchingAudit) {
+            const lastVerdict = matchingAudit.verdict;
+            const figScope = targetFigureId
+              ? `, covering figure "${targetFigureId}"`
+              : matchingAudit.auditedFigureIds.length > 0
+                ? `, covering ${matchingAudit.auditedFigureIds.length} figure(s)`
+                : '';
             sentences.push(
-              `Automated 11-rule Reviewer #2 integrity screening (INT-001 through INT-011) was executed (${auditRuns.length} run(s); latest verdict passed=${String(lastAudit?.passed ?? false)}, errors=${lastAudit?.errors ?? 0}, warnings=${lastAudit?.warnings ?? 0}).`,
+              `Automated 11-rule Reviewer #2 integrity screening (INT-001 through INT-011) was executed on the active workspace (${preset.displayName} profile, run ${matchingAudit.runId}${figScope}; verdict passed=${String(lastVerdict.passed)}, errors=${lastVerdict.errors}, warnings=${lastVerdict.warnings}).`,
+            );
+          } else if (reviewer2AuditStale) {
+            sentences.push(
+              `Reviewer #2 automated integrity screening has NOT been executed on the current active workspace/figure state for ${preset.displayName} (prior audit run is stale relative to subsequent asset, figure, or profile changes; re-run run_reviewer2_audit).`,
             );
           } else {
             sentences.push(
@@ -1486,12 +1604,15 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         return {
           structuredContent: {
             journalProfile: journal,
+            ...(targetFigureId ? { figureId: targetFigureId } : {}),
             methodsText: sentences.join(' '),
             assetHashes: hashes,
             executedOperationsCount: executedOps.length,
             executedTools: Array.from(new Set(executedOps.map((o) => o.tool))),
             reviewer2AuditExecuted,
-            auditRunCount: auditRuns.length,
+            reviewer2AuditStale,
+            activeAuditRunId: matchingAudit?.runId ?? null,
+            auditRunCount: totalAuditRuns,
           },
         };
       },
@@ -1556,12 +1677,34 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
     {
       descriptor: {
         name: 'export_figure_package',
-        title: 'Export Publication Figure & Uncropped Source Data Package',
+        title: 'Export Publication Figure, Uncropped Source Data & osi.panel.svg/1 Handoff',
         description:
-          'Assemble a lossless journal submission manifest (main vector figure + uncropped raw source data manifest + PLOS S1 excluded-lane X markers + linear adjustment log).',
+          'Assemble a lossless journal submission manifest (main vector figure + uncropped raw source data manifest + PLOS S1 excluded-lane X markers + linear adjustment log) or a spec-locked osi.panel.svg/1 + osi-handoff-v2 vector bundle.',
         inputSchema: objSchema({
           figureId: { type: 'string' },
-          format: { type: 'string', enum: ['svg', 'pdf', 'tiff_lzw_8bit', 'tiff_lzw_16bit'], default: 'svg' },
+          format: {
+            type: 'string',
+            enum: ['svg', 'pdf', 'tiff_lzw_8bit', 'tiff_lzw_16bit', 'osi_panel_svg_v1'],
+            default: 'svg',
+          },
+          handoffMode: {
+            type: 'string',
+            enum: ['figure_scene', 'lane_profile'],
+          },
+          assetId: { type: 'string' },
+          channelIndex: { type: 'integer', minimum: 0, default: 0 },
+          expectedLaneCount: { type: 'integer', minimum: 1, maximum: 24 },
+          journalPreset: {
+            type: 'string',
+            enum: ['nature', 'cell', 'science', 'jbc', 'embo', 'elife', 'plos'],
+          },
+          toApp: { type: 'string', default: 'figsmith' },
+          label: { type: 'string' },
+          fileName: { type: 'string' },
+          outDir: {
+            type: 'string',
+            description: 'Optional workspace-contained directory to publish <handoffId>/{envelope.json,payload/<fileName>,receipts/}.',
+          },
         }),
         outputSchema: objSchema({
           figureId: { type: 'string' },
@@ -1576,7 +1719,108 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           openWorldHint: false,
         },
       },
-      handler: (args, { state }) => {
+      handler: async (args, { state, policy, ctx }) => {
+        const format = typeof args.format === 'string' ? args.format : 'svg';
+        const wantsOsiSvgHandoff =
+          format === 'osi_panel_svg_v1' || typeof args.handoffMode === 'string';
+
+        if (wantsOsiSvgHandoff) {
+          const journalPreset =
+            typeof args.journalPreset === 'string'
+              ? JournalPresetIdSchema.parse(args.journalPreset)
+              : undefined;
+          const handoff = await state.exportOsiPanelSvgHandoff({
+            mode:
+              args.handoffMode === 'lane_profile' || args.handoffMode === 'figure_scene'
+                ? args.handoffMode
+                : typeof args.assetId === 'string' && typeof args.figureId !== 'string'
+                  ? 'lane_profile'
+                  : 'figure_scene',
+            assetId: typeof args.assetId === 'string' ? args.assetId : undefined,
+            figureId: typeof args.figureId === 'string' ? args.figureId : undefined,
+            channelIndex: typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 0,
+            expectedLaneCount:
+              typeof args.expectedLaneCount === 'number'
+                ? Math.floor(args.expectedLaneCount)
+                : undefined,
+            journalPreset,
+            toApp: typeof args.toApp === 'string' ? args.toApp : 'figsmith',
+            label: typeof args.label === 'string' ? args.label : undefined,
+            fileName: typeof args.fileName === 'string' ? args.fileName : undefined,
+          });
+
+          let publishedHandoffDir: string | undefined;
+          if (typeof args.outDir === 'string') {
+            const baseOutDir = assertWorkspacePathAllowed(args.outDir, ctx.workspaceRoot);
+            assertNoSymlinkComponentsMcp(baseOutDir, ctx.workspaceRoot);
+            const handoffDir = path.join(baseOutDir, handoff.envelope.handoffId);
+            const payloadDir = path.join(handoffDir, 'payload');
+            const receiptsDir = path.join(handoffDir, 'receipts');
+            assertNoSymlinkComponentsMcp(payloadDir, ctx.workspaceRoot);
+            assertNoSymlinkComponentsMcp(receiptsDir, ctx.workspaceRoot);
+            writeAtomicPrivate0600(
+              path.join(payloadDir, handoff.envelope.fileName),
+              handoff.svg,
+              { stopAtDir: ctx.workspaceRoot },
+            );
+            writeAtomicPrivate0600(
+              path.join(handoffDir, 'envelope.json'),
+              handoff.envelopeCanonicalJson,
+              { stopAtDir: ctx.workspaceRoot },
+            );
+            assertNoSymlinkComponentsMcp(receiptsDir, ctx.workspaceRoot);
+            if (!fs.existsSync(receiptsDir)) {
+              fs.mkdirSync(receiptsDir, { mode: 0o700 });
+            }
+            publishedHandoffDir = redactFilePath(handoffDir, policy.scrubPhiMetadata);
+          }
+
+          const effectivePreset =
+            (handoff.envelope.styleContract?.journalPreset as JournalPresetId | undefined) ??
+            journalPreset ??
+            'nature';
+          const effectiveFigureId =
+            typeof args.figureId === 'string'
+              ? args.figureId
+              : handoff.mode === 'lane_profile'
+                ? `lane_profile_${typeof args.assetId === 'string' ? args.assetId : 'panel'}`
+                : 'osi_panel_svg';
+
+          return {
+            imageSha256: handoff.envelope.provenance.sourceSha256,
+            structuredContent: {
+              figureId: effectiveFigureId,
+              journalPreset: effectivePreset,
+              losslessOnly: true,
+              editableText: true,
+              packageFiles: [
+                {
+                  role: 'osi_handoff_v2_envelope',
+                  filename: 'envelope.json',
+                  lossless: true,
+                },
+                {
+                  role: 'osi_panel_svg_v1_payload',
+                  filename: `payload/${handoff.envelope.fileName}`,
+                  lossless: true,
+                },
+              ],
+              osiHandoffV2: {
+                mode: handoff.mode,
+                envelope: handoff.envelope,
+                envelopeCanonicalJson: handoff.envelopeCanonicalJson,
+                envelopeSha256: handoff.envelopeSha256,
+                svg: handoff.svg,
+                cleanSvg: handoff.cleanSvg,
+                rawSha256: handoff.rawSha256,
+                cleanSha256: handoff.cleanSha256,
+                sizeBytes: handoff.sizeBytes,
+                ...(publishedHandoffDir ? { handoffDir: publishedHandoffDir } : {}),
+              },
+            },
+          };
+        }
+
         let fig;
         if (typeof args.figureId === 'string') {
           fig = state.figures.get(args.figureId);
@@ -1591,7 +1835,6 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
             state.composeFigureScene({ title: 'Figure 1', journalPreset: 'nature' });
         }
         const preset = JOURNAL_PRESETS[fig.journalPreset];
-        const format = typeof args.format === 'string' ? args.format : 'svg';
         const packageFiles = [
           { role: 'main_figure', filename: `${fig.figureId}.${format === 'pdf' ? 'pdf' : format.startsWith('tiff') ? 'tif' : 'svg'}`, dpi: fig.targetDpi, lossless: true },
           { role: 'scene_ir', filename: `${fig.figureId}.scene.json`, lossless: true },
@@ -1672,7 +1915,8 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
               typeof step.params.expectedLanes === 'number'
                 ? Math.floor(step.params.expectedLanes)
                 : undefined;
-            const { bands } = await quantifyBlotBandsWasm(workingAsset, 0, exp);
+            const quantRes = await quantifyBlotBandsWasm(workingAsset, 0, exp);
+            const { bands } = quantRes;
             const totalIntegratedDensity = bands.reduce((acc, b) => acc + b.integratedDensity, 0);
             const totalBackgroundSubtractedDensity = bands.reduce(
               (acc, b) => acc + b.backgroundSubtractedDensity,
@@ -1685,6 +1929,12 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
               bandCount: bands.length,
               totalIntegratedDensity,
               totalBackgroundSubtractedDensity,
+              anyLowSnr: quantRes.anyLowSnr,
+              lowSnrBandCount: quantRes.lowSnrBandCount,
+              backgroundClippedFraction: quantRes.backgroundClippedFraction,
+              anyBackgroundOversubtracted: quantRes.anyBackgroundOversubtracted,
+              qcFlags: quantRes.qcFlags,
+              warnings: quantRes.warnings,
               bands,
             });
           } else if (step.op === 'segment.watershed') {
@@ -1723,6 +1973,13 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
               meanIntensityBefore: pre.meanIntensityBefore,
               meanIntensityAfter: pre.meanIntensityAfter,
               workingPlanesSha256: pre.workingPlanesSha256,
+              ...(step.op === 'preprocess.subtractBackground'
+                ? {
+                    backgroundClippedPixels: pre.backgroundClippedPixels,
+                    backgroundClippedFraction: pre.backgroundClippedFraction,
+                    backgroundOversubtracted: pre.backgroundOversubtracted,
+                  }
+                : {}),
             });
           } else {
             throw new Error(
@@ -2544,29 +2801,42 @@ export async function executeRegisteredTool(
       pixelBlockEmitted: false,
       outcome: 'error',
     });
-    const code = rawMessage.startsWith('MISSING_ASSET_ID:')
-      ? 'MISSING_ASSET_ID'
-      : rawMessage.startsWith('ASSET_NOT_FOUND:')
-        ? 'ASSET_NOT_FOUND'
-        : rawMessage.startsWith('FIGURE_NOT_FOUND:')
-          ? 'FIGURE_NOT_FOUND'
-          : rawMessage.startsWith('INVALID_LADDER:')
-            ? 'INVALID_LADDER'
-            : rawMessage.startsWith('INVALID_NORMALIZER_SIGNAL:')
-              ? 'INVALID_NORMALIZER_SIGNAL'
-              : rawMessage.startsWith('INVALID_REFERENCE_SIGNAL:')
-                ? 'INVALID_REFERENCE_SIGNAL'
-                : rawMessage.startsWith('UNSUPPORTED_RECIPE_STEP:')
-                  ? 'UNSUPPORTED_RECIPE_STEP'
-                  : rawMessage.startsWith('SYMLINK_REFUSED:')
-                    ? 'SYMLINK_REFUSED'
-                    : rawMessage.startsWith('WORKSPACE_ROOT_REQUIRED:')
-                      ? 'WORKSPACE_ROOT_REQUIRED'
-                      : rawMessage.startsWith('WORKSPACE_BOUNDARY_VIOLATION:')
-                        ? 'WORKSPACE_BOUNDARY_VIOLATION'
-                        : rawMessage.startsWith('WSI_DOWNSAMPLE_REFUSED:')
-                          ? 'WSI_DOWNSAMPLE_REFUSED'
-                          : 'TOOL_EXECUTION_ERROR';
+    const code =
+      err instanceof OsiHandoffError
+        ? err.code
+        : rawMessage.startsWith('MISSING_ASSET_ID:')
+          ? 'MISSING_ASSET_ID'
+          : rawMessage.startsWith('ASSET_NOT_FOUND:')
+            ? 'ASSET_NOT_FOUND'
+            : rawMessage.startsWith('FIGURE_NOT_FOUND:')
+              ? 'FIGURE_NOT_FOUND'
+              : rawMessage.startsWith('INVALID_LADDER:')
+                ? 'INVALID_LADDER'
+                : rawMessage.startsWith('INVALID_NORMALIZER_SIGNAL:')
+                  ? 'INVALID_NORMALIZER_SIGNAL'
+                  : rawMessage.startsWith('INVALID_REFERENCE_SIGNAL:')
+                    ? 'INVALID_REFERENCE_SIGNAL'
+                    : rawMessage.startsWith('INVALID_BACKGROUND_ROI:')
+                      ? 'INVALID_BACKGROUND_ROI'
+                      : rawMessage.startsWith('INVALID_BACKGROUND_RADIUS:')
+                        ? 'INVALID_BACKGROUND_RADIUS'
+                        : rawMessage.startsWith('INVALID_BAND_ROI:')
+                          ? 'INVALID_BAND_ROI'
+                          : rawMessage.startsWith('INVALID_SNR_THRESHOLD:')
+                            ? 'INVALID_SNR_THRESHOLD'
+                            : rawMessage.startsWith('INVALID_PIXEL_DATA:')
+                              ? 'INVALID_PIXEL_DATA'
+                              : rawMessage.startsWith('UNSUPPORTED_RECIPE_STEP:')
+                                ? 'UNSUPPORTED_RECIPE_STEP'
+                                : rawMessage.startsWith('SYMLINK_REFUSED:')
+                                  ? 'SYMLINK_REFUSED'
+                                  : rawMessage.startsWith('WORKSPACE_ROOT_REQUIRED:')
+                                    ? 'WORKSPACE_ROOT_REQUIRED'
+                                    : rawMessage.startsWith('WORKSPACE_BOUNDARY_VIOLATION:')
+                                      ? 'WORKSPACE_BOUNDARY_VIOLATION'
+                                      : rawMessage.startsWith('WSI_DOWNSAMPLE_REFUSED:')
+                                        ? 'WSI_DOWNSAMPLE_REFUSED'
+                                        : 'TOOL_EXECUTION_ERROR';
     const structuredContent = {
       error: code,
       code,

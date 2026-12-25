@@ -4,7 +4,8 @@
     "rootDir": "src",
     "outDir": "dist",
     "paths": {
-      "@pixelogy/data": ["../pixelogy-data/dist/index.d.ts"]
+      "@pixelogy/data": ["../pixelogy-data/dist/index.d.ts"],
+      "@pixelogy/core": ["../pixelogy-core/dist/index.d.ts"]
     }
   },
   "include": ["src/**/*"],

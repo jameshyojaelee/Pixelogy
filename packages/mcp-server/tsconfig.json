@@ -7,6 +7,10 @@
       "@pixelogy/data": [
         "../pixelogy-data/dist/index.d.ts",
         "../pixelogy-data/src/index.ts"
+      ],
+      "@pixelogy/core": [
+        "../pixelogy-core/dist/index.d.ts",
+        "../pixelogy-core/src/index.ts"
       ]
     }
   },
