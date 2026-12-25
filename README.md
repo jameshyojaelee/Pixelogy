@@ -74,6 +74,10 @@ It reads and writes Fiji `.roi`/`.zip` and QuPath `.geojson` regions, and has a 
 
 On 23,617 nuclei from the public BBBC039 set, Pixelogy's counts correlate with the ground truth at r = 0.9491. The [verification report](docs/PUBLIC_DATASET_VERIFICATION.md) lists every public dataset and result.
 
+<p align="center">
+  <img src="docs/benchmarks/ground-truth-nuclei-accuracy.png" alt="Pixelogy nuclear count accuracy against ground truth on Broad BBBC039v1 (r = 0.9491) and BBBC038v1 (r = 0.9168)" width="100%" />
+</p>
+
 ## CLI and AI agents
 
 The CLI and MCP server need Node.js 20 or later and install from source.
