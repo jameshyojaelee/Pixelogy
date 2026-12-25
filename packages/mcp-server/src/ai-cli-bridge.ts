@@ -999,6 +999,10 @@ export async function executeAiCliBridgeRequest(
     outcome: ok ? 'ok' : 'error',
   });
 
+  const safeText = redactCliOutputSecrets(unwrapped.text);
+  const safeStdout = redactCliOutputSecrets(runResult.stdout);
+  const safeStderr = redactCliOutputSecrets(runResult.stderr);
+
   return {
     ok,
     httpStatus: ok ? 200 : 502,
@@ -1006,10 +1010,31 @@ export async function executeAiCliBridgeRequest(
     model: req.model ?? req.cli,
     effectivePrivacyTier: effectiveTier,
     exitCode: runResult.exitCode,
-    text: unwrapped.text,
-    output: unwrapped.text,
-    stdout: runResult.stdout,
-    stderr: runResult.stderr,
+    text: safeText,
+    output: safeText,
+    stdout: safeStdout,
+    stderr: safeStderr,
     parsedJson: unwrapped.parsedJson,
   };
+}
+
+/**
+ * Redacts echoed API keys, Bearer tokens, and secret assignments from captured local AI CLI
+ * subprocess stdout/stderr (P0-PX-3).
+ */
+export function redactCliOutputSecrets(text: string): string {
+  if (!text) return text;
+  let out = text;
+  out = out.replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 [REDACTED]');
+  out = out.replace(/\b(x-api-key|x-goog-api-key)\s*[:=]\s*[^\s"',;]+/gi, '$1: [REDACTED]');
+  out = out.replace(
+    /\b(openai_api_key|anthropic_api_key|gemini_api_key|google_api_key|openrouter_api_key|api_key|apikey|access_token)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s"',;]+)/gi,
+    '$1$2[REDACTED]',
+  );
+  out = out.replace(/\bsk-ant-[A-Za-z0-9_-]{8,}/g, '[REDACTED]');
+  out = out.replace(/\bsk-proj-[A-Za-z0-9_-]{8,}/g, '[REDACTED]');
+  out = out.replace(/\bsk-[A-Za-z0-9_-]{16,}/g, '[REDACTED]');
+  out = out.replace(/\bAIza[0-9A-Za-z_-]{20,}/g, '[REDACTED]');
+  out = out.replace(/\b(?:ghp_|github_pat_|ntn_|secret_|xox[baprs]-)[A-Za-z0-9_-]{10,}/g, '[REDACTED]');
+  return out;
 }

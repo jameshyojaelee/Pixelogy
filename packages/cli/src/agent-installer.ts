@@ -4,8 +4,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BIOSUITE_PORTS, type PrivacyTier } from '@pixelogy/data';
 import {
+  assertNoSymlinkComponents,
   assertPathContainedInRoot,
   computeBackupPath,
+  readRegularFileNoFollow,
   writeFileAtomicWithBackup,
 } from './atomic-fs.js';
 import { mergeCodexTomlMcpServer, validateTomlStructure } from './toml-merge.js';
@@ -54,6 +56,10 @@ export interface InstallAgentOptions {
   privacyTier?: PrivacyTier;
   /** Whether the user explicitly requested a privacy tier flag. */
   explicitPrivacy?: boolean;
+  /** Explicit workspace/vault root passed as `--workspace-root` to Pixelogy MCP (defaults safely to `~/OSI-Vault` or project `cwd`). */
+  workspaceRoot?: string;
+  /** Opt-in to follow symlinks strictly inside `allowedRootDir` (disabled by default — P0-PX-1 / P0-XS-1). */
+  allowFollowSymlinks?: boolean;
   command?: string;
   homeDir?: string;
   cwd?: string;
@@ -291,20 +297,174 @@ function privacyFlagSlug(tier: PrivacyTier): 'open' | 'metrics_only' | 'airgappe
   return 'open';
 }
 
+/**
+ * Strip JSONC `//` line comments, `/* ... * /` block comments, and trailing commas outside
+ * string literals so VS Code / Cursor / Windsurf / Claude JSONC config files merge cleanly (P1-XS-2).
+ */
+export function stripJsoncCommentsAndTrailingCommas(input: string): string {
+  let noComments = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]!;
+    const next = input[i + 1];
+    if (inString) {
+      noComments += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      noComments += ch;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < input.length && input[i] !== '\n') i += 1;
+      if (i < input.length && input[i] === '\n') noComments += '\n';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const end = input.indexOf('*/', i + 2);
+      if (end < 0) {
+        throw new Error('Unterminated /* ... */ comment in MCP JSON config.');
+      }
+      i = end + 1;
+      continue;
+    }
+    noComments += ch;
+  }
+
+  let out = '';
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < noComments.length; i += 1) {
+    const ch = noComments[i]!;
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < noComments.length && /\s/.test(noComments[j]!)) j += 1;
+      if (j < noComments.length && (noComments[j] === '}' || noComments[j] === ']')) {
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * Validates a workspace/vault root for MCP registration and server startup (P0-XS-2):
+ * refuses empty roots, filesystem root (`/` or `C:\`), `$HOME`, bare `/tmp`/`os.tmpdir()`,
+ * and sensitive system/credential directories (`/etc`, `~/.ssh`, `~/.aws`, `~/.gnupg`).
+ */
+export function validateSafeWorkspaceRoot(rawRoot: string, homeDir = os.homedir()): string {
+  if (typeof rawRoot !== 'string' || rawRoot.trim().length === 0) {
+    throw new Error('FORBIDDEN_WORKSPACE_ROOT: Workspace root must not be empty.');
+  }
+  const resolved = path.resolve(rawRoot);
+  const realCandidate = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+  const resolvedHome = path.resolve(homeDir);
+  const realHome = fs.existsSync(resolvedHome) ? fs.realpathSync(resolvedHome) : resolvedHome;
+  const osHome = path.resolve(os.homedir());
+  const realOsHome = fs.existsSync(osHome) ? fs.realpathSync(osHome) : osHome;
+  const resolvedTmp = path.resolve(os.tmpdir());
+  const realTmp = fs.existsSync(resolvedTmp) ? fs.realpathSync(resolvedTmp) : resolvedTmp;
+
+  const parsedResolved = path.parse(resolved);
+  const parsedReal = path.parse(realCandidate);
+  if (resolved === parsedResolved.root || realCandidate === parsedReal.root) {
+    throw new Error(
+      `FORBIDDEN_WORKSPACE_ROOT: Refusing filesystem root "${rawRoot}" as MCP workspace root.`,
+    );
+  }
+  if (
+    resolved === resolvedHome ||
+    realCandidate === realHome ||
+    resolved === osHome ||
+    realCandidate === realOsHome
+  ) {
+    throw new Error(
+      `FORBIDDEN_WORKSPACE_ROOT: Refusing user home directory "${rawRoot}" as MCP workspace root; use a dedicated workspace or ~/OSI-Vault.`,
+    );
+  }
+  const forbiddenExact = new Set([
+    '/tmp',
+    '/private/tmp',
+    '/var',
+    '/private/var',
+    '/etc',
+    '/private/etc',
+    '/usr',
+    '/bin',
+    '/sbin',
+    '/System',
+    resolvedTmp,
+    realTmp,
+  ]);
+  if (forbiddenExact.has(resolved) || forbiddenExact.has(realCandidate)) {
+    throw new Error(
+      `FORBIDDEN_WORKSPACE_ROOT: Refusing shared/system directory "${rawRoot}" as MCP workspace root.`,
+    );
+  }
+  for (const secretSub of ['.ssh', '.aws', '.gnupg']) {
+    for (const h of [resolvedHome, realHome, osHome, realOsHome]) {
+      const secretDir = path.join(h, secretSub);
+      if (
+        resolved === secretDir ||
+        resolved.startsWith(`${secretDir}${path.sep}`) ||
+        realCandidate === secretDir ||
+        realCandidate.startsWith(`${secretDir}${path.sep}`)
+      ) {
+        throw new Error(
+          `FORBIDDEN_WORKSPACE_ROOT: Refusing credential directory "${rawRoot}" as MCP workspace root.`,
+        );
+      }
+    }
+  }
+  return resolved;
+}
+
 export function surgicalMergeJsonMcpServer(
   existingText: string | null,
   serverKey: string,
   serverEntry: Record<string, unknown>,
 ): string {
+  if (serverKey === '__proto__' || serverKey === 'constructor' || serverKey === 'prototype') {
+    throw new Error(`Invalid MCP server key "${serverKey}".`);
+  }
   let root: Record<string, unknown> = {};
   if (existingText && existingText.trim().length > 0) {
-    const parsed = JSON.parse(existingText) as unknown;
+    const cleaned = stripJsoncCommentsAndTrailingCommas(existingText);
+    const parsed = JSON.parse(cleaned) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error('Existing MCP config JSON root must be an object.');
     }
     root = { ...(parsed as Record<string, unknown>) };
   }
   if (
+    Object.hasOwn(root, 'mcpServers') &&
     root.mcpServers !== undefined &&
     (root.mcpServers === null ||
       typeof root.mcpServers !== 'object' ||
@@ -314,16 +474,22 @@ export function surgicalMergeJsonMcpServer(
       'Existing MCP config "mcpServers" property must be a JSON object; refusing to wipe non-object value.',
     );
   }
-  const existingServers = root.mcpServers
-    ? { ...(root.mcpServers as Record<string, unknown>) }
-    : {};
+  const existingServers: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  if (Object.hasOwn(root, 'mcpServers') && root.mcpServers && typeof root.mcpServers === 'object') {
+    for (const [k, v] of Object.entries(root.mcpServers as Record<string, unknown>)) {
+      if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
+        existingServers[k] = v;
+      }
+    }
+  }
   existingServers[serverKey] = serverEntry;
-  root.mcpServers = existingServers;
+  root.mcpServers = { ...existingServers };
   return `${JSON.stringify(root, null, 2)}\n`;
 }
 
 export function initAgentProject(options: InitAgentOptions): InitAgentResult {
-  const targetDir = path.resolve(options.targetDir);
+  const targetDir = validateSafeWorkspaceRoot(options.targetDir);
+  assertNoSymlinkComponents(targetDir);
   fs.mkdirSync(targetDir, { recursive: true });
 
   const candidates: Array<{
@@ -349,7 +515,7 @@ export function initAgentProject(options: InitAgentOptions): InitAgentResult {
         : undefined;
     const serverEntry: Record<string, unknown> = {
       command: invocation.command,
-      args: [...invocation.stdioArgs],
+      args: [...invocation.stdioArgs, '--workspace-root', targetDir],
       ...(envBlock ? { env: envBlock } : {}),
     };
     candidates.push({
@@ -365,9 +531,21 @@ export function initAgentProject(options: InitAgentOptions): InitAgentResult {
   const files: InitAgentFileAction[] = [];
   for (const item of candidates) {
     const fullPath = path.join(targetDir, item.file);
-    // Reject symlinks escaping targetDir before reading or writing
+    // Reject any symlinks inside targetDir before reading or writing (P0-PX-1)
     assertPathContainedInRoot(fullPath, targetDir);
-    const existed = fs.existsSync(fullPath);
+    let existed = false;
+    try {
+      const st = fs.lstatSync(fullPath);
+      if (st.isSymbolicLink()) {
+        throw new Error(`SYMLINK_REFUSED: Refusing symlink "${fullPath}".`);
+      }
+      existed = true;
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('SYMLINK_REFUSED:')) {
+        throw err;
+      }
+      existed = false;
+    }
     if (existed && !options.force) {
       files.push({
         file: item.file,
@@ -382,13 +560,15 @@ export function initAgentProject(options: InitAgentOptions): InitAgentResult {
     const finalContent =
       existed && item.surgicalJsonMergeEntry
         ? surgicalMergeJsonMcpServer(
-            fs.readFileSync(fullPath, 'utf8'),
+            readRegularFileNoFollow(fullPath).toString('utf8'),
             'pixelogy',
             item.surgicalJsonMergeEntry,
           )
         : item.content;
 
     const res = writeFileAtomicWithBackup(fullPath, finalContent, {
+      dirMode: 0o700,
+      fileMode: item.file === '.mcp.json' ? 0o600 : 0o644,
       validate: item.validate,
       allowedRootDir: targetDir,
     });
@@ -444,18 +624,42 @@ export function isProjectScopedHost(host: AgentHost): boolean {
 export function installAgentHosts(options: InstallAgentOptions): InstallAgentResult {
   const scope = options.scope ?? 'user';
   const dryRun = Boolean(options.dryRun);
+  const allowFollowSymlinks = Boolean(options.allowFollowSymlinks);
   const privacyTier: PrivacyTier = options.privacyTier ?? 'open_local_default';
   const explicitPrivacy = Boolean(options.explicitPrivacy);
   const homeDir = path.resolve(options.homeDir ?? os.homedir());
   const cwd = path.resolve(options.cwd ?? process.cwd());
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
+
+  if (scope === 'project') {
+    validateSafeWorkspaceRoot(cwd, homeDir);
+  }
+  const effectiveWorkspaceRoot = options.workspaceRoot
+    ? validateSafeWorkspaceRoot(options.workspaceRoot, homeDir)
+    : scope === 'project'
+      ? cwd
+      : validateSafeWorkspaceRoot(path.join(homeDir, 'OSI-Vault'), homeDir);
+
+  if (!dryRun && !fs.existsSync(effectiveWorkspaceRoot)) {
+    assertNoSymlinkComponents(effectiveWorkspaceRoot);
+    fs.mkdirSync(effectiveWorkspaceRoot, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') {
+      try {
+        fs.chmodSync(effectiveWorkspaceRoot, 0o700);
+      } catch {
+        // ignore on restricted filesystems
+      }
+    }
+  }
+
   const invocation = resolveMcpCommandInvocation({
     explicitCommand: options.command,
     env,
     platform,
   });
   const command = invocation.command;
+  const scopedStdioArgs = [...invocation.stdioArgs, '--workspace-root', effectiveWorkspaceRoot];
 
   if (scope === 'project' && options.host !== 'all' && !isProjectScopedHost(options.host)) {
     throw new Error(
@@ -473,7 +677,7 @@ export function installAgentHosts(options: InstallAgentOptions): InstallAgentRes
 
   const stdioServerEntry: Record<string, unknown> = {
     command,
-    args: [...invocation.stdioArgs],
+    args: scopedStdioArgs,
     ...(envMap ? { env: envMap } : {}),
   };
 
@@ -520,12 +724,28 @@ export function installAgentHosts(options: InstallAgentOptions): InstallAgentRes
         }
       }
 
-      if (scope === 'project') {
-        assertPathContainedInRoot(configPath, cwd);
-      }
+      const allowedRootDir =
+        scope === 'project' ? cwd : path.dirname(configPath).startsWith(homeDir) ? homeDir : path.dirname(configPath);
+      assertPathContainedInRoot(configPath, allowedRootDir, { allowFollowSymlinks });
 
-      const existed = fs.existsSync(configPath);
-      const existingText = existed ? fs.readFileSync(configPath, 'utf8') : null;
+      let existed = false;
+      try {
+        const st = fs.lstatSync(configPath);
+        if (st.isSymbolicLink() && !allowFollowSymlinks) {
+          throw new Error(`SYMLINK_REFUSED: Refusing symlink config target "${configPath}".`);
+        }
+        existed = allowFollowSymlinks ? fs.existsSync(configPath) : true;
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith('SYMLINK_REFUSED:')) {
+          throw err;
+        }
+        existed = false;
+      }
+      const existingText = existed
+        ? allowFollowSymlinks
+          ? fs.readFileSync(configPath, 'utf8')
+          : readRegularFileNoFollow(configPath).toString('utf8')
+        : null;
       const merged = surgicalMergeJsonMcpServer(existingText, 'pixelogy', stdioServerEntry);
 
       if (dryRun) {
@@ -544,7 +764,9 @@ export function installAgentHosts(options: InstallAgentOptions): InstallAgentRes
       } else {
         const writeRes = writeFileAtomicWithBackup(configPath, merged, {
           dirMode: 0o700,
-          ...(scope === 'user' ? { fileMode: 0o600 } : { allowedRootDir: cwd }),
+          fileMode: 0o600,
+          allowedRootDir,
+          allowFollowSymlinks,
           validate: (s) => {
             JSON.parse(s);
           },
@@ -573,15 +795,30 @@ export function installAgentHosts(options: InstallAgentOptions): InstallAgentRes
           ? path.join(cwd, '.codex', 'config.toml')
           : path.join(codexHome, 'config.toml');
 
-      if (scope === 'project') {
-        assertPathContainedInRoot(configPath, cwd);
-      }
+      const allowedRootDir = scope === 'project' ? cwd : codexHome.startsWith(homeDir) ? homeDir : codexHome;
+      assertPathContainedInRoot(configPath, allowedRootDir, { allowFollowSymlinks });
 
-      const existed = fs.existsSync(configPath);
-      const existingToml = existed ? fs.readFileSync(configPath, 'utf8') : '';
+      let existed = false;
+      try {
+        const st = fs.lstatSync(configPath);
+        if (st.isSymbolicLink() && !allowFollowSymlinks) {
+          throw new Error(`SYMLINK_REFUSED: Refusing symlink config target "${configPath}".`);
+        }
+        existed = allowFollowSymlinks ? fs.existsSync(configPath) : true;
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith('SYMLINK_REFUSED:')) {
+          throw err;
+        }
+        existed = false;
+      }
+      const existingToml = existed
+        ? allowFollowSymlinks
+          ? fs.readFileSync(configPath, 'utf8')
+          : readRegularFileNoFollow(configPath).toString('utf8')
+        : '';
       const mergedToml = mergeCodexTomlMcpServer(existingToml, 'pixelogy', {
         command,
-        args: [...invocation.stdioArgs],
+        args: scopedStdioArgs,
         env: envMap,
         ...(explicitPrivacy && privacyTier === 'open_local_default'
           ? { removeEnvKeys: ['PIXELOGY_PRIVACY_MODE'] }
@@ -604,7 +841,9 @@ export function installAgentHosts(options: InstallAgentOptions): InstallAgentRes
       } else {
         const writeRes = writeFileAtomicWithBackup(configPath, mergedToml, {
           dirMode: 0o700,
-          ...(scope === 'user' ? { fileMode: 0o600 } : { allowedRootDir: cwd }),
+          fileMode: 0o600,
+          allowedRootDir,
+          allowFollowSymlinks,
           validate: validateTomlStructure,
         });
         actions.push({
@@ -635,12 +874,13 @@ export function installAgentHosts(options: InstallAgentOptions): InstallAgentRes
       }
 
       const cardPath = path.join(homeDir, '.pixelogy', 'chatgpt-connector-card.json');
+      assertPathContainedInRoot(cardPath, homeDir, { allowFollowSymlinks });
       const connectorCard = {
         schemaVersion: 'pixelogy-chatgpt-connector-v1',
         host: 'chatgpt',
         transport: 'streamable_http',
         endpointUrl: `http://127.0.0.1:${BIOSUITE_PORTS.pixelogy}/mcp`,
-        startCommand: `${command} ${invocation.httpArgsPrefix.join(' ')} --port ${BIOSUITE_PORTS.pixelogy} --privacy ${privacyFlagSlug(privacyTier)}`,
+        startCommand: `${command} ${invocation.httpArgsPrefix.join(' ')} --port ${BIOSUITE_PORTS.pixelogy} --privacy ${privacyFlagSlug(privacyTier)} --workspace-root ${JSON.stringify(effectiveWorkspaceRoot)}`,
         auth: {
           type: 'bearer',
           tokenFile: path.join(homeDir, '.pixelogy', 'mcp-token'),
@@ -675,6 +915,8 @@ export function installAgentHosts(options: InstallAgentOptions): InstallAgentRes
         const writeRes = writeFileAtomicWithBackup(cardPath, serialized, {
           dirMode: 0o700,
           fileMode: 0o600,
+          allowedRootDir: homeDir,
+          allowFollowSymlinks,
           validate: (s) => {
             JSON.parse(s);
           },
@@ -696,6 +938,7 @@ export function installAgentHosts(options: InstallAgentOptions): InstallAgentRes
 
     if (host === 'ollama') {
       const bridgePath = path.join(homeDir, '.pixelogy', 'ollama-bridge.json');
+      assertPathContainedInRoot(bridgePath, homeDir, { allowFollowSymlinks });
       // Respect user's explicit --privacy tier (never upgrade metrics_only to airgapped,
       // which would re-enable pixel egress to local Ollama). Only default Ollama to
       // airgapped_local_only when no explicit privacy tier was requested.
@@ -725,7 +968,7 @@ export function installAgentHosts(options: InstallAgentOptions): InstallAgentRes
         mcpServer: {
           transport: 'stdio',
           command,
-          args: [...invocation.stdioArgs, '--privacy', ollamaSlug],
+          args: [...scopedStdioArgs, '--privacy', ollamaSlug],
           env: ollamaEnv,
         },
       };
@@ -749,6 +992,8 @@ export function installAgentHosts(options: InstallAgentOptions): InstallAgentRes
         const writeRes = writeFileAtomicWithBackup(bridgePath, serialized, {
           dirMode: 0o700,
           fileMode: 0o600,
+          allowedRootDir: homeDir,
+          allowFollowSymlinks,
           validate: (s) => {
             JSON.parse(s);
           },

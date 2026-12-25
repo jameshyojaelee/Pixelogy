@@ -35,30 +35,38 @@ pub struct OmeMetadata {
     pub plane_exposures_ms: BTreeMap<(usize, usize, usize), f64>,
 }
 
-fn convert_length_to_um(value: f64, unit: &str) -> (f64, String) {
-    match unit.trim() {
-        "µm" | "μm" | "um" | "micron" | "microns" | "micrometer" | "micrometers" | "µ" | "μ" => {
-            (value, "µm".to_string())
-        }
-        "nm" | "nanometer" | "nanometers" => (value / 1_000.0, "µm".to_string()),
-        "mm" | "millimeter" | "millimeters" => (value * 1_000.0, "µm".to_string()),
-        "cm" | "centimeter" | "centimeters" => (value * 10_000.0, "µm".to_string()),
-        "m" | "meter" | "meters" => (value * 1_000_000.0, "µm".to_string()),
-        "Å" | "A" | "angstrom" | "angstroms" => (value / 10_000.0, "µm".to_string()),
-        "" => (value, "µm".to_string()),
-        other => (value, other.to_string()),
+fn convert_length_to_um(value: f64, unit: &str) -> Option<f64> {
+    if !value.is_finite() || value <= 0.0 {
+        return None;
     }
+    let converted = match unit.trim() {
+        "µm" | "μm" | "um" | "micron" | "microns" | "micrometer" | "micrometers" | "µ" | "μ" => {
+            value
+        }
+        "nm" | "nanometer" | "nanometers" => value / 1_000.0,
+        "mm" | "millimeter" | "millimeters" => value * 1_000.0,
+        "cm" | "centimeter" | "centimeters" => value * 10_000.0,
+        "m" | "meter" | "meters" => value * 1_000_000.0,
+        "Å" | "A" | "angstrom" | "angstroms" => value / 10_000.0,
+        // Non-physical units ("pixel", "px", "reference frame", empty, or unknown) are uncalibrated (P1-PX-1).
+        _ => return None,
+    };
+    (converted.is_finite() && converted > 0.0).then_some(converted)
 }
 
-fn convert_time_to_s(value: f64, unit: &str) -> f64 {
-    match unit.trim() {
-        "s" | "sec" | "second" | "seconds" | "" => value,
+fn convert_time_to_s(value: f64, unit: &str) -> Option<f64> {
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    let converted = match unit.trim() {
+        "s" | "sec" | "second" | "seconds" => value,
         "ms" | "millisecond" | "milliseconds" => value / 1_000.0,
-        "µs" | "us" | "microsecond" | "microseconds" => value / 1_000_000.0,
+        "µs" | "μs" | "us" | "microsecond" | "microseconds" => value / 1_000_000.0,
         "min" | "minute" | "minutes" => value * 60.0,
         "h" | "hr" | "hour" | "hours" => value * 3_600.0,
-        _ => value,
-    }
+        _ => return None,
+    };
+    (converted.is_finite() && converted > 0.0).then_some(converted)
 }
 
 fn parse_ome_color_hex(raw: &str) -> Option<String> {
@@ -151,7 +159,6 @@ impl OmeParseState {
                     self.size_t = v.max(1);
                 }
 
-                let mut resolved_unit: Option<String> = None;
                 if let Some(px) = attrs
                     .get("PhysicalSizeX")
                     .and_then(|s| s.parse::<f64>().ok())
@@ -160,9 +167,7 @@ impl OmeParseState {
                         .get("PhysicalSizeXUnit")
                         .map(String::as_str)
                         .unwrap_or("µm");
-                    let (val, unit) = convert_length_to_um(px, u);
-                    self.calibration.size_x = Some(val);
-                    resolved_unit = Some(unit);
+                    self.calibration.size_x = convert_length_to_um(px, u);
                 }
                 if let Some(py) = attrs
                     .get("PhysicalSizeY")
@@ -172,11 +177,7 @@ impl OmeParseState {
                         .get("PhysicalSizeYUnit")
                         .map(String::as_str)
                         .unwrap_or("µm");
-                    let (val, unit) = convert_length_to_um(py, u);
-                    self.calibration.size_y = Some(val);
-                    if resolved_unit.as_deref() != Some("µm") {
-                        resolved_unit = Some(unit);
-                    }
+                    self.calibration.size_y = convert_length_to_um(py, u);
                 }
                 if let Some(pz) = attrs
                     .get("PhysicalSizeZ")
@@ -186,13 +187,14 @@ impl OmeParseState {
                         .get("PhysicalSizeZUnit")
                         .map(String::as_str)
                         .unwrap_or("µm");
-                    let (val, unit) = convert_length_to_um(pz, u);
-                    self.calibration.size_z = Some(val);
-                    if resolved_unit.is_none() {
-                        resolved_unit = Some(unit);
-                    }
+                    self.calibration.size_z = convert_length_to_um(pz, u);
                 }
-                self.calibration.unit = resolved_unit.unwrap_or_else(|| "µm".to_string());
+                self.calibration.unit = "µm".to_string();
+                if self.calibration.size_x.is_none() && self.calibration.size_y.is_none() {
+                    self.calibration.source = "uncalibrated".to_string();
+                } else {
+                    self.calibration.source = "ome_xml".to_string();
+                }
                 if let Some(ti) = attrs
                     .get("TimeIncrement")
                     .and_then(|s| s.parse::<f64>().ok())
@@ -201,7 +203,7 @@ impl OmeParseState {
                         .get("TimeIncrementUnit")
                         .map(String::as_str)
                         .unwrap_or("s");
-                    self.calibration.time_increment_s = Some(convert_time_to_s(ti, u));
+                    self.calibration.time_increment_s = convert_time_to_s(ti, u);
                 }
             }
             "Channel" if self.in_first_image => {
@@ -289,9 +291,10 @@ impl OmeParseState {
                         .get("ExposureTimeUnit")
                         .map(String::as_str)
                         .unwrap_or("s");
-                    let exp_ms = convert_time_to_s(exp, u) * 1_000.0;
-                    self.plane_exposures_ms
-                        .insert((the_c, the_z, the_t), exp_ms);
+                    if let Some(exp_s) = convert_time_to_s(exp, u) {
+                        self.plane_exposures_ms
+                            .insert((the_c, the_z, the_t), exp_s * 1_000.0);
+                    }
                 }
             }
             _ => {}
@@ -718,12 +721,83 @@ fn safe_sibling_basename(raw: &str) -> Option<&str> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_regular_file_no_follow(
+    path: &std::path::Path,
+) -> Result<(std::fs::File, u64), CodecError> {
+    let lmeta = std::fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() {
+        return Err(CodecError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("SYMLINK_REFUSED: Refusing to open symlink: {}", path.display()),
+        )));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        const NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+        #[cfg(all(target_os = "linux", not(any(target_arch = "arm", target_arch = "aarch64"))))]
+        const NOFOLLOW_NONBLOCK: i32 = 0x20000 | 0x0800;
+        #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+        const NOFOLLOW_NONBLOCK: i32 = 0x10000 | 0x0800;
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "linux"
+        )))]
+        const NOFOLLOW_NONBLOCK: i32 = 0;
+        opts.custom_flags(NOFOLLOW_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(CodecError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Refusing to read non-regular file: {}", path.display()),
+        )));
+    }
+    Ok((file, meta.len()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_bounded_regular_file(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CodecError> {
+    use std::io::Read;
+    let (file, file_len) = open_regular_file_no_follow(path)?;
+    if file_len > max_bytes as u64 {
+        return Err(CodecError::OutOfBounds);
+    }
+    let mut bytes = Vec::with_capacity(file_len.min(4 * 1024 * 1024) as usize);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(CodecError::OutOfBounds);
+    }
+    Ok(bytes)
+}
+
 /// Decode an OME-TIFF from disk, automatically loading any sibling companion files referenced by
 /// `<TiffData><UUID FileName="..."/></TiffData>` in the same directory (strictly basename-only,
 /// zero path traversal, bounded by `MAX_DECODED_IMAGE_BYTES` and `MAX_PLANES`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn decode_ome_tiff_path(path: &std::path::Path) -> Result<DecodedImage, CodecError> {
-    let bytes = std::fs::read(path)?;
+    let bytes = read_bounded_regular_file(path, MAX_DECODED_IMAGE_BYTES)?;
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -800,43 +874,23 @@ pub fn decode_ome_tiff_path(path: &std::path::Path) -> Result<DecodedImage, Code
             };
             if !companion_cache.contains_key(safe_base) {
                 let sibling_path = parent_dir.join(safe_base);
-                let loaded_opt = if let Ok(canon_sibling) = std::fs::canonicalize(&sibling_path) {
-                    if canon_sibling.starts_with(&canon_parent) {
-                        match std::fs::File::open(&canon_sibling) {
-                            Ok(file) => {
-                                let meta_ok = file.metadata().ok().filter(|m| m.is_file());
-                                let file_len = meta_ok
-                                    .as_ref()
-                                    .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))
-                                    .unwrap_or(usize::MAX);
-                                let remaining = MAX_DECODED_IMAGE_BYTES
-                                    .saturating_sub(companion_raw_bytes_loaded);
-                                if meta_ok.is_some() && file_len <= remaining {
-                                    use std::io::Read;
-                                    let mut sib_bytes = Vec::new();
-                                    match file
-                                        .take((remaining as u64).saturating_add(1))
-                                        .read_to_end(&mut sib_bytes)
-                                    {
-                                        Ok(_) if sib_bytes.len() <= remaining => {
-                                            match TiffDocument::parse(&sib_bytes) {
-                                                Ok(sib_doc) => {
-                                                    companion_raw_bytes_loaded =
-                                                        companion_raw_bytes_loaded
-                                                            .saturating_add(sib_bytes.len());
-                                                    loaded_companions.push(safe_base.to_string());
-                                                    Some((sib_bytes, sib_doc))
-                                                }
-                                                Err(_) => None,
-                                            }
-                                        }
-                                        _ => None,
-                                    }
-                                } else {
-                                    None
+                let remaining = MAX_DECODED_IMAGE_BYTES.saturating_sub(companion_raw_bytes_loaded);
+                let loaded_opt = if let Ok(sib_bytes) =
+                    read_bounded_regular_file(&sibling_path, remaining)
+                {
+                    if let Ok(canon_sibling) = std::fs::canonicalize(&sibling_path) {
+                        if canon_sibling.starts_with(&canon_parent) {
+                            match TiffDocument::parse(&sib_bytes) {
+                                Ok(sib_doc) => {
+                                    companion_raw_bytes_loaded =
+                                        companion_raw_bytes_loaded.saturating_add(sib_bytes.len());
+                                    loaded_companions.push(safe_base.to_string());
+                                    Some((sib_bytes, sib_doc))
                                 }
+                                Err(_) => None,
                             }
-                            Err(_) => None,
+                        } else {
+                            None
                         }
                     } else {
                         None

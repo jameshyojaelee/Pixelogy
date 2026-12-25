@@ -352,14 +352,19 @@ describe('SigCurve Bridge (:47841): Anti-Pseudoreplication SuperPlots, .pzfx & 4
     expect(xyFallbackXml).toContain('<d>15</d>');
     expect(xyFallbackXml).toContain('<YColumn Width="100" Decimals="4" Subcolumns="1">\n      <Title>Fluorescence</Title>');
 
-    // 6. yUnits: null is accepted cleanly through SigCurveHandoffV1Schema
+    // 6. yUnits: null is normalized to omitted/undefined so SigCurve's strict SuiteHandoffPayloadSchema parses cleanly (P0-XS-5)
     const nullUnits = buildSigCurveHandoff({
       studyTitle: 'Null Units Check',
       yTitle: 'Ratio',
       yUnits: null,
       observations: SAMPLE_OBSERVATIONS,
     });
-    expect(nullUnits.payload.tables[0]!.yUnits).toBeNull();
+    expect(nullUnits.payload.tables[0]!.yUnits).toBeUndefined();
+    expect(
+      nullUnits.payload.conditionAssignments.every(
+        (ca) => !Object.hasOwn(ca, 'technicalReplicateId'),
+      ),
+    ).toBe(true);
 
     // 7. Single-column XY table with non-numeric rowTitles does NOT duplicate columns[0] as both XColumn and YColumn
     const singleColXy = generatePzfxXml(

@@ -365,7 +365,7 @@ pub fn inspect_pyramid_levels_bytes(
 pub fn inspect_pyramid_levels_path(
     path: &std::path::Path,
 ) -> Result<Vec<PyramidLevelInfo>, CodecError> {
-    let mut file = std::fs::File::open(path)?;
+    let (mut file, _) = crate::ome::open_regular_file_no_follow(path)?;
     let mut magic = [0u8; 16];
     let n = file.read(&mut magic)?;
     if is_tiff_magic(&magic[..n]) {
@@ -931,7 +931,7 @@ pub fn read_pyramid_tile_path(
         return Err(CodecError::OutOfBounds);
     }
 
-    let mut file = std::fs::File::open(path)?;
+    let (mut file, _) = crate::ome::open_regular_file_no_follow(path)?;
     let mut magic = [0u8; 16];
     let n = file.read(&mut magic)?;
     if is_tiff_magic(&magic[..n]) {

@@ -113,6 +113,12 @@ export function sha256Hex(input: string | Uint8Array): string {
  * Deterministic canonical JSON stringification with recursively sorted object keys.
  */
 export function canonicalJson(value: unknown): string {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new Error('RFC 8785 canonicalJson forbids NaN and Infinity.');
+    }
+    return Object.is(value, -0) ? '0' : JSON.stringify(value);
+  }
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value);
   }
@@ -120,7 +126,7 @@ export function canonicalJson(value: unknown): string {
     return `[${value.map((item) => (item === undefined ? 'null' : canonicalJson(item))).join(',')}]`;
   }
   const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).sort();
+  const keys = Object.keys(obj).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const parts: string[] = [];
   for (const key of keys) {
     const v = obj[key];

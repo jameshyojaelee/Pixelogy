@@ -193,6 +193,127 @@ export function rotateMcpToken(pixelogyHomeDir?: string): { token: string; token
   return ensureMcpToken(pixelogyHomeDir, { rotate: true });
 }
 
+const MACOS_SYSTEM_ALIASES = new Set(['/var', '/tmp', '/etc']);
+
+/**
+ * Rejects any live or dangling symlink along `targetPath` (from `stopAtDir` down to leaf)
+ * using `fs.lstatSync` (P0-PX-1).
+ */
+export function assertNoSymlinkComponentsMcp(targetPath: string, stopAtDir?: string): void {
+  const resolved = path.resolve(targetPath);
+  const stopResolved = stopAtDir ? path.resolve(stopAtDir) : undefined;
+  const parsed = path.parse(resolved);
+  const parts = resolved
+    .slice(parsed.root.length)
+    .split(path.sep)
+    .filter((p) => p.length > 0);
+  let cur = parsed.root;
+  for (const seg of parts) {
+    cur = path.join(cur, seg);
+    if (process.platform === 'darwin' && MACOS_SYSTEM_ALIASES.has(cur)) continue;
+    if (
+      stopResolved &&
+      cur.length < stopResolved.length &&
+      stopResolved.startsWith(`${cur}${path.sep}`)
+    ) {
+      continue;
+    }
+    try {
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        throw new Error(
+          `SYMLINK_REFUSED: Refusing symlink component "${cur}" while accessing "${targetPath}".`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('SYMLINK_REFUSED:')) throw err;
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw err;
+    }
+  }
+}
+
+/**
+ * Atomically writes `content` to `targetPath` (`0600` file, `0700` newly created directories)
+ * using `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW` and refusing any symlink target or ancestor (P0-PX-1).
+ */
+export function writeAtomicPrivate0600(
+  targetPath: string,
+  content: string,
+  options?: { dirMode?: number; stopAtDir?: string },
+): void {
+  const resolved = path.resolve(targetPath);
+  const dirMode = options?.dirMode ?? 0o700;
+  assertNoSymlinkComponentsMcp(resolved, options?.stopAtDir);
+
+  const parentDir = path.dirname(resolved);
+  const parsed = path.parse(parentDir);
+  let cur = parsed.root;
+  for (const seg of parentDir.slice(parsed.root.length).split(path.sep).filter(Boolean)) {
+    cur = path.join(cur, seg);
+    if (process.platform === 'darwin' && MACOS_SYSTEM_ALIASES.has(cur)) continue;
+    try {
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`SYMLINK_REFUSED: Refusing symlink or non-directory ancestor "${cur}".`);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('SYMLINK_REFUSED:')) throw err;
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        fs.mkdirSync(cur, { mode: dirMode });
+        enforceOwnerOnlyDirMode(cur);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  try {
+    const existing = fs.lstatSync(resolved);
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new Error(`SYMLINK_REFUSED: Refusing to overwrite symlink or non-regular file "${resolved}".`);
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('SYMLINK_REFUSED:')) throw err;
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+
+  const createFlags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0);
+  const tmpPath = `${resolved}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+  try {
+    const fd = fs.openSync(tmpPath, createFlags, 0o600);
+    try {
+      if (process.platform !== 'win32') {
+        fs.fchmodSync(fd, 0o600);
+      }
+      fs.writeFileSync(fd, content, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    try {
+      const preRename = fs.lstatSync(resolved);
+      if (preRename.isSymbolicLink()) {
+        throw new Error(`SYMLINK_REFUSED: Target "${resolved}" became a symlink before rename.`);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('SYMLINK_REFUSED:')) throw err;
+    }
+    fs.renameSync(tmpPath, resolved);
+  } catch (err) {
+    try {
+      if (fs.lstatSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
 export function writeDesktopRuntimeFile(params: {
   pixelogyHomeDir?: string;
   port: number;
@@ -202,8 +323,7 @@ export function writeDesktopRuntimeFile(params: {
 }): { runtimePath: string; runtime: DesktopRuntimeFile } {
   const homeDir = resolvePixelogyHomeDir(params.pixelogyHomeDir);
   const runtimePath = path.join(homeDir, 'desktop-runtime.json');
-  fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
-  enforceOwnerOnlyDirMode(homeDir);
+  assertNoSymlinkComponentsMcp(runtimePath);
 
   const runtime: DesktopRuntimeFile = DesktopRuntimeFileSchema.parse({
     version: 1,
@@ -225,21 +345,8 @@ export function writeDesktopRuntimeFile(params: {
     ],
   });
 
-  const tmpPath = `${runtimePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
-  try {
-    fs.writeFileSync(tmpPath, `${JSON.stringify(runtime, null, 2)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
-    fs.renameSync(tmpPath, runtimePath);
-  } catch (err) {
-    try {
-      fs.unlinkSync(tmpPath);
-    } catch {
-      // ignore cleanup error
-    }
-    throw err;
-  }
+  writeAtomicPrivate0600(runtimePath, `${JSON.stringify(runtime, null, 2)}\n`);
+  enforceOwnerOnlyDirMode(homeDir);
   enforceOwnerOnlyMode(runtimePath);
 
   return { runtimePath, runtime };
@@ -248,10 +355,11 @@ export function writeDesktopRuntimeFile(params: {
 export function removeDesktopRuntimeFile(pixelogyHomeDir?: string, expectedPid = process.pid): void {
   const homeDir = resolvePixelogyHomeDir(pixelogyHomeDir);
   const runtimePath = path.join(homeDir, 'desktop-runtime.json');
-  if (!fs.existsSync(runtimePath)) {
-    return;
-  }
   try {
+    const lst = fs.lstatSync(runtimePath);
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      return;
+    }
     const raw = JSON.parse(fs.readFileSync(runtimePath, 'utf8')) as { pid?: number };
     if (raw.pid === undefined || raw.pid === expectedPid) {
       fs.unlinkSync(runtimePath);

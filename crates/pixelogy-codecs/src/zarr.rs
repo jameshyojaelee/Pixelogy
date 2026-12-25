@@ -16,35 +16,61 @@ use zarrs::group::Group;
 use zarrs_storage::store::MemoryStore;
 use zarrs_storage::{ReadableStorageTraits, StoreKey, WritableStorageTraits};
 
-fn space_unit_to_um_factor(unit: &Option<AxisUnit>) -> (f64, String) {
+fn space_unit_to_um_factor(unit: &Option<AxisUnit>) -> Option<f64> {
     match unit {
         Some(AxisUnit::Space(u)) => match u {
-            AxisUnitSpace::Micrometer => (1.0, "µm".to_string()),
-            AxisUnitSpace::Nanometer => (1e-3, "µm".to_string()),
-            AxisUnitSpace::Millimeter => (1e3, "µm".to_string()),
-            AxisUnitSpace::Centimeter => (1e4, "µm".to_string()),
-            AxisUnitSpace::Meter => (1e6, "µm".to_string()),
-            AxisUnitSpace::Angstrom => (1e-4, "µm".to_string()),
-            _ => (1.0, "µm".to_string()),
+            AxisUnitSpace::Micrometer => Some(1.0),
+            AxisUnitSpace::Nanometer => Some(1e-3),
+            AxisUnitSpace::Millimeter => Some(1e3),
+            AxisUnitSpace::Centimeter => Some(1e4),
+            AxisUnitSpace::Meter => Some(1e6),
+            AxisUnitSpace::Angstrom => Some(1e-4),
+            AxisUnitSpace::Picometer => Some(1e-6),
+            AxisUnitSpace::Femtometer => Some(1e-9),
+            AxisUnitSpace::Decimeter => Some(1e5),
+            AxisUnitSpace::Kilometer => Some(1e9),
+            AxisUnitSpace::Inch => Some(25_400.0),
+            AxisUnitSpace::Foot => Some(304_800.0),
+            AxisUnitSpace::Yard => Some(914_400.0),
+            AxisUnitSpace::Mile => Some(1_609_344_000.0),
+            _ => None,
         },
-        Some(AxisUnit::Custom(s)) => (1.0, s.clone()),
-        _ => (1.0, "µm".to_string()),
+        Some(AxisUnit::Custom(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "µm" | "μm" | "um" | "micron" | "microns" | "micrometer" | "micrometers" | "µ"
+            | "μ" => Some(1.0),
+            "nm" | "nanometer" | "nanometers" => Some(1e-3),
+            "mm" | "millimeter" | "millimeters" => Some(1e3),
+            "cm" | "centimeter" | "centimeters" => Some(1e4),
+            "m" | "meter" | "meters" => Some(1e6),
+            "å" | "angstrom" | "angstroms" => Some(1e-4),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
-fn time_unit_to_s_factor(unit: &Option<AxisUnit>) -> f64 {
+fn time_unit_to_s_factor(unit: &Option<AxisUnit>) -> Option<f64> {
     match unit {
         Some(AxisUnit::Time(u)) => match u {
-            AxisUnitTime::Second => 1.0,
-            AxisUnitTime::Millisecond => 1e-3,
-            AxisUnitTime::Microsecond => 1e-6,
-            AxisUnitTime::Nanosecond => 1e-9,
-            AxisUnitTime::Minute => 60.0,
-            AxisUnitTime::Hour => 3_600.0,
-            AxisUnitTime::Day => 86_400.0,
-            _ => 1.0,
+            AxisUnitTime::Second => Some(1.0),
+            AxisUnitTime::Millisecond => Some(1e-3),
+            AxisUnitTime::Microsecond => Some(1e-6),
+            AxisUnitTime::Nanosecond => Some(1e-9),
+            AxisUnitTime::Minute => Some(60.0),
+            AxisUnitTime::Hour => Some(3_600.0),
+            AxisUnitTime::Day => Some(86_400.0),
+            _ => None,
         },
-        _ => 1.0,
+        Some(AxisUnit::Custom(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "s" | "sec" | "second" | "seconds" => Some(1.0),
+            "ms" | "millisecond" | "milliseconds" => Some(1e-3),
+            "µs" | "μs" | "us" | "microsecond" | "microseconds" => Some(1e-6),
+            "ns" | "nanosecond" | "nanoseconds" => Some(1e-9),
+            "min" | "minute" | "minutes" => Some(60.0),
+            "h" | "hr" | "hour" | "hours" => Some(3_600.0),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -408,37 +434,48 @@ where
         return Err(CodecError::OutOfBounds);
     }
 
-    // Physical calibration from dataset[0] scale * global multiscale scale
-    let mut scale = extract_scale_vec(&datasets[0].coordinate_transformations)
-        .unwrap_or_else(|| vec![1.0; axes.len()]);
-    if let Some(gct) = &global_ct {
-        if let Some(gscale) = extract_scale_vec(gct) {
-            for (s, gs) in scale.iter_mut().zip(gscale.iter()) {
-                *s *= *gs;
+    // Physical calibration from dataset[0] scale * global multiscale scale (never fabricate 1.0 µm/px
+    // when scale or physical axis unit is missing / "pixel" / non-positive — P1-PX-1).
+    let ds_scale = extract_scale_vec(&datasets[0].coordinate_transformations);
+    let global_scale = global_ct.as_ref().and_then(|gct| extract_scale_vec(gct));
+    let scale: Option<Vec<f64>> = match (ds_scale, global_scale) {
+        (Some(mut ds), Some(gs)) => {
+            for (s, g) in ds.iter_mut().zip(gs.iter()) {
+                *s *= *g;
             }
+            Some(ds)
         }
-    }
+        (Some(ds), None) => Some(ds),
+        (None, Some(gs)) => Some(gs),
+        (None, None) => None,
+    };
 
-    let (x_factor, unit_str) = space_unit_to_um_factor(&axes[x_idx].unit);
-    let (y_factor, _) = space_unit_to_um_factor(&axes[y_idx].unit);
-    let size_x_phys = scale.get(x_idx).map(|&v| v * x_factor);
-    let size_y_phys = scale.get(y_idx).map(|&v| v * y_factor);
-    let size_z_phys = axis_z.and_then(|zi| {
-        let (zf, _) = space_unit_to_um_factor(&axes[zi].unit);
-        scale.get(zi).map(|&v| v * zf)
-    });
-    let time_inc_s = axis_t.and_then(|ti| {
-        let tf = time_unit_to_s_factor(&axes[ti].unit);
-        scale.get(ti).map(|&v| v * tf)
-    });
+    let valid_scaled = |idx: usize, factor: Option<f64>| -> Option<f64> {
+        let f = factor?;
+        let raw = scale.as_ref().and_then(|sc| sc.get(idx).copied())?;
+        let phys = raw * f;
+        (raw.is_finite() && raw > 0.0 && phys.is_finite() && phys > 0.0).then_some(phys)
+    };
+
+    let size_x_phys = valid_scaled(x_idx, space_unit_to_um_factor(&axes[x_idx].unit));
+    let size_y_phys = valid_scaled(y_idx, space_unit_to_um_factor(&axes[y_idx].unit));
+    let size_z_phys =
+        axis_z.and_then(|zi| valid_scaled(zi, space_unit_to_um_factor(&axes[zi].unit)));
+    let time_inc_s =
+        axis_t.and_then(|ti| valid_scaled(ti, time_unit_to_s_factor(&axes[ti].unit)));
+    let is_calibrated = size_x_phys.is_some() || size_y_phys.is_some();
 
     let calibration = PhysicalCalibration {
         size_x: size_x_phys,
         size_y: size_y_phys,
         size_z: size_z_phys,
-        unit: unit_str,
+        unit: "µm".to_string(),
         time_increment_s: time_inc_s,
-        source: format!("ome_zarr_v{ome_version}"),
+        source: if is_calibrated {
+            format!("ome_zarr_v{ome_version}")
+        } else {
+            "uncalibrated".to_string()
+        },
     };
 
     // Channel metadata from OMERO block when available

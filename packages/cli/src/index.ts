@@ -13,6 +13,7 @@ import {
   initAgentProject,
   installAgentHosts,
   isProjectScopedHost,
+  validateSafeWorkspaceRoot,
   type AgentHost,
   type AgentHostTarget,
 } from './agent-installer.js';
@@ -93,6 +94,7 @@ const VALUE_FLAGS = new Set([
   '--dir',
   '--timeout-ms',
   '--tier',
+  '--workspace-root',
 ]);
 
 const PRIVACY_RANK: Record<PrivacyTier, number> = {
@@ -833,11 +835,16 @@ export async function runCli(argv: string[], options?: CliRunOptions): Promise<C
           step.op === 'preprocess.gaussian' ||
           step.op === 'preprocess.flatfield'
         ) {
+          const pre = mcp.applyPreprocessingStepToAsset(asset, step.op, params);
+          asset = pre.derivedAsset;
           executedSteps.push({
             stepId: step.stepId,
             op: step.op,
             ok: true,
             paramsApplied: params,
+            meanIntensityBefore: pre.meanIntensityBefore,
+            meanIntensityAfter: pre.meanIntensityAfter,
+            workingPlanesSha256: pre.workingPlanesSha256,
           });
         } else {
           // P0-PX-5: NEVER silently return ok: true for unexecuted/unsupported recipe steps!
@@ -898,6 +905,7 @@ export async function runCli(argv: string[], options?: CliRunOptions): Promise<C
         '--privacy',
         '--metrics-only',
         '--airgapped',
+        '--workspace-root',
       ]);
       if (flagErr) {
         return finish('mcp', EXIT_CODES.USAGE_OR_SCHEMA, {
@@ -910,7 +918,23 @@ export async function runCli(argv: string[], options?: CliRunOptions): Promise<C
           error: {
             code: 'INVALID_TRANSPORT',
             message:
-              'Usage: pixelogy mcp stdio|http [--port 47851] [--privacy open|metrics_only|airgapped] [--metrics-only] [--airgapped]',
+              'Usage: pixelogy mcp stdio|http [--port 47851] [--privacy open|metrics_only|airgapped] [--metrics-only] [--airgapped] [--workspace-root <dir>]',
+          },
+        });
+      }
+
+      const rawWorkspaceRoot = getStringFlag(flags, '--workspace-root');
+      let workspaceRoot: string;
+      try {
+        workspaceRoot = validateSafeWorkspaceRoot(
+          rawWorkspaceRoot ?? path.join(homeDir, 'OSI-Vault'),
+          homeDir,
+        );
+      } catch (err) {
+        return finish('mcp', EXIT_CODES.USAGE_OR_SCHEMA, {
+          error: {
+            code: 'FORBIDDEN_WORKSPACE_ROOT',
+            message: err instanceof Error ? err.message : String(err),
           },
         });
       }
@@ -942,22 +966,25 @@ export async function runCli(argv: string[], options?: CliRunOptions): Promise<C
       if (options?.mcpStarter) {
         const startedRes = await options.mcpStarter({ transport, port, privacyTier });
         return finish(`mcp.${transport}`, EXIT_CODES.OK, {
-          data: { transport, port, privacyTier, ...startedRes },
+          data: { transport, port, privacyTier, workspaceRoot, ...startedRes },
         });
       }
 
       try {
         const mcp = await loadMcpServerModule();
         if (transport === 'stdio') {
-          const handle = mcp.startMcpStdioServer({ pixelogyHomeDir, privacyTier });
+          const handle = mcp.startMcpStdioServer({ pixelogyHomeDir, privacyTier, workspaceRoot });
           await handle.closed;
-          return finish('mcp.stdio', EXIT_CODES.OK, { data: { transport: 'stdio', privacyTier } });
+          return finish('mcp.stdio', EXIT_CODES.OK, {
+            data: { transport: 'stdio', privacyTier, workspaceRoot },
+          });
         }
 
         const handle = await mcp.startMcpHttpServer({
           pixelogyHomeDir,
           port,
           privacyTier,
+          workspaceRoot,
         });
         emitErr(
           `Pixelogy MCP Streamable HTTP listening at ${handle.mcpUrl} (privacy=${handle.server.policy.tier})\n`,
@@ -1044,6 +1071,8 @@ export async function runCli(argv: string[], options?: CliRunOptions): Promise<C
         '--airgapped',
         '--dry-run',
         '--command',
+        '--workspace-root',
+        '--follow-symlinks',
       ]);
       if (flagErr) {
         return finish('install-agent', EXIT_CODES.USAGE_OR_SCHEMA, {
@@ -1091,6 +1120,8 @@ export async function runCli(argv: string[], options?: CliRunOptions): Promise<C
           dryRun: getBoolFlag(flags, '--dry-run'),
           privacyTier: privacyResolved.tier,
           explicitPrivacy: privacyResolved.explicit,
+          workspaceRoot: getStringFlag(flags, '--workspace-root'),
+          allowFollowSymlinks: getBoolFlag(flags, '--follow-symlinks'),
           command: getStringFlag(flags, '--command'),
           homeDir,
           cwd,

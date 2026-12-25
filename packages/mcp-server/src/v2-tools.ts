@@ -115,7 +115,15 @@ import {
   type VesicleNanoparticleParams,
   type ViralPlaqueParams,
 } from '@pixelogy/data';
-import type { LoadedImageAsset, PixelogyMcpState } from './engine.js';
+import {
+  assertWsiNotHeavilyDownsampled,
+  computeAssetMetrologyQc,
+  detectFlatTopClipping,
+  inferEffectiveBitCeiling,
+  type LoadedImageAsset,
+  type MetrologyQc,
+  type PixelogyMcpState,
+} from './engine.js';
 import {
   loadMcpModelCatalogModule,
   type McpModelCatalogModule,
@@ -176,6 +184,11 @@ function v2InputSchema(
   return objSchema(
     {
       ...properties,
+      allowDownsampledWsi: {
+        type: 'boolean',
+        description:
+          'Explicit opt-in required to run quantitative V2 analyses on >2x downsampled WSI (.svs) pyramid overviews.',
+      },
       includePreviewPng: {
         type: 'boolean',
         description:
@@ -190,6 +203,42 @@ function v2InputSchema(
     required,
   );
 }
+
+function closedObj(
+  properties: Record<string, unknown>,
+  required?: string[],
+  description?: string,
+): Record<string, unknown> {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    properties,
+    ...(required && required.length > 0 ? { required } : {}),
+    ...(description ? { description } : {}),
+  };
+}
+
+const SPLICE_SEAM_PARAMS_SCHEMA = closedObj({
+  min_z_score: { type: 'number' },
+  min_bg_step_sigma: { type: 'number' },
+  min_coherence: { type: 'number' },
+  border_margin_px: { type: 'integer' },
+  strip_width_px: { type: 'integer' },
+  nms_radius_px: { type: 'integer' },
+  detect_vertical: { type: 'boolean' },
+  detect_horizontal: { type: 'boolean' },
+});
+
+const PIXEL_CLASSIFIER_FEATURE_CONFIG_SCHEMA = closedObj({
+  sigmas: { type: 'array', items: { type: 'number' } },
+  include_raw: { type: 'boolean' },
+  include_sobel: { type: 'boolean' },
+  include_gaussian: { type: 'boolean' },
+  include_gradient: { type: 'boolean' },
+  include_log: { type: 'boolean' },
+  include_hessian: { type: 'boolean' },
+  include_local_std: { type: 'boolean' },
+});
 
 const READ_ONLY_LOCAL_ANNOTATIONS = {
   readOnlyHint: true,
@@ -339,9 +388,124 @@ function decodedImageToRgbF32(decoded: DecodedImageResult): {
 
 const MAX_WASM_FILE_BYTES = 512 * 1024 * 1024; // 512 MiB cap before reading into Node/WASM memory
 
+let activeInvocationMetrologyQc: MetrologyQc | undefined;
+
+function computeDecodedMetrologyQc(decoded: DecodedImageResult): MetrologyQc {
+  const md = (decoded.summary.metadata ?? {}) as Record<string, unknown>;
+  const factorRaw = Number(md['svs.downsample_factor'] ?? 1);
+  const downsampleFactor = Number.isFinite(factorRaw) && factorRaw > 0 ? factorRaw : 1;
+  const rawUnit = (decoded.summary.calibration?.unit ?? 'µm').trim().toLowerCase();
+  const isMicron =
+    rawUnit === 'µm' ||
+    rawUnit === 'μm' ||
+    rawUnit === 'um' ||
+    rawUnit === 'micron' ||
+    rawUnit === 'microns' ||
+    rawUnit === 'micrometer' ||
+    rawUnit === 'micrometers';
+  const calX = decoded.summary.calibration?.size_x;
+  const hasCal = isMicron && typeof calX === 'number' && Number.isFinite(calX) && calX > 0;
+  const bitDepth =
+    decoded.summary.effective_bit_depth ||
+    decoded.planes[0]?.meta.effective_bit_depth ||
+    16;
+  const declaredCeiling =
+    bitDepth <= 8 ? 255 : bitDepth <= 12 ? 4095 : bitDepth <= 14 ? 16383 : 65535;
+  let maxSatFrac = 0;
+  let anyFlatTop = false;
+  for (const p of decoded.planes) {
+    const dtype =
+      p.pixels instanceof Float32Array
+        ? 'float32'
+        : p.pixels instanceof Int16Array
+          ? 'int16'
+          : p.pixels instanceof Uint8Array
+            ? 'uint8'
+            : 'uint16';
+    const { effectiveCeiling } = inferEffectiveBitCeiling(p.pixels, declaredCeiling, dtype);
+    const clip = detectFlatTopClipping(
+      p.pixels,
+      p.meta.width,
+      p.meta.height,
+      effectiveCeiling,
+      dtype,
+    );
+    if (clip.saturatedFraction > maxSatFrac) maxSatFrac = clip.saturatedFraction;
+    if (clip.flatTopClipped) anyFlatTop = true;
+  }
+  return {
+    calibrationStatus: hasCal ? 'measured' : 'uncalibrated',
+    umPerPx: hasCal ? calX! : null,
+    calibrationSource: hasCal
+      ? decoded.summary.calibration?.source || 'embedded_metadata'
+      : 'uncalibrated',
+    downsampleFactor,
+    bitDepth,
+    saturatedChannelMaxPct: Number((maxSatFrac * 100).toFixed(4)),
+    flatTopClipped: anyFlatTop,
+  };
+}
+
+function computeRawBufferMetrologyQc(
+  pixels: ArrayLike<number>,
+  width: number,
+  height: number,
+  umPerPx: number | null = null,
+): MetrologyQc {
+  let maxVal = 0;
+  let hasNonIntOrNeg = false;
+  for (let i = 0; i < pixels.length; i += 1) {
+    const v = pixels[i]!;
+    if (!Number.isFinite(v)) continue;
+    if (v < 0 || !Number.isInteger(v)) hasNonIntOrNeg = true;
+    if (v > maxVal) maxVal = v;
+  }
+  const bitDepth = hasNonIntOrNeg ? 32 : maxVal <= 255 ? 8 : maxVal <= 4095 ? 12 : maxVal <= 16383 ? 14 : 16;
+  const ceiling = bitDepth === 8 ? 255 : bitDepth === 12 ? 4095 : bitDepth === 14 ? 16383 : 65535;
+  const dtype = hasNonIntOrNeg ? 'float32' : bitDepth === 8 ? 'uint8' : 'uint16';
+  const clip = detectFlatTopClipping(pixels, width, height, ceiling, dtype);
+  const hasCal = typeof umPerPx === 'number' && Number.isFinite(umPerPx) && umPerPx > 0;
+  return {
+    calibrationStatus: hasCal ? 'bound' : 'uncalibrated',
+    umPerPx: hasCal ? umPerPx : null,
+    calibrationSource: hasCal ? 'explicit_parameter' : 'uncalibrated',
+    downsampleFactor: 1,
+    bitDepth,
+    saturatedChannelMaxPct: Number((clip.saturatedFraction * 100).toFixed(4)),
+    flatTopClipped: clip.flatTopClipped,
+  };
+}
+
+function nullifyPhysicalUmFields(val: unknown): unknown {
+  if (Array.isArray(val)) {
+    return val.map(nullifyPhysicalUmFields);
+  }
+  if (val && typeof val === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (
+        k !== 'um_per_px' &&
+        (k.endsWith('_um') ||
+          k.endsWith('_um2') ||
+          k.endsWith('_um3') ||
+          k.endsWith('_mm') ||
+          k.endsWith('_mm2') ||
+          k.endsWith('_mm3'))
+      ) {
+        out[k] = null;
+      } else {
+        out[k] = nullifyPhysicalUmFields(v);
+      }
+    }
+    return out;
+  }
+  return val;
+}
+
 async function decodeLocalFileWasm(
   filePath: string,
   workspaceRoot?: string,
+  options?: { allowDownsampledWsi?: boolean; enforceWsiGuard?: boolean },
 ): Promise<DecodedImageResult> {
   const resolved = assertWorkspacePathAllowed(filePath, workspaceRoot);
   if (!fs.existsSync(resolved)) {
@@ -359,7 +523,28 @@ async function decodeLocalFileWasm(
     );
   }
   const bytes = fs.readFileSync(resolved);
-  return decodeBytesWasm(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength), path.basename(resolved));
+  const decoded = await decodeBytesWasm(
+    new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+    path.basename(resolved),
+  );
+  const md = (decoded.summary.metadata ?? {}) as Record<string, unknown>;
+  const isDownsampled =
+    md['svs.downsampled_fallback'] === 'true' || md['svs.downsampled_fallback'] === true;
+  const factor = Number(md['svs.downsample_factor'] ?? 1);
+  if (
+    options?.enforceWsiGuard !== false &&
+    !options?.allowDownsampledWsi &&
+    isDownsampled &&
+    Number.isFinite(factor) &&
+    factor > 2.0
+  ) {
+    const effUm = String(md['svs.effective_um_per_px'] ?? 'unknown');
+    throw new Error(
+      `WSI_DOWNSAMPLE_REFUSED: Slide "${path.basename(resolved)}" decoded from a ${factor.toFixed(1)}x downsampled SVS pyramid level (effective_um_per_px=${effUm}). Refusing quantitative V2 analysis on downsampled WSI overview; quantify Level 0 tiles or pass allowDownsampledWsi: true.`,
+    );
+  }
+  activeInvocationMetrologyQc = computeDecodedMetrologyQc(decoded);
+  return decoded;
 }
 
 function assetPlaneToFloat64(asset: LoadedImageAsset, channelIndex = 0): Float64Array {
@@ -377,8 +562,20 @@ async function resolveMultiPlane2d(
   state: PixelogyMcpState,
   workspaceRoot?: string,
 ): Promise<{ width: number; height: number; planes: Float64Array[]; sha256?: string }> {
+  const allowDownsampledWsi = args.allowDownsampledWsi === true;
+  if (typeof args.assetId === 'string') {
+    const asset = state.getAsset(args.assetId);
+    assertWsiNotHeavilyDownsampled(asset, 'V2 multi-channel analysis', allowDownsampledWsi);
+    activeInvocationMetrologyQc = computeAssetMetrologyQc(asset);
+    if (typeof args.filePath !== 'string') {
+      const planes = asset.planes.map((_, idx) => assetPlaneToFloat64(asset, idx));
+      return { width: asset.width, height: asset.height, planes, sha256: asset.sha256 };
+    }
+  }
   if (typeof args.filePath === 'string') {
-    const decoded = await decodeLocalFileWasm(args.filePath, workspaceRoot);
+    const decoded = await decodeLocalFileWasm(args.filePath, workspaceRoot, {
+      allowDownsampledWsi,
+    });
     if (decoded.planes.length === 0) {
       throw new Error('Decoded image has zero planes.');
     }
@@ -399,7 +596,7 @@ async function resolveMultiPlane2d(
     const planes = decoded.planes.map((_, idx) => decodedPlaneToGrayscaleF64(decoded, idx).pixels);
     return { width, height, planes, sha256: decoded.provenance.sha256 };
   }
-  const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
+  const asset = state.getAsset(undefined);
   const planes = asset.planes.map((_, idx) => assetPlaneToFloat64(asset, idx));
   return { width: asset.width, height: asset.height, planes, sha256: asset.sha256 };
 }
@@ -468,19 +665,37 @@ async function resolveSinglePlane2d(
   arrayKey = 'image',
   workspaceRoot?: string,
 ): Promise<{ width: number; height: number; pixels: Float64Array; sha256?: string }> {
+  const allowDownsampledWsi = args.allowDownsampledWsi === true;
+  if (typeof args.assetId === 'string') {
+    const asset = state.getAsset(args.assetId);
+    assertWsiNotHeavilyDownsampled(asset, 'V2 2D plane analysis', allowDownsampledWsi);
+    activeInvocationMetrologyQc = computeAssetMetrologyQc(asset);
+    if (args[arrayKey] === undefined && typeof args.filePath !== 'string') {
+      const ch = typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 0;
+      return {
+        width: asset.width,
+        height: asset.height,
+        pixels: assetPlaneToFloat64(asset, ch),
+        sha256: asset.sha256,
+      };
+    }
+  }
   if (args[arrayKey] !== undefined) {
     const width = asPositiveInt(args.width, 'width');
     const height = asPositiveInt(args.height, 'height');
     const pixels = Float64Array.from(asNumberArray(args[arrayKey], arrayKey));
+    activeInvocationMetrologyQc = computeRawBufferMetrologyQc(pixels, width, height);
     return { width, height, pixels };
   }
   if (typeof args.filePath === 'string') {
-    const decoded = await decodeLocalFileWasm(args.filePath, workspaceRoot);
+    const decoded = await decodeLocalFileWasm(args.filePath, workspaceRoot, {
+      allowDownsampledWsi,
+    });
     const ch = typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 0;
     const plane = decodedPlaneToGrayscaleF64(decoded, ch);
     return { ...plane, sha256: decoded.provenance.sha256 };
   }
-  const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
+  const asset = state.getAsset(undefined);
   const ch = typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 0;
   return {
     width: asset.width,
@@ -495,16 +710,47 @@ async function resolveVolume3d(
   state: PixelogyMcpState,
   arrayKey = 'volume',
   workspaceRoot?: string,
-): Promise<{ width: number; height: number; depth: number; volume: Float64Array; sha256?: string }> {
+): Promise<{
+  width: number;
+  height: number;
+  depth: number;
+  volume: Float64Array;
+  sha256?: string;
+  calibratedVoxelSizeUm?: [number, number, number];
+}> {
+  const allowDownsampledWsi = args.allowDownsampledWsi === true;
+  if (typeof args.assetId === 'string') {
+    const asset = state.getAsset(args.assetId);
+    assertWsiNotHeavilyDownsampled(asset, 'V2 3D volume analysis', allowDownsampledWsi);
+    activeInvocationMetrologyQc = computeAssetMetrologyQc(asset);
+    if (args[arrayKey] === undefined && typeof args.filePath !== 'string') {
+      const ch = typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 0;
+      const cal =
+        typeof asset.pixelSizeUm === 'number' && Number.isFinite(asset.pixelSizeUm) && asset.pixelSizeUm > 0
+          ? ([asset.pixelSizeUm, asset.pixelSizeUm, asset.pixelSizeUm] as [number, number, number])
+          : undefined;
+      return {
+        width: asset.width,
+        height: asset.height,
+        depth: 1,
+        volume: assetPlaneToFloat64(asset, ch),
+        sha256: asset.sha256,
+        calibratedVoxelSizeUm: cal,
+      };
+    }
+  }
   if (args[arrayKey] !== undefined) {
     const width = asPositiveInt(args.width, 'width');
     const height = asPositiveInt(args.height, 'height');
     const depth = typeof args.depth === 'number' ? Math.floor(args.depth) : 1;
     const volume = Float64Array.from(asNumberArray(args[arrayKey], arrayKey));
+    activeInvocationMetrologyQc = computeRawBufferMetrologyQc(volume, width, height);
     return { width, height, depth: Math.max(1, depth), volume };
   }
   if (typeof args.filePath === 'string') {
-    const decoded = await decodeLocalFileWasm(args.filePath, workspaceRoot);
+    const decoded = await decodeLocalFileWasm(args.filePath, workspaceRoot, {
+      allowDownsampledWsi,
+    });
     const ch = typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 0;
     let slices = decoded.planes.filter((p) => p.meta.c === ch && p.meta.t === 0);
     if (slices.length === 0) slices = decoded.planes;
@@ -517,9 +763,20 @@ async function resolveVolume3d(
       const g = decodedPlaneToGrayscaleF64({ ...decoded, planes: [slices[z]!] }, 0);
       volume.set(g.pixels, z * width * height);
     }
-    return { width, height, depth, volume, sha256: decoded.provenance.sha256 };
+    const cx = decoded.summary.calibration?.size_x;
+    const cy = decoded.summary.calibration?.size_y;
+    const cz = decoded.summary.calibration?.size_z;
+    const cal =
+      typeof cx === 'number' && Number.isFinite(cx) && cx > 0
+        ? ([
+            cx,
+            typeof cy === 'number' && Number.isFinite(cy) && cy > 0 ? cy : cx,
+            typeof cz === 'number' && Number.isFinite(cz) && cz > 0 ? cz : cx,
+          ] as [number, number, number])
+        : undefined;
+    return { width, height, depth, volume, sha256: decoded.provenance.sha256, calibratedVoxelSizeUm: cal };
   }
-  const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
+  const asset = state.getAsset(undefined);
   const ch = typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 0;
   return {
     width: asset.width,
@@ -535,39 +792,51 @@ async function resolveRgbPlanes(
   state: PixelogyMcpState,
   workspaceRoot?: string,
 ): Promise<{ width: number; height: number; r: Float32Array; g: Float32Array; b: Float32Array; sha256?: string }> {
+  const allowDownsampledWsi = args.allowDownsampledWsi === true;
+  if (typeof args.assetId === 'string') {
+    const asset = state.getAsset(args.assetId);
+    assertWsiNotHeavilyDownsampled(asset, 'V2 RGB pathology/stain analysis', allowDownsampledWsi);
+    activeInvocationMetrologyQc = computeAssetMetrologyQc(asset);
+    if (
+      !(args.r !== undefined && args.g !== undefined && args.b !== undefined) &&
+      typeof args.filePath !== 'string'
+    ) {
+      if (asset.planes.length < 3) {
+        throw new Error('RGB analysis requires explicit r/g/b arrays, an RGB filePath, or a >=3-channel loaded asset.');
+      }
+      const n = asset.width * asset.height;
+      const r = new Float32Array(n);
+      const g = new Float32Array(n);
+      const b = new Float32Array(n);
+      const p0 = asset.planes[0]!;
+      const p1 = asset.planes[1]!;
+      const p2 = asset.planes[2]!;
+      for (let i = 0; i < n; i += 1) {
+        r[i] = p0[i]!;
+        g[i] = p1[i]!;
+        b[i] = p2[i]!;
+      }
+      return { width: asset.width, height: asset.height, r, g, b, sha256: asset.sha256 };
+    }
+  }
   if (args.r !== undefined && args.g !== undefined && args.b !== undefined) {
     const width = asPositiveInt(args.width, 'width');
     const height = asPositiveInt(args.height, 'height');
-    return {
-      width,
-      height,
-      r: Float32Array.from(asNumberArray(args.r, 'r')),
-      g: Float32Array.from(asNumberArray(args.g, 'g')),
-      b: Float32Array.from(asNumberArray(args.b, 'b')),
-    };
+    const r = Float32Array.from(asNumberArray(args.r, 'r'));
+    const g = Float32Array.from(asNumberArray(args.g, 'g'));
+    const b = Float32Array.from(asNumberArray(args.b, 'b'));
+    activeInvocationMetrologyQc = computeRawBufferMetrologyQc(r, width, height);
+    return { width, height, r, g, b };
   }
   if (typeof args.filePath === 'string') {
-    const decoded = await decodeLocalFileWasm(args.filePath, workspaceRoot);
+    const decoded = await decodeLocalFileWasm(args.filePath, workspaceRoot, {
+      allowDownsampledWsi,
+    });
     const rgb = decodedImageToRgbF32(decoded);
     return { ...rgb, sha256: decoded.provenance.sha256 };
   }
-  const asset = state.getAsset(typeof args.assetId === 'string' ? args.assetId : undefined);
-  if (asset.planes.length < 3) {
-    throw new Error('RGB analysis requires explicit r/g/b arrays, an RGB filePath, or a >=3-channel loaded asset.');
-  }
-  const n = asset.width * asset.height;
-  const r = new Float32Array(n);
-  const g = new Float32Array(n);
-  const b = new Float32Array(n);
-  const p0 = asset.planes[0]!;
-  const p1 = asset.planes[1]!;
-  const p2 = asset.planes[2]!;
-  for (let i = 0; i < n; i += 1) {
-    r[i] = p0[i]!;
-    g[i] = p1[i]!;
-    b[i] = p2[i]!;
-  }
-  return { width: asset.width, height: asset.height, r, g, b, sha256: asset.sha256 };
+  const asset = state.getAsset(undefined);
+  throw new Error(`Unreachable asset fallback: ${asset.assetId}`);
 }
 
 function sanitizePanelIdForPrivacy(panelId: string, policy: PrivacyPolicy): string {
@@ -660,7 +929,7 @@ function collectCandidateImageFiles(
 }
 
 export function createV2Tools(): RegisteredTool[] {
-  return [
+  const rawTools: RegisteredTool[] = [
     // =========================================================================
     // 1. pixelogy_scan_manuscript — Local Proofig-style Integrity Scanner
     // =========================================================================
@@ -673,6 +942,18 @@ export function createV2Tools(): RegisteredTool[] {
         inputSchema: v2InputSchema({
           panels: {
             type: 'array',
+            items: closedObj({
+              panel_id: { type: 'string' },
+              folder_group: { type: ['string', 'null'] },
+              inset_parent_id: { type: ['string', 'null'] },
+              check_splice_seams: { type: 'boolean' },
+              width: { type: 'integer', minimum: 1 },
+              height: { type: 'integer', minimum: 1 },
+              pixels: { type: 'array', items: { type: 'number' } },
+              assetId: { type: 'string' },
+              filePath: { type: 'string' },
+              channelIndex: { type: 'integer', minimum: 0 },
+            }),
             description:
               'Array of panels (`{ panel_id, folder_group?, inset_parent_id?, check_splice_seams?, width, height, pixels }` or `{ panel_id, assetId }` or `{ panel_id, filePath }`).',
           },
@@ -690,12 +971,31 @@ export function createV2Tools(): RegisteredTool[] {
             type: 'boolean',
             description: 'When true and a single panel is supplied, run only 1D blot-splice seam detection.',
           },
-          params: {
-            type: 'object',
-            description: 'Optional ManuscriptScanParams (`min_ncc`, `tile_sizes`, `detect_intra_panel`, `detect_splice_seams`, `splice_params`, `known_inset_links`).',
-          },
+          params: closedObj(
+            {
+              tile_sizes: { type: 'array', items: { type: 'integer' } },
+              stride_px: { type: ['integer', 'null'] },
+              min_ncc: { type: 'number' },
+              min_detrended_ncc: { type: 'number' },
+              min_high_pass_ncc: { type: 'number' },
+              max_phash_hamming: { type: 'integer' },
+              max_dhash_hamming: { type: 'integer' },
+              min_tile_std: { type: 'number' },
+              min_texture_ratio: { type: 'number' },
+              min_match_size_px: { type: 'integer' },
+              detect_intra_panel: { type: 'boolean' },
+              detect_splice_seams: { type: 'boolean' },
+              splice_params: SPLICE_SEAM_PARAMS_SCHEMA,
+              known_inset_links: {
+                type: 'array',
+                items: { type: 'array', items: { type: 'string' } },
+              },
+            },
+            undefined,
+            'Optional ManuscriptScanParams (`min_ncc`, `tile_sizes`, `detect_intra_panel`, `detect_splice_seams`, `splice_params`, `known_inset_links`).',
+          ),
           spliceParams: {
-            type: 'object',
+            ...SPLICE_SEAM_PARAMS_SCHEMA,
             description: 'Optional SpliceSeamParams when `spliceOnly: true`.',
           },
         }),
@@ -743,7 +1043,9 @@ export function createV2Tools(): RegisteredTool[] {
                 pixels: Float64Array.from(asNumberArray(raw.pixels, `panels[${i}].pixels`)),
               });
             } else if (typeof raw.filePath === 'string') {
-              const decoded = await decodeLocalFileWasm(raw.filePath, runtime.ctx.workspaceRoot);
+              const decoded = await decodeLocalFileWasm(raw.filePath, runtime.ctx.workspaceRoot, {
+                enforceWsiGuard: false,
+              });
               const ch = typeof raw.channelIndex === 'number' ? Math.floor(raw.channelIndex) : 0;
               const plane = decodedPlaneToGrayscaleF64(decoded, ch);
               panels.push({
@@ -780,7 +1082,9 @@ export function createV2Tools(): RegisteredTool[] {
             if (typeof rawPath !== 'string') continue;
             const expanded = collectCandidateImageFiles(rawPath, runtime.ctx.workspaceRoot);
             for (const item of expanded) {
-              const decoded = await decodeLocalFileWasm(item.filePath, runtime.ctx.workspaceRoot);
+              const decoded = await decodeLocalFileWasm(item.filePath, runtime.ctx.workspaceRoot, {
+                enforceWsiGuard: false,
+              });
               const plane = decodedPlaneToGrayscaleF64(decoded, 0);
               const safeId = policy.scrubPhiMetadata
                 ? redactFilePath(item.filePath, true)
@@ -897,17 +1201,45 @@ export function createV2Tools(): RegisteredTool[] {
           width: { type: 'integer', minimum: 1 },
           height: { type: 'integer', minimum: 1 },
           depth: { type: 'integer', minimum: 1 },
-          psfSpec: { type: 'object' },
-          customPsf: {
-            type: 'object',
-            properties: {
-              data: { type: 'array', items: { type: 'number' } },
-              width: { type: 'integer' },
-              height: { type: 'integer' },
-              depth: { type: 'integer' },
-            },
-          },
-          params: { type: 'object' },
+          psfSpec: closedObj({
+            kind: { type: 'string', enum: ['gaussian2d', 'gaussian3d', 'gibson_lanni3d'] },
+            size_x: { type: 'integer' },
+            size_y: { type: 'integer' },
+            size_z: { type: 'integer' },
+            sigma_x: { type: 'number' },
+            sigma_y: { type: 'number' },
+            sigma_z: { type: 'number' },
+            na: { type: 'number' },
+            wavelength_nm: { type: 'number' },
+            ni: { type: 'number' },
+            ni0: { type: 'number' },
+            ns: { type: 'number' },
+            ng: { type: 'number' },
+            ng0: { type: 'number' },
+            tg_um: { type: 'number' },
+            tg0_um: { type: 'number' },
+            ti0_um: { type: 'number' },
+            particle_depth_um: { type: 'number' },
+            dx_um: { type: 'number' },
+            dy_um: { type: 'number' },
+            dz_um: { type: 'number' },
+            num_pupil_samples: { type: 'integer' },
+          }),
+          customPsf: closedObj({
+            data: { type: 'array', items: { type: 'number' } },
+            width: { type: 'integer' },
+            height: { type: 'integer' },
+            depth: { type: 'integer' },
+          }),
+          params: closedObj({
+            iterations: { type: 'integer' },
+            tv_lambda: { type: 'number' },
+            tv_eps: { type: 'number' },
+            epsilon: { type: 'number' },
+            boundary: { type: 'string' },
+            voxel_size_um: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
+            stop_rel_tol: { type: 'number' },
+          }),
         }),
         outputSchema: objSchema({
           privacyTier: { type: 'string' },
@@ -1034,8 +1366,18 @@ export function createV2Tools(): RegisteredTool[] {
           width: { type: 'integer', minimum: 1 },
           height: { type: 'integer', minimum: 1 },
           depth: { type: 'integer', minimum: 1 },
-          voxelSizeUm: { type: 'array', items: { type: 'number' } },
-          params: { type: 'object' },
+          voxelSizeUm: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
+          params: closedObj({
+            voxel_size_um: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
+            threshold_method: { type: 'string' },
+            manual_threshold: { type: ['number', 'null'] },
+            use_watershed: { type: 'boolean' },
+            h_maxima_h_um: { type: 'number' },
+            edt_smooth_sigma_vox: { type: 'number' },
+            connectivity: { type: 'string' },
+            min_voxel_count: { type: 'integer' },
+            fallback_unseeded_components: { type: 'boolean' },
+          }),
         }),
         outputSchema: objSchema({
           privacyTier: { type: 'string' },
@@ -1049,51 +1391,103 @@ export function createV2Tools(): RegisteredTool[] {
         const egress = checkExplicitPixelRequest(args, runtime);
         if (egress.blocked) return egress.outcome!;
 
+        const hasValidVoxelTriple = (v: unknown): v is [number, number, number] =>
+          Array.isArray(v) &&
+          v.length === 3 &&
+          v.every((x) => typeof x === 'number' && Number.isFinite(x) && x > 0);
+
         const mode = args.mode === 'measure' ? 'measure' : 'segment';
         if (mode === 'measure') {
+          if (typeof args.assetId === 'string') {
+            runtime.state.getAsset(args.assetId);
+          }
           const width = asPositiveInt(args.width, 'width');
           const height = asPositiveInt(args.height, 'height');
           const depth = asPositiveInt(args.depth, 'depth');
           const labels = asNumberArray(args.labels, 'labels');
-          const voxelSizeUm: [number, number, number] =
-            Array.isArray(args.voxelSizeUm) && args.voxelSizeUm.length === 3
-              ? [Number(args.voxelSizeUm[0]), Number(args.voxelSizeUm[1]), Number(args.voxelSizeUm[2])]
-              : [1.0, 1.0, 1.0];
-          const objects = await runMeasureObjects3dWasm(
+          const rawVox = args.voxelSizeUm;
+          const isCalibrated = hasValidVoxelTriple(rawVox);
+          const wasmVoxelSize: [number, number, number] = isCalibrated
+            ? [Number(rawVox[0]), Number(rawVox[1]), Number(rawVox[2])]
+            : [1.0, 1.0, 1.0];
+          const rawObjects = await runMeasureObjects3dWasm(
             labels,
             width,
             height,
             depth,
-            voxelSizeUm,
+            wasmVoxelSize,
             asOptionalNumberArray(args.intensity),
+          );
+          const objects = isCalibrated ? rawObjects : (nullifyPhysicalUmFields(rawObjects) as unknown[]);
+          activeInvocationMetrologyQc = computeRawBufferMetrologyQc(
+            labels,
+            width,
+            height * depth,
+            isCalibrated ? wasmVoxelSize[0] : null,
           );
           return {
             pixelBlockEmitted: false,
             structuredContent: {
               privacyTier: runtime.policy.tier,
               mode: 'measure',
+              calibrated: isCalibrated,
               objectCount: objects.length,
-              report: { width, height, depth, voxel_size_um: voxelSizeUm, object_count: objects.length, objects },
+              report: {
+                width,
+                height,
+                depth,
+                calibrated: isCalibrated,
+                voxel_size_um: isCalibrated ? wasmVoxelSize : null,
+                physical_metrics: isCalibrated
+                  ? { status: 'measured', voxel_size_um: wasmVoxelSize }
+                  : { status: 'refused', reason: 'uncalibrated_image' },
+                object_count: objects.length,
+                objects,
+              },
             },
           };
         }
 
         const vol = await resolveVolume3d(args, runtime.state, 'volume', runtime.ctx.workspaceRoot);
+        const rawParams = (args.params as Objects3dParams | undefined) ?? undefined;
+        const explicitVoxel = hasValidVoxelTriple(rawParams?.voxel_size_um)
+          ? rawParams!.voxel_size_um!
+          : hasValidVoxelTriple(args.voxelSizeUm)
+            ? args.voxelSizeUm
+            : vol.calibratedVoxelSizeUm;
+        const isCalibrated = explicitVoxel !== undefined;
+        const effectiveParams: Objects3dParams | undefined = explicitVoxel
+          ? { ...(rawParams ?? {}), voxel_size_um: explicitVoxel }
+          : rawParams;
         const res = await runSegmentObjects3dWasm(
           vol.volume,
           vol.width,
           vol.height,
           vol.depth,
-          args.params as Objects3dParams | undefined,
+          effectiveParams,
         );
+        const cleanedReport = isCalibrated
+          ? {
+              ...res.report,
+              calibrated: true,
+              physical_metrics: { status: 'measured', voxel_size_um: res.report.voxel_size_um },
+            }
+          : {
+              ...res.report,
+              calibrated: false,
+              voxel_size_um: null,
+              physical_metrics: { status: 'refused', reason: 'uncalibrated_image' },
+              objects: nullifyPhysicalUmFields(res.report.objects),
+            };
         return {
           pixelBlockEmitted: false,
           imageSha256: vol.sha256 ?? res.report.labels_sha256,
           structuredContent: {
             privacyTier: runtime.policy.tier,
             mode: 'segment',
+            calibrated: isCalibrated,
             objectCount: res.report.object_count,
-            report: res.report,
+            report: cleanedReport,
           },
         };
       },
@@ -1118,7 +1512,14 @@ export function createV2Tools(): RegisteredTool[] {
           height: { type: 'integer', minimum: 1 },
           depth: { type: 'integer', minimum: 1 },
           use3d: { type: 'boolean' },
-          params: { type: 'object' },
+          params: closedObj({
+            sigmas: { type: 'array', items: { type: 'number' } },
+            alpha: { type: 'number' },
+            beta: { type: 'number' },
+            gamma: { type: ['number', 'null'] },
+            polarity: { type: 'string' },
+            voxel_size_um: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
+          }),
         }),
         outputSchema: objSchema({
           privacyTier: { type: 'string' },
@@ -1192,10 +1593,28 @@ export function createV2Tools(): RegisteredTool[] {
           width: { type: 'integer', minimum: 1 },
           height: { type: 'integer', minimum: 1 },
           brushMask: { type: 'array', items: { type: 'integer' } },
-          samples: { type: 'array' },
+          samples: {
+            type: 'array',
+            items: closedObj(
+              {
+                x: { type: 'integer' },
+                y: { type: 'integer' },
+                class_id: { type: 'integer' },
+              },
+              ['x', 'y', 'class_id'],
+            ),
+          },
           modelJson: { type: 'string' },
-          params: { type: 'object' },
-          featureConfig: { type: 'object' },
+          params: closedObj({
+            features: PIXEL_CLASSIFIER_FEATURE_CONFIG_SCHEMA,
+            num_trees: { type: 'integer' },
+            max_depth: { type: 'integer' },
+            min_samples_leaf: { type: 'integer' },
+            max_features: { type: ['integer', 'null'] },
+            class_weight: { type: 'string' },
+            seed: { type: 'integer' },
+          }),
+          featureConfig: PIXEL_CLASSIFIER_FEATURE_CONFIG_SCHEMA,
           includeModelJson: { type: 'boolean' },
         }),
         outputSchema: objSchema({
@@ -1235,14 +1654,26 @@ export function createV2Tools(): RegisteredTool[] {
         let channels: Float64Array[];
         let sha256: string | undefined;
 
+        const allowDownsampledWsi = args.allowDownsampledWsi === true;
+        if (typeof args.assetId === 'string') {
+          const checked = runtime.state.getAsset(args.assetId);
+          assertWsiNotHeavilyDownsampled(checked, 'pixelogy_classify_pixels', allowDownsampledWsi);
+          activeInvocationMetrologyQc = computeAssetMetrologyQc(checked);
+        }
+
         if (Array.isArray(args.channels) && args.channels.length > 0) {
           width = asPositiveInt(args.width, 'width');
           height = asPositiveInt(args.height, 'height');
           channels = args.channels.map((ch, idx) =>
             Float64Array.from(asNumberArray(ch, `channels[${idx}]`)),
           );
+          if (!activeInvocationMetrologyQc) {
+            activeInvocationMetrologyQc = computeRawBufferMetrologyQc(channels[0]!, width, height);
+          }
         } else if (typeof args.filePath === 'string') {
-          const decoded = await decodeLocalFileWasm(args.filePath, runtime.ctx.workspaceRoot);
+          const decoded = await decodeLocalFileWasm(args.filePath, runtime.ctx.workspaceRoot, {
+            allowDownsampledWsi,
+          });
           const plane = decodedPlaneToGrayscaleF64(decoded, 0);
           width = plane.width;
           height = plane.height;
@@ -1252,6 +1683,8 @@ export function createV2Tools(): RegisteredTool[] {
           const asset = runtime.state.getAsset(
             typeof args.assetId === 'string' ? args.assetId : undefined,
           );
+          assertWsiNotHeavilyDownsampled(asset, 'pixelogy_classify_pixels', allowDownsampledWsi);
+          activeInvocationMetrologyQc = computeAssetMetrologyQc(asset);
           width = asset.width;
           height = asset.height;
           channels = asset.planes.map((_, idx) => assetPlaneToFloat64(asset, idx));
@@ -1368,7 +1801,58 @@ export function createV2Tools(): RegisteredTool[] {
             constrainBounds: { type: 'boolean' },
             width: { type: 'integer', minimum: 1 },
             height: { type: 'integer', minimum: 1 },
-            params: { type: 'object' },
+            params: closedObj({
+              // EmsaParams
+              concentrations_nm: { type: 'array', items: { type: 'number' } },
+              lane_bounds: {
+                type: ['array', 'null'],
+                items: { type: 'array', items: { type: 'number' } },
+              },
+              lane_width_px: { type: ['number', 'null'] },
+              bound_y_range: { type: ['array', 'null'], items: { type: 'number' } },
+              unbound_y_range: { type: ['array', 'null'], items: { type: 'number' } },
+              polarity: { type: 'string' },
+              background_mode: { type: 'string' },
+              rolling_radius_px: { type: 'number' },
+              margin_px: { type: 'number' },
+              constrain_bounds: { type: 'boolean' },
+              // DigeParams
+              sigma_min: { type: 'number' },
+              sigma_max: { type: 'number' },
+              num_scales: { type: 'integer' },
+              min_snr: { type: 'number' },
+              nms_radius_px: { type: 'number' },
+              max_match_dist_px: { type: 'number' },
+              alignment_mode: { type: 'string' },
+              fold_change_threshold: { type: 'number' },
+              // CytokineArrayParams
+              rows: { type: 'integer' },
+              cols: { type: 'integer' },
+              spot_radius_px: { type: 'number' },
+              bg_ring_inner_pad_px: { type: 'number' },
+              bg_ring_outer_pad_px: { type: 'number' },
+              duplicate_axis: { type: 'string' },
+              corners: { type: ['object', 'null'], additionalProperties: true },
+              control_corners: { type: ['object', 'null'], additionalProperties: true },
+              positive_ref_spots: {
+                type: 'array',
+                items: { type: 'array', items: { type: 'integer' } },
+              },
+              negative_ref_spots: {
+                type: 'array',
+                items: { type: 'array', items: { type: 'integer' } },
+              },
+              analyte_labels: { type: 'object', additionalProperties: { type: 'string' } },
+              // TlcParams
+              y_origin: { type: ['number', 'null'] },
+              y_front: { type: ['number', 'null'] },
+              expected_lanes: { type: ['integer', 'null'] },
+              baseline_radius_px: { type: 'number' },
+              smooth_sigma_px: { type: 'number' },
+              min_spot_area_pct: { type: 'number' },
+              min_rf: { type: 'number' },
+              max_rf: { type: 'number' },
+            }),
           },
           ['assay'],
         ),
@@ -1522,7 +2006,35 @@ export function createV2Tools(): RegisteredTool[] {
             backgroundMask: { type: 'array' },
             width: { type: 'integer', minimum: 1 },
             height: { type: 'integer', minimum: 1 },
-            params: { type: 'object' },
+            params: closedObj({
+              // FishDotsParams
+              pixel_size_um: { type: 'number' },
+              sigma_min_px: { type: 'number' },
+              sigma_max_px: { type: 'number' },
+              num_scales: { type: 'integer' },
+              min_snr: { type: 'number' },
+              min_intensity: { type: 'number' },
+              nms_radius_px: { type: 'number' },
+              break_apart_threshold_um: { type: 'number' },
+              amplification_ratio_threshold: { type: 'number' },
+              amplification_copy_threshold: { type: 'number' },
+              polysomy_secondary_threshold: { type: 'number' },
+              // CometAssayParams
+              tail_direction: { type: 'string' },
+              manual_threshold: { type: ['number', 'null'] },
+              threshold_sigma: { type: 'number' },
+              min_signal_fraction: { type: 'number' },
+              min_comet_area_px: { type: 'integer' },
+              max_comet_area_px: { type: 'integer' },
+              min_peak_snr: { type: 'number' },
+              exclude_border_comets: { type: 'boolean' },
+              border_margin_px: { type: 'integer' },
+              // FrapParams
+              bleach_frame_idx: { type: 'integer' },
+              full_scale_normalize: { type: 'boolean' },
+              max_iterations: { type: 'integer' },
+              convergence_tol: { type: 'number' },
+            }),
           },
           ['assay'],
         ),
@@ -1759,7 +2271,132 @@ export function createV2Tools(): RegisteredTool[] {
             organoidMask: { type: 'array' },
             width: { type: 'integer', minimum: 1 },
             height: { type: 'integer', minimum: 1 },
-            params: { type: 'object' },
+            params: closedObj({
+              // KirbyBauerParams
+              pixel_size_mm: { type: 'number' },
+              disk_diameter_mm: { type: 'number' },
+              max_halo_radius_mm: { type: 'number' },
+              radial_step_px: { type: 'number' },
+              halo_mode: { type: 'string' },
+              min_contrast_snr: { type: 'number' },
+              disks: {
+                type: 'array',
+                items: closedObj({
+                  disk_id: { type: 'string' },
+                  antibiotic_name: { type: ['string', 'null'] },
+                  center_x: { type: 'number' },
+                  center_y: { type: 'number' },
+                  disk_diameter_mm: { type: ['number', 'null'] },
+                  breakpoints: {
+                    type: ['object', 'null'],
+                    additionalProperties: false,
+                    properties: {
+                      susceptible_min_mm: { type: 'number' },
+                      resistant_max_mm: { type: 'number' },
+                    },
+                  },
+                }),
+              },
+              default_breakpoints: {
+                type: ['object', 'null'],
+                additionalProperties: false,
+                properties: {
+                  susceptible_min_mm: { type: 'number' },
+                  resistant_max_mm: { type: 'number' },
+                },
+              },
+              // ViralPlaqueParams
+              assay_mode: { type: 'string' },
+              bright_plaques_on_dark_bg: { type: 'boolean' },
+              rim_exclusion_fraction: { type: 'number' },
+              min_plaque_area_px: { type: 'integer' },
+              max_plaque_area_px: { type: 'integer' },
+              min_circularity: { type: 'number' },
+              h_maxima_h: { type: 'number' },
+              manual_threshold: { type: ['number', 'null'] },
+              countable_min: { type: 'integer' },
+              countable_max: { type: 'integer' },
+              wells: {
+                type: 'array',
+                items: closedObj({
+                  well_id: { type: 'string' },
+                  center_x: { type: 'number' },
+                  center_y: { type: 'number' },
+                  radius_px: { type: 'number' },
+                  dilution_fraction: { type: 'number' },
+                  inoculum_volume_ml: { type: 'number' },
+                  replicate_group: { type: 'string' },
+                  cells_seeded: { type: 'number' },
+                }),
+              },
+              single_dish_dilution_fraction: { type: 'number' },
+              single_dish_inoculum_volume_ml: { type: 'number' },
+              // ColonyScreeningParams
+              min_colony_area_px: { type: 'integer' },
+              max_colony_area_px: { type: 'integer' },
+              plate_roi: { type: ['array', 'null'], items: { type: 'number' } },
+              blue_chrominance_threshold: { type: 'number' },
+              manual_detection_threshold: { type: ['number', 'null'] },
+              bright_colonies_in_total_channel: { type: 'boolean' },
+              min_gfp_snr: { type: 'number' },
+              manual_gfp_threshold: { type: ['number', 'null'] },
+              // EliSpotParams
+              mode: { type: 'string' },
+              pixel_size_um: { type: 'number' },
+              min_spot_area_px: { type: 'integer' },
+              max_spot_area_px: { type: 'integer' },
+              min_snr: { type: 'number' },
+              background_sigma_px: { type: 'number' },
+              colocalization_radius_px: { type: 'number' },
+              default_cells_seeded: { type: 'number' },
+              channel_names: { type: 'array', items: { type: 'string' } },
+              grid: {
+                type: ['object', 'null'],
+                additionalProperties: false,
+                properties: {
+                  rows: { type: 'integer' },
+                  cols: { type: 'integer' },
+                  origin_x: { type: 'number' },
+                  origin_y: { type: 'number' },
+                  pitch_x: { type: 'number' },
+                  pitch_y: { type: 'number' },
+                  well_radius_px: { type: 'number' },
+                  cells_seeded_per_well: { type: 'number' },
+                },
+              },
+              // HemocytometerParams
+              dilution_factor: { type: 'number' },
+              chamber_depth_mm: { type: 'number' },
+              square_side_mm: { type: 'number' },
+              min_cell_area_px: { type: 'integer' },
+              max_cell_area_px: { type: 'integer' },
+              live_min_snr: { type: 'number' },
+              dead_min_snr: { type: 'number' },
+              min_trypan_blue_index: { type: 'number' },
+              squares: {
+                type: 'array',
+                items: closedObj({
+                  x0: { type: 'number' },
+                  y0: { type: 'number' },
+                  x1: { type: 'number' },
+                  y1: { type: 'number' },
+                }),
+              },
+              // TranswellInvasionParams
+              pore_diameter_um: { type: 'number' },
+              pore_diameter_tolerance: { type: 'number' },
+              min_pore_diameter_um: { type: 'number' },
+              min_pore_circularity: { type: 'number' },
+              min_cell_diameter_um: { type: 'number' },
+              max_cell_diameter_um: { type: 'number' },
+              manual_threshold_od: { type: ['number', 'null'] },
+              field_area_mm2: { type: ['number', 'null'] },
+              // OrganoidViabilityParams
+              num_radial_bins: { type: 'integer' },
+              core_boundary_fraction: { type: 'number' },
+              min_organoid_area_px: { type: 'integer' },
+              min_pi_snr: { type: 'number' },
+            }),
           },
           ['assay'],
         ),
@@ -1989,12 +2626,75 @@ export function createV2Tools(): RegisteredTool[] {
             b: { type: 'array', items: { type: 'number' } },
             nucleiLabels: { type: 'array', items: { type: 'integer' } },
             cellClassMask: { type: 'array', items: { type: 'integer' } },
-            sections: { type: 'array' },
+            sections: {
+              type: 'array',
+              items: closedObj({
+                section_index: { type: 'integer' },
+                point_count: { type: 'integer' },
+                frames: {
+                  type: 'array',
+                  items: closedObj({
+                    x0: { type: 'number' },
+                    y0: { type: 'number' },
+                    x1: { type: 'number' },
+                    y1: { type: 'number' },
+                    z_top: { type: 'number' },
+                    z_bottom: { type: 'number' },
+                  }),
+                },
+                objects: {
+                  type: 'array',
+                  items: closedObj({
+                    x: { type: 'number' },
+                    y: { type: 'number' },
+                    z: { type: 'number' },
+                  }),
+                },
+              }),
+            },
             masksFlat: { type: 'array' },
             sectionCount: { type: 'integer', minimum: 1 },
             width: { type: 'integer', minimum: 1 },
             height: { type: 'integer', minimum: 1 },
-            params: { type: 'object' },
+            params: closedObj({
+              // IhcScoringParams
+              mode: { type: 'string' },
+              stain_preset: { type: 'string' },
+              white_point_rgb: { type: ['array', 'null'], items: { type: 'number' } },
+              tau_tissue_od: { type: 'number' },
+              tier_1_od: { type: 'number' },
+              tier_2_od: { type: 'number' },
+              tier_3_od: { type: 'number' },
+              membrane_weak_od: { type: 'number' },
+              membrane_moderate_od: { type: 'number' },
+              membrane_strong_od: { type: 'number' },
+              min_nucleus_area_px: { type: 'integer' },
+              nuclei_h_maxima_h: { type: 'number' },
+              membrane_ring_px: { type: 'number' },
+              membrane_sectors: { type: 'integer' },
+              membrane_complete_fraction: { type: 'number' },
+              membrane_incomplete_fraction: { type: 'number' },
+              her2_positive_cutoff_pct: { type: 'number' },
+              pdl1_immune_max_area_px: { type: 'integer' },
+              um_per_px: { type: ['number', 'null'] },
+              // BrightfieldStainParams
+              preset: { type: 'string' },
+              area_denominator: { type: 'string' },
+              pixel_size_um: { type: 'number' },
+              target_od_threshold: { type: 'number' },
+              min_object_area_px: { type: 'integer' },
+              h_maxima_h: { type: 'number' },
+              // CavalieriParams & FractionatorParams
+              section_spacing_um: { type: 'number' },
+              area_per_point_um2: { type: 'number' },
+              shape_factor: { type: 'number' },
+              smoothness: { type: 'string' },
+              grid_spacing_px: { type: 'number' },
+              rng_seed: { type: 'integer' },
+              ssf: { type: 'number' },
+              asf: { type: 'number' },
+              hsf: { type: 'number' },
+            }),
           },
           ['assay'],
         ),
@@ -2138,7 +2838,29 @@ export function createV2Tools(): RegisteredTool[] {
             myelinMask: { type: 'array', items: { type: 'integer' } },
             width: { type: 'integer', minimum: 1 },
             height: { type: 'integer', minimum: 1 },
-            params: { type: 'object' },
+            params: closedObj({
+              nm_per_px: { type: 'number' },
+              er_contact_threshold_nm: { type: 'number' },
+              min_area_px: { type: 'integer' },
+              min_axon_area_px: { type: 'integer' },
+              include_unmyelinated: { type: 'boolean' },
+              dark_particles: { type: 'boolean' },
+              manual_threshold: { type: ['number', 'null'] },
+              gaussian_smooth_sigma: { type: 'number' },
+              fill_holes: { type: 'boolean' },
+              watershed_split: { type: 'boolean' },
+              h_maxima_px: { type: 'number' },
+              edt_smooth_sigma: { type: 'number' },
+              max_area_px: { type: ['integer', 'null'] },
+              min_circularity: { type: 'number' },
+              exclude_border: { type: 'boolean' },
+              apply_hann_window: { type: 'boolean' },
+              min_d_spacing_nm: { type: ['number', 'null'] },
+              max_d_spacing_nm: { type: ['number', 'null'] },
+              max_peaks: { type: 'integer' },
+              min_peak_snr: { type: 'number' },
+              radial_bins: { type: ['integer', 'null'] },
+            }),
           },
           ['assay'],
         ),
@@ -2304,11 +3026,129 @@ export function createV2Tools(): RegisteredTool[] {
             leafRgb: { type: 'array', items: { type: 'integer' } },
             leafWidth: { type: 'integer' },
             leafHeight: { type: 'integer' },
-            tracks: { type: 'array' },
-            zones: { type: 'array' },
+            tracks: {
+              type: 'array',
+              items: closedObj(
+                {
+                  track_id: { type: 'integer' },
+                  points: {
+                    type: 'array',
+                    items: closedObj(
+                      {
+                        frame: { type: 'integer' },
+                        x_px: { type: 'number' },
+                        y_px: { type: 'number' },
+                      },
+                      ['frame', 'x_px', 'y_px'],
+                    ),
+                  },
+                },
+                ['track_id', 'points'],
+              ),
+            },
+            zones: {
+              type: 'array',
+              items: closedObj(
+                {
+                  name: { type: 'string' },
+                  polygon_px: {
+                    type: 'array',
+                    items: { type: 'array', items: { type: 'number' } },
+                  },
+                },
+                ['name', 'polygon_px'],
+              ),
+            },
             width: { type: 'integer', minimum: 1 },
             height: { type: 'integer', minimum: 1 },
-            params: { type: 'object' },
+            params: closedObj({
+              // BeatKineticsParams
+              fps: { type: 'number' },
+              pixel_size_um: { type: ['number', 'null'] },
+              waveform_mode: { type: 'string' },
+              block_size_px: { type: 'integer' },
+              max_shift_px: { type: 'integer' },
+              min_prominence_fraction: { type: 'number' },
+              min_beat_interval_s: { type: 'number' },
+              reference_frame_idx: { type: ['integer', 'null'] },
+              // ArenaBehaviorParams
+              px_per_cm: { type: 'number' },
+              dark_animal: { type: 'boolean' },
+              manual_threshold: { type: ['number', 'null'] },
+              min_animal_area_px: { type: 'integer' },
+              max_jump_px: { type: ['number', 'null'] },
+              freezing_speed_threshold_cm_s: { type: 'number' },
+              freezing_min_duration_s: { type: 'number' },
+              heatmap_sigma_px: { type: 'number' },
+              // CasaParams & CasaStackParams
+              vap_smooth_window: { type: 'integer' },
+              min_track_points: { type: 'integer' },
+              motile_vcl_min_um_s: { type: 'number' },
+              progressive_vsl_min_um_s: { type: 'number' },
+              progressive_str_min: { type: 'number' },
+              casa: closedObj({
+                fps: { type: 'number' },
+                pixel_size_um: { type: 'number' },
+                vap_smooth_window: { type: 'integer' },
+                min_track_points: { type: 'integer' },
+                motile_vcl_min_um_s: { type: 'number' },
+                progressive_vsl_min_um_s: { type: 'number' },
+                progressive_str_min: { type: 'number' },
+              }),
+              dark_objects: { type: 'boolean' },
+              min_object_area_px: { type: 'integer' },
+              max_link_dist_px: { type: 'number' },
+              max_gap_frames: { type: 'integer' },
+              // DendriticSpineParams
+              shaft_radius_px: { type: ['number', 'null'] },
+              filopodia_min_length_um: { type: 'number' },
+              filopodia_max_head_neck_ratio: { type: 'number' },
+              mushroom_min_head_width_um: { type: 'number' },
+              mushroom_min_head_neck_ratio: { type: 'number' },
+              stubby_max_head_neck_ratio: { type: 'number' },
+              stubby_max_length_to_width_ratio: { type: 'number' },
+              min_spine_area_px: { type: 'integer' },
+              min_spine_length_um: { type: 'number' },
+              // MiniscopeCnmfParams
+              max_components: { type: 'integer' },
+              min_corr: { type: 'number' },
+              min_pnr: { type: 'number' },
+              neuron_radius_px: { type: 'number' },
+              max_iters: { type: 'integer' },
+              merge_corr_threshold: { type: 'number' },
+              spatial_sparsity: { type: 'number' },
+              baseline_percentile: { type: 'number' },
+              // PlantMorphologyParams
+              pixel_size_mm: { type: 'number' },
+              dark_roots: { type: 'boolean' },
+              root_manual_threshold: { type: ['number', 'null'] },
+              diameter_class_edges_mm: { type: 'array', items: { type: 'number' } },
+              leaf_background_mode: { type: 'string' },
+              healthy_hue_min_deg: { type: 'number' },
+              healthy_hue_max_deg: { type: 'number' },
+              healthy_min_saturation: { type: 'number' },
+              healthy_min_value: { type: 'number' },
+              bg_white_min_value: { type: 'number' },
+              bg_white_max_saturation: { type: 'number' },
+              bg_black_max_value: { type: 'number' },
+              // MicrofluidicDropletParams
+              dark_droplets: { type: 'boolean' },
+              fill_holes: { type: 'boolean' },
+              watershed_split: { type: 'boolean' },
+              h_maxima_px: { type: 'number' },
+              min_droplet_area_px: { type: 'integer' },
+              min_circularity: { type: 'number' },
+              exclude_border: { type: 'boolean' },
+              cell_manual_threshold: { type: ['number', 'null'] },
+              cell_snr_threshold: { type: 'number' },
+              cell_min_area_px: { type: 'integer' },
+              cell_watershed_split: { type: 'boolean' },
+              cell_h_maxima_px: { type: 'number' },
+              // ContactAngleParams
+              dark_drop: { type: 'boolean' },
+              manual_baseline_y: { type: ['number', 'null'] },
+              substrate_row_coverage: { type: 'number' },
+            }),
           },
           ['assay'],
         ),
@@ -2523,7 +3363,79 @@ export function createV2Tools(): RegisteredTool[] {
             width: { type: 'integer', minimum: 1 },
             height: { type: 'integer', minimum: 1 },
             depth: { type: 'integer', minimum: 1 },
-            params: { type: 'object' },
+            params: closedObj({
+              // IvisFluxParams
+              fov_cm: { type: 'number' },
+              fov_height_cm: { type: ['number', 'null'] },
+              calibration: closedObj(
+                {
+                  mode: { type: 'string', enum: ['direct_radiance', 'raw_counts'] },
+                  exposure_s: { type: 'number' },
+                  binning: { type: 'number' },
+                  f_stop: { type: 'number' },
+                  efficiency: { type: 'number' },
+                  dark_offset_counts: { type: 'number' },
+                  binning_mode: { type: 'string', enum: ['sum', 'average'] },
+                },
+                ['mode'],
+              ),
+              emission_geometry: { type: 'string' },
+              manual_background_radiance: { type: ['number', 'null'] },
+              clamp_negative_radiance: { type: 'boolean' },
+              rois: {
+                type: 'array',
+                items: closedObj(
+                  {
+                    id: { type: 'string' },
+                    label: { type: 'string' },
+                    group: { type: ['string', 'null'] },
+                    is_background: { type: 'boolean' },
+                    geometry: closedObj(
+                      {
+                        shape: {
+                          type: 'string',
+                          enum: ['circle', 'ellipse', 'rect', 'polygon'],
+                        },
+                        cx: { type: 'number' },
+                        cy: { type: 'number' },
+                        radius_px: { type: 'number' },
+                        rx_px: { type: 'number' },
+                        ry_px: { type: 'number' },
+                        x: { type: 'number' },
+                        y: { type: 'number' },
+                        width: { type: 'number' },
+                        height: { type: 'number' },
+                        vertices: {
+                          type: 'array',
+                          items: { type: 'array', items: { type: 'number' } },
+                        },
+                      },
+                      ['shape'],
+                    ),
+                  },
+                  ['id', 'geometry'],
+                ),
+              },
+              // MicroCtBoneParams
+              voxel_size_um: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
+              threshold_method: { type: 'string' },
+              manual_hu_threshold: { type: ['number', 'null'] },
+              exclude_voi_boundary_from_surface: { type: 'boolean' },
+              bmd_phantom_points: {
+                type: 'array',
+                items: closedObj(
+                  {
+                    hu: { type: 'number' },
+                    density_mg_ha_cm3: { type: 'number' },
+                  },
+                  ['hu', 'density_mg_ha_cm3'],
+                ),
+              },
+              // TumorVolume3dParams
+              voxel_size_mm: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
+              necrosis_threshold: { type: ['number', 'null'] },
+              relative_necrosis_fraction: { type: ['number', 'null'] },
+            }),
           },
           ['assay'],
         ),
@@ -2632,7 +3544,37 @@ export function createV2Tools(): RegisteredTool[] {
             xNm: { type: 'array', items: { type: 'number' } },
             yNm: { type: 'array', items: { type: 'number' } },
             zNm: { type: 'array', items: { type: 'number' } },
-            params: { type: 'object' },
+            params: closedObj({
+              // FlimPhasorParams
+              freq_mhz: { type: 'number' },
+              harmonic: { type: 'integer' },
+              dt_ns: { type: ['number', 'null'] },
+              reference_tau_ns: { type: 'number' },
+              background_per_bin: { type: 'number' },
+              min_photons: { type: 'number' },
+              semicircle_tolerance: { type: 'number' },
+              two_component_tau_ns: { type: ['array', 'null'], items: { type: 'number' } },
+              // FlimDecayParams
+              weighting: { type: 'string' },
+              fit_start_idx: { type: ['integer', 'null'] },
+              auto_trim_to_peak: { type: 'boolean' },
+              non_negative_background: { type: 'boolean' },
+              max_iterations: { type: 'integer' },
+              convergence_tol: { type: 'number' },
+              // SmlmDbscanParams
+              eps_nm: { type: 'number' },
+              min_pts: { type: 'integer' },
+              use_3d: { type: 'boolean' },
+              // SmlmFrcParams
+              pixel_size_nm: { type: 'number' },
+              grid_size: { type: ['integer', 'null'] },
+              max_grid_size: { type: 'integer' },
+              threshold: { type: 'number' },
+              seed: { type: 'integer' },
+              num_splits: { type: 'integer' },
+              smooth_curve: { type: 'boolean' },
+              tukey_taper_fraction: { type: 'number' },
+            }),
           },
           ['assay'],
         ),
@@ -2840,10 +3782,39 @@ export function createV2Tools(): RegisteredTool[] {
             type: 'string',
             description: 'Catalog model ID (or legacy alias such as microsam-vit-b-encoder-onnx).',
           },
-          manifest: {
-            type: 'object',
-            description: 'Optional user-supplied BYO-ONNX manifest object to validate against the hardened firewall.',
-          },
+          manifest: closedObj(
+            {
+              id: { type: 'string' },
+              name: { type: 'string' },
+              version: { type: 'string' },
+              license: { type: 'string' },
+              spdxId: { type: 'string' },
+              spdx_id: { type: 'string' },
+              commercialSafe: { type: 'boolean' },
+              commercial_safe: { type: 'boolean' },
+              expectedSha256: { type: ['string', 'null'] },
+              expected_sha256: { type: ['string', 'null'] },
+              requiresUserWeights: { type: 'boolean' },
+              requires_user_weights: { type: 'boolean' },
+              sizeMb: { type: 'number' },
+              size_mb: { type: 'number' },
+              tier: { type: 'string' },
+              runtime: { type: 'string' },
+              decoderTask: { type: 'string' },
+              decoder_task: { type: 'string' },
+              exportRecipe: { type: 'string' },
+              export_recipe: { type: 'string' },
+              tasks: { type: 'array', items: { type: 'string' } },
+              trainingDatasets: { type: 'array', items: { type: 'string' } },
+              training_datasets: { type: 'array', items: { type: 'string' } },
+              citation: { type: 'string' },
+              sourceUrl: { type: 'string' },
+              source_url: { type: 'string' },
+              notes: { type: 'string' },
+            },
+            undefined,
+            'Optional user-supplied BYO-ONNX manifest object to validate against the hardened firewall.',
+          ),
           allowTemplateDigest: {
             type: 'boolean',
             description: 'Permit expectedSha256=null on catalog templates with requiresUserWeights=true (default true for catalog lookup, false for user manifest audit).',
@@ -2979,6 +3950,47 @@ export function createV2Tools(): RegisteredTool[] {
       },
     },
   ];
+
+  // Attach explicit structured `metrologyQc` metadata across all V2 analysis tools (Loop 6 Feature Upgrade)
+  // and refuse any unknown explicit `assetId` even on trace/manifest-driven sub-assays (#52).
+  return rawTools.map((tool) => {
+    const isModelCatalogTool =
+      tool.descriptor.name === 'pixelogy_models_list' ||
+      tool.descriptor.name === 'pixelogy_models_inspect';
+    return {
+      ...tool,
+      handler: async (args, runtime) => {
+        activeInvocationMetrologyQc = undefined;
+        if (typeof args.assetId === 'string') {
+          const preChecked = runtime.state.getAsset(args.assetId);
+          activeInvocationMetrologyQc = computeAssetMetrologyQc(preChecked);
+        }
+        const outcome = await tool.handler(args, runtime);
+        if (
+          !outcome.isError &&
+          !isModelCatalogTool &&
+          outcome.structuredContent &&
+          !Object.hasOwn(outcome.structuredContent, 'metrologyQc')
+        ) {
+          const fallbackQc: MetrologyQc =
+            activeInvocationMetrologyQc ?? {
+              calibrationStatus: 'uncalibrated',
+              umPerPx: null,
+              calibrationSource: 'uncalibrated',
+              downsampleFactor: 1,
+              bitDepth: 32,
+              saturatedChannelMaxPct: 0,
+              flatTopClipped: false,
+            };
+          outcome.structuredContent = {
+            ...outcome.structuredContent,
+            metrologyQc: fallbackQc,
+          };
+        }
+        return outcome;
+      },
+    };
+  });
 }
 
 function inspectLocalOrtRuntimeStaging(

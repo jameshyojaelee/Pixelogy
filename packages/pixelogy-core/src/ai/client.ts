@@ -1115,7 +1115,14 @@ export class PixelogyAiClient {
     });
     if (!res.ok) {
       const errText = await res.text();
-      throw new Error(`Personal CLI bridge (${this.provider.cli}) failed with HTTP ${res.status}: ${errText}`);
+      throw new Error(
+        formatRedactedHttpError(
+          `Personal CLI bridge (${this.provider.cli})`,
+          res.status,
+          errText,
+          [this.cliBridgeToken, this.apiKey],
+        ),
+      );
     }
     const json = (await res.json()) as {
       text?: string;
@@ -1130,9 +1137,11 @@ export class PixelogyAiClient {
     if (json.executed && json.exit_code !== 0) {
       const codeLabel =
         json.exit_code === null || json.exit_code === undefined ? 'unknown' : String(json.exit_code);
-      const stderrDetail = typeof json.stderr === 'string' && json.stderr.trim().length > 0
-        ? `: ${json.stderr.trim()}`
-        : '';
+      const rawStderr =
+        typeof json.stderr === 'string' && json.stderr.trim().length > 0
+          ? redactAiSecrets(json.stderr.trim(), [this.cliBridgeToken, this.apiKey]).slice(0, 300)
+          : '';
+      const stderrDetail = rawStderr.length > 0 ? `: ${rawStderr}` : '';
       throw new Error(
         `Personal CLI bridge (${this.provider.cli}) exited with code ${codeLabel}${stderrDetail}`,
       );
@@ -1197,7 +1206,12 @@ export class PixelogyAiClient {
         }),
       });
       if (!res.ok) {
-        throw new Error(`Local Ollama request failed with HTTP ${res.status}: ${await res.text()}`);
+        throw new Error(
+          formatRedactedHttpError('Local Ollama request', res.status, await res.text(), [
+            this.cliBridgeToken,
+            this.apiKey,
+          ]),
+        );
       }
       const data = (await res.json()) as { message?: { content?: string }; response?: string };
       return {
@@ -1251,7 +1265,14 @@ export class PixelogyAiClient {
       }),
     });
     if (!res.ok) {
-      throw new Error(`Local ${this.provider.runtime} request failed with HTTP ${res.status}: ${await res.text()}`);
+      throw new Error(
+        formatRedactedHttpError(
+          `Local ${this.provider.runtime} request`,
+          res.status,
+          await res.text(),
+          [this.cliBridgeToken, this.apiKey],
+        ),
+      );
     }
     const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
     return {
@@ -1337,7 +1358,12 @@ export class PixelogyAiClient {
         body: JSON.stringify(anthropicBody),
       });
       if (!res.ok) {
-        throw new Error(`Anthropic API failed with HTTP ${res.status}: ${await res.text()}`);
+        throw new Error(
+          formatRedactedHttpError('Anthropic API', res.status, await res.text(), [
+            key,
+            this.cliBridgeToken,
+          ]),
+        );
       }
       const data = (await res.json()) as { content?: Array<{ type?: string; text?: string }> };
       const text = (data.content ?? [])
@@ -1393,7 +1419,12 @@ export class PixelogyAiClient {
         body: JSON.stringify(body),
       });
       if (!res.ok) {
-        throw new Error(`Gemini API failed with HTTP ${res.status}: ${await res.text()}`);
+        throw new Error(
+          formatRedactedHttpError('Gemini API', res.status, await res.text(), [
+            key,
+            this.cliBridgeToken,
+          ]),
+        );
       }
       const data = (await res.json()) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
@@ -1453,7 +1484,12 @@ export class PixelogyAiClient {
       body: JSON.stringify(openaiBody),
     });
     if (!res.ok) {
-      throw new Error(`${this.provider.provider} API failed with HTTP ${res.status}: ${await res.text()}`);
+      throw new Error(
+        formatRedactedHttpError(`${this.provider.provider} API`, res.status, await res.text(), [
+          key,
+          this.cliBridgeToken,
+        ]),
+      );
     }
     const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
     return {
@@ -1471,7 +1507,7 @@ export class PixelogyAiClient {
     provider: Extract<AiProviderConfig, { mode: 'direct_api' }>,
   ): string {
     if (provider.baseUrl) {
-      return provider.baseUrl;
+      return validateDirectApiEndpointUrl(provider.baseUrl);
     }
     switch (provider.provider) {
       case 'anthropic':
@@ -1484,6 +1520,138 @@ export class PixelogyAiClient {
         return 'https://openrouter.ai/api/v1/chat/completions';
     }
   }
+}
+
+const MAX_AI_HTTP_ERROR_SNIPPET = 300;
+
+/**
+ * Redacts literal & URL-encoded secrets, API key prefixes (`sk-`, `sk-ant-`, `AIza`, `ghp_`,
+ * `github_pat_`, `ntn_`, `secret_`, `xoxb-`), `Bearer` tokens, and `x-api-key`/`api_key`
+ * headers/assignments from HTTP error bodies and CLI subprocess output (P0-PX-3).
+ */
+export function redactAiSecrets(
+  text: string,
+  knownSecrets: Array<string | undefined> = [],
+): string {
+  let out = text;
+  for (const raw of knownSecrets) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (trimmed.length < 4) continue;
+    out = out.split(trimmed).join('[REDACTED]');
+    const encoded = encodeURIComponent(trimmed);
+    if (encoded !== trimmed) {
+      out = out.split(encoded).join('[REDACTED]');
+    }
+  }
+  out = out.replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 [REDACTED]');
+  out = out.replace(/\b(x-api-key|x-goog-api-key)\s*[:=]\s*[^\s"',;]+/gi, '$1: [REDACTED]');
+  out = out.replace(
+    /\b(openai_api_key|anthropic_api_key|gemini_api_key|google_api_key|openrouter_api_key|api_key|apikey|access_token)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s"',;]+)/gi,
+    '$1$2[REDACTED]',
+  );
+  out = out.replace(/\bsk-ant-[A-Za-z0-9_-]{8,}/g, '[REDACTED]');
+  out = out.replace(/\bsk-proj-[A-Za-z0-9_-]{8,}/g, '[REDACTED]');
+  out = out.replace(/\bsk-[A-Za-z0-9_-]{16,}/g, '[REDACTED]');
+  out = out.replace(/\bAIza[0-9A-Za-z_-]{20,}/g, '[REDACTED]');
+  out = out.replace(/\b(?:ghp_|github_pat_|ntn_|secret_|xox[baprs]-)[A-Za-z0-9_-]{10,}/g, '[REDACTED]');
+  return out;
+}
+
+function formatRedactedHttpError(
+  label: string,
+  status: number,
+  rawBody: string,
+  knownSecrets: Array<string | undefined>,
+): string {
+  const scrubbed = redactAiSecrets(rawBody, knownSecrets).replace(/\s+/g, ' ').trim();
+  const truncated =
+    scrubbed.length > MAX_AI_HTTP_ERROR_SNIPPET
+      ? `${scrubbed.slice(0, MAX_AI_HTTP_ERROR_SNIPPET)}…`
+      : scrubbed;
+  return `${label} failed with HTTP ${status}: ${truncated}`;
+}
+
+function isDisallowedRemoteDirectHost(hostname: string): boolean {
+  const raw = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    raw === '0.0.0.0' ||
+    raw === '::' ||
+    raw === '0:0:0:0:0:0:0:0' ||
+    raw === 'metadata.google.internal' ||
+    raw.endsWith('.internal')
+  ) {
+    return true;
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(raw);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    const c = Number(ipv4[3]);
+    const d = Number(ipv4[4]);
+    if ([a, b, c, d].some((o) => o < 0 || o > 255)) return true;
+    if (a === 127) return false; // loopback handled separately
+    // Cloud metadata / link-local 169.254.0.0/16, private RFC-1918, CGNAT 100.64/10, 0.0.0.0/8
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 169 && b === 254 ||
+      a === 192 && b === 168 ||
+      a === 172 && b >= 16 && b <= 31 ||
+      a === 100 && b >= 64 && b <= 127
+    ) {
+      return true;
+    }
+  }
+  if (raw.includes(':')) {
+    if (raw === '::1' || raw === '0:0:0:0:0:0:0:1') return false;
+    if (
+      raw.startsWith('fe8') ||
+      raw.startsWith('fe9') ||
+      raw.startsWith('fea') ||
+      raw.startsWith('feb') ||
+      raw.startsWith('fc') ||
+      raw.startsWith('fd') ||
+      raw.startsWith('::ffff:169.254.') ||
+      raw.startsWith('::ffff:10.') ||
+      raw.startsWith('::ffff:192.168.') ||
+      raw.startsWith('::ffff:0.')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function validateDirectApiEndpointUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`INVALID_DIRECT_API_URL: Malformed direct_api baseUrl "${rawUrl}".`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('INVALID_DIRECT_API_URL: Embedded credentials in direct_api baseUrl are forbidden.');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  if (parsed.protocol === 'http:') {
+    if (!isLoopback) {
+      throw new Error(
+        `INSECURE_DIRECT_API_URL: Cleartext HTTP direct_api baseUrl "${rawUrl}" is forbidden for non-loopback hosts (use https://).`,
+      );
+    }
+  } else if (parsed.protocol !== 'https:') {
+    throw new Error(
+      `INVALID_DIRECT_API_URL: Unsupported protocol "${parsed.protocol}" in direct_api baseUrl.`,
+    );
+  }
+  if (!isLoopback && isDisallowedRemoteDirectHost(host)) {
+    throw new Error(
+      `SSRF_BLOCKED_DIRECT_API_URL: Refusing private, link-local, or cloud-metadata direct_api endpoint "${rawUrl}".`,
+    );
+  }
+  return parsed.toString();
 }
 
 // ---------------------------------------------------------------------------

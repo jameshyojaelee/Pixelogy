@@ -7,7 +7,10 @@
 //!   with permanent RUO notices preserved on DNA-FISH, Pathology, and Preclinical outputs.
 
 use crate::exit_codes::{CliError, EXIT_INTEGRITY_BLOCKER, EXIT_OK};
-use crate::quantify::{extract_channel_planes_at, load_input_image, plane_to_grayscale_f64};
+use crate::quantify::{
+    extract_channel_planes_at, load_input_image as load_raw_input_image,
+    nullify_uncalibrated_physical_fields, plane_to_grayscale_f64,
+};
 use clap::{Subcommand, ValueEnum};
 use pixelogy_codecs::encode_tiff_f32;
 use pixelogy_codecs::tiff_io::{encode_tiff_pages, TiffWritePage, COMPRESSION_NONE};
@@ -775,6 +778,43 @@ fn extract_rgb_f32(img: &DecodedImage) -> Result<RgbF32Planes, CliError> {
     })
 }
 
+fn load_input_image(
+    input: &str,
+) -> Result<
+    (
+        DecodedImage,
+        Vec<DecodedImage>,
+        RawProvenance,
+        Option<serde_json::Value>,
+    ),
+    CliError,
+> {
+    let loaded = load_raw_input_image(input)?;
+    let is_downsampled = loaded
+        .0
+        .metadata
+        .get("svs.downsampled_fallback")
+        .is_some_and(|v| v == "true");
+    let downsample_factor = loaded
+        .0
+        .metadata
+        .get("svs.downsample_factor")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(1.0);
+    if is_downsampled && downsample_factor > 2.0 {
+        let eff_um = loaded
+            .0
+            .metadata
+            .get("svs.effective_um_per_px")
+            .cloned()
+            .unwrap_or_else(|| "unknown".to_string());
+        return Err(CliError::UsageOrSchema(format!(
+            "WSI_DOWNSAMPLE_REFUSED: SVS slide decoded at {downsample_factor:.1}x downsampled pyramid level (effective_um_per_px={eff_um}). Refusing V2 quantitative analysis on heavily downsampled WSI overview; quantify full-resolution Level 0 tiles via read_pyramid_tile_path."
+        )));
+    }
+    Ok(loaded)
+}
+
 fn load_u8_mask(raw: &str, expected_len: usize) -> Result<Vec<u8>, CliError> {
     let trimmed = raw.trim();
     if trimmed.starts_with('[') || trimmed.starts_with('@') || trimmed.ends_with(".json") {
@@ -981,7 +1021,7 @@ pub fn run_scan_manuscript_command(
     for raw in &args.inputs {
         let fixture_candidate = raw.strip_prefix("fixture:").unwrap_or(raw);
         if known_fixtures.iter().any(|id| id == fixture_candidate) {
-            let (img, _, _, _) = load_input_image(raw)?;
+            let (img, _, _, _) = load_raw_input_image(raw)?;
             let (w, h, gray) = extract_plane0_f64(&img)?;
             let mut panel = ManuscriptPanelInput::new(fixture_candidate.to_string(), w, h, gray);
             panel.folder_group = Some("fixtures".to_string());
@@ -1229,15 +1269,36 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
         V2AssayCommand::Objects3d { input, params } => {
             let (img, _, prov, _) = load_input_image(&input)?;
             let (w, h, d, vol) = extract_z_volume_f64(&img, 0, 0)?;
+            let explicit_voxel_um = params.as_deref().is_some_and(|raw| {
+                serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .and_then(|v| v.get("voxel_size_um").cloned())
+                    .is_some()
+            });
+            let cal_x = img.calibration.size_x.filter(|&v| v.is_finite() && v > 0.0);
+            let is_calibrated = explicit_voxel_um || cal_x.is_some();
             let mut p: Objects3dParams = parse_json_arg_or_default(params.as_deref())?;
-            if params.is_none() {
-                let dx = img.calibration.size_x.unwrap_or(1.0);
-                let dy = img.calibration.size_y.unwrap_or(dx);
-                let dz = img.calibration.size_z.unwrap_or(dx);
-                p.voxel_size_um = [dx, dy, dz];
+            if !explicit_voxel_um {
+                if let Some(dx) = cal_x {
+                    let dy = img
+                        .calibration
+                        .size_y
+                        .filter(|&v| v.is_finite() && v > 0.0)
+                        .unwrap_or(dx);
+                    let dz = img
+                        .calibration
+                        .size_z
+                        .filter(|&v| v.is_finite() && v > 0.0)
+                        .unwrap_or(dx);
+                    p.voxel_size_um = [dx, dy, dz];
+                }
             }
             let res = segment_and_measure_3d(&vol, w, h, d, &p)?;
             let labels_sha256 = u32_slice_sha256(&res.labels);
+            let mut objects_json = serde_json::to_value(&res.objects)?;
+            if !is_calibrated {
+                nullify_uncalibrated_physical_fields(&mut objects_json);
+            }
             Ok(V2CommandOutput {
                 assay: "objects3d".to_string(),
                 sub_assay: None,
@@ -1248,10 +1309,16 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                     "width": res.width,
                     "height": res.height,
                     "depth": res.depth,
-                    "voxel_size_um": res.voxel_size_um,
+                    "calibrated": is_calibrated,
+                    "voxel_size_um": if is_calibrated { serde_json::to_value(res.voxel_size_um)? } else { serde_json::Value::Null },
+                    "physical_metrics": if is_calibrated {
+                        serde_json::json!({ "status": "measured", "voxel_size_um": res.voxel_size_um })
+                    } else {
+                        serde_json::json!({ "status": "refused", "reason": "uncalibrated_image" })
+                    },
                     "threshold_used": res.threshold_used,
                     "object_count": res.object_count,
-                    "objects": res.objects,
+                    "objects": objects_json,
                     "labels_sha256": labels_sha256,
                 }),
             })

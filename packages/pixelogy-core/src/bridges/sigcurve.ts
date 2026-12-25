@@ -11,6 +11,7 @@ import {
   encodeZ1Handoff,
   isHttpsOrLoopbackHttpUrl,
 } from '@pixelogy/data';
+import { canonicalJson, sha256Hex } from '../utils/hash.js';
 
 // ---------------------------------------------------------------------------
 // Constants & Errors
@@ -315,12 +316,13 @@ export function buildSigCurveHandoff(
 
     const assignKey = `${condition}::${donor}`;
     if (!assignmentMap.has(assignKey)) {
+      // Omit `technicalReplicateId` on donor-aggregated wire rows so SigCurve's `.strict()`
+      // `SuiteHandoffPayloadSchema` parses every Pixelogy handoff with zero Zod errors (P0-XS-5).
       assignmentMap.set(assignKey, {
         sampleName: nonEmptyTrimmed(obs.sampleName) || `${donor}_${condition}`,
         condition,
         donor,
         biologicalReplicateId: cleanBioRep || donor,
-        technicalReplicateId: nonEmptyTrimmed(obs.technicalReplicateId),
       });
     }
   }
@@ -370,6 +372,8 @@ export function buildSigCurveHandoff(
     };
   });
 
+  const cleanYUnits = nonEmptyTrimmed(input.yUnits ?? undefined);
+
   const tables: SigCurveTable[] = [
     {
       id: 'tbl_biological_replicates_primary',
@@ -377,7 +381,7 @@ export function buildSigCurveHandoff(
         input.tableTitle ??
         `${input.studyTitle} (Biological Replicate ${aggregation === 'median' ? 'Medians' : 'Means'}, N=${donorsOrdered.length})`,
       yTitle: input.yTitle,
-      yUnits: input.yUnits,
+      ...(cleanYUnits ? { yUnits: cleanYUnits } : {}),
       kind: 'column',
       rowTitles: donorsOrdered,
       columns: primaryColumns,
@@ -417,7 +421,7 @@ export function buildSigCurveHandoff(
         id: 'tbl_single_cell_superplot_layer',
         title: `${input.studyTitle} — Single-Cell Layer (Visual SuperPlot Cloud Only)`,
         yTitle: input.yTitle,
-        yUnits: input.yUnits,
+        ...(cleanYUnits ? { yUnits: cleanYUnits } : {}),
         kind: 'column',
         rowTitles: [],
         columns: cloudColumns,
@@ -515,15 +519,231 @@ export interface SigCurveTransportResult {
   };
 }
 
+const STRICT_SIGNED_NUMERIC_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+const CSV_FORMULA_TRIGGER_RE = /^[\s\u0000-\u001f]*[=+\-@]|^[\t\r]/;
+
+/**
+ * Escapes a CSV cell while neutralizing spreadsheet formula injection EVEN when preceded by
+ * leading spaces or control characters (`" =CMD()"` -> `"' =CMD()"`), exempting strict signed
+ * numeric literals (`-1.25e-3`) (P1-XS-4).
+ */
+export function escapeCsvCellFormulaSafe(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : '';
+  }
+  const raw = String(value);
+  const trimmed = raw.trim();
+  const isStrictNumber = trimmed.length > 0 && STRICT_SIGNED_NUMERIC_RE.test(trimmed);
+  const safe = !isStrictNumber && CSV_FORMULA_TRIGGER_RE.test(raw) ? `'${raw}` : raw;
+  if (/[",\r\n]/.test(safe) || safe !== raw) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+export interface OsiHandoffV2TableBundle {
+  envelope: {
+    schemaVersion: 'osi-handoff-v2';
+    handoffId: string;
+    fromApp: 'pixelogy';
+    toApp: string;
+    payloadContract: 'osi.table/1';
+    mimeType: 'text/csv';
+    label: string;
+    artifactId: string;
+    fileName: string;
+    sizeBytes: number;
+    rawSha256: string;
+    calibration?: {
+      status: 'measured' | 'bound' | 'refused';
+      umPerPx: number | null;
+    };
+    provenance: {
+      sourceSha256: string;
+      rawInputSha256s: string[];
+      runId?: string;
+      designRef?: string;
+    };
+    createdAtIso: string;
+  };
+  envelopeCanonicalJson: string;
+  csv: string;
+}
+
+function makeUuidV4DeterministicOrRandom(seedHex?: string): string {
+  const bytes = new Uint8Array(16);
+  if (seedHex && /^[0-9a-f]{32,}$/i.test(seedHex)) {
+    for (let i = 0; i < 16; i += 1) {
+      bytes[i] = Number.parseInt(seedHex.slice(i * 2, i * 2 + 2), 16);
+    }
+  } else if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function makeUuidV7(nowMs = Date.now()): string {
+  const bytes = new Uint8Array(16);
+  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  const ts = BigInt(Math.max(0, Math.floor(nowMs)));
+  bytes[0] = Number((ts >> 40n) & 0xffn);
+  bytes[1] = Number((ts >> 32n) & 0xffn);
+  bytes[2] = Number((ts >> 24n) & 0xffn);
+  bytes[3] = Number((ts >> 16n) & 0xffn);
+  bytes[4] = Number((ts >> 8n) & 0xffn);
+  bytes[5] = Number(ts & 0xffn);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x70;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/**
+ * Builds a canonical `osi-handoff-v2` (`osi.table/1`, RFC 8785 JCS) bundle from a biological-replicate
+ * SuperPlot aggregation result, compliant with `OpenScienceInfra/schemas/handoff.v2.schema.json` (P0-XS-5).
+ */
+export function buildOsiHandoffV2TableBundle(params: {
+  aggregation: SuperPlotAggregationResult;
+  toApp?: string;
+  sourceSha256: string;
+  rawInputSha256s?: string[];
+  umPerPx?: number | null;
+  handoffId?: string;
+  artifactId?: string;
+  fileName?: string;
+  createdAtIso?: string;
+}): OsiHandoffV2TableBundle {
+  const primary = params.aggregation.payload.tables[0]!;
+  const header = ['donor', ...primary.columns.map((c) => escapeCsvCellFormulaSafe(c.name))].join(',');
+  const rows: string[] = [header];
+  for (let r = 0; r < primary.rowTitles.length; r += 1) {
+    const donorCell = escapeCsvCellFormulaSafe(primary.rowTitles[r] ?? `donor_${r + 1}`);
+    const cells = primary.columns.map((c) => escapeCsvCellFormulaSafe(c.values[r] ?? null));
+    rows.push([donorCell, ...cells].join(','));
+  }
+  const csv = `${rows.join('\n')}\n`;
+  const csvBytes = new TextEncoder().encode(csv);
+  const rawSha256 = sha256Hex(csvBytes);
+
+  const safeLabel = params.aggregation.payload.studyTitle
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(/^(?:\/|~\/|[A-Za-z]:[\\/]).*/, 'Pixelogy Measurements')
+    .slice(0, 512);
+  const fileName = params.fileName ?? 'measurements.csv';
+  if (
+    !fileName ||
+    fileName.length > 255 ||
+    fileName.startsWith('.') ||
+    /[\\/:]/.test(fileName) ||
+    fileName === 'envelope.json' ||
+    fileName === 'handoff.json'
+  ) {
+    throw new Error(`Invalid osi-handoff-v2 payload fileName "${fileName}".`);
+  }
+  if (!/^[0-9a-f]{64}$/.test(params.sourceSha256)) {
+    throw new Error('sourceSha256 must be a lowercase 64-hex SHA-256 digest.');
+  }
+  const rawInputs = (params.rawInputSha256s ?? []).map((h) => h.toLowerCase());
+  for (const h of rawInputs) {
+    if (!/^[0-9a-f]{64}$/.test(h)) {
+      throw new Error(`Invalid rawInputSha256s entry "${h}".`);
+    }
+  }
+
+  const umValid =
+    typeof params.umPerPx === 'number' && Number.isFinite(params.umPerPx) && params.umPerPx > 0
+      ? params.umPerPx
+      : null;
+  const calibration =
+    params.umPerPx !== undefined
+      ? umValid !== null
+        ? { status: 'measured' as const, umPerPx: umValid }
+        : { status: 'refused' as const, umPerPx: null }
+      : undefined;
+
+  const handoffId =
+    params.handoffId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(params.handoffId)
+      ? params.handoffId
+      : makeUuidV4DeterministicOrRandom();
+  const artifactId =
+    params.artifactId && /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(params.artifactId)
+      ? params.artifactId
+      : makeUuidV7();
+  const toApp = (params.toApp ?? 'sigcurve').toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(toApp)) {
+    throw new Error(`Invalid osi-handoff-v2 toApp slug "${toApp}".`);
+  }
+
+  const envelope: OsiHandoffV2TableBundle['envelope'] = {
+    schemaVersion: 'osi-handoff-v2',
+    handoffId,
+    fromApp: 'pixelogy',
+    toApp,
+    payloadContract: 'osi.table/1',
+    mimeType: 'text/csv',
+    label: safeLabel,
+    artifactId,
+    fileName,
+    sizeBytes: csvBytes.byteLength,
+    rawSha256,
+    ...(calibration ? { calibration } : {}),
+    provenance: {
+      sourceSha256: params.sourceSha256,
+      rawInputSha256s: rawInputs,
+    },
+    createdAtIso: params.createdAtIso ?? new Date().toISOString(),
+  };
+
+  return {
+    envelope,
+    envelopeCanonicalJson: canonicalJson(envelope),
+    csv,
+  };
+}
+
 async function defaultReadSigCurveRuntime(): Promise<DesktopRuntimeFile | null> {
   if (typeof process === 'undefined' || !process.versions?.node) return null;
   try {
-    const fs = await import('node:fs/promises');
+    const fsSync = await import('node:fs');
     const os = await import('node:os');
     const path = await import('node:path');
-    const runtimePath = path.join(os.homedir(), '.sigcurve', 'desktop-runtime.json');
-    const raw = await fs.readFile(runtimePath, 'utf8');
-    return DesktopRuntimeFileSchema.parse(JSON.parse(raw));
+    const sigDir = path.join(os.homedir(), '.sigcurve');
+    if (fsSync.lstatSync(sigDir).isSymbolicLink()) return null;
+    const runtimePath = path.join(sigDir, 'desktop-runtime.json');
+    const lst = fsSync.lstatSync(runtimePath);
+    if (lst.isSymbolicLink() || !lst.isFile()) return null;
+    if (
+      process.platform !== 'win32' &&
+      ((lst.mode & 0o077) !== 0 ||
+        (typeof process.geteuid === 'function' && lst.uid !== process.geteuid()))
+    ) {
+      return null;
+    }
+    const flags =
+      fsSync.constants.O_RDONLY |
+      (fsSync.constants.O_NOFOLLOW ?? 0) |
+      (fsSync.constants.O_NONBLOCK ?? 0);
+    const fd = fsSync.openSync(runtimePath, flags);
+    try {
+      const fst = fsSync.fstatSync(fd);
+      if (!fst.isFile() || fst.size > 65_536) return null;
+      const buf = Buffer.allocUnsafe(fst.size);
+      const n = fsSync.readSync(fd, buf, 0, fst.size, 0);
+      const raw = buf.subarray(0, n).toString('utf8');
+      return DesktopRuntimeFileSchema.parse(JSON.parse(raw));
+    } finally {
+      fsSync.closeSync(fd);
+    }
   } catch {
     return null;
   }
@@ -615,26 +835,75 @@ async function writeAtomicInboxFile(
   payload: SigCurveHandoffV1,
   customInboxDir?: string,
 ): Promise<string> {
-  const fs = await import('node:fs/promises');
+  const fsSync = await import('node:fs');
   const os = await import('node:os');
   const path = await import('node:path');
 
-  const inboxDir = customInboxDir ?? path.join(os.homedir(), '.sigcurve', 'inbox');
-  await fs.mkdir(inboxDir, { recursive: true, mode: 0o700 });
+  const inboxDir = path.resolve(customInboxDir ?? path.join(os.homedir(), '.sigcurve', 'inbox'));
+  const macSystemAliases = new Set(['/var', '/tmp', '/etc']);
+  const parsed = path.parse(inboxDir);
+  let cur = parsed.root;
+  for (const seg of inboxDir.slice(parsed.root.length).split(path.sep).filter(Boolean)) {
+    cur = path.join(cur, seg);
+    if (process.platform === 'darwin' && macSystemAliases.has(cur)) continue;
+    try {
+      const st = fsSync.lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`SYMLINK_REFUSED: Refusing symlink or non-directory inbox path "${cur}".`);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('SYMLINK_REFUSED:')) throw err;
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        fsSync.mkdirSync(cur, { mode: 0o700 });
+        if (process.platform !== 'win32') {
+          try {
+            fsSync.chmodSync(cur, 0o700);
+          } catch {
+            // ignore on restricted filesystems
+          }
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
 
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
   const safeId = payload.handoffId.replace(/[^a-zA-Z0-9_-]/g, '_');
   const filename = `${ts}-${safeId}.sigcurve-handoff.json`;
   const finalPath = path.join(inboxDir, filename);
-  const tmpPath = `${finalPath}.tmp.${process.pid}.${randomHexNonce()}`;
-
-  await fs.writeFile(tmpPath, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
   try {
-    await fs.chmod(tmpPath, 0o600);
-  } catch {
-    // chmod may be a no-op on Windows
+    if (fsSync.lstatSync(finalPath).isSymbolicLink()) {
+      throw new Error(`SYMLINK_REFUSED: Refusing symlink inbox target "${finalPath}".`);
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('SYMLINK_REFUSED:')) throw err;
   }
-  await fs.rename(tmpPath, finalPath);
+
+  const tmpPath = `${finalPath}.tmp.${process.pid}.${randomHexNonce()}`;
+  const exclFlags =
+    fsSync.constants.O_WRONLY |
+    fsSync.constants.O_CREAT |
+    fsSync.constants.O_EXCL |
+    (fsSync.constants.O_NOFOLLOW ?? 0);
+  const fd = fsSync.openSync(tmpPath, exclFlags, 0o600);
+  try {
+    if (process.platform !== 'win32') {
+      fsSync.fchmodSync(fd, 0o600);
+    }
+    fsSync.writeFileSync(fd, JSON.stringify(payload, null, 2), 'utf8');
+    fsSync.fsyncSync(fd);
+  } catch (err) {
+    fsSync.closeSync(fd);
+    try {
+      fsSync.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+  fsSync.closeSync(fd);
+  fsSync.renameSync(tmpPath, finalPath);
   return finalPath;
 }
 

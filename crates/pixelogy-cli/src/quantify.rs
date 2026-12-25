@@ -542,7 +542,12 @@ fn infer_histology_preset(img: &DecodedImage) -> StainPreset {
 fn check_wsi_downsample_guard(img: &DecodedImage, mode: QuantMode) -> Result<(), CliError> {
     if !matches!(
         mode,
-        QuantMode::Histology | QuantMode::Segment | QuantMode::Spatial
+        QuantMode::Histology
+            | QuantMode::Segment
+            | QuantMode::Spatial
+            | QuantMode::Coloc
+            | QuantMode::Colony
+            | QuantMode::Spheroid
     ) {
         return Ok(());
     }
@@ -567,6 +572,35 @@ fn check_wsi_downsample_guard(img: &DecodedImage, mode: QuantMode) -> Result<(),
         )));
     }
     Ok(())
+}
+
+pub(crate) fn nullify_uncalibrated_physical_fields(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if k != "um_per_px"
+                    && (k.ends_with("_um")
+                        || k.ends_with("_um2")
+                        || k.ends_with("_um3")
+                        || k.ends_with("_mm")
+                        || k.ends_with("_mm2")
+                        || k.ends_with("_mm3")
+                        || k.ends_with("_um_per_hr")
+                        || k.ends_with("_um_per_s"))
+                {
+                    *v = serde_json::Value::Null;
+                } else {
+                    nullify_uncalibrated_physical_fields(v);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                nullify_uncalibrated_physical_fields(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Run deterministic scientific quantification on any supported Tier-1 file or synthetic fixture.
@@ -965,11 +999,25 @@ pub fn run_quantification_with_options(
             let (report, _mask) =
                 quantify_clonogenic_plate_with_mask(&gray, cw, ch, &wells, &params)?;
             let mut val = serde_json::to_value(report)?;
+            if calibrated_mm.is_none() {
+                nullify_uncalibrated_physical_fields(&mut val);
+            }
             if let Some(obj) = val.as_object_mut() {
                 obj.insert(
                     "calibrated".to_string(),
                     serde_json::Value::Bool(calibrated_mm.is_some()),
                 );
+                if calibrated_mm.is_none() {
+                    obj.insert(
+                        "physical_metrics".to_string(),
+                        serde_json::json!({
+                            "status": "refused",
+                            "reason": "uncalibrated_image",
+                            "mm": null,
+                            "mm2": null,
+                        }),
+                    );
+                }
             }
             val
         }
@@ -978,6 +1026,9 @@ pub fn run_quantification_with_options(
             let report =
                 quantify_spheroid(&gray, None, None, w, h, calibrated_um_per_px.unwrap_or(1.0))?;
             let mut val = serde_json::to_value(report)?;
+            if calibrated_um_per_px.is_none() {
+                nullify_uncalibrated_physical_fields(&mut val);
+            }
             if let Some(obj) = val.as_object_mut() {
                 obj.insert(
                     "um_per_px".to_string(),

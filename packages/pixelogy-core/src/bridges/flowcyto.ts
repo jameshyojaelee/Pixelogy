@@ -711,11 +711,36 @@ export interface FlowCytoSendResult {
 async function defaultReadFlowCytoRuntime(): Promise<DesktopRuntimeFile | null> {
   if (typeof process === 'undefined' || !process.versions?.node) return null;
   try {
-    const fs = await import('node:fs/promises');
+    const fsSync = await import('node:fs');
     const os = await import('node:os');
     const path = await import('node:path');
-    const raw = await fs.readFile(path.join(os.homedir(), '.flowcyto', 'desktop-runtime.json'), 'utf8');
-    return DesktopRuntimeFileSchema.parse(JSON.parse(raw));
+    const fcDir = path.join(os.homedir(), '.flowcyto');
+    if (fsSync.lstatSync(fcDir).isSymbolicLink()) return null;
+    const runtimePath = path.join(fcDir, 'desktop-runtime.json');
+    const lst = fsSync.lstatSync(runtimePath);
+    if (lst.isSymbolicLink() || !lst.isFile()) return null;
+    if (
+      process.platform !== 'win32' &&
+      ((lst.mode & 0o077) !== 0 ||
+        (typeof process.geteuid === 'function' && lst.uid !== process.geteuid()))
+    ) {
+      return null;
+    }
+    const flags =
+      fsSync.constants.O_RDONLY |
+      (fsSync.constants.O_NOFOLLOW ?? 0) |
+      (fsSync.constants.O_NONBLOCK ?? 0);
+    const fd = fsSync.openSync(runtimePath, flags);
+    try {
+      const fst = fsSync.fstatSync(fd);
+      if (!fst.isFile() || fst.size > 65_536) return null;
+      const buf = Buffer.allocUnsafe(fst.size);
+      const n = fsSync.readSync(fd, buf, 0, fst.size, 0);
+      const raw = buf.subarray(0, n).toString('utf8');
+      return DesktopRuntimeFileSchema.parse(JSON.parse(raw));
+    } finally {
+      fsSync.closeSync(fd);
+    }
   } catch {
     return null;
   }
@@ -813,25 +838,84 @@ export async function sendToFlowCyto(
       'sendToFlowCyto requires a Node.js or Pixelogy Desktop runtime to write atomic .fcs inbox files.',
     );
   }
-  const fs = await import('node:fs/promises');
+  const fsSync = await import('node:fs');
   const os = await import('node:os');
   const path = await import('node:path');
 
   const handoffId =
     input.handoffId ?? `fch_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   const safeId = handoffId.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const inboxDir = options?.adapter?.inboxDir ?? path.join(os.homedir(), '.flowcyto', 'inbox');
-  await fs.mkdir(inboxDir, { recursive: true, mode: 0o700 });
+  const inboxDir = path.resolve(
+    options?.adapter?.inboxDir ?? path.join(os.homedir(), '.flowcyto', 'inbox'),
+  );
+  const macSystemAliases = new Set(['/var', '/tmp', '/etc']);
+  const parsed = path.parse(inboxDir);
+  let cur = parsed.root;
+  for (const seg of inboxDir.slice(parsed.root.length).split(path.sep).filter(Boolean)) {
+    cur = path.join(cur, seg);
+    if (process.platform === 'darwin' && macSystemAliases.has(cur)) continue;
+    try {
+      const st = fsSync.lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`SYMLINK_REFUSED: Refusing symlink or non-directory inbox path "${cur}".`);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('SYMLINK_REFUSED:')) throw err;
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        fsSync.mkdirSync(cur, { mode: 0o700 });
+        if (process.platform !== 'win32') {
+          try {
+            fsSync.chmodSync(cur, 0o700);
+          } catch {
+            // ignore
+          }
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  const writeAtomicExclusive0600 = (targetFilePath: string, data: Uint8Array | string) => {
+    try {
+      if (fsSync.lstatSync(targetFilePath).isSymbolicLink()) {
+        throw new Error(`SYMLINK_REFUSED: Refusing symlink inbox target "${targetFilePath}".`);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('SYMLINK_REFUSED:')) throw err;
+    }
+    const tmpPath = `${targetFilePath}.tmp.${process.pid}.${randomHexNonce()}`;
+    const exclFlags =
+      fsSync.constants.O_WRONLY |
+      fsSync.constants.O_CREAT |
+      fsSync.constants.O_EXCL |
+      (fsSync.constants.O_NOFOLLOW ?? 0);
+    const fd = fsSync.openSync(tmpPath, exclFlags, 0o600);
+    try {
+      if (process.platform !== 'win32') {
+        fsSync.fchmodSync(fd, 0o600);
+      }
+      if (typeof data === 'string') {
+        fsSync.writeFileSync(fd, data, 'utf8');
+      } else {
+        fsSync.writeFileSync(fd, data);
+      }
+      fsSync.fsyncSync(fd);
+    } catch (err) {
+      fsSync.closeSync(fd);
+      try {
+        fsSync.unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+    fsSync.closeSync(fd);
+    fsSync.renameSync(tmpPath, targetFilePath);
+  };
 
   const fcsPath = path.join(inboxDir, `${safeId}.fcs`);
-  const tmpFcsPath = `${fcsPath}.tmp.${process.pid}.${randomHexNonce()}`;
-  await fs.writeFile(tmpFcsPath, input.fcsResult.bytes, { mode: 0o600 });
-  try {
-    await fs.chmod(tmpFcsPath, 0o600);
-  } catch {
-    // ignore on Windows
-  }
-  await fs.rename(tmpFcsPath, fcsPath);
+  writeAtomicExclusive0600(fcsPath, input.fcsResult.bytes);
 
   const payload = FlowCytoHandoffV1Schema.parse({
     protocol: 'flowcyto-handoff-v1',
@@ -890,16 +974,9 @@ export async function sendToFlowCyto(
     }
   }
 
-  // Write companion sidecar JSON manifest atomically (`0600` + `.tmp` -> `rename`) alongside `.fcs`
+  // Write companion sidecar JSON manifest atomically (`0600` + `O_EXCL|O_NOFOLLOW` `.tmp` -> `rename`) alongside `.fcs`
   const manifestPath = path.join(inboxDir, `${safeId}.flowcyto-handoff.json`);
-  const tmpManifestPath = `${manifestPath}.tmp.${process.pid}.${randomHexNonce()}`;
-  await fs.writeFile(tmpManifestPath, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try {
-    await fs.chmod(tmpManifestPath, 0o600);
-  } catch {
-    // ignore on Windows
-  }
-  await fs.rename(tmpManifestPath, manifestPath);
+  writeAtomicExclusive0600(manifestPath, JSON.stringify(payload, null, 2));
 
   return { delivered: true, tier: 'inbox_file', fcsPath, payload, envelopeBytes };
 }

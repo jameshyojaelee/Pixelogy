@@ -102,7 +102,7 @@ describe('@pixelogy/cli init-agent and 6-host non-destructive install-agent', ()
     // Pixelogy section & env cleanly merged (resolves absolute Node + local CLI entrypoint when pixelogy is not on PATH)
     expect(updatedToml).toContain('[mcp_servers.pixelogy]');
     expect(updatedToml).toContain(`command = "${process.execPath.replace(/\\/g, '\\\\')}"`);
-    expect(updatedToml).toContain('"mcp", "stdio"]');
+    expect(updatedToml).toContain('"mcp", "stdio", "--workspace-root",');
     expect(updatedToml).not.toContain('npx');
     expect(updatedToml).toContain('[mcp_servers.pixelogy.env]');
     expect(updatedToml).toContain('PIXELOGY_PRIVACY_MODE = "metrics_only_redaction"');
@@ -268,7 +268,7 @@ describe('@pixelogy/cli init-agent and 6-host non-destructive install-agent', ()
     expect(merged).not.toContain('"old",');
     expect(merged).not.toContain('env = { OLD_KEY');
     expect(merged).toContain(`command = "${process.execPath.replace(/\\/g, '\\\\')}"`);
-    expect(merged).toContain('"mcp", "stdio"]');
+    expect(merged).toContain('"mcp", "stdio", "--workspace-root",');
     expect(merged).not.toContain('npx');
     expect(merged).toContain('[mcp_servers.pixelogy.env]');
     expect(merged).toContain('PIXELOGY_PRIVACY_MODE = "metrics_only_redaction"');
@@ -295,7 +295,12 @@ describe('@pixelogy/cli init-agent and 6-host non-destructive install-agent', ()
     };
     expect(mergedMcp.mcpServers.pstash!.command).toBe('pstash-mcp');
     expect(mergedMcp.mcpServers.pixelogy!.command).toBe(process.execPath);
-    expect(mergedMcp.mcpServers.pixelogy!.args?.slice(-2)).toEqual(['mcp', 'stdio']);
+    expect(mergedMcp.mcpServers.pixelogy!.args?.slice(-4)).toEqual([
+      'mcp',
+      'stdio',
+      '--workspace-root',
+      proj,
+    ]);
     expect(path.isAbsolute(mergedMcp.mcpServers.pixelogy!.args?.[0] ?? '')).toBe(true);
     expect(mergedMcp.mcpServers.pixelogy!.env?.PIXELOGY_PRIVACY_MODE).toBe(
       'airgapped_local_only',
@@ -319,7 +324,7 @@ describe('@pixelogy/cli init-agent and 6-host non-destructive install-agent', ()
     );
     expect(badScope.exitCode).toBe(EXIT_CODES.USAGE_OR_SCHEMA);
 
-    // 3. Symlinked config target is preserved (not replaced by regular file) and failed writes clean up .tmp.*
+    // 3. Symlinked config target is refused by default under --scope user (P0-PX-1 / P0-XS-1), leaving external target untouched
     const realTarget = path.join(proj, 'real-claude.json');
     fs.writeFileSync(realTarget, JSON.stringify({ mcpServers: {} }, null, 2));
     const symlinkPath = path.join(home, '.claude.json');
@@ -330,13 +335,13 @@ describe('@pixelogy/cli init-agent and 6-host non-destructive install-agent', ()
       homeDir: home,
       env: {},
     });
-    expect(symRes.exitCode).toBe(EXIT_CODES.OK);
+    expect(symRes.exitCode).toBe(EXIT_CODES.FORMAT_OR_IO);
+    expect(symRes.envelope.error?.message).toContain('SYMLINK_REFUSED');
     expect(fs.lstatSync(symlinkPath).isSymbolicLink()).toBe(true);
-    expect(JSON.parse(fs.readFileSync(realTarget, 'utf8')).mcpServers.pixelogy.command).toBe(
-      process.execPath,
-    );
+    expect(JSON.parse(fs.readFileSync(realTarget, 'utf8')).mcpServers).toEqual({});
+    fs.unlinkSync(symlinkPath);
 
-    // 3b. When a global `pixelogy` executable IS on PATH, install-agent writes its resolved absolute path
+    // 3b. When a global `pixelogy` executable IS on PATH, install-agent writes its resolved absolute path + scoped --workspace-root
     const fakeBinDir = path.join(proj, 'global-bin');
     fs.mkdirSync(fakeBinDir, { recursive: true });
     const fakePixelogyBin = path.join(
@@ -354,7 +359,12 @@ describe('@pixelogy/cli init-agent and 6-host non-destructive install-agent', ()
       binRes.envelope.data as { actions: Array<{ previewContent?: string }> }
     ).actions[0]!.previewContent!;
     expect(JSON.parse(binPreview).mcpServers.pixelogy.command).toBe(fakePixelogyBin);
-    expect(JSON.parse(binPreview).mcpServers.pixelogy.args).toEqual(['mcp', 'stdio']);
+    expect(JSON.parse(binPreview).mcpServers.pixelogy.args).toEqual([
+      'mcp',
+      'stdio',
+      '--workspace-root',
+      path.join(home, 'OSI-Vault'),
+    ]);
 
     // 4. writeFileAtomicWithBackup cleans up .tmp.* files on validation failure
     const failTarget = path.join(proj, 'fail-target.json');

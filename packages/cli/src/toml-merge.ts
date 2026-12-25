@@ -201,8 +201,16 @@ function advanceValueState(fragment: string, state: ValueScanState): ValueScanSt
         continue;
       }
       if (fragment.startsWith(multilineQuote, i)) {
+        // TOML v1.0 allows 1 or 2 quotes immediately inside a closing `"""` / `'''`
+        // (i.e. 4 or 5 consecutive quotes total). Consume up to 2 extra quotes so they
+        // do not reopen a spurious single-line string literal (P0-XS-3).
+        const qChar = multilineQuote[0]!;
+        let extra = 0;
+        while (extra < 2 && i + 3 + extra < fragment.length && fragment[i + 3 + extra] === qChar) {
+          extra += 1;
+        }
         multilineQuote = null;
-        i += 2;
+        i += 2 + extra;
       }
       continue;
     }
@@ -250,6 +258,10 @@ function advanceValueState(fragment: string, state: ValueScanState): ValueScanSt
     } else if (ch === '}') {
       braceDepth -= 1;
     }
+  }
+
+  if (inDouble || inSingle || escaped) {
+    throw new Error(`Unterminated single-line TOML string literal: ${fragment}`);
   }
 
   return { bracketDepth, braceDepth, multilineQuote };
@@ -380,6 +392,9 @@ export function mergeCodexTomlMcpServer(
     return `${blocks.join(eol)}${eol}`;
   }
 
+  // Validate existing TOML before modifying so malformed / unclosed-string configs fail cleanly before .bak (P0-XS-3).
+  validateTomlStructure(existingToml);
+
   const rawLines = existingToml.replace(/\r\n/g, '\n').split('\n');
   const hadTrailingNewline = existingToml.endsWith('\n');
   if (hadTrailingNewline && rawLines.at(-1) === '') {
@@ -437,7 +452,29 @@ export function mergeCodexTomlMcpServer(
 
   for (let bIdx = 0; bIdx < blocks.length; bIdx += 1) {
     const block = blocks[bIdx]!;
-    if (block.header?.kind === 'table' && block.header.normalizedPath === mainHeader) {
+    if (block.header === null) {
+      // Remove dotted root keys `mcp_servers.<serverKey>` / `mcp_servers.<serverKey>.*` that would
+      // conflict with `[mcp_servers.<serverKey>]` (P0-XS-3).
+      if (block.lines.length > 0) {
+        const synthetic = ['', ...block.lines];
+        const cleaned = updateSectionLines(
+          synthetic,
+          [],
+          new Set(),
+          new Set([mainHeader]),
+        );
+        block.lines = cleaned.slice(1);
+      }
+    } else if (block.header.kind === 'table' && block.header.normalizedPath === 'mcp_servers') {
+      // Remove inline `<serverKey> = { ... }` or `<serverKey>.*` inside `[mcp_servers]` before
+      // writing `[mcp_servers.<serverKey>]` (P0-XS-3).
+      block.lines = updateSectionLines(
+        block.lines,
+        [],
+        new Set(),
+        new Set([serverKey]),
+      );
+    } else if (block.header?.kind === 'table' && block.header.normalizedPath === mainHeader) {
       block.lines = updateSectionLines(
         block.lines,
         mainUpdates,
@@ -482,8 +519,9 @@ export function mergeCodexTomlMcpServer(
     }
   }
 
-  const merged = blocks.flatMap((b) => b.lines).join(eol);
-  return `${merged}${eol}`;
+  const merged = `${blocks.flatMap((b) => b.lines).join(eol)}${eol}`;
+  validateTomlStructure(merged);
+  return merged;
 }
 
 /**

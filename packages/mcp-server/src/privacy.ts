@@ -311,16 +311,47 @@ export function loadEffectivePrivacyPolicy(options?: {
 
   let persisted: Partial<PrivacyPolicy> = {};
   let hasPersistedPolicy = false;
-  if (fs.existsSync(policyPath)) {
+  let policyLstat: fs.Stats | null = null;
+  try {
+    policyLstat = fs.lstatSync(policyPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      hasPersistedPolicy = true;
+      persisted = { tier: 'airgapped_local_only', scrubPhiMetadata: true };
+    }
+  }
+
+  if (policyLstat) {
     hasPersistedPolicy = true;
+    if (policyLstat.isSymbolicLink() || !policyLstat.isFile()) {
+      // Fail CLOSED to strictest airgapped tier when privacy-policy.json is a symlink or FIFO (P0-PX-1).
+      throw new Error(
+        `SYMLINK_REFUSED: Refusing symlink or non-regular privacy-policy.json at "${policyPath}".`,
+      );
+    }
     try {
-      const raw = JSON.parse(fs.readFileSync(policyPath, 'utf8')) as unknown;
+      const openFlags =
+        fs.constants.O_RDONLY |
+        (fs.constants.O_NOFOLLOW ?? 0) |
+        (fs.constants.O_NONBLOCK ?? 0);
+      const fd = fs.openSync(policyPath, openFlags);
+      let rawText = '';
+      try {
+        const fst = fs.fstatSync(fd);
+        if (!fst.isFile() || fst.size > 65_536) {
+          throw new Error('Oversized or non-regular privacy-policy.json');
+        }
+        const buf = Buffer.allocUnsafe(fst.size);
+        const n = fs.readSync(fd, buf, 0, fst.size, 0);
+        rawText = buf.subarray(0, n).toString('utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      const raw = JSON.parse(rawText) as unknown;
       const parsed = PrivacyPolicySchema.safeParse(raw);
       if (parsed.success) {
         persisted = parsed.data;
       } else {
-        // Fail CLOSED on schema-invalid privacy-policy.json (never fall open to open_local_default).
-        // Preserve airgap intent if raw.tier indicates airgapped_local_only.
         const rawTierStr =
           raw && typeof raw === 'object' && !Array.isArray(raw) && typeof (raw as { tier?: unknown }).tier === 'string'
             ? (raw as { tier: string }).tier
