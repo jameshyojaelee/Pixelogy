@@ -40,6 +40,7 @@ import {
   canonicalJson,
   renderBlotLaneProfileSvg,
   renderFigureSceneVectorSvg,
+  sanitizeOsiHandoffLabel,
   sha256Hex,
   type LaneProfileCurveSpec,
   type OsiHandoffV2Calibration,
@@ -1573,28 +1574,42 @@ function evaluateBlotDensitometryMetrology(
         );
       }
       const lane = lanesIn[roi.laneIndex - 1]!;
-      const y0 = Math.floor(roi.yStartPx);
-      const y1 = Math.ceil(roi.yEndPx);
       if (
+        typeof roi.yStartPx !== 'number' ||
+        typeof roi.yEndPx !== 'number' ||
         !Number.isFinite(roi.yStartPx) ||
         !Number.isFinite(roi.yEndPx) ||
-        y0 < 0 ||
-        y1 >= height ||
-        y0 > y1
+        roi.yStartPx > roi.yEndPx
       ) {
+        throw new Error(
+          `INVALID_BAND_ROI: bandRois[${idx}] y range [${String(roi.yStartPx)}, ${String(roi.yEndPx)}] is non-finite or inverted (yStartPx > yEndPx).`,
+        );
+      }
+      const y0 = Math.floor(roi.yStartPx);
+      const y1 = Math.ceil(roi.yEndPx);
+      if (y0 < 0 || y1 >= height || y0 > y1) {
         throw new Error(
           `INVALID_BAND_ROI: bandRois[${idx}] y range [${String(roi.yStartPx)}, ${String(roi.yEndPx)}] is out of bounds 0..${height - 1}.`,
         );
       }
-      const x0 = roi.xStartPx !== undefined ? Math.floor(roi.xStartPx) : lane.xStartPx;
-      const x1 = roi.xEndPx !== undefined ? Math.ceil(roi.xEndPx) : lane.xEndPx;
       if (
-        !Number.isFinite(x0) ||
-        !Number.isFinite(x1) ||
-        x0 < 0 ||
-        x1 > width ||
-        x0 >= x1
+        (roi.xStartPx !== undefined && !Number.isFinite(roi.xStartPx)) ||
+        (roi.xEndPx !== undefined && !Number.isFinite(roi.xEndPx))
       ) {
+        throw new Error(
+          `INVALID_BAND_ROI: bandRois[${idx}] x range [${String(roi.xStartPx)}, ${String(roi.xEndPx)}] must be finite.`,
+        );
+      }
+      const rawX0 = roi.xStartPx !== undefined ? roi.xStartPx : lane.xStartPx;
+      const rawX1 = roi.xEndPx !== undefined ? roi.xEndPx : lane.xEndPx;
+      if (rawX0 >= rawX1) {
+        throw new Error(
+          `INVALID_BAND_ROI: bandRois[${idx}] x range [${String(roi.xStartPx)}, ${String(roi.xEndPx)}] is inverted or empty (xStartPx >= xEndPx).`,
+        );
+      }
+      const x0 = Math.floor(rawX0);
+      const x1 = Math.ceil(rawX1);
+      if (x0 < 0 || x1 > width || x0 >= x1) {
         throw new Error(
           `INVALID_BAND_ROI: bandRois[${idx}] x range [${String(roi.xStartPx)}, ${String(roi.xEndPx)}] is out of bounds 0..${width}.`,
         );
@@ -1823,7 +1838,8 @@ function evaluateBlotDensitometryMetrology(
       let sat = 0;
       let clippedPx = 0;
       let totalPx = 0;
-      let rowPeakRaw = 0;
+      let rowPeakRaw = Number.NEGATIVE_INFINITY;
+      let hasFiniteRow = false;
       let rowPeakNet = 0;
       let bestPeakY = cand.yCenterPx;
 
@@ -1852,8 +1868,9 @@ function evaluateBlotDensitometryMetrology(
         if (rowCount > 0) {
           const rMeanRaw = rowRaw / rowCount;
           const rMeanNet = rowNet / rowCount;
-          if (rMeanRaw > rowPeakRaw) {
+          if (!hasFiniteRow || rMeanRaw > rowPeakRaw) {
             rowPeakRaw = rMeanRaw;
+            hasFiniteRow = true;
             if (options?.bandRois !== undefined) {
               bestPeakY = py;
             }
@@ -1862,6 +1879,9 @@ function evaluateBlotDensitometryMetrology(
             rowPeakNet = rMeanNet;
           }
         }
+      }
+      if (!hasFiniteRow) {
+        rowPeakRaw = 0;
       }
 
       const denomPx = Math.max(1, totalPx);
@@ -4388,8 +4408,12 @@ export class PixelogyMcpState {
         params.allowDownsampledWsi === true,
         params.blotOptions,
       );
+      const safeLabelForRender = sanitizeOsiHandoffLabel(
+        params.label ?? `${asset.channels[ch] ?? 'Blot'} Lane Densitometry Profile`,
+        `${asset.assetId} Lane Densitometry Profile`,
+      );
       const svg = renderBlotLaneProfileSvg({
-        title: params.label ?? `${asset.channels[ch] ?? 'Blot'} Lane Densitometry Profile`,
+        title: safeLabelForRender,
         lanes: quant.laneProfiles,
         journalPreset,
         fontFloorPt: Math.max(7, preset.minFontPt),

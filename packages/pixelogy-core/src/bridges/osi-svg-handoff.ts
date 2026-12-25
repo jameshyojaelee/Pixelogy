@@ -250,38 +250,90 @@ export function hasOsiAbsolutePathToken(value: unknown): boolean {
   return false;
 }
 
+function stripLoneUtf16Surrogates(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < input.length ? input.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += input[i]! + input[i + 1]!;
+        i += 1;
+      } else {
+        out += ' ';
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += ' ';
+    } else {
+      out += input[i]!;
+    }
+  }
+  return out;
+}
+
+function truncateUtf16CodePointSafe(input: string, maxUnits: number): string {
+  if (input.length <= maxUnits) return input;
+  const sliced = input.slice(0, maxUnits);
+  const last = sliced.charCodeAt(sliced.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) {
+    return sliced.slice(0, -1);
+  }
+  return sliced;
+}
+
+function sanitizeSingleLabelToken(rawToken: string): string {
+  let cur = rawToken.replace(/\\/g, '/').trim();
+  for (let iter = 0; iter < 32 && cur.length > 0; iter += 1) {
+    if (cur === '/' || cur === '~' || cur === '~/') {
+      return '-';
+    }
+    if (/^file:/i.test(cur)) {
+      const stripped = cur.replace(/^(?:file:\/*)+/i, '');
+      const segs = stripped.split('/').filter(Boolean);
+      cur = segs.at(-1) ?? '';
+      continue;
+    }
+    if (cur.startsWith('~/') || cur.startsWith('/') || /^[A-Za-z]:\//.test(cur)) {
+      const withoutDrive = cur.replace(/^[A-Za-z]:\//, '/').replace(/^~\//, '/');
+      const segs = withoutDrive.split('/').filter(Boolean);
+      cur = segs.at(-1) ?? '';
+      continue;
+    }
+    if (!hasOsiAbsolutePathToken(cur)) {
+      return cur;
+    }
+    cur = cur.replace(/^[\\/~:]+/, '');
+  }
+  return cur.length > 0 && !hasOsiAbsolutePathToken(cur) ? cur : 'panel';
+}
+
 /**
- * Sanitize a human display label so it is NFC-normalized, free of C0/C1 control chars,
- * <= 512 chars, and never trips `osi-core::has_absolute` on path-like or standalone `/` tokens.
+ * Sanitize a human display label so it is NFC-normalized, free of C0/C1 control chars
+ * and lone UTF-16 surrogates, <= 512 UTF-16 code units (never splitting a surrogate pair),
+ * and guaranteed to satisfy `!hasOsiAbsolutePathToken(result)`.
  */
 export function sanitizeOsiHandoffLabel(rawLabel: string, fallback = 'Pixelogy Panel'): string {
-  const nfc = rawLabel.normalize('NFC').replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
-  const tokens = nfc
-    .replace(/\\/g, '-')
+  const safeFallback =
+    truncateUtf16CodePointSafe(
+      stripLoneUtf16Surrogates(fallback)
+        .normalize('NFC')
+        .replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')
+        .trim(),
+      512,
+    ) || 'Pixelogy Panel';
+  const cleaned = stripLoneUtf16Surrogates(rawLabel)
+    .normalize('NFC')
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
+  const tokens = cleaned
     .split(/\s+/)
     .filter((t) => t.length > 0)
-    .map((tok) => {
-      if (tok === '/') return '-';
-      if (tok.startsWith('~/')) {
-        const base = tok.split('/').filter(Boolean).at(-1);
-        return base || 'workspace';
-      }
-      if (tok.startsWith('/')) {
-        const base = tok.split('/').filter(Boolean).at(-1);
-        return base || 'panel';
-      }
-      if (tok.slice(1, 3) === ':/') {
-        const base = tok.slice(3).split('/').filter(Boolean).at(-1);
-        return base || 'panel';
-      }
-      if (/^file:/i.test(tok)) {
-        const base = tok.replace(/^file:\/*/i, '').split('/').filter(Boolean).at(-1);
-        return base || 'panel';
-      }
-      return tok;
-    });
-  const joined = tokens.join(' ').trim();
-  return (joined.length > 0 ? joined : fallback).slice(0, 512);
+    .map((tok) => sanitizeSingleLabelToken(tok))
+    .filter((t) => t.length > 0);
+  const joined = truncateUtf16CodePointSafe(tokens.join(' ').trim(), 512).trim();
+  if (joined.length === 0 || hasOsiAbsolutePathToken(joined)) {
+    return hasOsiAbsolutePathToken(safeFallback) ? 'Pixelogy Panel' : safeFallback;
+  }
+  return joined;
 }
 
 /**
@@ -556,21 +608,66 @@ function escapeOsiSvg(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
+/** XML 1.0 Fifth Edition `Char` production matching Rust `roxmltree`. */
+function isValidXml10CodePoint(cp: number): boolean {
+  return (
+    cp === 0x09 ||
+    cp === 0x0a ||
+    cp === 0x0d ||
+    (cp >= 0x20 && cp <= 0xd7ff) ||
+    (cp >= 0xe000 && cp <= 0xfffd) ||
+    (cp >= 0x10000 && cp <= 0x10ffff)
+  );
+}
+
+function assertValidXml10Text(str: string, context: string): void {
+  for (let i = 0; i < str.length; i += 1) {
+    const c = str.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const low = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+      if (low < 0xdc00 || low > 0xdfff) {
+        throw new OsiHandoffError(
+          'HANDOFF_SVG_FIREWALL',
+          `SVG ${context} contains unpaired UTF-16 high surrogate.`,
+        );
+      }
+      const cp = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00);
+      if (!isValidXml10CodePoint(cp)) {
+        throw new OsiHandoffError(
+          'HANDOFF_SVG_FIREWALL',
+          `SVG ${context} contains illegal XML 1.0 character U+${cp.toString(16).toUpperCase()}.`,
+        );
+      }
+      i += 1;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      throw new OsiHandoffError(
+        'HANDOFF_SVG_FIREWALL',
+        `SVG ${context} contains unpaired UTF-16 low surrogate.`,
+      );
+    } else if (!isValidXml10CodePoint(c)) {
+      throw new OsiHandoffError(
+        'HANDOFF_SVG_FIREWALL',
+        `SVG ${context} contains illegal XML 1.0 control/non-character U+${c.toString(16).padStart(4, '0').toUpperCase()}.`,
+      );
+    }
+  }
+}
+
 function unescapeXmlEntities(raw: string): string {
   return raw.replace(
     /&(?:#(\d{1,8})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z][A-Za-z0-9]{0,31}));/g,
     (_match, dec: string | undefined, hex: string | undefined, named: string | undefined) => {
       if (dec !== undefined) {
         const cp = Number.parseInt(dec, 10);
-        if (!Number.isFinite(cp) || cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
-          throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', `Invalid XML numeric character reference &#${dec};`);
+        if (!Number.isFinite(cp) || !isValidXml10CodePoint(cp)) {
+          throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', `Invalid XML 1.0 numeric character reference &#${dec};`);
         }
         return String.fromCodePoint(cp);
       }
       if (hex !== undefined) {
         const cp = Number.parseInt(hex, 16);
-        if (!Number.isFinite(cp) || cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
-          throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', `Invalid XML hex character reference &#x${hex};`);
+        if (!Number.isFinite(cp) || !isValidXml10CodePoint(cp)) {
+          throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', `Invalid XML 1.0 hex character reference &#x${hex};`);
         }
         return String.fromCodePoint(cp);
       }
@@ -602,6 +699,7 @@ function splitQName(qname: string): { prefix: string; localName: string } {
 }
 
 function parseSvgXmlAst(svg: string): SvgAstElement {
+  assertValidXml10Text(svg, 'document');
   if (svg.includes('<!ENTITY') || svg.includes('<!ATTLIST') || svg.includes('<!ELEMENT')) {
     throw new OsiHandoffError('HANDOFF_SVG_FIREWALL', 'SVG contains forbidden XML DTD ENTITY/ELEMENT declaration.');
   }
@@ -887,6 +985,40 @@ function isOsiHarmlessAttr(name: string, value: string): boolean {
 
 const OSI_PAINT_URL_RE = /^url\(#([A-Za-z0-9_.-]+)\)( none)?$/;
 const OSI_COLOR_FN_RE = /^(rgba?|hsla?)\([0-9 ,.%]+\)$/;
+const OSI_NUMERIC_GEOM_ATTRS = new Set([
+  'viewBox',
+  'width',
+  'height',
+  'x',
+  'y',
+  'dx',
+  'dy',
+  'x1',
+  'y1',
+  'x2',
+  'y2',
+  'cx',
+  'cy',
+  'r',
+  'rx',
+  'ry',
+  'fx',
+  'fy',
+  'fr',
+  'points',
+  'd',
+  'opacity',
+  'stroke-width',
+  'stroke-opacity',
+  'fill-opacity',
+  'stroke-miterlimit',
+  'stroke-dashoffset',
+  'font-size',
+  'textLength',
+  'rotate',
+  'offset',
+  'stop-opacity',
+]);
 
 function isOsiSafeValue(name: string, value: string): boolean {
   if (
@@ -897,6 +1029,9 @@ function isOsiSafeValue(name: string, value: string): boolean {
     (value.split('"').length - 1) % 2 !== 0 ||
     (value.split("'").length - 1) % 2 !== 0
   ) {
+    return false;
+  }
+  if (OSI_NUMERIC_GEOM_ATTRS.has(name) && /\b(?:NaN|Infinity)\b/i.test(value)) {
     return false;
   }
   if (OSI_PAINT_URL_RE.test(value)) {
@@ -1787,10 +1922,11 @@ export function validateOsiHandoffV2Envelope(
     );
   }
 
-  // SVG contract <-> mimeType & cleanSha256 consistency matching osi-core/src/handoff.rs::check_v2
+  // SVG contract <-> mimeType, .svg fileName & cleanSha256 consistency
   const isSvgContract = env.payloadContract.startsWith('osi.panel.svg');
   const baseMime = env.mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
-  if (isSvgContract !== (baseMime === 'image/svg+xml') || (!isSvgContract && env.fileName.toLowerCase().endsWith('.svg'))) {
+  const hasSvgExt = env.fileName.toLowerCase().endsWith('.svg');
+  if (isSvgContract !== (baseMime === 'image/svg+xml') || isSvgContract !== hasSvgExt) {
     throw new OsiHandoffError(
       'HANDOFF_INVALID_ENVELOPE',
       'SVG payloads require an osi.panel.svg/* contract, image/svg+xml mimeType, and .svg fileName.',
@@ -2030,6 +2166,31 @@ export function renderBlotLaneProfileSvg(input: RenderBlotLaneProfileSvgInput): 
   }
   const presetId = input.journalPreset ?? 'nature';
   const preset = JOURNAL_PRESETS[presetId];
+  if (input.fontFloorPt !== undefined && !Number.isFinite(input.fontFloorPt)) {
+    throw new OsiHandoffError('HANDOFF_NON_FINITE', 'fontFloorPt must be finite.');
+  }
+  if (input.widthPx !== undefined) {
+    if (typeof input.widthPx !== 'number' || !Number.isFinite(input.widthPx)) {
+      throw new OsiHandoffError('HANDOFF_NON_FINITE', `widthPx must be finite, got ${String(input.widthPx)}.`);
+    }
+    if (input.widthPx <= 0) {
+      throw new OsiHandoffError('HANDOFF_INVALID_ENVELOPE', `widthPx must be > 0, got ${input.widthPx}.`);
+    }
+  }
+  if (input.laneRowHeightPx !== undefined) {
+    if (typeof input.laneRowHeightPx !== 'number' || !Number.isFinite(input.laneRowHeightPx)) {
+      throw new OsiHandoffError(
+        'HANDOFF_NON_FINITE',
+        `laneRowHeightPx must be finite, got ${String(input.laneRowHeightPx)}.`,
+      );
+    }
+    if (input.laneRowHeightPx <= 0) {
+      throw new OsiHandoffError(
+        'HANDOFF_INVALID_ENVELOPE',
+        `laneRowHeightPx must be > 0, got ${input.laneRowHeightPx}.`,
+      );
+    }
+  }
   const fontFloorPt = Math.max(7, preset.minFontPt, input.fontFloorPt ?? 7);
   if (!Number.isFinite(fontFloorPt)) {
     throw new OsiHandoffError('HANDOFF_NON_FINITE', 'fontFloorPt must be finite.');
@@ -2053,6 +2214,36 @@ export function renderBlotLaneProfileSvg(input: RenderBlotLaneProfileSvgInput): 
   let globalMax = 1;
   let maxMigrationLen = 2;
   for (const lane of input.lanes) {
+    if (!Number.isFinite(lane.laneIndex)) {
+      throw new OsiHandoffError('HANDOFF_NON_FINITE', 'lane.laneIndex must be finite.');
+    }
+    if (
+      lane.backgroundClippedFraction !== undefined &&
+      !Number.isFinite(lane.backgroundClippedFraction)
+    ) {
+      throw new OsiHandoffError('HANDOFF_NON_FINITE', 'lane.backgroundClippedFraction must be finite.');
+    }
+    for (const band of lane.bands ?? []) {
+      for (const [field, val] of [
+        ['bandIndex', band.bandIndex],
+        ['yCenterPx', band.yCenterPx],
+        ['yStartPx', band.yStartPx],
+        ['yEndPx', band.yEndPx],
+        ['peakIntensity', band.peakIntensity],
+        ['backgroundSubtractedDensity', band.backgroundSubtractedDensity],
+        ['snr', band.snr],
+        ['backgroundClippedFraction', band.backgroundClippedFraction],
+        ['saturatedPixels', band.saturatedPixels],
+        ['estimatedMw', band.estimatedMw],
+      ] as const) {
+        if (val !== undefined && (typeof val !== 'number' || !Number.isFinite(val))) {
+          throw new OsiHandoffError(
+            'HANDOFF_NON_FINITE',
+            `Lane ${lane.laneIndex} band.${field} must be finite, got ${String(val)}.`,
+          );
+        }
+      }
+    }
     const len = lane.rawProfile.length;
     if (len < 2) {
       throw new OsiHandoffError(
@@ -2088,13 +2279,14 @@ export function renderBlotLaneProfileSvg(input: RenderBlotLaneProfileSvgInput): 
   const vermilionHex = OKABE_ITO_PALETTE[6]?.hex ?? '#D55E00'; // Okabe-Ito Vermilion (oversubtraction / saturation)
   const skyFillHex = OKABE_ITO_PALETTE[2]?.hex ?? '#56B4E9'; // Okabe-Ito Sky Blue (net band area)
 
+  const safePanelTitle = sanitizeOsiHandoffLabel(input.title, 'Lane Densitometry Profile');
   const els: string[] = [];
   els.push(
     `<svg xmlns="${SVG_NS}" xmlns:xlink="${XLINK_NS}" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">`,
   );
   els.push(`<rect id="panel-bg" x="0" y="0" width="${width}" height="${height}" fill="#FFFFFF"></rect>`);
   els.push(
-    `<text id="panel-title" x="${padLeft}" y="24" font-family="${fontStack}" font-size="${fmtCoord(titleFontPx)}" font-weight="bold" fill="#0F172A">${escapeOsiSvg(input.title)}</text>`,
+    `<text id="panel-title" x="${padLeft}" y="24" font-family="${fontStack}" font-size="${fmtCoord(titleFontPx)}" font-weight="bold" fill="#0F172A">${escapeOsiSvg(safePanelTitle)}</text>`,
   );
 
   for (let idx = 0; idx < input.lanes.length; idx += 1) {
@@ -2114,7 +2306,9 @@ export function renderBlotLaneProfileSvg(input: RenderBlotLaneProfileSvgInput): 
       `<rect x="${padLeft}" y="${topY}" width="${plotW}" height="${plotH}" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="0.75"></rect>`,
     );
 
-    const laneLabel = lane.label && lane.label.trim().length > 0 ? lane.label.trim() : `Lane ${lane.laneIndex}`;
+    const rawLaneLabel =
+      lane.label && lane.label.trim().length > 0 ? lane.label.trim() : `Lane ${lane.laneIndex}`;
+    const laneLabel = sanitizeOsiHandoffLabel(rawLaneLabel, `Lane ${lane.laneIndex}`);
     els.push(
       `<text x="${padLeft - 8}" y="${fmtCoord(topY + plotH * 0.45)}" text-anchor="end" font-family="${fontStack}" font-size="${fmtCoord(baseFontPx)}" font-weight="bold" fill="#1E293B">${escapeOsiSvg(laneLabel)}</text>`,
     );
@@ -2309,49 +2503,107 @@ export function renderFigureSceneVectorSvg(
       els.push('</g>');
     }
 
-    // Calibrated scale bar (only when scaleBar exists; NEVER fabricated on uncalibrated panels!)
-    if (panel.scaleBar) {
+    // Calibrated scale bar: ONLY rendered when verified physical `panelUmPerPx` calibration exists!
+    // NEVER fabricates a 20%-width placeholder bar on uncalibrated panels, and NEVER clamps `barW`
+    // without updating the physical length label to the exact 1:1 calibrated geometry.
+    const panelUm =
+      options?.panelUmPerPx && Object.hasOwn(options.panelUmPerPx, panel.panelId)
+        ? options.panelUmPerPx[panel.panelId]
+        : undefined;
+    if (
+      panel.scaleBar &&
+      typeof panelUm === 'number' &&
+      Number.isFinite(panelUm) &&
+      panelUm > 0
+    ) {
       const sb = panel.scaleBar;
-      let barW = b.widthMm * 0.2;
-      const panelUm =
-        options?.panelUmPerPx && Object.hasOwn(options.panelUmPerPx, panel.panelId)
-          ? options.panelUmPerPx[panel.panelId]
-          : undefined;
-      if (
-        typeof panelUm === 'number' &&
-        Number.isFinite(panelUm) &&
-        panelUm > 0 &&
-        panel.effectiveDpi > 0
-      ) {
-        const cropWidthPx =
-          panel.sourceCropPx?.width ?? panel.effectiveDpi * (b.widthMm / 25.4);
-        const fovUm = cropWidthPx * panelUm;
-        const barUm =
-          sb.unit === 'nm'
-            ? sb.physicalLength / 1000
-            : sb.unit === 'mm'
-              ? sb.physicalLength * 1000
-              : sb.physicalLength;
-        if (fovUm > 0 && barUm > 0) {
-          barW = b.widthMm * (barUm / fovUm);
+      const cropWidthPx =
+        panel.sourceCropPx?.width ?? panel.effectiveDpi * (b.widthMm / 25.4);
+      const fovUm = cropWidthPx * panelUm;
+      const minBarMm = 1.5;
+      const maxBarMm = b.widthMm - 3;
+      if (!(fovUm > 0) || !Number.isFinite(fovUm) || maxBarMm < minBarMm) {
+        throw new OsiHandoffError(
+          'HANDOFF_INVALID_ENVELOPE',
+          `Panel "${panel.panelId}" dimensions (${b.widthMm} mm) cannot physically accommodate a calibrated scale bar.`,
+        );
+      }
+
+      const reqBarUm =
+        sb.unit === 'nm'
+          ? sb.physicalLength / 1000
+          : sb.unit === 'mm'
+            ? sb.physicalLength * 1000
+            : sb.physicalLength;
+      const exactReqBarW = b.widthMm * (reqBarUm / fovUm);
+
+      let chosenBarW: number;
+      let chosenDisplayLen: number;
+      let chosenDisplayUnit: 'nm' | 'um' | 'mm';
+
+      if (exactReqBarW >= minBarMm && exactReqBarW <= maxBarMm) {
+        chosenBarW = Number(exactReqBarW.toFixed(4));
+        chosenDisplayLen = sb.physicalLength;
+        chosenDisplayUnit = sb.unit === 'um' ? 'um' : sb.unit;
+      } else {
+        // Select a clean 1 / 2 / 5 * 10^k calibrated length whose exact physical bar width fits in [minBarMm, maxBarMm]
+        const minAllowedUm = fovUm * (minBarMm / b.widthMm);
+        const maxAllowedUm = fovUm * (maxBarMm / b.widthMm);
+        const clampedTargetUm = Math.min(maxAllowedUm, Math.max(minAllowedUm, reqBarUm));
+
+        const candidatesUm: number[] = [];
+        for (let exp = -3; exp <= 5; exp += 1) {
+          const base = Math.pow(10, exp);
+          for (const mult of [1, 2, 5]) {
+            const cUm = Number((mult * base).toPrecision(12));
+            const cMm = b.widthMm * (cUm / fovUm);
+            if (cMm >= minBarMm && cMm <= maxBarMm) {
+              candidatesUm.push(cUm);
+            }
+          }
+        }
+        if (candidatesUm.length === 0) {
+          throw new OsiHandoffError(
+            'HANDOFF_INVALID_ENVELOPE',
+            `Panel "${panel.panelId}" FOV (${fovUm.toFixed(3)} um across ${b.widthMm} mm) has no representable 1/2/5 scale bar in [${minBarMm}, ${maxBarMm}] mm.`,
+          );
+        }
+        let bestUm = candidatesUm[0]!;
+        let bestLogDiff = Number.POSITIVE_INFINITY;
+        for (const cand of candidatesUm) {
+          const diff = Math.abs(Math.log10(cand / clampedTargetUm));
+          if (diff < bestLogDiff) {
+            bestLogDiff = diff;
+            bestUm = cand;
+          }
+        }
+        chosenBarW = Number((b.widthMm * (bestUm / fovUm)).toFixed(4));
+        if (bestUm < 1) {
+          chosenDisplayLen = Number((bestUm * 1000).toPrecision(6));
+          chosenDisplayUnit = 'nm';
+        } else if (bestUm >= 1000) {
+          chosenDisplayLen = Number((bestUm / 1000).toPrecision(6));
+          chosenDisplayUnit = 'mm';
+        } else {
+          chosenDisplayLen = Number(bestUm.toPrecision(6));
+          chosenDisplayUnit = 'um';
         }
       }
-      barW = Number(Math.max(1.5, Math.min(Math.max(2, b.widthMm - 3), barW)).toFixed(2));
+
       const barH = Math.max(0.4, sb.barHeightMm);
       const bx =
-        sb.position.includes('left') ? b.xMm + 1.5 : b.xMm + b.widthMm - barW - 1.5;
+        sb.position.includes('left') ? b.xMm + 1.5 : b.xMm + b.widthMm - chosenBarW - 1.5;
       const by =
         sb.position.includes('top') ? b.yMm + 1.5 : b.yMm + b.heightMm - barH - 1.5;
       const sbFontMm = ptToMm(Math.max(7, sb.fontPt));
       const barHex = sb.colorHex.toUpperCase() === '#FFFFFF' ? '#0F172A' : sb.colorHex;
       els.push(`<g id="scalebar-${safeId}">`);
       els.push(
-        `<rect x="${fmtCoord(bx)}" y="${fmtCoord(by)}" width="${fmtCoord(barW)}" height="${fmtCoord(barH)}" fill="${escapeOsiSvg(barHex)}"></rect>`,
+        `<rect x="${fmtCoord(bx)}" y="${fmtCoord(by)}" width="${String(chosenBarW)}" height="${fmtCoord(barH)}" fill="${escapeOsiSvg(barHex)}"></rect>`,
       );
       if (sb.showLabel) {
-        const unitLabel = sb.unit === 'um' ? 'um' : sb.unit;
         els.push(
-          `<text x="${fmtCoord(bx + barW / 2)}" y="${fmtCoord(by - 0.6)}" text-anchor="middle" font-family="${fontStack}" font-size="${fmtCoord(sbFontMm)}" fill="${escapeOsiSvg(barHex)}">${escapeOsiSvg(`${sb.physicalLength} ${unitLabel}`)}</text>`,
+          `<text x="${fmtCoord(bx + chosenBarW / 2)}" y="${fmtCoord(by - 0.6)}" text-anchor="middle" font-family="${fontStack}" font-size="${fmtCoord(sbFontMm)}" fill="${escapeOsiSvg(barHex)}">${escapeOsiSvg(`${chosenDisplayLen} ${chosenDisplayUnit}`)}</text>`,
         );
       }
       els.push('</g>');
@@ -2372,8 +2624,11 @@ export function renderFigureSceneVectorSvg(
     for (const ann of scene.annotations) {
       if (ann.kind === 'text') {
         const fMm = ptToMm(Math.max(7, ann.fontPt));
+        const safeAnnText = hasOsiAbsolutePathToken(ann.text)
+          ? sanitizeOsiHandoffLabel(ann.text, 'Annotation')
+          : ann.text;
         els.push(
-          `<text x="${fmtCoord(ann.xMm)}" y="${fmtCoord(ann.yMm)}" font-family="${fontStack}" font-size="${fmtCoord(fMm)}" font-weight="${ann.bold ? 'bold' : 'normal'}" fill="${escapeOsiSvg(ann.colorHex)}">${escapeOsiSvg(ann.text)}</text>`,
+          `<text x="${fmtCoord(ann.xMm)}" y="${fmtCoord(ann.yMm)}" font-family="${fontStack}" font-size="${fmtCoord(fMm)}" font-weight="${ann.bold ? 'bold' : 'normal'}" fill="${escapeOsiSvg(ann.colorHex)}">${escapeOsiSvg(safeAnnText)}</text>`,
         );
       } else if (ann.kind === 'excluded_lane_x') {
         const fMm = ptToMm(Math.max(7, ann.fontPt));

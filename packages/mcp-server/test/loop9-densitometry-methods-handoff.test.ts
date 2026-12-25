@@ -541,5 +541,66 @@ describe('Loop 9 Blot Densitometry SNR/Underflow Guardrails, Honest generate_met
     expect(['SYMLINK_REFUSED', 'WORKSPACE_BOUNDARY_VIOLATION']).toContain(
       symRes.structuredContent.code,
     );
+
+    // 4. Gate B regressions: PHI path in label never leaks into SVG <text id="panel-title">,
+    // inverted float bandRois fail with INVALID_BAND_ROI, and negative-baseline float32 blots report true negative peakIntensity.
+    const phiHandoff = await callTool('export_figure_package', {
+      format: 'osi_panel_svg_v1',
+      handoffMode: 'lane_profile',
+      assetId: blotId,
+      expectedLaneCount: 8,
+      label: '/hospital/Patient_John_Doe/MRN998877/western_blot.tif',
+    });
+    expect(phiHandoff.isError).toBeUndefined();
+    const phiBundle = phiHandoff.structuredContent.osiHandoffV2 as {
+      envelope: OsiHandoffV2Envelope;
+      svg: string;
+    };
+    expect(phiBundle.envelope.label).toBe('western_blot.tif');
+    expect(phiBundle.svg).not.toContain('Patient_John_Doe');
+    expect(phiBundle.svg).not.toContain('MRN998877');
+    expect(phiBundle.svg).not.toContain('/hospital');
+
+    const invBandRoi = await callTool('quantify_bands', {
+      assetId: blotId,
+      expectedLaneCount: 8,
+      bandRois: [{ laneIndex: 1, yStartPx: 10.6, yEndPx: 10.4 }],
+    });
+    expect(invBandRoi.isError).toBe(true);
+    expect(invBandRoi.structuredContent.code).toBe('INVALID_BAND_ROI');
+
+    const negPlane = new Float32Array(16 * 16).fill(-50);
+    for (let y = 6; y <= 10; y += 1) {
+      for (let x = 0; x < 16; x += 1) {
+        negPlane[y * 16 + x] = -10;
+      }
+    }
+    server.state.assets.set('img_neg_f32', {
+      assetId: 'img_neg_f32',
+      uri: path.join(wsDir, 'neg.tif'),
+      format: 'tiff',
+      modality: 'western_blot',
+      sha256: 'f'.repeat(64),
+      width: 16,
+      height: 16,
+      depthZ: 1,
+      timepointsT: 1,
+      channels: ['Diff'],
+      bitDepth: 32,
+      dtype: 'float32',
+      detectorCeiling: 1,
+      pixelSizeUm: null,
+      calibrationSource: 'uncalibrated',
+      planes: [negPlane],
+      metadata: {},
+    });
+    const negRes = await callTool('quantify_bands', {
+      assetId: 'img_neg_f32',
+      expectedLaneCount: 1,
+      bandRois: [{ laneIndex: 1, yStartPx: 6, yEndPx: 10 }],
+    });
+    expect(negRes.isError).toBeUndefined();
+    const negBand = (negRes.structuredContent.bands as QuantifiedBand[])[0]!;
+    expect(negBand.peakIntensity).toBe(-10);
   });
 });

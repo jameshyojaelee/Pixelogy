@@ -299,4 +299,150 @@ describe('Loop 9 spec-locked osi.panel.svg/1 & osi-handoff-v2 exporter', () => {
     expect(() => sanitizeOsiSvg(evilCssSvg)).toThrow(OsiHandoffError);
     expect(performance.now() - t0).toBeLessThan(150);
   });
+
+  it('regressions for Gate B red-team findings 1..5: uncalibrated/clamped scale bars, NaN dimensions, XML 1.0 NUL/C0 entities, multi-prefix & surrogate labels, and .svg extension', () => {
+    // Finding 1A: Uncalibrated FigureSceneIR with panel.scaleBar present MUST NOT fabricate a 20%-width scale bar!
+    const sceneWithBar = FigureSceneIRSchema.parse({
+      schemaVersion: 'figure-scene-ir-v1',
+      figureId: 'fig_scale_test',
+      title: 'Scale Metrology Check',
+      journalPreset: 'nature',
+      widthMm: 48,
+      heightMm: 48,
+      targetDpi: 300,
+      backgroundColorHex: '#FFFFFF',
+      colorProfile: 'sRGB_IEC61966_2_1',
+      editableText: true,
+      losslessOnly: true,
+      panels: [
+        {
+          panelId: 'p1',
+          label: 'a',
+          kind: 'micrograph',
+          boundsMm: { xMm: 4, yMm: 8, widthMm: 40, heightMm: 36 },
+          sourceCropPx: { x: 0, y: 0, width: 4000, height: 3600 },
+          effectiveDpi: 300,
+          scaleBar: {
+            physicalLength: 50,
+            unit: 'um',
+            barHeightMm: 0.8,
+            position: 'bottom_right',
+            colorHex: '#FFFFFF',
+            showLabel: true,
+            fontPt: 7,
+          },
+          spliceMarkers: [],
+          kdaTicks: [],
+        },
+      ],
+      annotations: [],
+    });
+
+    const uncalSvg = renderFigureSceneVectorSvg(sceneWithBar);
+    expect(uncalSvg).not.toContain('scalebar-');
+    expect(uncalSvg).not.toContain('50 um');
+
+    // Finding 1B: Calibrated panel with 1 um (0.2 mm < 1.5 mm) and 250 um (50 mm > 37 mm) snaps both width & label 1:1 with zero clamping distortion!
+    const smallBarScene = {
+      ...sceneWithBar,
+      panels: [
+        {
+          ...sceneWithBar.panels[0]!,
+          scaleBar: { ...sceneWithBar.panels[0]!.scaleBar!, physicalLength: 1, unit: 'um' as const },
+        },
+      ],
+    };
+    const smallBarSvg = renderFigureSceneVectorSvg(smallBarScene, { panelUmPerPx: { p1: 0.05 } });
+    // fovUm = 4000 * 0.05 = 200 um across 40 mm -> 10 um = exact 2 mm (>= 1.5 mm)
+    expect(smallBarSvg).toContain('width="2"');
+    expect(smallBarSvg).toContain('>10 um</text>');
+    expect(smallBarSvg).not.toContain('>1 um</text>');
+
+    const hugeBarScene = {
+      ...sceneWithBar,
+      panels: [
+        {
+          ...sceneWithBar.panels[0]!,
+          scaleBar: { ...sceneWithBar.panels[0]!.scaleBar!, physicalLength: 250, unit: 'um' as const },
+        },
+      ],
+    };
+    const hugeBarSvg = renderFigureSceneVectorSvg(hugeBarScene, { panelUmPerPx: { p1: 0.05 } });
+    // fovUm = 200 um across 40 mm -> 100 um = exact 20 mm (<= 37 mm)
+    expect(hugeBarSvg).toContain('width="20"');
+    expect(hugeBarSvg).toContain('>100 um</text>');
+    expect(hugeBarSvg).not.toContain('>250 um</text>');
+
+    // Finding 2: NaN / Infinity SVG dimensions and band coordinates rejected with HANDOFF_NON_FINITE
+    expect(() =>
+      renderBlotLaneProfileSvg({
+        title: 'Test',
+        lanes: [{ laneIndex: 1, rawProfile: [10, 20, 30] }],
+        widthPx: Number.NaN,
+        laneRowHeightPx: Number.NaN,
+      }),
+    ).toThrow(OsiHandoffError);
+    expect(() =>
+      renderBlotLaneProfileSvg({
+        title: 'Test',
+        lanes: [
+          {
+            laneIndex: 1,
+            rawProfile: [10, 20, 30],
+            bands: [
+              {
+                bandIndex: 1,
+                yCenterPx: Number.NaN,
+                yStartPx: 0,
+                yEndPx: 2,
+                peakIntensity: 20,
+                backgroundSubtractedDensity: 30,
+              },
+            ],
+          },
+        ],
+      }),
+    ).toThrow(OsiHandoffError);
+    expect(() =>
+      sanitizeOsiSvg('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 NaN NaN" width="NaN" height="NaN"></svg>'),
+    ).toThrow(OsiHandoffError);
+
+    // Finding 3: XML 1.0 NUL / C0 control entity & raw control char rejection matching Rust roxmltree
+    for (const illegalXml of [
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><text x="1" y="5">A&#0;B</text></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><text x="1" y="5">A&#x07;B</text></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><text x="1" y="5">A&#x1f;B</text></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><text x="1" y="5">A&#xffff;B</text></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><text x="1" y="5">A\u0000B</text></svg>',
+    ]) {
+      expect(() => sanitizeOsiSvg(illegalXml)).toThrow(OsiHandoffError);
+    }
+
+    // Finding 4A & 4B: Multi-prefix `/file:secret`, `file:file:secret`, and surrogate-pair truncation at 512 code units
+    for (const trickyLabel of ['/file:secret', 'file:file:secret', '///file:///a/b/secret', 'C:\\file:secret']) {
+      const cleaned = sanitizeOsiHandoffLabel(trickyLabel);
+      expect(hasOsiAbsolutePathToken(cleaned)).toBe(false);
+      expect(cleaned).toBe('secret');
+    }
+    const boundarySurrogateLabel = sanitizeOsiHandoffLabel(`${'a'.repeat(511)}🧬`);
+    expect(boundarySurrogateLabel.length).toBe(511);
+    expect(() => canonicalJson({ label: boundarySurrogateLabel })).not.toThrow();
+
+    const exactFitEmojiLabel = sanitizeOsiHandoffLabel(`${'a'.repeat(510)}🧬`);
+    expect(exactFitEmojiLabel.length).toBe(512);
+    expect(exactFitEmojiLabel.endsWith('🧬')).toBe(true);
+    expect(() => canonicalJson({ label: exactFitEmojiLabel })).not.toThrow();
+
+    // Finding 5C: SVG contracts strictly require `.svg` extension on fileName
+    const validSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect x="0" y="0" width="5" height="5" fill="#0072B2"></rect></svg>';
+    expect(() =>
+      buildOsiPanelSvgHandoffBundle({
+        svg: validSvg,
+        label: 'Panel',
+        fileName: 'not-svg.txt',
+        sourceSha256: 'e'.repeat(64),
+        umPerPx: null,
+      }),
+    ).toThrow(OsiHandoffError);
+  });
 });
