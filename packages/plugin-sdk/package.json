@@ -1,6 +1,6 @@
 {
   "name": "@pixelogy/plugin-sdk",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Sandboxed user plugin SDK (Zod manifest schemas, Worker+VM isolation, immutable RawPlaneView, reference plugins, and CLI commands) for Pixelogy",
   "license": "MIT",
   "repository": {

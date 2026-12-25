@@ -4,7 +4,7 @@ import webPackage from '../../package.json'
 export const PIXELOGY_APP_VERSION: string =
   typeof webPackage?.version === 'string' && webPackage.version.trim().length > 0
     ? webPackage.version.trim()
-    : '0.2.0'
+    : '0.2.1'
 
 export const PIXELOGY_REPO = 'jameshyojaelee/Pixelogy'
 export const OPENSCIENCEINFRA_UPDATES_API_URL =
@@ -32,6 +32,8 @@ export const UPDATE_CHECK_TIMEOUT_MS = 5000
 
 export const STORAGE_CHECK_UPDATES_ON_STARTUP_KEY = 'pixelogy:check-updates-on-startup:v1'
 export const STORAGE_DISMISSED_UPDATE_VERSION_KEY = 'pixelogy:dismissed-update-version:v1'
+export const STORAGE_LAST_UPDATE_CHECK_AT_KEY = 'pixelogy:last-update-check-at:v1'
+export const UPDATE_CHECK_COOLDOWN_MS = 24 * 60 * 60 * 1000
 
 export interface ParsedSemver {
   major: number
@@ -251,15 +253,51 @@ function defaultStorage(): StorageLike | null {
 }
 
 /**
- * Reads the opt-in "Check for updates on startup" toggle.
- * Strictly defaults to `false` so zero unprompted outbound network calls happen on first launch.
+ * Reads the "Check for updates on startup" preference.
+ * Defaults to `false` on web (`defaultWhenUnset = false`) and `true` on standalone desktop
+ * when callers pass `defaultWhenUnset = true`, while always honoring explicit user opt-out.
  */
-export function readCheckUpdatesOnStartup(storage: StorageLike | null = defaultStorage()): boolean {
-  if (!storage) return false
+export function readCheckUpdatesOnStartup(
+  storage: StorageLike | null = defaultStorage(),
+  defaultWhenUnset = false,
+): boolean {
+  if (!storage) return defaultWhenUnset
   try {
-    return storage.getItem(STORAGE_CHECK_UPDATES_ON_STARTUP_KEY) === 'true'
+    const raw = storage.getItem(STORAGE_CHECK_UPDATES_ON_STARTUP_KEY)
+    if (raw === 'true') return true
+    if (raw === 'false') return false
+    return defaultWhenUnset
   } catch {
-    return false
+    return defaultWhenUnset
+  }
+}
+
+export function shouldRunScheduledUpdateCheck(
+  nowMs: number = Date.now(),
+  storage: StorageLike | null = defaultStorage(),
+  cooldownMs: number = UPDATE_CHECK_COOLDOWN_MS,
+): boolean {
+  if (!storage) return true
+  try {
+    const raw = storage.getItem(STORAGE_LAST_UPDATE_CHECK_AT_KEY)
+    if (!raw) return true
+    const lastMs = Number(raw)
+    if (!Number.isFinite(lastMs) || lastMs <= 0) return true
+    return nowMs - lastMs >= cooldownMs
+  } catch {
+    return true
+  }
+}
+
+export function recordUpdateCheckTimestamp(
+  nowMs: number = Date.now(),
+  storage: StorageLike | null = defaultStorage(),
+): void {
+  if (!storage) return
+  try {
+    storage.setItem(STORAGE_LAST_UPDATE_CHECK_AT_KEY, String(nowMs))
+  } catch {
+    // Ignore storage quota or private-mode restrictions
   }
 }
 
@@ -316,12 +354,13 @@ export interface CheckForUpdatesOptions {
   privacyTier?: PrivacyTier
   strictOffline?: boolean
   fetchImpl?: typeof fetch
+  invokeDesktopCheck?: () => Promise<unknown>
   timeoutMs?: number
 }
 
 /**
- * Checks GitHub Releases for a newer version of Pixelogy.
- * Immediately short-circuits with `{ status: 'offline' }` (making ZERO network calls)
+ * Checks GitHub Releases (via openscienceinfra.com edge proxy with fallback) for a newer version of Pixelogy.
+ * Immediately short-circuits with `{ status: 'offline' }` (making ZERO network or IPC calls)
  * whenever `privacyTier === 'airgapped_local_only'` or `strictOffline === true`.
  */
 export async function checkForUpdates(
@@ -340,6 +379,20 @@ export async function checkForUpdates(
   const checkedAt = new Date().toISOString()
 
   try {
+    if (options.invokeDesktopCheck) {
+      const desktopPayload = await options.invokeDesktopCheck()
+      if (desktopPayload) {
+        const release = parseGitHubReleasePayload(desktopPayload)
+        const newer = isNewerVersion(release.version, currentVersion)
+        return {
+          status: newer ? 'update-available' : 'up-to-date',
+          currentVersion,
+          release,
+          checkedAt,
+        }
+      }
+    }
+
     const fetchFn = options.fetchImpl ?? (typeof fetch === 'function' ? fetch : undefined)
     if (!fetchFn) {
       return {

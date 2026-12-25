@@ -60,8 +60,139 @@ pub mod commands {
     use pixelogy_codecs::types::SniffResult;
     use pixelogy_engine::fixtures::FixtureDescriptor;
     use pixelogy_engine::onnx::OnnxModelManifest;
+    use serde::Serialize;
     use std::path::PathBuf;
+    use std::process::Command;
     use tauri::State;
+
+    pub const OPENSCIENCEINFRA_UPDATES_URL: &str =
+        "https://openscienceinfra.com/api/updates/pixelogy";
+    pub const GITHUB_LATEST_RELEASE_URL: &str =
+        "https://api.github.com/repos/jameshyojaelee/Pixelogy/releases/latest";
+
+    #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+    pub struct DesktopReleasePayload {
+        pub tag_name: String,
+        pub html_url: Option<String>,
+        pub published_at: Option<String>,
+        pub body: Option<String>,
+    }
+
+    pub(crate) fn build_osi_update_check_url(current_version: &str) -> String {
+        let os = if cfg!(target_os = "macos") {
+            "macos"
+        } else if cfg!(target_os = "windows") {
+            "windows"
+        } else {
+            "linux"
+        };
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else if cfg!(target_arch = "x86_64") {
+            "x64"
+        } else {
+            "unknown"
+        };
+        format!(
+            "{OPENSCIENCEINFRA_UPDATES_URL}?v={}&os={os}&arch={arch}",
+            current_version.trim()
+        )
+    }
+
+    pub(crate) fn enforce_update_check_privacy(tier: PrivacyTier) -> Result<(), DesktopError> {
+        if tier == PrivacyTier::AirgappedLocalOnly {
+            return Err(DesktopError::ToolError(
+                "Blocked by Air-Gapped mode: outbound release checks are disabled.".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parse_release_payload_bytes(bytes: &[u8]) -> Option<DesktopReleasePayload> {
+        let json = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+        if json.get("draft").and_then(|v| v.as_bool()).unwrap_or(false)
+            || json
+                .get("prerelease")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        {
+            return None;
+        }
+        let tag_name = json
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let html_url = json
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let published_at = json
+            .get("published_at")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let body = json
+            .get("body")
+            .and_then(|v| v.as_str())
+            .map(|s| s.chars().take(600).collect::<String>());
+        Some(DesktopReleasePayload {
+            tag_name,
+            html_url,
+            published_at,
+            body,
+        })
+    }
+
+    #[tauri::command]
+    pub async fn check_latest_release(
+        privacy: State<'_, PrivacyState>,
+    ) -> Result<DesktopReleasePayload, DesktopError> {
+        let live_tier = privacy.get()?;
+        enforce_update_check_privacy(live_tier)?;
+
+        tauri::async_runtime::spawn_blocking(move || {
+            let current_version = env!("CARGO_PKG_VERSION");
+            let user_agent = format!("Pixelogy/{current_version}");
+            let osi_url = build_osi_update_check_url(current_version);
+
+            let fetch_release = |endpoint: &str| -> Option<DesktopReleasePayload> {
+                let mut cmd = Command::new("curl");
+                cmd.args([
+                    "-fsSL",
+                    "--max-time",
+                    "5",
+                    "-H",
+                    "Accept: application/vnd.github+json",
+                    "-H",
+                    &format!("User-Agent: {user_agent}"),
+                    endpoint,
+                ]);
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                let output = cmd.output().ok()?;
+                if !output.status.success() {
+                    return None;
+                }
+                parse_release_payload_bytes(&output.stdout)
+            };
+
+            fetch_release(&osi_url)
+                .or_else(|| fetch_release(GITHUB_LATEST_RELEASE_URL))
+                .ok_or_else(|| {
+                    DesktopError::ToolError("Unable to fetch latest release metadata.".to_string())
+                })
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Release check join error: {e}")))?
+    }
 
     #[tauri::command]
     pub async fn open_image_path(
@@ -525,6 +656,7 @@ pub fn run() {
             commands::remove_onnx_model,
             commands::run_onnx_segmentation,
             commands::open_guide_window,
+            commands::check_latest_release,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Pixelogy desktop application");
@@ -550,7 +682,11 @@ pub fn run() {
 
 #[cfg(test)]
 mod guide_window_tests {
-    use super::commands::sanitize_guide_chapter;
+    use super::commands::{
+        build_osi_update_check_url, enforce_update_check_privacy, parse_release_payload_bytes,
+        sanitize_guide_chapter, DesktopReleasePayload,
+    };
+    use crate::bridge::PrivacyTier;
 
     #[test]
     fn sanitize_guide_chapter_allows_clean_slugs_and_rejects_traversal_or_scripts() {
@@ -566,5 +702,39 @@ mod guide_window_tests {
         assert_eq!(sanitize_guide_chapter(Some("../secret")), None);
         assert_eq!(sanitize_guide_chapter(Some("foo';alert(1)//")), None);
         assert_eq!(sanitize_guide_chapter(Some("UPPERCASE")), None);
+    }
+
+    #[test]
+    fn update_check_url_and_privacy_policy_are_strict() {
+        let url = build_osi_update_check_url("0.2.1");
+        assert!(url.starts_with("https://openscienceinfra.com/api/updates/pixelogy?v=0.2.1&os="));
+        assert!(url.contains("&arch="));
+
+        assert!(enforce_update_check_privacy(PrivacyTier::OpenLocalDefault).is_ok());
+        assert!(enforce_update_check_privacy(PrivacyTier::MetricsOnlyRedaction).is_ok());
+        assert!(enforce_update_check_privacy(PrivacyTier::AirgappedLocalOnly).is_err());
+
+        let parsed = parse_release_payload_bytes(
+            br#"{"tag_name":"v0.2.2","html_url":"https://github.com/jameshyojaelee/Pixelogy/releases/tag/v0.2.2","published_at":"2026-12-25T00:00:00Z","body":"Fixes"}"#,
+        );
+        assert_eq!(
+            parsed,
+            Some(DesktopReleasePayload {
+                tag_name: "v0.2.2".to_string(),
+                html_url: Some(
+                    "https://github.com/jameshyojaelee/Pixelogy/releases/tag/v0.2.2".to_string()
+                ),
+                published_at: Some("2026-12-25T00:00:00Z".to_string()),
+                body: Some("Fixes".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_release_payload_bytes(br#"{"tag_name":"v0.3.0-rc.1","prerelease":true}"#),
+            None
+        );
+        assert_eq!(
+            parse_release_payload_bytes(br#"{"tag_name":"v0.3.0","draft":true}"#),
+            None
+        );
     }
 }

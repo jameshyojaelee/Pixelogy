@@ -1,6 +1,6 @@
 {
   "name": "@pixelogy/gpu",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "High-bit-depth scientific tile rendering, LUTs and volume slices for Pixelogy",
   "license": "MIT",
   "type": "module",

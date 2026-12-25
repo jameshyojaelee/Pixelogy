@@ -2796,7 +2796,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pixelogy-codecs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytemuck",
  "flate2",
@@ -2820,7 +2820,7 @@ dependencies = [
 
 [[package]]
 name = "pixelogy-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -3874,7 +3874,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-pixelogy"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "http",
  "pixelogy-codecs",

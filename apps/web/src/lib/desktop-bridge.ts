@@ -299,6 +299,16 @@ export const invokeGetDesktopRuntimeInfo = () =>
 export const invokeOpenGuideWindow = (chapter?: string) =>
   isOsiMobileHost() ? Promise.resolve(null) : invoke<void>('open_guide_window', { chapter: chapter ?? null })
 
+export interface DesktopReleasePayload {
+  tag_name: string
+  html_url?: string | null
+  published_at?: string | null
+  body?: string | null
+}
+
+export const invokeCheckLatestRelease = () =>
+  isOsiMobileHost() ? Promise.resolve(null) : invoke<DesktopReleasePayload>('check_latest_release')
+
 // Shared desktop + mobile studio plugin commands (`plugin:pixelogy|*` under OSI host)
 export const invokeOpenImagePath = (path: string) =>
   invoke<LoadedAssetResponse>('open_image_path', { path })

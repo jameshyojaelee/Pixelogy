@@ -1502,7 +1502,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pixelogy-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "pixelogy-codecs",
@@ -1516,7 +1516,7 @@ dependencies = [
 
 [[package]]
 name = "pixelogy-codecs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytemuck",
  "flate2",
@@ -1541,7 +1541,7 @@ dependencies = [
 
 [[package]]
 name = "pixelogy-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -1557,7 +1557,7 @@ dependencies = [
 
 [[package]]
 name = "pixelogy-export"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1575,7 +1575,7 @@ dependencies = [
 
 [[package]]
 name = "pixelogy-wasm"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "js-sys",
  "pixelogy-codecs",

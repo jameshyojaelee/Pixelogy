@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   base64ToBytes,
   getOsiHost,
+  invokeCheckLatestRelease,
   invokeDetectExternalTools,
   invokeFlushCaches,
   invokeGetPrivacyTier,
@@ -34,6 +35,8 @@ import {
   checkForUpdates,
   readCheckUpdatesOnStartup,
   readDismissedUpdateVersion,
+  recordUpdateCheckTimestamp,
+  shouldRunScheduledUpdateCheck,
   writeCheckUpdatesOnStartup,
   writeDismissedUpdateVersion,
   type ReleaseInfo,
@@ -312,7 +315,7 @@ export function useStudio() {
   const [imported, setImported] = useState<Roi>()
   const [pendingAssay, setPendingAssay] = useState<{ mode: AnyMode; subMode: string } | null>(null)
   const [checkUpdatesOnStartup, setCheckUpdatesOnStartupState] = useState<boolean>(() =>
-    readCheckUpdatesOnStartup(),
+    readCheckUpdatesOnStartup(undefined, isTauriDesktop()),
   )
   const [dismissedUpdateVersion, setDismissedUpdateVersionState] = useState<string | null>(() =>
     readDismissedUpdateVersion(),
@@ -348,8 +351,14 @@ export function useStudio() {
     const ticket = ++updateReqRef.current
     setUpdateStatus('checking')
     setUpdateError('')
-    const res = await checkForUpdates({ privacyTier: tier })
+    const res = await checkForUpdates({
+      privacyTier: tier,
+      invokeDesktopCheck: isTauriDesktop() ? invokeCheckLatestRelease : undefined,
+    })
     if (updateReqRef.current !== ticket) return
+    if (res.status === 'up-to-date' || res.status === 'update-available') {
+      recordUpdateCheckTimestamp()
+    }
     setUpdateStatus(res.status)
     setUpdateRelease(res.release ?? null)
     setUpdateError(res.error ?? '')
@@ -366,12 +375,19 @@ export function useStudio() {
     }
   }, [privacy])
 
-  // Opt-in startup update check (default false; strictly never fires in Air-Gapped mode or OSI iOS host)
+  // Quiet daily startup update check (enabled by default on Desktop, opt-in on Web; strictly never fires in Air-Gapped mode or OSI iOS host)
   useEffect(() => {
     if (isOsiMobileHost() || startupUpdateCheckedRef.current) return
     if (!checkUpdatesOnStartup || privacyBusy || privacy === 'Air-gapped') return
+    if (!shouldRunScheduledUpdateCheck()) {
+      startupUpdateCheckedRef.current = true
+      return
+    }
     startupUpdateCheckedRef.current = true
-    void checkUpdatesNow()
+    const timer = window.setTimeout(() => {
+      void checkUpdatesNow()
+    }, 3500)
+    return () => window.clearTimeout(timer)
   }, [checkUpdatesOnStartup, privacyBusy, privacy, checkUpdatesNow])
 
   async function syncTier(next?: Privacy) {

@@ -1,6 +1,6 @@
 {
   "name": "pixelogy",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "MIT-licensed compact (< 35 MB) Rust bio-imaging workbench for Desktop, Browser, and Slurm HPC (0-bit drift): Display != Quantification integrity, 100% local manuscript error screening, macro-free AI recipes with 45 MCP tools, and live Open BioSuite handoffs (pStash, SigCurve, FlowCyto).",
   "license": "MIT",

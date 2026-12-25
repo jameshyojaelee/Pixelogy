@@ -1,6 +1,6 @@
 {
   "name": "@pixelogy/core",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Core command bus, undo/redo, figure composer, Python/IJM transpiler, 3-way Open BioSuite bridges, and privacy-shielded AI client for Pixelogy",
   "license": "MIT",
   "publishConfig": {
@@ -61,7 +61,7 @@
     "test": "vitest run test"
   },
   "dependencies": {
-    "@pixelogy/data": "0.2.0",
+    "@pixelogy/data": "0.2.1",
     "fflate": "^0.8.2",
     "zod": "^3.24.2"
   }

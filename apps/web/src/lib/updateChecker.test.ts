@@ -5,6 +5,8 @@ import {
   PIXELOGY_RELEASES_PAGE_URL,
   STORAGE_CHECK_UPDATES_ON_STARTUP_KEY,
   STORAGE_DISMISSED_UPDATE_VERSION_KEY,
+  STORAGE_LAST_UPDATE_CHECK_AT_KEY,
+  UPDATE_CHECK_COOLDOWN_MS,
   checkForUpdates,
   compareSemver,
   isNewerVersion,
@@ -14,7 +16,9 @@ import {
   parseSemver,
   readCheckUpdatesOnStartup,
   readDismissedUpdateVersion,
+  recordUpdateCheckTimestamp,
   sanitizeReleaseUrl,
+  shouldRunScheduledUpdateCheck,
   writeCheckUpdatesOnStartup,
   writeDismissedUpdateVersion,
   type StorageLike,
@@ -36,7 +40,7 @@ function memoryStorage(): StorageLike {
 describe('updateChecker SemVer 2.0.0 parsing & precedence', () => {
   it('reads current Pixelogy version from package.json', () => {
     expect(parseSemver(PIXELOGY_APP_VERSION)).not.toBeNull()
-    expect(PIXELOGY_APP_VERSION).toBe('0.2.0')
+    expect(PIXELOGY_APP_VERSION).toBe('0.2.1')
   })
 
   it('parses valid SemVer tags and rejects invalid strings', () => {
@@ -111,18 +115,57 @@ describe('updateChecker URL sanitization', () => {
 })
 
 describe('updateChecker opt-in storage and Air-Gapped enforcement', () => {
-  it('defaults startup check strictly to false and persists opt-in & dismissal keys', () => {
+  it('defaults startup check to false on web, true on desktop, respects explicit opt-out, and throttles to 24h', () => {
     const store = memoryStorage()
     expect(readCheckUpdatesOnStartup(store)).toBe(false)
+    expect(readCheckUpdatesOnStartup(store, true)).toBe(true)
+    writeCheckUpdatesOnStartup(false, store)
+    expect(readCheckUpdatesOnStartup(store, true)).toBe(false)
     writeCheckUpdatesOnStartup(true, store)
     expect(store.getItem(STORAGE_CHECK_UPDATES_ON_STARTUP_KEY)).toBe('true')
     expect(readCheckUpdatesOnStartup(store)).toBe(true)
+
+    expect(shouldRunScheduledUpdateCheck(1_000, store)).toBe(true)
+    recordUpdateCheckTimestamp(1_000, store)
+    expect(store.getItem(STORAGE_LAST_UPDATE_CHECK_AT_KEY)).toBe('1000')
+    expect(shouldRunScheduledUpdateCheck(1_000 + UPDATE_CHECK_COOLDOWN_MS - 1, store)).toBe(false)
+    expect(shouldRunScheduledUpdateCheck(1_000 + UPDATE_CHECK_COOLDOWN_MS, store)).toBe(true)
 
     expect(readDismissedUpdateVersion(store)).toBeNull()
     writeDismissedUpdateVersion('v0.3.0', store)
     expect(store.getItem(STORAGE_DISMISSED_UPDATE_VERSION_KEY)).toBe('0.3.0')
     expect(isUpdateDismissed('0.3.0', readDismissedUpdateVersion(store))).toBe(true)
     expect(isUpdateDismissed('0.3.1', readDismissedUpdateVersion(store))).toBe(false)
+  })
+
+  it('prefers native desktop check when provided and still blocks in Air-Gapped mode', async () => {
+    const desktopSpy = vi.fn(async () => ({
+      tag_name: 'v0.3.0',
+      html_url: 'https://github.com/jameshyojaelee/Pixelogy/releases/tag/v0.3.0',
+      published_at: '2026-12-25T00:00:00Z',
+      body: 'Desktop check',
+    }))
+    const fetchSpy = vi.fn()
+
+    const blocked = await checkForUpdates({
+      currentVersion: '0.2.1',
+      privacyTier: 'airgapped_local_only',
+      invokeDesktopCheck: desktopSpy,
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+    })
+    expect(blocked.status).toBe('offline')
+    expect(desktopSpy).not.toHaveBeenCalled()
+
+    const res = await checkForUpdates({
+      currentVersion: '0.2.1',
+      privacyTier: 'open_local_default',
+      invokeDesktopCheck: desktopSpy,
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+    })
+    expect(res.status).toBe('update-available')
+    expect(res.release?.version).toBe('0.3.0')
+    expect(desktopSpy).toHaveBeenCalledTimes(1)
+    expect(fetchSpy).not.toHaveBeenCalled()
   })
 
   it('hard-blocks network calls under airgapped_local_only privacy tier', async () => {

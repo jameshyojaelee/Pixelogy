@@ -352,7 +352,7 @@ function UpdateCheckerCard({ u }: { u: Studio }) {
           disabled={airgapped}
           onChange={(e) => u.setCheckUpdatesOnStartup(e.target.checked)}
         />
-        <span>Check for updates on startup (opt-in)</span>
+        <span>Check for updates on startup</span>
       </label>
       {u.updateStatus === 'error' && u.updateError && <small className="danger">{u.updateError}</small>}
       {release && (

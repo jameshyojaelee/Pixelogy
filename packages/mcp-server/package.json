@@ -1,6 +1,6 @@
 {
   "name": "@pixelogy/mcp-server",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Dual-transport (STDIO + Streamable HTTP) local-first AI MCP server with 3-tier privacy enforcement for Pixelogy",
   "license": "MIT",
   "repository": {
@@ -32,8 +32,8 @@
     "test": "vitest run test"
   },
   "dependencies": {
-    "@pixelogy/core": "0.2.0",
-    "@pixelogy/data": "0.2.0",
+    "@pixelogy/core": "0.2.1",
+    "@pixelogy/data": "0.2.1",
     "zod": "^3.24.2"
   },
   "engines": {
