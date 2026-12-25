@@ -371,7 +371,7 @@ fn loop11_p0_tiff_8bit_and_16bit_render_real_pixels_and_preserve_16bit_with_scal
     // Construct a 64x64 16-bit ramp with 4096 distinct levels (0..65520 step 16)
     let w = 64u32;
     let h = 64u32;
-    let gray16: Vec<u16> = (0..(w * h)).map(|i| ((i * 16) as u16).min(65535)).collect();
+    let gray16: Vec<u16> = (0..(w * h)).map(|i| (i * 16).min(65535) as u16).collect();
     let mut rgb16 = Vec::with_capacity((w * h * 3) as usize);
     for &v in &gray16 {
         rgb16.push(v);
@@ -533,10 +533,7 @@ fn loop11_p0_tiff_8bit_and_16bit_render_real_pixels_and_preserve_16bit_with_scal
         .filter(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
         .count();
     let unique_r16: BTreeSet<u16> = vals16.chunks_exact(3).map(|px| px[0]).collect();
-    let non_257_px = vals16
-        .chunks_exact(3)
-        .filter(|px| px[0] % 257 != 0)
-        .count();
+    let non_257_px = vals16.chunks_exact(3).filter(|px| px[0] % 257 != 0).count();
     let pure_white_px = vals16
         .chunks_exact(3)
         .filter(|px| px[0] == 65535 && px[1] == 65535 && px[2] == 65535)
@@ -604,7 +601,11 @@ fn loop11_p0_scale_bar_refuses_uncalibrated_and_never_clamps_without_updating_la
     ));
 
     // 2. Missing FOV pixel width (no raster attached AND no source_crop_px) MUST also return PreflightError
-    scene.panels[0].scale_bar.as_mut().unwrap().physical_size_um_per_px = Some(0.5);
+    scene.panels[0]
+        .scale_bar
+        .as_mut()
+        .unwrap()
+        .physical_size_um_per_px = Some(0.5);
     assert!(matches!(
         export_svg(&scene, &ExportAssets::new(), &ExportOptions::default()),
         Err(ExportError::PreflightError(_))

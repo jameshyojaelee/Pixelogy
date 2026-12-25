@@ -2520,9 +2520,7 @@ mod native_runtime {
         }
         let out = &exec.outputs[0];
         let (restored, height, width) = match out.shape.as_slice() {
-            [1, 1, h, w] | [1, h, w, 1] | [1, h, w] | [h, w] => {
-                (out.data.as_slice().to_vec(), *h, *w)
-            }
+            [1, 1, h, w] | [1, h, w, 1] | [1, h, w] | [h, w] => (out.data.to_vec(), *h, *w),
             [1, c, h, w] => {
                 return Err(EngineError::InvalidInput(format!(
                     "Image-to-Image 2D requires single-channel output (c == 1), got shape [1, {c}, {h}, {w}]"

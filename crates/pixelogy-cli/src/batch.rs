@@ -120,7 +120,7 @@ pub fn estimate_item_bytes(input: &str) -> u64 {
             }
             if let Ok(mut file) = File::open(path) {
                 if let Ok(info) = inspect_tiff_ifd0_reader(&mut file) {
-                    let bps = u64::from((info.bits_per_sample.max(8) + 7) / 8);
+                    let bps = u64::from(info.bits_per_sample.max(8).div_ceil(8));
                     let spp = u64::from(info.samples_per_pixel.max(1));
                     let est = u64::from(info.width)
                         .saturating_mul(u64::from(info.height))

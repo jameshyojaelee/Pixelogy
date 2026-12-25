@@ -155,6 +155,8 @@ export interface BlotBandRoiSpec {
   xEndPx?: number;
 }
 
+export type BlotPolarityMode = 'auto' | 'dark_on_light' | 'light_on_dark';
+
 export interface BlotQuantifyOptions {
   backgroundMethod?: BlotBackgroundMethod;
   backgroundRadiusPx?: number;
@@ -163,6 +165,7 @@ export interface BlotQuantifyOptions {
   roiStatistic?: 'mean' | 'median';
   bandRois?: BlotBandRoiSpec[];
   minSnrThreshold?: number;
+  polarity?: BlotPolarityMode;
 }
 
 export interface DetectedLane {
@@ -207,6 +210,7 @@ export interface BlotQuantifySummary {
   bands: QuantifiedBand[];
   laneProfiles: LaneProfileCurveSpec[];
   engine: 'pixelogy_wasm';
+  polarity?: 'dark_on_light' | 'light_on_dark';
   backgroundMethod: BlotBackgroundMethod;
   minSnrThreshold: number;
   anyLowSnr: boolean;
@@ -1513,22 +1517,132 @@ function detect1dFallbackBandSpans(
   return spans;
 }
 
+function computePercentileSorted(sorted: readonly number[], pct: number): number {
+  if (sorted.length === 0) return 0;
+  if (sorted.length === 1) return sorted[0]!;
+  const p = Math.max(0, Math.min(100, pct)) / 100;
+  const idx = p * (sorted.length - 1);
+  const lo = Math.floor(idx);
+  const hi = Math.min(sorted.length - 1, Math.ceil(idx));
+  const frac = idx - lo;
+  return sorted[lo]! * (1 - frac) + sorted[hi]! * frac;
+}
+
+/**
+ * Resolve dark-on-light (`true`) vs bright-on-dark (`false`) blot polarity, matching
+ * `pixelogy-engine/src/blot.rs::detect_blot_polarity` 1-to-1 when `mode === 'auto'`.
+ */
+function detectBlotLightBackground(
+  plane: ArrayLike<number>,
+  width: number,
+  height: number,
+  mode: BlotPolarityMode = 'auto',
+): boolean {
+  if (mode === 'dark_on_light') return true;
+  if (mode === 'light_on_dark') return false;
+
+  const finiteAll: number[] = [];
+  let minV = Number.POSITIVE_INFINITY;
+  let maxV = Number.NEGATIVE_INFINITY;
+  const n = width * height;
+  for (let i = 0; i < n; i += 1) {
+    const v = plane[i]!;
+    if (Number.isFinite(v)) {
+      finiteAll.push(v);
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+  }
+  if (finiteAll.length === 0) return false;
+
+  const bx = Math.max(1, Math.floor(width / 20));
+  const by = Math.max(1, Math.floor(height / 20));
+  const borderVals: number[] = [];
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      if (x < bx || x + bx >= width || y < by || y + by >= height) {
+        const v = plane[y * width + x]!;
+        if (Number.isFinite(v)) borderVals.push(v);
+      }
+    }
+  }
+
+  finiteAll.sort((a, b) => a - b);
+  borderVals.sort((a, b) => a - b);
+
+  const imageMedian = computePercentileSorted(finiteAll, 50);
+  const borderMedian = borderVals.length > 0 ? computePercentileSorted(borderVals, 50) : imageMedian;
+  const p01 = computePercentileSorted(finiteAll, 1);
+  const p99 = computePercentileSorted(finiteAll, 99);
+  const midRange = 0.5 * (minV + maxV);
+  const tailLow = Math.max(0, imageMedian - p01);
+  const tailHigh = Math.max(0, p99 - imageMedian);
+
+  return (
+    (borderMedian > midRange && tailLow > 1.25 * tailHigh) ||
+    (imageMedian > midRange && tailLow > 1.35 * tailHigh)
+  );
+}
+
+/**
+ * Produce a positive-signal working plane for densitometry. On bright-on-dark images this returns
+ * the raw plane with zero copy; on dark-on-light (Coomassie/HRP film) blots it maps `v -> ref - v`
+ * so dark bands become strictly positive peaks while preserving exact linear signal differences
+ * `(ref - v) - (ref - bg) = bg - v` and identical background noise SD.
+ */
+function buildPolarityNormalizedPlane(
+  rawPlane: ArrayLike<number>,
+  n: number,
+  detectorCeiling: number,
+  isIntegerSensor: boolean,
+  lightBackground: boolean,
+): ArrayLike<number> {
+  if (!lightBackground) return rawPlane;
+  let ref = isIntegerSensor && Number.isFinite(detectorCeiling) ? detectorCeiling : Number.NEGATIVE_INFINITY;
+  if (!Number.isFinite(ref)) {
+    for (let i = 0; i < n; i += 1) {
+      const v = rawPlane[i]!;
+      if (Number.isFinite(v) && v > ref) ref = v;
+    }
+    if (!Number.isFinite(ref)) ref = 0;
+  }
+  const out = new Float64Array(n);
+  for (let i = 0; i < n; i += 1) {
+    const v = rawPlane[i]!;
+    out[i] = Number.isFinite(v) ? ref - v : v;
+  }
+  return out;
+}
+
 function evaluateBlotDensitometryMetrology(
   asset: LoadedImageAsset,
-  plane: ArrayLike<number>,
+  rawPlane: ArrayLike<number>,
   lanesIn: readonly DetectedLane[],
   rawCandidates: readonly CandidateBandSpan[],
   options?: BlotQuantifyOptions,
+  resolvedLightBackground?: boolean,
 ): Omit<BlotQuantifySummary, 'engine'> {
   const { width, height, detectorCeiling, dtype } = asset;
   const n = width * height;
   let finitePlaneCount = 0;
   for (let i = 0; i < n; i += 1) {
-    if (Number.isFinite(plane[i]!)) finitePlaneCount += 1;
+    if (Number.isFinite(rawPlane[i]!)) finitePlaneCount += 1;
   }
   if (finitePlaneCount === 0) {
     throw new Error('INVALID_PIXEL_DATA: Blot image plane contains zero finite pixels.');
   }
+
+  const isIntegerSensor = dtype === 'uint8' || dtype === 'uint16';
+  const lightBackground =
+    resolvedLightBackground ??
+    detectBlotLightBackground(rawPlane, width, height, options?.polarity ?? 'auto');
+  const plane = buildPolarityNormalizedPlane(
+    rawPlane,
+    n,
+    detectorCeiling,
+    isIntegerSensor,
+    lightBackground,
+  );
 
   const backgroundMethod: BlotBackgroundMethod = options?.backgroundMethod ?? 'rolling_ball';
   const minSnrThreshold = options?.minSnrThreshold ?? 3.0;
@@ -1774,7 +1888,6 @@ function evaluateBlotDensitometryMetrology(
     });
   }
 
-  const isIntegerSensor = dtype === 'uint8' || dtype === 'uint16';
   const bands: QuantifiedBand[] = [];
   const qcFlagSet = new Set<BlotBandQcFlag>();
   const warnings: string[] = [];
@@ -1876,7 +1989,10 @@ function evaluateBlotDensitometryMetrology(
           rowRaw += v;
           rowBg += b;
           rowCount += 1;
-          if (isIntegerSensor && v >= detectorCeiling) sat += 1;
+          const rawSensorVal = rawPlane[py * width + px]!;
+          if (isIntegerSensor && (lightBackground ? rawSensorVal <= 0 : rawSensorVal >= detectorCeiling)) {
+            sat += 1;
+          }
           totalPx += 1;
         }
         if (rowCount > 0) {
@@ -2091,6 +2207,7 @@ function evaluateBlotDensitometryMetrology(
     lanes,
     bands,
     laneProfiles,
+    polarity: lightBackground ? 'dark_on_light' : 'light_on_dark',
     backgroundMethod,
     minSnrThreshold,
     anyLowSnr,
@@ -2111,10 +2228,31 @@ export function quantifyBlotBands(
   options?: BlotQuantifyOptions,
 ): QuantifiedBand[] {
   const ch = Math.max(0, Math.min(asset.planes.length - 1, channelIndex));
-  const plane = asset.planes[ch]!;
+  const rawPlane = asset.planes[ch]!;
+  const isIntegerSensor = asset.dtype === 'uint8' || asset.dtype === 'uint16';
+  const lightBackground = detectBlotLightBackground(
+    rawPlane,
+    asset.width,
+    asset.height,
+    options?.polarity ?? 'auto',
+  );
+  const signalPlane = buildPolarityNormalizedPlane(
+    rawPlane,
+    asset.width * asset.height,
+    asset.detectorCeiling,
+    isIntegerSensor,
+    lightBackground,
+  );
   const activeLanes = lanes && lanes.length > 0 ? lanes : detectBlotLanes(asset, ch);
-  const candidates = detect1dFallbackBandSpans(plane, asset.width, asset.height, activeLanes);
-  return evaluateBlotDensitometryMetrology(asset, plane, activeLanes, candidates, options).bands;
+  const candidates = detect1dFallbackBandSpans(signalPlane, asset.width, asset.height, activeLanes);
+  return evaluateBlotDensitometryMetrology(
+    asset,
+    rawPlane,
+    activeLanes,
+    candidates,
+    options,
+    lightBackground,
+  ).bands;
 }
 
 export function calibrateMolecularWeight(params: {
@@ -2447,9 +2585,13 @@ export async function detectBlotLanesWasm(
   assertWsiNotHeavilyDownsampled(asset, 'blot lane detection', allowDownsampledWsi);
   const ch = Math.max(0, Math.min(asset.planes.length - 1, channelIndex));
   const plane = asset.planes[ch]!;
-  const { width, height, detectorCeiling } = asset;
+  const { width, height, detectorCeiling, dtype } = asset;
+  const isIntegerSensor = dtype === 'uint8' || dtype === 'uint16';
+  const lightBackground = detectBlotLightBackground(plane, width, height, 'auto');
   const params: Record<string, unknown> = {
     background_radius_px: Math.min(40, Math.max(4, Math.min(width, height) * 0.25)),
+    polarity: 'auto',
+    light_background: lightBackground,
   };
   if (typeof expectedLaneCount === 'number' && Number.isInteger(expectedLaneCount) && expectedLaneCount >= 1) {
     const step = width / expectedLaneCount;
@@ -2510,13 +2652,25 @@ export async function quantifyBlotBandsWasm(
   assertWsiNotHeavilyDownsampled(asset, 'blot band quantification', allowDownsampledWsi);
   const ch = Math.max(0, Math.min(asset.planes.length - 1, channelIndex));
   const plane = asset.planes[ch]!;
-  const { width, height, detectorCeiling } = asset;
+  const { width, height, detectorCeiling, dtype } = asset;
+  const isIntegerSensor = dtype === 'uint8' || dtype === 'uint16';
+  const polarityMode: BlotPolarityMode = options?.polarity ?? 'auto';
+  const lightBackground = detectBlotLightBackground(plane, width, height, polarityMode);
+  const signalPlane = buildPolarityNormalizedPlane(
+    plane,
+    width * height,
+    detectorCeiling,
+    isIntegerSensor,
+    lightBackground,
+  );
 
   // Localize lanes & peaks on raw plane with safe structural radius so oversubtracted
   // background options (ROI / lane_median / tiny radius) never erase bands before underflow audit!
   const detectionRadius = Math.min(40, Math.max(4, Math.min(width, height) * 0.25));
   const params: Record<string, unknown> = {
     background_radius_px: detectionRadius,
+    polarity: polarityMode,
+    light_background: lightBackground,
   };
   if (typeof expectedLaneCount === 'number' && Number.isInteger(expectedLaneCount) && expectedLaneCount >= 1) {
     const step = width / expectedLaneCount;
@@ -2533,7 +2687,7 @@ export async function quantifyBlotBandsWasm(
     const report = await runBlotDensitometryWasm(plane, width, height, params);
     if (report.lanes.length === 0) {
       baseLanes = detectBlotLanes(asset, ch, expectedLaneCount);
-      candidates = detect1dFallbackBandSpans(plane, width, height, baseLanes);
+      candidates = detect1dFallbackBandSpans(signalPlane, width, height, baseLanes);
     } else {
       for (let idx = 0; idx < report.lanes.length; idx += 1) {
         const entry = report.lanes[idx]!;
@@ -2549,10 +2703,13 @@ export async function quantifyBlotBandsWasm(
         let lanePx = 0;
         for (let y = 0; y < height; y += 1) {
           for (let x = xStart; x < xEnd; x += 1) {
-            const v = plane[y * width + x] ?? 0;
-            if (!Number.isFinite(v)) continue;
-            laneSum += v;
-            if (v >= detectorCeiling) laneSat += 1;
+            const rawV = plane[y * width + x] ?? 0;
+            const sigV = signalPlane[y * width + x] ?? 0;
+            if (!Number.isFinite(rawV) || !Number.isFinite(sigV)) continue;
+            laneSum += sigV;
+            if (isIntegerSensor && (lightBackground ? rawV <= 0 : rawV >= detectorCeiling)) {
+              laneSat += 1;
+            }
             lanePx += 1;
           }
         }
@@ -2567,14 +2724,15 @@ export async function quantifyBlotBandsWasm(
           saturatedFraction: Number((laneSat / Math.max(1, lanePx)).toFixed(6)),
         });
 
-        // Partition multi-peak cluster spans at inter-peak valleys so adjacent bands in the same
-        // cluster NEVER double-count shared pixels!
+        // Partition multi-peak cluster spans at inter-peak valleys on the polarity-normalized
+        // positive-signal plane so adjacent bands in the same cluster (both bright-on-dark AND
+        // dark-on-light blots) NEVER double-count shared pixels!
         const laneRowMean = new Float64Array(height);
         for (let y = 0; y < height; y += 1) {
           let rSum = 0;
           let rCnt = 0;
           for (let x = xStart; x < xEnd; x += 1) {
-            const v = plane[y * width + x] ?? 0;
+            const v = signalPlane[y * width + x] ?? 0;
             if (Number.isFinite(v)) {
               rSum += v;
               rCnt += 1;
@@ -2595,6 +2753,12 @@ export async function quantifyBlotBandsWasm(
           const left = laneSpans[p]!;
           const right = laneSpans[p + 1]!;
           if (left.yEndPx >= right.yStartPx) {
+            if (left.yStartPx >= right.yEndPx) {
+              // Degenerate zero-width / 1-row duplicate peak: drop right duplicate to prevent 1-row overlap
+              laneSpans.splice(p + 1, 1);
+              p -= 1;
+              continue;
+            }
             const lo = Math.max(left.yStartPx, Math.floor(left.yCenterPx));
             const hi = Math.min(right.yEndPx, Math.ceil(right.yCenterPx));
             let valleyY = Math.floor((lo + hi) / 2);
@@ -2618,7 +2782,7 @@ export async function quantifyBlotBandsWasm(
     }
   } catch {
     baseLanes = detectBlotLanes(asset, ch, expectedLaneCount);
-    candidates = detect1dFallbackBandSpans(plane, width, height, baseLanes);
+    candidates = detect1dFallbackBandSpans(signalPlane, width, height, baseLanes);
   }
 
   const metrology = evaluateBlotDensitometryMetrology(
@@ -2627,6 +2791,7 @@ export async function quantifyBlotBandsWasm(
     baseLanes,
     candidates,
     options,
+    lightBackground,
   );
   return {
     ...metrology,

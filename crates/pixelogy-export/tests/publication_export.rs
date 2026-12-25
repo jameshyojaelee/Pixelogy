@@ -459,7 +459,11 @@ fn reg_export_p0_non_ascii_hex_sha_and_narrow_scale_bar_no_panic() {
         "PDF exporter must also refuse uncalibrated scale bar"
     );
     // Calibrated narrow 3mm panel (240 px * 0.25 um/px = 60 um FOV; 20 um bar = exact 1.000 mm in [0.5, 2.7] mm)
-    scene.panels[1].scale_bar.as_mut().unwrap().physical_size_um_per_px = Some(0.25);
+    scene.panels[1]
+        .scale_bar
+        .as_mut()
+        .unwrap()
+        .physical_size_um_per_px = Some(0.25);
     let svg_narrow = export_svg(&scene, &assets, &ExportOptions::default()).unwrap();
     assert!(svg_narrow.contains("scale-bar-panel_blot_16"));
     assert!(svg_narrow.contains(r#"width="1.000""#));
@@ -754,5 +758,118 @@ fn reg_export_p1_fontless_vector_fallback_preflight_arrows_xml_and_16bit_overlay
     assert!(
         dark_in_panel > 20,
         "fontless vector fallback text overlapping 16-bit panel must be preserved (dark_in_panel={dark_in_panel})"
+    );
+}
+
+#[test]
+fn loop14_p2_2_archival_16bit_tiff_preserves_panel_z_order_for_overlapping_overlays() {
+    // Panel A (z=0): 40x40 mm dark 16-bit image (value 1000) with a bright white (#FFFFFF)
+    // calibrated scale bar in the bottom-right corner.
+    // Panel B (z=1): 22x22 mm inset zoom panel (uniform 16-bit value 32_123, non-multiple of 257!)
+    // overlapping Panel A's bottom-right corner where Panel A's scale bar sits.
+    let (mut scene, _) = make_sample_scene(JournalPresetId::Nature);
+    scene.figure_id = "loop14-zorder-16bit".into();
+    scene.title = "Overlapping 16-bit Z-Order Test".into();
+    scene.width_mm = 55.0;
+    scene.height_mm = 55.0;
+    scene.target_dpi = 150;
+    scene.annotations.clear();
+    scene.panels.truncate(2);
+
+    scene.panels[0].panel_id = "panel_base".into();
+    scene.panels[0].label = "a".into();
+    scene.panels[0].kind = FigurePanelKind::Micrograph;
+    scene.panels[0].bounds_mm = RectMm {
+        x_mm: 5.0,
+        y_mm: 5.0,
+        width_mm: 40.0,
+        height_mm: 40.0,
+    };
+    scene.panels[0].source_asset_id = Some("asset_base".into());
+    scene.panels[0].source_crop_px = None;
+    scene.panels[0].interpolation = InterpolationMode::Nearest;
+    scene.panels[0].splice_markers.clear();
+    scene.panels[0].kda_ticks.clear();
+    scene.panels[0].scale_bar = Some(ScaleBarSpec {
+        physical_length: 50.0,
+        unit: ScaleBarUnit::Um,
+        physical_size_um_per_px: Some(1.0),
+        position: ScaleBarPosition::BottomRight,
+        color_hex: "#FFFFFF".into(),
+        bar_height_mm: 1.5,
+        font_pt: 7.0,
+        show_label: true,
+        pill_background_hex: Some("#FFFFFF".into()),
+    });
+
+    scene.panels[1].panel_id = "panel_inset".into();
+    scene.panels[1].label = "b".into();
+    scene.panels[1].kind = FigurePanelKind::InsetZoom;
+    scene.panels[1].bounds_mm = RectMm {
+        x_mm: 23.0,
+        y_mm: 23.0,
+        width_mm: 22.0,
+        height_mm: 22.0,
+    };
+    scene.panels[1].source_asset_id = Some("asset_inset".into());
+    scene.panels[1].source_crop_px = None;
+    scene.panels[1].interpolation = InterpolationMode::Nearest;
+    scene.panels[1].splice_markers.clear();
+    scene.panels[1].kda_ticks.clear();
+    scene.panels[1].scale_bar = None;
+
+    let mut assets = ExportAssets::new();
+    assets.insert(
+        "asset_base",
+        PanelRasterBuffer::Rgb16 {
+            width: 200,
+            height: 200,
+            data: vec![1000u16; 200 * 200 * 3],
+        },
+    );
+    assets.insert(
+        "asset_inset",
+        PanelRasterBuffer::Rgb16 {
+            width: 64,
+            height: 64,
+            data: vec![32_123u16; 64 * 64 * 3],
+        },
+    );
+
+    let tif16 = export_tiff_archival_16bit(&scene, &assets, 150).unwrap();
+    let dec = decode_bytes(&tif16, Some("zorder_16bit.tif")).unwrap();
+    let PixelBuffer::U16(pix) = &dec.planes[0].pixels else {
+        panic!("expected U16 pixels");
+    };
+    let w = dec.size_x as usize;
+
+    // Sample interior of Panel B (26..43 mm), which completely covers Panel A's BottomRight white
+    // scale bar! Every pixel inside Panel B's interior must retain Panel B's exact 16-bit value
+    // (32_123) with ZERO bright-white bleed from Panel A's scale bar.
+    let x0 = ((26.0 / 55.0) * (dec.size_x as f64)).round() as usize;
+    let x1 = ((43.0 / 55.0) * (dec.size_x as f64)).round() as usize;
+    let y0 = ((26.0 / 55.0) * (dec.size_y as f64)).round() as usize;
+    let y1 = ((43.0 / 55.0) * (dec.size_y as f64)).round() as usize;
+    let mut bled_white = 0usize;
+    let mut exact_inset = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let idx = (y * w + x) * 3;
+            let r = pix[idx];
+            if r > 50_000 {
+                bled_white += 1;
+            }
+            if r == 32_123 {
+                exact_inset += 1;
+            }
+        }
+    }
+    assert_eq!(
+        bled_white, 0,
+        "Panel A's scale bar must NOT bleed on top of higher-z Panel B's 16-bit raster"
+    );
+    assert!(
+        exact_inset > 2000,
+        "Panel B's native 16-bit pixels (32_123) must remain intact (exact_inset={exact_inset})"
     );
 }

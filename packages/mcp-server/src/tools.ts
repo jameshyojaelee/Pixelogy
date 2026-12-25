@@ -1022,6 +1022,11 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           ...(typeof args.minSnrThreshold === 'number'
             ? { minSnrThreshold: args.minSnrThreshold }
             : {}),
+          ...(args.polarity === 'auto' ||
+          args.polarity === 'dark_on_light' ||
+          args.polarity === 'light_on_dark'
+            ? { polarity: args.polarity }
+            : {}),
         };
         const res = await quantifyBlotBandsWasm(
           asset,

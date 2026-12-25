@@ -211,7 +211,7 @@ jobs:
     needs: [prepare-release, verify, verify-desktop]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -256,7 +256,7 @@ jobs:
     name: Build Desktop Installers (${{ matrix.label }})
     needs: [prepare-release, verify, verify-desktop]
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:

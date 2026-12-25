@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   PixelogyMcpServer,
+  quantifyBlotBandsWasm,
   sanitizeOsiSvg,
   validateOsiHandoffV2Envelope,
   type LoadedImageAsset,
@@ -762,5 +763,70 @@ describe('Loop 9 Blot Densitometry SNR/Underflow Guardrails, Honest generate_met
     const expectedWidthMm = Number((panel0.boundsMm.widthMm * (barUm / (128 * 0.325))).toFixed(4));
     expect(svgOut).toContain(`width="${String(expectedWidthMm)}"`);
     expect(svgOut).not.toContain('width="2.6051"');
+  });
+
+  it('Loop 14 P1-3 & P2-2: auto-detects dark-on-light (Coomassie/HRP film) multi-peak blots with positive net density, high SNR, and strictly disjoint valley splits', async () => {
+    const tmp = makeTempDir('pixelogy-loop14-blot-');
+    const server = new PixelogyMcpServer({ workspaceRoot: tmp });
+
+    // Clean 16-bit dark-on-light 2-band blot (bg = 50,000, two Gaussian dark bands dipping by
+    // -35,000 down to 15,000 at y = 40 and y = 58 inside a single lane)
+    const w = 48;
+    const h = 110;
+    const plane = new Uint16Array(w * h);
+    let rng = 20261225 >>> 0;
+    const nextRand = () => {
+      rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+      return rng / 0x100000000;
+    };
+    for (let y = 0; y < h; y += 1) {
+      const dip1 = 35_000 * Math.exp(-0.5 * ((y - 40) / 3.2) ** 2);
+      const dip2 = 35_000 * Math.exp(-0.5 * ((y - 58) / 3.2) ** 2);
+      for (let x = 0; x < w; x += 1) {
+        const inLane = x >= 10 && x < 38 ? 1 : 0;
+        const noise = (nextRand() - 0.5) * 400; // small +/- 200 film grain
+        const val = 50_000 - inLane * (dip1 + dip2) + noise;
+        plane[y * w + x] = Math.max(100, Math.min(65535, Math.round(val)));
+      }
+    }
+
+    const asset = {
+      assetId: 'img_dark_on_light_coomassie',
+      uri: path.join(tmp, 'coomassie_2band.tif'),
+      format: 'tiff' as const,
+      modality: 'western_blot' as const,
+      sha256: 'c'.repeat(64),
+      width: w,
+      height: h,
+      depthZ: 1,
+      timepointsT: 1,
+      channels: ['Coomassie'],
+      bitDepth: 16 as const,
+      dtype: 'uint16' as const,
+      detectorCeiling: 65535,
+      pixelSizeUm: null,
+      calibrationSource: 'uncalibrated' as const,
+      planes: [plane],
+      metadata: {},
+    };
+    server.state.assets.set(asset.assetId, asset);
+
+    for (const backgroundMethod of ['local_flanking', 'rolling_ball'] as const) {
+      const res = await quantifyBlotBandsWasm(asset, 0, 1, false, { backgroundMethod });
+      expect(res.polarity).toBe('dark_on_light');
+      expect(res.bands.length).toBe(2);
+      // Strictly disjoint valley partition (zero overlap between adjacent bands)
+      expect(res.bands[0]!.yEndPx).toBeLessThan(res.bands[1]!.yStartPx);
+      expect(Math.abs(res.bands[0]!.yCenterPx - 40)).toBeLessThan(3);
+      expect(Math.abs(res.bands[1]!.yCenterPx - 58)).toBeLessThan(3);
+      for (const b of res.bands) {
+        expect(b.backgroundSubtractedDensity).toBeGreaterThan(1_000_000);
+        expect(b.peakSnr).toBeGreaterThan(10);
+        expect(b.lowSnr).toBe(false);
+        expect(b.backgroundOversubtracted).toBe(false);
+        expect(b.qcFlags).not.toContain('LOW_BAND_SNR');
+        expect(b.qcFlags).not.toContain('BACKGROUND_OVERSUBTRACTION');
+      }
+    }
   });
 });

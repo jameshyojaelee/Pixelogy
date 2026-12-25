@@ -110,7 +110,9 @@ jobs:
           workspaces: apps/desktop/src-tauri
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
 
       - name: Check desktop license policy, formatting, Clippy & tests
         run: |

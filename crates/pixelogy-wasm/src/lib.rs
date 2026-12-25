@@ -131,7 +131,7 @@ pub fn preflight_decode_bytes_budget(bytes: &[u8]) -> Result<(), String> {
             .as_deref()
             .is_some_and(|d| d.contains("Aperio Image Library"));
         if !is_svs {
-            let bps = ((usize::from(info.bits_per_sample).max(8)) + 7) / 8;
+            let bps = usize::from(info.bits_per_sample).max(8).div_ceil(8);
             return check_wasm_buffer_budget(
                 info.width as usize,
                 info.height as usize,

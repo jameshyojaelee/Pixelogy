@@ -19,9 +19,9 @@ use tiff::tags::{ResolutionUnit, Tag, Type};
 use crate::error::{ExportError, ExportResult};
 use crate::scene::{
     journal_preset_spec, load_default_system_font, parse_hex_rgba, validate_scene, ExportAssets,
-    ExportOptions, FigureSceneIR, InterpolationMode, JournalPresetId,
+    ExportOptions, FigurePanel, FigureSceneIR, InterpolationMode, JournalPresetId,
 };
-use crate::svg::export_svg_internal;
+use crate::svg::{export_global_overlay_svg, export_panel_overlay_svg, export_svg_internal};
 
 /// Wrapper emitting TIFF `Type::UNDEFINED` (type 7) as mandated by the ICC.1 / TIFF spec
 /// for tag `34675` (`ICCProfile`), rather than `Type::BYTE` (type 1).
@@ -297,27 +297,18 @@ pub fn export_lzw_tiff(
         .with_predictor(Predictor::Horizontal);
 
     if options.bit_depth_16 {
-        // Archival 16-bit pipeline:
+        // Archival 16-bit pipeline (strict painter's-algorithm z-order):
         // 1. Initialize opaque 16-bit canvas with scene background.
-        // 2. Composite ALL attached panel rasters natively in 16-bit in z-order (never skipping
-        //    calibrated panels with scale bars, splice dividers, kDa ticks, or annotations!).
-        // 3. Render a transparent vector-only SVG overlay via resvg and alpha-composite it in
-        //    16-bit on top of the native 16-bit panel pixels.
-        let svg_overlay =
-            export_svg_internal(scene, assets, options, use_vector_text_fallback, true)?;
-        let tree = usvg::Tree::from_str(&svg_overlay, &usvg_opt)
-            .map_err(|e| ExportError::RenderError(format!("usvg parse error: {e}")))?;
-
+        // 2. For each panel in z-order:
+        //    a) Composite the panel's attached raster natively in 16-bit.
+        //    b) Render and alpha-composite that panel's vector overlays (scale bars, splice
+        //       dividers, kDa ticks, or placeholder rect) so earlier panels' overlays NEVER
+        //       bleed on top of later overlapping panels' 16-bit rasters!
+        // 3. Render and alpha-composite scene-level global vector overlays (annotations,
+        //    source-data markers, and panel labels) on top of all panels.
         let mut overlay_pixmap = tiny_skia::Pixmap::new(px_w, px_h).ok_or_else(|| {
             ExportError::RenderError(format!("cannot allocate {}x{} pixmap", px_w, px_h))
         })?;
-        let sx = (px_w as f32) / tree.size().width();
-        let sy = (px_h as f32) / tree.size().height();
-        resvg::render(
-            &tree,
-            tiny_skia::Transform::from_scale(sx, sy),
-            &mut overlay_pixmap.as_mut(),
-        );
 
         let bg_r16 = (bg[0] as u16) * 257;
         let bg_g16 = (bg[1] as u16) * 257;
@@ -329,32 +320,36 @@ pub fn export_lzw_tiff(
             px[2] = bg_b16;
         }
 
-        // Composite all panel rasters at full native 16-bit fidelity
-        composite_native_16bit_panels(scene, assets, px_w, px_h, &mut rgb16);
-
-        // Alpha-composite premultiplied RGBA8 vector overlays (scale bars, splice lines, kDa ticks,
-        // labels, annotations) on top of 16-bit panel pixels without quantizing uncovered pixels
-        let overlay_rgba = overlay_pixmap.data();
-        for (i, chunk) in overlay_rgba.chunks_exact(4).enumerate() {
-            let a = chunk[3] as u32;
-            if a == 0 {
-                continue;
-            }
-            let d_idx = i * 3;
-            if a == 255 {
-                rgb16[d_idx] = (chunk[0] as u16) * 257;
-                rgb16[d_idx + 1] = (chunk[1] as u16) * 257;
-                rgb16[d_idx + 2] = (chunk[2] as u16) * 257;
-            } else {
-                let inv_a = 255 - a;
-                for c in 0..3 {
-                    let src16 = (chunk[c] as u32) * 257;
-                    let dst16 = rgb16[d_idx + c] as u32;
-                    let blended = src16 + (dst16 * inv_a + 127) / 255;
-                    rgb16[d_idx + c] = blended.min(65535) as u16;
-                }
+        for panel in &scene.panels {
+            let has_raster =
+                composite_native_16bit_panel(scene, panel, assets, px_w, px_h, &mut rgb16);
+            let has_panel_vector = !has_raster
+                || panel.scale_bar.is_some()
+                || !panel.splice_markers.is_empty()
+                || !panel.kda_ticks.is_empty();
+            if has_panel_vector {
+                let panel_svg =
+                    export_panel_overlay_svg(scene, panel, assets, use_vector_text_fallback)?;
+                render_and_composite_overlay_rgba8_onto_rgb16(
+                    &panel_svg,
+                    &usvg_opt,
+                    &mut overlay_pixmap,
+                    px_w,
+                    px_h,
+                    &mut rgb16,
+                )?;
             }
         }
+
+        let global_svg = export_global_overlay_svg(scene, use_vector_text_fallback)?;
+        render_and_composite_overlay_rgba8_onto_rgb16(
+            &global_svg,
+            &usvg_opt,
+            &mut overlay_pixmap,
+            px_w,
+            px_h,
+            &mut rgb16,
+        )?;
 
         let mut img = encoder
             .new_image::<RGB16>(px_w, px_h)
@@ -375,8 +370,7 @@ pub fn export_lzw_tiff(
         img.write_data(&rgb16)
             .map_err(|e| ExportError::TiffError(e.to_string()))?;
     } else {
-        let svg_str =
-            export_svg_internal(scene, assets, options, use_vector_text_fallback, false)?;
+        let svg_str = export_svg_internal(scene, assets, options, use_vector_text_fallback, false)?;
         let tree = usvg::Tree::from_str(&svg_str, &usvg_opt)
             .map_err(|e| ExportError::RenderError(format!("usvg parse error: {e}")))?;
 
@@ -452,137 +446,177 @@ fn lanczos3_kernel(x: f64) -> f64 {
     }
 }
 
-/// Composite ALL attached panel rasters onto the 16-bit canvas in panel z-order at native
-/// 16-bit fidelity (honoring `source_crop_px` and `Nearest` / `Bilinear` / `Lanczos3`).
-/// Vector overlays (`scale_bar`, `splice_markers`, `kda_ticks`, annotations, labels) are
-/// alpha-composited on top afterward, so calibrated/annotated panels NEVER drop to 8-bit!
-fn composite_native_16bit_panels(
+fn render_and_composite_overlay_rgba8_onto_rgb16(
+    svg_overlay: &str,
+    usvg_opt: &usvg::Options<'_>,
+    overlay_pixmap: &mut tiny_skia::Pixmap,
+    px_w: u32,
+    px_h: u32,
+    rgb16: &mut [u16],
+) -> ExportResult<()> {
+    let tree = usvg::Tree::from_str(svg_overlay, usvg_opt)
+        .map_err(|e| ExportError::RenderError(format!("usvg parse error: {e}")))?;
+    overlay_pixmap.fill(tiny_skia::Color::TRANSPARENT);
+    let sx = (px_w as f32) / tree.size().width();
+    let sy = (px_h as f32) / tree.size().height();
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(sx, sy),
+        &mut overlay_pixmap.as_mut(),
+    );
+    let overlay_rgba = overlay_pixmap.data();
+    for (i, chunk) in overlay_rgba.chunks_exact(4).enumerate() {
+        let a = chunk[3] as u32;
+        if a == 0 {
+            continue;
+        }
+        let d_idx = i * 3;
+        if a == 255 {
+            rgb16[d_idx] = (chunk[0] as u16) * 257;
+            rgb16[d_idx + 1] = (chunk[1] as u16) * 257;
+            rgb16[d_idx + 2] = (chunk[2] as u16) * 257;
+        } else {
+            let inv_a = 255 - a;
+            for c in 0..3 {
+                let src16 = (chunk[c] as u32) * 257;
+                let dst16 = rgb16[d_idx + c] as u32;
+                let blended = src16 + (dst16 * inv_a + 127) / 255;
+                rgb16[d_idx + c] = blended.min(65535) as u16;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Composite a single panel's attached raster onto the 16-bit canvas at native 16-bit fidelity
+/// (honoring `source_crop_px` and `Nearest` / `Bilinear` / `Lanczos3`). Returns `true` if a
+/// raster asset was resolved and composited for this panel.
+fn composite_native_16bit_panel(
     scene: &FigureSceneIR,
+    panel: &FigurePanel,
     assets: &ExportAssets,
     px_w: u32,
     px_h: u32,
     rgb16: &mut [u16],
-) {
-    for panel in &scene.panels {
-        let Some(raster) = assets.resolve_for_panel(panel) else {
-            continue;
-        };
-        let (sw, sh, src16) = raster.to_rgb16();
-        if sw == 0 || sh == 0 {
-            continue;
+) -> bool {
+    let Some(raster) = assets.resolve_for_panel(panel) else {
+        return false;
+    };
+    let (sw, sh, src16) = raster.to_rgb16();
+    if sw == 0 || sh == 0 {
+        return true;
+    }
+    let b = panel.bounds_mm;
+    // Compute unclamped panel pixel extent so partially off-canvas panels clip cleanly without squishing
+    let fx0 = (b.x_mm / scene.width_mm) * (px_w as f64);
+    let fy0 = (b.y_mm / scene.height_mm) * (px_h as f64);
+    let fw = (b.width_mm / scene.width_mm) * (px_w as f64);
+    let fh = (b.height_mm / scene.height_mm) * (px_h as f64);
+    if fw <= 0.0 || fh <= 0.0 {
+        return true;
+    }
+    let x0_i = fx0.round() as isize;
+    let y0_i = fy0.round() as isize;
+    let x1_i = (fx0 + fw).round() as isize;
+    let y1_i = (fy0 + fh).round() as isize;
+    if x1_i <= 0 || y1_i <= 0 || x0_i >= (px_w as isize) || y0_i >= (px_h as isize) {
+        return true;
+    }
+    let cx0 = x0_i.clamp(0, px_w as isize) as u32;
+    let cy0 = y0_i.clamp(0, px_h as isize) as u32;
+    let cx1 = x1_i.clamp(0, px_w as isize) as u32;
+    let cy1 = y1_i.clamp(0, px_h as isize) as u32;
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return true;
+    }
+    let sw_u = sw as usize;
+    let sh_u = sh as usize;
+    match panel.interpolation {
+        InterpolationMode::Nearest => {
+            for py in cy0..cy1 {
+                let v_norm = (((py as f64) + 0.5) - fy0) / fh;
+                let sy =
+                    ((v_norm * (sh as f64)).floor() as isize).clamp(0, (sh - 1) as isize) as usize;
+                let dst_row = (py * px_w) as usize;
+                for px in cx0..cx1 {
+                    let u_norm = (((px as f64) + 0.5) - fx0) / fw;
+                    let sx = ((u_norm * (sw as f64)).floor() as isize).clamp(0, (sw - 1) as isize)
+                        as usize;
+                    let s_idx = (sy * sw_u + sx) * 3;
+                    let d_idx = (dst_row + (px as usize)) * 3;
+                    rgb16[d_idx] = src16[s_idx];
+                    rgb16[d_idx + 1] = src16[s_idx + 1];
+                    rgb16[d_idx + 2] = src16[s_idx + 2];
+                }
+            }
         }
-        let b = panel.bounds_mm;
-        // Compute unclamped panel pixel extent so partially off-canvas panels clip cleanly without squishing
-        let fx0 = (b.x_mm / scene.width_mm) * (px_w as f64);
-        let fy0 = (b.y_mm / scene.height_mm) * (px_h as f64);
-        let fw = (b.width_mm / scene.width_mm) * (px_w as f64);
-        let fh = (b.height_mm / scene.height_mm) * (px_h as f64);
-        if fw <= 0.0 || fh <= 0.0 {
-            continue;
-        }
-        let x0_i = fx0.round() as isize;
-        let y0_i = fy0.round() as isize;
-        let x1_i = (fx0 + fw).round() as isize;
-        let y1_i = (fy0 + fh).round() as isize;
-        if x1_i <= 0 || y1_i <= 0 || x0_i >= (px_w as isize) || y0_i >= (px_h as isize) {
-            continue;
-        }
-        let cx0 = x0_i.clamp(0, px_w as isize) as u32;
-        let cy0 = y0_i.clamp(0, px_h as isize) as u32;
-        let cx1 = x1_i.clamp(0, px_w as isize) as u32;
-        let cy1 = y1_i.clamp(0, px_h as isize) as u32;
-        if cx0 >= cx1 || cy0 >= cy1 {
-            continue;
-        }
-        let sw_u = sw as usize;
-        let sh_u = sh as usize;
-        match panel.interpolation {
-            InterpolationMode::Nearest => {
-                for py in cy0..cy1 {
-                    let v_norm = (((py as f64) + 0.5) - fy0) / fh;
-                    let sy = ((v_norm * (sh as f64)).floor() as isize)
-                        .clamp(0, (sh - 1) as isize) as usize;
-                    let dst_row = (py * px_w) as usize;
-                    for px in cx0..cx1 {
-                        let u_norm = (((px as f64) + 0.5) - fx0) / fw;
-                        let sx = ((u_norm * (sw as f64)).floor() as isize)
-                            .clamp(0, (sw - 1) as isize) as usize;
-                        let s_idx = (sy * sw_u + sx) * 3;
-                        let d_idx = (dst_row + (px as usize)) * 3;
-                        rgb16[d_idx] = src16[s_idx];
-                        rgb16[d_idx + 1] = src16[s_idx + 1];
-                        rgb16[d_idx + 2] = src16[s_idx + 2];
+        InterpolationMode::Bilinear => {
+            for py in cy0..cy1 {
+                let v_norm = (((py as f64) + 0.5) - fy0) / fh;
+                let fy = (v_norm * (sh as f64) - 0.5).clamp(0.0, (sh - 1) as f64);
+                let y0 = (fy.floor() as usize).min(sh_u - 1);
+                let y1 = (y0 + 1).min(sh_u - 1);
+                let wy = fy - (y0 as f64);
+                let wy0 = 1.0 - wy;
+                let dst_row = (py * px_w) as usize;
+                for px in cx0..cx1 {
+                    let u_norm = (((px as f64) + 0.5) - fx0) / fw;
+                    let fx = (u_norm * (sw as f64) - 0.5).clamp(0.0, (sw - 1) as f64);
+                    let x0 = (fx.floor() as usize).min(sw_u - 1);
+                    let x1 = (x0 + 1).min(sw_u - 1);
+                    let wx = fx - (x0 as f64);
+                    let wx0 = 1.0 - wx;
+                    let i00 = (y0 * sw_u + x0) * 3;
+                    let i10 = (y0 * sw_u + x1) * 3;
+                    let i01 = (y1 * sw_u + x0) * 3;
+                    let i11 = (y1 * sw_u + x1) * 3;
+                    let d_idx = (dst_row + (px as usize)) * 3;
+                    for c in 0..3 {
+                        let top = (src16[i00 + c] as f64) * wx0 + (src16[i10 + c] as f64) * wx;
+                        let bot = (src16[i01 + c] as f64) * wx0 + (src16[i11 + c] as f64) * wx;
+                        rgb16[d_idx + c] =
+                            (top * wy0 + bot * wy).round().clamp(0.0, 65535.0) as u16;
                     }
                 }
             }
-            InterpolationMode::Bilinear => {
-                for py in cy0..cy1 {
-                    let v_norm = (((py as f64) + 0.5) - fy0) / fh;
-                    let fy = (v_norm * (sh as f64) - 0.5).clamp(0.0, (sh - 1) as f64);
-                    let y0 = (fy.floor() as usize).min(sh_u - 1);
-                    let y1 = (y0 + 1).min(sh_u - 1);
-                    let wy = fy - (y0 as f64);
-                    let wy0 = 1.0 - wy;
-                    let dst_row = (py * px_w) as usize;
-                    for px in cx0..cx1 {
-                        let u_norm = (((px as f64) + 0.5) - fx0) / fw;
-                        let fx = (u_norm * (sw as f64) - 0.5).clamp(0.0, (sw - 1) as f64);
-                        let x0 = (fx.floor() as usize).min(sw_u - 1);
-                        let x1 = (x0 + 1).min(sw_u - 1);
-                        let wx = fx - (x0 as f64);
-                        let wx0 = 1.0 - wx;
-                        let i00 = (y0 * sw_u + x0) * 3;
-                        let i10 = (y0 * sw_u + x1) * 3;
-                        let i01 = (y1 * sw_u + x0) * 3;
-                        let i11 = (y1 * sw_u + x1) * 3;
-                        let d_idx = (dst_row + (px as usize)) * 3;
+        }
+        InterpolationMode::Lanczos3 => {
+            for py in cy0..cy1 {
+                let v_norm = (((py as f64) + 0.5) - fy0) / fh;
+                let fy = (v_norm * (sh as f64) - 0.5).clamp(0.0, (sh - 1) as f64);
+                let iy_min = (fy.floor() as isize - 2).max(0);
+                let iy_max = (fy.floor() as isize + 3).min((sh - 1) as isize);
+                let dst_row = (py * px_w) as usize;
+                for px in cx0..cx1 {
+                    let u_norm = (((px as f64) + 0.5) - fx0) / fw;
+                    let fx = (u_norm * (sw as f64) - 0.5).clamp(0.0, (sw - 1) as f64);
+                    let ix_min = (fx.floor() as isize - 2).max(0);
+                    let ix_max = (fx.floor() as isize + 3).min((sw - 1) as isize);
+                    let mut acc = [0.0_f64; 3];
+                    let mut wsum = 0.0_f64;
+                    for sy in iy_min..=iy_max {
+                        let wy = lanczos3_kernel(fy - (sy as f64));
+                        let row_off = (sy as usize) * sw_u;
+                        for sx in ix_min..=ix_max {
+                            let w = wy * lanczos3_kernel(fx - (sx as f64));
+                            let s_idx = (row_off + (sx as usize)) * 3;
+                            acc[0] += (src16[s_idx] as f64) * w;
+                            acc[1] += (src16[s_idx + 1] as f64) * w;
+                            acc[2] += (src16[s_idx + 2] as f64) * w;
+                            wsum += w;
+                        }
+                    }
+                    let d_idx = (dst_row + (px as usize)) * 3;
+                    if wsum.abs() > 1e-12 {
                         for c in 0..3 {
-                            let top = (src16[i00 + c] as f64) * wx0 + (src16[i10 + c] as f64) * wx;
-                            let bot = (src16[i01 + c] as f64) * wx0 + (src16[i11 + c] as f64) * wx;
-                            rgb16[d_idx + c] =
-                                (top * wy0 + bot * wy).round().clamp(0.0, 65535.0) as u16;
-                        }
-                    }
-                }
-            }
-            InterpolationMode::Lanczos3 => {
-                for py in cy0..cy1 {
-                    let v_norm = (((py as f64) + 0.5) - fy0) / fh;
-                    let fy = (v_norm * (sh as f64) - 0.5).clamp(0.0, (sh - 1) as f64);
-                    let iy_min = (fy.floor() as isize - 2).max(0);
-                    let iy_max = (fy.floor() as isize + 3).min((sh - 1) as isize);
-                    let dst_row = (py * px_w) as usize;
-                    for px in cx0..cx1 {
-                        let u_norm = (((px as f64) + 0.5) - fx0) / fw;
-                        let fx = (u_norm * (sw as f64) - 0.5).clamp(0.0, (sw - 1) as f64);
-                        let ix_min = (fx.floor() as isize - 2).max(0);
-                        let ix_max = (fx.floor() as isize + 3).min((sw - 1) as isize);
-                        let mut acc = [0.0_f64; 3];
-                        let mut wsum = 0.0_f64;
-                        for sy in iy_min..=iy_max {
-                            let wy = lanczos3_kernel(fy - (sy as f64));
-                            let row_off = (sy as usize) * sw_u;
-                            for sx in ix_min..=ix_max {
-                                let w = wy * lanczos3_kernel(fx - (sx as f64));
-                                let s_idx = (row_off + (sx as usize)) * 3;
-                                acc[0] += (src16[s_idx] as f64) * w;
-                                acc[1] += (src16[s_idx + 1] as f64) * w;
-                                acc[2] += (src16[s_idx + 2] as f64) * w;
-                                wsum += w;
-                            }
-                        }
-                        let d_idx = (dst_row + (px as usize)) * 3;
-                        if wsum.abs() > 1e-12 {
-                            for c in 0..3 {
-                                rgb16[d_idx + c] =
-                                    (acc[c] / wsum).round().clamp(0.0, 65535.0) as u16;
-                            }
+                            rgb16[d_idx + c] = (acc[c] / wsum).round().clamp(0.0, 65535.0) as u16;
                         }
                     }
                 }
             }
         }
     }
+    true
 }
 
 /// Convenience wrapper for PLOS-PACE compliant 8-bit flattened LZW TIFF export (`300..=600` DPI).
