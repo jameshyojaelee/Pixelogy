@@ -3441,8 +3441,10 @@ mod stream_tests {
             .iter()
             .any(|e| e.kind == "delta"
                 && e.text.as_deref() == Some("Checked [REDACTED_PATH] cleanly.")));
-        assert!(captured
-            .iter()
-            .all(|e| !e.text.as_deref().unwrap_or("").contains("patient_blot.tif")));
+        assert!(captured.iter().all(|e| !e
+            .text
+            .as_deref()
+            .unwrap_or("")
+            .contains("patient_blot.tif")));
     }
 }
