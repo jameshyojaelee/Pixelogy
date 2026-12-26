@@ -10,6 +10,7 @@ authors:
   - name: "Pixelogy Contributors"
 repository-code: "https://github.com/jameshyojaelee/Pixelogy"
 license: MIT
+doi: "10.5281/zenodo.25662509"
 keywords:
   - "bioimage analysis"
   - "microscopy"

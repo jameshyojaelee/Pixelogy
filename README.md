@@ -108,6 +108,14 @@ npm run typecheck && npm test         # Strict TS check + 285 Vitest tests
 
 See the [changelog](CHANGELOG.md) for recent changes.
 
+## Citation
+
+If you use Pixelogy in your research, please cite it:
+
+> Lee, J. H., & Pixelogy Contributors. *Pixelogy* [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.25662509
+
+This DOI covers all versions. To cite the exact version you used, take its DOI from the [Zenodo page](https://doi.org/10.5281/zenodo.25662509).
+
 ## License
 
 [MIT](LICENSE), with third-party and dataset credits in [NOTICE](NOTICE). Pixelogy is part of [Open Science Infra](https://openscienceinfra.com) and can pass data to [pStash](https://github.com/jameshyojaelee/pStash), [SigCurve](https://github.com/jameshyojaelee/SigCurve), [FlowCyto](https://github.com/jameshyojaelee/FlowCyto), and [FigSmith](https://github.com/jameshyojaelee/FigSmith).
