@@ -4,7 +4,15 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE'
 
 permissions:
   contents: read
@@ -18,9 +26,60 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: License, Rust, WASM, Typecheck & Full Test Suite
-    runs-on: ubuntu-latest
+  verify-rust:
+    name: Rust License, Fmt, Clippy & Parallel Tests (nextest)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install clang & mold linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang mold
+
+      - name: Setup Rust stable with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          shared-key: "rust-ws"
+          cache-on-failure: true
+
+      - name: Install cargo-deny & cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,nextest
+
+      - name: Enforce permissive license policy & formatting
+        run: |
+          cargo deny check licenses
+          cargo fmt --all -- --check
+
+      - name: Run Clippy with warnings denied (native & wasm32)
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p pixelogy-codecs -p pixelogy-engine -p pixelogy-wasm --target wasm32-unknown-unknown --lib -- -D warnings
+          cargo clippy -p pixelogy-wasm --target wasm32-unknown-unknown --test wasm -- -D warnings
+
+      - name: Run Rust native unit, codec, engine, export & HPC CLI tests (parallel nextest)
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+        run: |
+          cargo nextest run --workspace --no-fail-fast
+          cargo test --workspace --doc
+
+  verify-wasm-web:
+    name: WASM Build, Chrome WASM Tests, Typecheck & Vitest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -35,36 +94,22 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-          components: rustfmt, clippy
 
-      - name: Cache Cargo artifacts
+      - name: Cache Cargo artifacts (wasm)
         uses: swatinem/rust-cache@v2
+        with:
+          shared-key: "wasm-web"
+          cache-on-failure: true
 
-      - name: Install cargo-deny and wasm-pack
+      - name: Install wasm-pack
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-deny,wasm-pack
+          tool: wasm-pack
 
-      - name: Enforce permissive license policy (root Rust workspace)
-        run: cargo deny check licenses
-
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy with warnings denied (native & wasm32)
+      - name: Install npm dependencies & build WASM + TypeScript packages + Web Studio
         run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy -p pixelogy-codecs -p pixelogy-engine -p pixelogy-wasm --target wasm32-unknown-unknown --lib -- -D warnings
-          cargo clippy -p pixelogy-wasm --target wasm32-unknown-unknown --test wasm -- -D warnings
-
-      - name: Run Rust native unit, codec, engine, export & HPC CLI tests
-        run: cargo test --workspace
-
-      - name: Install npm dependencies
-        run: npm ci
-
-      - name: Build WASM + all TypeScript packages + Web Studio
-        run: npm run build
+          npm ci
+          npm run build
 
       - name: Verify @pixelogy/data npm tarball includes compiled WASM artifacts
         run: |
@@ -77,27 +122,23 @@ jobs:
           WASM_BINDGEN_TEST_TIMEOUT: '120'
         run: npm run test:wasm
 
-      - name: Run TypeScript typecheck across all packages and web
-        run: npm run typecheck
-
-      - name: Run full Vitest suite (schemas, 0-bit Native<->WASM parity, core, GPU, MCP, CLI)
-        run: npm test
+      - name: Run TypeScript typecheck & Vitest suite
+        run: |
+          npm run typecheck
+          npm test
 
   verify-desktop:
     name: Tauri v2 Desktop Shell (License, Clippy & Tests)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux Tauri v2 system libraries
+      - name: Install Linux Tauri v2 system libraries & mold
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf clang mold
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -108,16 +149,20 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri
+          cache-on-failure: true
 
-      - name: Install cargo-deny
+      - name: Install cargo-deny & cargo-nextest
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-deny
+          tool: cargo-deny,nextest
 
       - name: Check desktop license policy, formatting, Clippy & tests
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: |
           mkdir -p apps/web/dist
           cargo deny --manifest-path apps/desktop/src-tauri/Cargo.toml check licenses
           cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
           cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+          cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --no-tests=pass
