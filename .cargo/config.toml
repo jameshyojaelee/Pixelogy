@@ -7,8 +7,13 @@
 [target.wasm32-unknown-unknown]
 rustflags = ["-C", "target-feature=+simd128"]
 
-# Keep dev/test/clippy target/ directories lean (< 5 GB) by omitting DWARF
-# debuginfo for external third-party crates while retaining full debuginfo
-# for workspace crates and leaving release profiles untouched.
+# Keep dev/test/clippy target/ directories lean (< 5 GB) and codec/image
+# dependencies fast (flate2, ruzstd, tiff, zune-jpeg, hayro-jpeg2000, blake3)
+# by using line-tables-only for workspace crates and opt-level = 2 without
+# DWARF debuginfo for third-party crates, leaving release profiles untouched.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
-debug = false
+debug = 0
+opt-level = 2
