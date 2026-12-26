@@ -4,7 +4,7 @@ import webPackage from '../../package.json'
 export const PIXELOGY_APP_VERSION: string =
   typeof webPackage?.version === 'string' && webPackage.version.trim().length > 0
     ? webPackage.version.trim()
-    : '0.2.1'
+    : '0.2.2'
 
 export const PIXELOGY_REPO = 'jameshyojaelee/Pixelogy'
 export const OPENSCIENCEINFRA_UPDATES_API_URL =
