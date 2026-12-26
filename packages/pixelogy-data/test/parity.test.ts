@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -49,16 +49,59 @@ const EXPECTED_FIXTURE_IDS = [
 let goldenDigests: FixtureParityDigest[] = [];
 let liveNativeDigests: FixtureParityDigest[] | null = null;
 
+function latestMtimeMs(dir: string): number {
+  let latest = 0;
+  if (!existsSync(dir)) return latest;
+  const stack = [dir];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    for (const entry of readdirSync(cur, { withFileTypes: true })) {
+      if (entry.name === 'target' || entry.name === 'node_modules') continue;
+      const full = path.join(cur, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.name.endsWith('.rs') || entry.name === 'Cargo.toml') {
+        const m = statSync(full).mtimeMs;
+        if (m > latest) latest = m;
+      }
+    }
+  }
+  return latest;
+}
+
+function runNativeParityDump(): string {
+  const targetDir = process.env.CARGO_TARGET_DIR
+    ? path.resolve(repoRoot, process.env.CARGO_TARGET_DIR)
+    : path.join(repoRoot, 'target');
+  const exe = process.platform === 'win32' ? 'native_parity_dump.exe' : 'native_parity_dump';
+  const binPath = path.join(targetDir, 'debug', 'examples', exe);
+  if (existsSync(binPath)) {
+    const binMtime = statSync(binPath).mtimeMs;
+    const lockPath = path.join(repoRoot, 'Cargo.lock');
+    const lockMtime = existsSync(lockPath) ? statSync(lockPath).mtimeMs : 0;
+    const srcMtime = Math.max(lockMtime, latestMtimeMs(path.join(repoRoot, 'crates')));
+    if (binMtime >= srcMtime) {
+      return execFileSync(binPath, [], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        maxBuffer: 16 * 1024 * 1024,
+        timeout: 60_000,
+      });
+    }
+  }
+  return execFileSync(
+    'cargo',
+    ['run', '--quiet', '-p', 'pixelogy-wasm', '--example', 'native_parity_dump'],
+    { cwd: repoRoot, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 150_000 },
+  );
+}
+
 beforeAll(async () => {
   await initPixelogyWasm();
   goldenDigests = JSON.parse(readFileSync(goldenPath, 'utf8')) as FixtureParityDigest[];
 
   try {
-    const stdout = execFileSync(
-      'cargo',
-      ['run', '--quiet', '-p', 'pixelogy-wasm', '--example', 'native_parity_dump'],
-      { cwd: repoRoot, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 150_000 },
-    );
+    const stdout = runNativeParityDump();
     liveNativeDigests = JSON.parse(stdout) as FixtureParityDigest[];
   } catch {
     liveNativeDigests = null;

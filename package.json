@@ -24,7 +24,7 @@
     "build:web": "npm run build -w @pixelogy/web",
     "build:ios-module": "node scripts/build-ios-module.mjs",
     "build": "npm run build:wasm && npm run build:packages && npm run build:web",
-    "typecheck": "npm run typecheck -w @pixelogy/data && npm run typecheck -w @pixelogy/gpu && npm run typecheck -w @pixelogy/core && npm run typecheck -w @pixelogy/plugin-sdk && npm run typecheck -w @pixelogy/mcp-server && npm run typecheck -w @pixelogy/cli && npm run typecheck -w @pixelogy/web",
+    "typecheck": "node scripts/parallel-typecheck.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:ui": "npm run test:ui -w @pixelogy/web",
