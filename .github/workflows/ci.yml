@@ -21,6 +21,7 @@ jobs:
   verify:
     name: License, Rust, WASM, Typecheck & Full Test Suite
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -86,6 +87,7 @@ jobs:
   verify-desktop:
     name: Tauri v2 Desktop Shell (License, Clippy & Tests)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
