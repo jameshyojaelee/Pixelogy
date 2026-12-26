@@ -505,7 +505,7 @@ export async function openExtraModeSample(mode: ExtraMode): Promise<Dataset> {
     return ds
   }
   if (mode === extraModes[1]) {
-    // Morphology, EM & Bioeng: real Broad BBBC039 U2OS Hoechst nuclei (CC0 1.0) — authentic DNA content + morphology.
+    // Morphology, EM & Bioeng: real Broad BBBC039 U2OS Hoechst nuclei (CC0 1.0), authentic DNA content + morphology.
     const base = await openRealSample(2)
     const ds: Dataset = {
       ...base,
@@ -516,7 +516,7 @@ export async function openExtraModeSample(mode: ExtraMode): Promise<Dataset> {
     extraSampleCache.set(mode, ds)
     return ds
   }
-  // Mode 8 — Preclinical 3D & Integrity: real NIH protein gel specimen for immediate local integrity & flux inspection.
+  // Mode 8: Preclinical 3D & Integrity: real NIH protein gel specimen for immediate local integrity & flux inspection.
   const base = await openRealSample(0)
   const ds: Dataset = {
     ...base,

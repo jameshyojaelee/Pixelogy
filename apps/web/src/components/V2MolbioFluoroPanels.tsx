@@ -51,7 +51,7 @@ const fmt = (v: number | null | undefined, d = 2) =>
   v != null && Number.isFinite(v) ? v.toFixed(d) : 'N/A'
 
 // ===========================================================================
-// Mode 1 — Blot & Gel V2 Sub-Assays (EMSA, 2D-PAGE DIGE, Cytokine Array, TLC)
+// Mode 1: Blot & Gel V2 Sub-Assays (EMSA, 2D-PAGE DIGE, Cytokine Array, TLC)
 // ===========================================================================
 
 export function EmsaPanel({ v }: { v: Session }) {
@@ -418,7 +418,7 @@ export function TlcPanel({ v }: { v: Session }) {
 }
 
 // ===========================================================================
-// Mode 2 — Fluorescence & 3D V2 Sub-Assays
+// Mode 2: Fluorescence & 3D V2 Sub-Assays
 // (RL Deconvolution, 3D Objects, FRAP, RNAscope/FISH [RUO], FLIM, SMLM)
 // ===========================================================================
 

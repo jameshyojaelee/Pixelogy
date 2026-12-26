@@ -63,7 +63,7 @@ const fmt = (v: number | null | undefined, d = 2) =>
   v != null && Number.isFinite(v) ? v.toFixed(d) : 'N/A'
 
 // ===========================================================================
-// Mode 6 — Live, Kinetics & Behavior V2 Sub-Assays
+// Mode 6: Live, Kinetics & Behavior V2 Sub-Assays
 // (Miniscope CNMF-lite, Beat Frequency, Overhead Arena Behavior, CASA Motility)
 // ===========================================================================
 
@@ -510,7 +510,7 @@ export function CasaMotilityPanel({ v }: { v: Session }) {
 }
 
 // ===========================================================================
-// Mode 7 — Morphology, EM & Bioeng V2 Sub-Assays
+// Mode 7: Morphology, EM & Bioeng V2 Sub-Assays
 // (Frangi Vesselness, Dendritic Spines, Comet, TEM/SEM Suite, Plant, Microfluidics)
 // ===========================================================================
 
@@ -1028,7 +1028,7 @@ export function MicrofluidicsPanel({ v }: { v: Session }) {
 }
 
 // ===========================================================================
-// Mode 8 — Preclinical 3D & Integrity V2 Sub-Assays (IVIS & Micro-CT/Tumor, RUO)
+// Mode 8: Preclinical 3D & Integrity V2 Sub-Assays (IVIS & Micro-CT/Tumor, RUO)
 // ===========================================================================
 
 export function IvisFluxPanel({ v }: { v: Session }) {

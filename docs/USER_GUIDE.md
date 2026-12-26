@@ -1,6 +1,6 @@
 # Pixelogy User Guide
 
-Welcome to **Pixelogy**: a compact (`26.85 MiB` macOS `.app` bundle) deterministic MIT-licensed pure-Rust scientific bio-imaging workbench running identical math (`0`-bit drift, zero Java/Conda/dongles) across **Desktop**, **WebGPU Browser**, **Slurm HPC (`pixelogy-hpc`)**, and a **45-tool MCP server**.
+Pixelogy is a compact (`27.3 MiB` macOS `.app` bundle), MIT-licensed, pure-Rust bio-imaging workbench. The same core math runs across **Desktop**, **WebGPU Browser**, **Slurm HPC (`pixelogy-hpc`)**, and a **45-tool MCP server** without Java, Conda, or license dongles.
 
 > **macOS First-Launch Note (Unsigned / Ad-Hoc Build):** Release macOS `.app` builds are ad-hoc signed rather than Apple Developer notarized. After copying `Pixelogy.app` to `/Applications`, clear the macOS quarantine attribute once in Terminal before opening: `xattr -cr /Applications/Pixelogy.app`.
 
@@ -8,19 +8,19 @@ Welcome to **Pixelogy**: a compact (`26.85 MiB` macOS `.app` bundle) determinist
 
 ---
 
-## What Makes Pixelogy Different (4 Structural Moats)
+## Core Design
 
-1. **One Compact Rust Core Everywhere (`0`-Bit Drift):** Native macOS/Windows/Linux app (`26.85 MiB` macOS bundle; ad-hoc signed, see `xattr -cr /Applications/Pixelogy.app` above), zero-install WebGPU Browser Studio, and zero-GUI static Slurm HPC binary running identical math across **8 Studio modes & 35+ wet-lab assays**, with zero JVM memory crashes, zero Conda/Qt breakage, and zero Windows dongles.
-2. **Structural Publication Integrity & 100% Local Error Screening:** Compile-time **Display ≠ Quantification firewall** (contrast/gamma never alter raw measurements), 1-click *Nature/Cell/PLOS* uncropped Source Data packs (with PLOS `"X"` marks & splice dividers), and a **local cross-folder Manuscript Integrity Scanner** catching rotated/flipped/cropped duplicates & blot splices (`5/5` fault-injection recall, `0/10` lossless TIFF FP; use `--no-splice` for lossy JPEG/GIF) without ever uploading unpublished figures to cloud checkers.
-3. **AI-Native Without Writing Macros (Zero Vendor Lock-In):** Every click records a deterministic `.pixelogy.recipe.json`, connects to your existing **Claude**, **ChatGPT / Codex**, **Gemini**, or offline **Ollama** via **45 annotated MCP tools** behind a **3-tier Air-Gapped Privacy Shield**, and exports standalone **Python (`scikit-image`) & ImageJ `.ijm`** scripts.
-4. **Connected Open BioSuite Pipeline (Never Stops at a Dead CSV):** Live localhost bridges link [`pStash`](https://github.com/jameshyojaelee/pStash) (expected digest bands → gel ladder) → **Pixelogy** → [`SigCurve`](https://github.com/jameshyojaelee/SigCurve) (replicate-first SuperPlots & $K_d$/IC50 curves) and [`FlowCyto`](https://github.com/jameshyojaelee/FlowCyto) (single-cell spatial `.fcs` gating).
+1. **One Rust Core Across Desktop, Browser & HPC:** Native macOS/Windows/Linux desktop app (`27.3 MiB` macOS bundle; ad-hoc signed, see `xattr -cr /Applications/Pixelogy.app` above), browser WebGPU Studio, and static Linux Slurm HPC binary running identical math across **8 Studio modes and 35+ wet-lab assays**, with no JVM heap limits, Conda dependency conflicts, or license dongles.
+2. **Display-vs-Quantification Separation & Local Integrity Checks:** Display contrast and gamma never modify raw pixel measurements. Export *Nature/Cell/PLOS* uncropped Source Data packs (with PLOS `"X"` marks and splice dividers) and run the **local Manuscript Integrity Scanner** across folders of figure panels to catch rotated, flipped, or cropped duplicates and blot splices (`5/5` fault-injection recall, `0/10` lossless TIFF false positives; pass `--no-splice` for lossy JPEG/GIF) without uploading unpublished figures.
+3. **Reproducible Recipes & Personal AI (MCP):** Every analysis records a deterministic `.pixelogy.recipe.json`, connects to **Claude**, **ChatGPT / Codex**, **Gemini**, or local **Ollama** via **45 MCP tools** behind a **3-tier Privacy Shield**, and exports standalone **Python (`scikit-image`) and ImageJ `.ijm`** scripts.
+4. **Optional Bridges to Open Science Infra Apps:** Authenticated localhost bridges connect [`pStash`](https://github.com/jameshyojaelee/pStash) (expected digest bands -> gel ladder) -> **Pixelogy** -> [`SigCurve`](https://github.com/jameshyojaelee/SigCurve) (replicate-first SuperPlots and $K_d$/IC50 curves), [`FlowCyto`](https://github.com/jameshyojaelee/FlowCyto) (single-cell spatial `.fcs` gating), and [`FigSmith`](https://github.com/jameshyojaelee/FigSmith) (calibrated figure panels).
 
-## Easy to Switch (Zero Lock-In)
+## Switching from Existing Tools
 
-- **Zero-install browser trial** or drag-and-drop `26.85 MiB` macOS desktop app (no Java, Python, or license servers).
-- **Works with your existing files & ROIs:** Clean-room native readers for TIFF/OME-TIFF/OME-Zarr/CZI/ND2/LIF/SCN/LSM/SVS/QPTIFF/GEL/LI-COR/DICOM/NIfTI/AVI + browser `.mp4`/`.webm` frame sampling + **bidirectional Fiji `.roi`/`.zip` and QuPath `.geojson`**.
-- **Collaborator-safe escape hatches:** 1-click **Fiji Classic Keymap** preset (`Cmd/Ctrl + /`) + standalone **Python (`scikit-image`) and Fiji `.ijm` export** so teammates do not have to switch on day one.
-- **Start with one high-pain wedge:** Western blot quantification + journal Source Data packs, local pre-submission duplication screening, or 1-click `SigCurve`/`FlowCyto` handoffs, then expand across all 8 Studio modes at your own pace.
+- **Fast start:** Try any image in the browser or install the `27.3 MiB` macOS desktop app (no Java, Python, or license server required).
+- **Native formats & ROIs:** Built-in readers for TIFF, OME-TIFF, OME-Zarr, `.czi`, `.nd2`, `.lif`, `.scn`, `.lsm`, `.svs`, `.qptiff`, `.gel`, LI-COR, DICOM, NIfTI, and AVI, plus browser `.mp4`/`.webm` frame sampling and **bidirectional Fiji `.roi`/`.zip` and QuPath `.geojson`**.
+- **Collaborator compatibility:** Built-in **Fiji Classic Keymap** preset (`Cmd/Ctrl + /`) plus standalone **Python (`scikit-image`) and Fiji `.ijm` export** so collaborators can keep their existing workflows.
+- **Adopt incrementally:** Start with one task such as Western blot quantification, journal Source Data packs, or local duplication screening, then use additional Studio modes as needed.
 
 ---
 
@@ -39,8 +39,8 @@ Pixelogy organizes 35+ wet-lab assays into **8 clean Studio Modes** with automat
 | **7** | **Morphology, EM & Bioeng** | Frangi 2D/3D Vesselness, Neurite Skeleton/Sholl & Dendritic Spines, Comet Assay, Cell-Cycle & Micronucleus, 96/384-Well HCS QC, TEM/SEM Suite (Mitochondria, Myelin g-ratio, Vesicles, FFT d-spacing), Plant Root/Leaf, Microfluidic Droplets & Contact Angle |
 | **8** | **Preclinical 3D & Integrity *(RUO)*** | Local Manuscript Integrity Scanner, IVIS Photon Flux, Micro-CT Bone Morphometry & 3D Tumor Volume (DICOM/NIfTI), Sandboxed `@pixelogy/plugin-sdk` |
 
-### Native Clean-Room Formats & Browser Video
-Drop files directly into Desktop or Web Studio with zero JVM and zero GPL/LGPL codecs required:
+### Native Formats & Browser Video
+Drop files directly into Desktop or Web Studio without a JVM or GPL/LGPL codecs:
 - **Microscopy & Blots:** `.tif`/BigTIFF, OME-TIFF, OME-Zarr v0.4/v0.5, ImageJ TIFF/`.roi`/`.zip`, Zeiss `.czi` & `.lsm`, Nikon `.nd2`, Leica `.lif`, Bio-Rad `.scn`, Olympus `.oir`/`.vsi`/`.oib`, Aperio `.svs` (JPEG & JPEG2000), Akoya `.qptiff`, Cytiva `.gel`, LI-COR `.tif`/`.zip`, PNG/JPEG/GIF.
   - *PNG transparency is display only.* Transparent pixels stay transparent in the viewer and in saved figure previews. Measurements, the pixel readout and the histogram still use the stored value of every pixel, including hidden ones.
 - **Medical & Video:** DICOM `.dcm`, NIfTI `.nii`/`.nii.gz`, RIFF `.avi` (`MJPG`/`BI_RGB`/`Y800`), plus browser-decoded `.mp4`/`.webm` frame sampling.
@@ -90,7 +90,7 @@ Drop multi-channel OME-TIFF, OME-Zarr, ImageJ Hyperstack, `.czi`, `.lsm`, `.nd2`
 1. **Multiplex IF & `FlowCyto` Back-Sync:** Composite 40+ channels on GPU (`texture_2d_array`), compute NND and tissue-mask edge-corrected **Ripley's $K(r)$ / Besag's $L(r)-r$**, and export lossless float32 **ISAC FCS 3.1/3.2** to `FlowCyto` (`:47831`). Live polygon/cluster gate updates stream back on `:47851` in `< 22 ms`.
 2. **Interactive Brush-to-Train Random Forest Pixel Classifier:** Select the Brush tool (`B`), paint sparse strokes for 2+ classes (e.g., background vs. foreground/stroma), and train a deterministic multi-scale pure-Rust Random Forest (`Gaussian`, `LoG`, `Hessian`, `Sobel`, `local std`) with live probability overlay, OOB accuracy reporting, and reusable model export for batch transfer.
 3. **Bring-Your-Own Local ONNX (14 Commercial-Safe Tier A & Tier B Templates, 0 Bundled Weights):**
-   - Pixelogy ships **zero bundled deep-learning weights** so the desktop app stays compact (`26.85 MiB`, `< 35 MB`).
+   - Pixelogy ships no bundled deep-learning weights so the desktop app stays compact (`27.3 MiB`, `< 35 MB`).
    - Users supply their own commercial-safe MIT / BSD-3-Clause / Apache-2.0 `.onnx` weights and pinned SHA-256 manifest stored locally under `0700` `~/.pixelogy/models/` (`0600` files).
    - **Tier A (built-in pure-Rust `tract-onnx`, 0 extra downloads):** `InstanSeg 2D` (H&E/IHC brightfield, DAPI, multiplex IF nuclei + whole-cell; Apache-2.0), `Spotiflow 2D` (subpixel smFISH/puncta using commercial-safe `synth_complex` / `hybiss`; BSD-3-Clause), `StarDist 2D Fluo` (BSD-3-Clause), `CAREamics 2D` (`N2V2`/`CARE` denoising; BSD-3-Clause), `PanSeg 2D` (MIT), and `nnU-Net v2 2D` (Apache-2.0 BYO).
    - **Tier B (browser `onnxruntime-web` today; native Desktop/HPC GPU planned):** Vanilla `Meta SAM 2` (`hvit_t`; Apache-2.0), `CellSeg3D WNet3D` (MIT), `Spotiflow 3D` (BSD-3-Clause), `PanSeg 3D` (MIT), and clean-room `Trackastra` BYO (BSD-3-Clause). Today, Tier B targets browser `onnxruntime-web` (WebGPU/WASM); Desktop currently stages and SHA-256-verifies optional `libonnxruntime` shared libraries in `~/.pixelogy/runtimes/` while native Desktop/HPC GPU execution is planned. See [BYO-ONNX Export Guide](BYO_ONNX_EXPORT_GUIDE.md) and `scripts/export_byo_onnx.py` for export recipes.
@@ -118,7 +118,7 @@ pixelogy-hpc v2 onnx-run ./nuclei.tif --model ./my-instanseg.onnx --manifest ./m
 
 ### Catch Image Errors Before Submission
 1. **11-Rule Integrity Auditor (`INT-001`–`INT-011`):** Checks sensor saturation (`INT-001`), non-linear gamma (`INT-002`), locked `DisplayGroup` contrast parity (`INT-003`), blot splice markers (`INT-004`), 5-band-width crop margins (`INT-005`), scale bars (`INT-006`), CVD-safe LUTs (`INT-007`), Display→Quant firewall (`INT-008`), duplication screening (`INT-009`), anti-pseudoreplication (`INT-010`), and journal technical preflight (`INT-011`).
-2. **Local Manuscript Integrity Scanner (`scan-manuscript`):** Drag a folder of figure panels into Studio (or run in CI/HPC) to detect cross-panel, cross-folder, and intra-panel duplications across $0^\circ/90^\circ/180^\circ/270^\circ$ rotations, horizontal/vertical flips, and partial crops, plus 1D vertical/horizontal blot-splice seams, 100% locally with zero cloud upload.
+2. **Local Manuscript Integrity Scanner (`scan-manuscript`):** Drag a folder of figure panels into Studio (or run in CI/HPC) to detect cross-panel, cross-folder, and intra-panel duplications across $0^\circ/90^\circ/180^\circ/270^\circ$ rotations, horizontal/vertical flips, and partial crops, plus 1D vertical/horizontal blot-splice seams, locally with no cloud upload.
    - *Tip:* Run blot-splice detection on lossless TIFF/PNG blots (`0%` FP verified on real 16-bit TIFFs); pass `--no-splice` when scanning lossy 8-bit JPEG/GIF mixed figures to avoid 8×8 DCT block seam artifacts.
 
 ```bash
@@ -163,9 +163,9 @@ pixelogy doctor --json
 ```
 
 ### 3-Tier Privacy Shield
-- **Open Local (`--privacy open`):** Zero telemetry; downsampled calibrated PNG previews permitted to your chosen MCP host.
-- **Metrics-Only (`--privacy metrics_only`):** Ideal for cloud subscriptions on unpublished or clinical images. Hard-blocks all pixel previews (`PRIVACY_PIXEL_REDACTED`) and scrubs PHI metadata (`PatientName`, `Operator`, `AcquisitionDate`, local paths).
-- **Air-Gapped (`--privacy airgapped`):** Designed for regulated pharma R&D. Blocks all non-loopback network traffic, cloud CLIs, and external URL handoffs; supports 100% local vision via loopback Ollama / LM Studio / vLLM and logs metadata-only calls (zero pixels, zero PHI) to `0600` `~/.pixelogy/mcp-audit.jsonl`.
+- **Open Local (`--privacy open`):** Downsampled calibrated PNG previews permitted to your chosen MCP host. Desktop checks for new GitHub releases once daily by default (disableable in Preferences).
+- **Metrics-Only / Summary-Only (`--privacy metrics_only`, MCP default):** Recommended for cloud subscriptions on unpublished or clinical images. Blocks all pixel previews (`PRIVACY_PIXEL_REDACTED`) and scrubs PHI metadata (`PatientName`, `Operator`, `AcquisitionDate`, local paths).
+- **Air-Gapped (`--privacy airgapped`):** Built for regulated R&D and offline workstations. Blocks all non-loopback network traffic, cloud CLIs, update checks, and external URL handoffs; supports local vision via loopback Ollama / LM Studio / vLLM and logs metadata-only calls (no pixels, no PHI) to `0600` `~/.pixelogy/mcp-audit.jsonl`.
 
 ### Human-in-the-Loop AI Proposals
 Every AI-proposed lane, mask, or ROI enters via `push_proposed_overlay` as dashed **`Proposed`** geometry (`status: "proposed"`). Click **Accept**, **Edit/Nudge**, or **Reject**. AI agents can never unlock shared contrast groups or waive integrity blockers without explicit researcher sign-off.

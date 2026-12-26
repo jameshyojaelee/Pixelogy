@@ -103,7 +103,7 @@ Image analysis runs locally. If you connect a cloud assistant, it receives the r
 
 ```bash
 npm install && npm run build          # Build pixelogy-wasm (+SIMD128), packages, and Studio web dist
-npm run typecheck && npm test         # Strict TS check + 285 Vitest tests
+npm run typecheck && npm test         # Strict TS check + 307 Vitest tests
 ```
 
 See the [changelog](CHANGELOG.md) for recent changes.

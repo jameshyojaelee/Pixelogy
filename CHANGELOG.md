@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pix
 
 ---
 
+## [0.2.2] - 2026-12-26
+
+### Copilot Streaming, Performance & Citation
+- **Live Claude CLI Streaming:** Added streaming output with reasoning/tool phase indicators and elapsed timers for personal Claude CLI runs in the Desktop Copilot drawer.
+- **Faster Builds, Typechecks & CI:** Added `opt-level = 2` for dev Rust dependencies in `.cargo/config.toml` and `apps/desktop/src-tauri/Cargo.toml`, reused compiled `native_parity_dump` binaries in Vitest parity runs, parallelized `npm run typecheck` across all 7 TypeScript workspaces, capped Vitest forks, and split CI into parallel `nextest`/`mold`, WASM/Web, and Desktop jobs with job timeouts.
+- **Citation & Docs:** Added `CITATION.cff`, Zenodo DOI (`10.5281/zenodo.25662509`), updated README commercial video, and synced the user guide book.
+
+---
+
+## [0.2.1] - 2026-12-25
+
+### Metrology, Publication Export & Security Hardening
+- **Calibration & Quantitative Metrology:** Enforced `um_per_px: null` (with explicit physical-unit refusals rather than `1.0` fallbacks) on uncalibrated images, added blot SNR and background-oversubtraction guards, improved dark-on-light blot polarity handling, enforced calibrated scale-bar geometry, and tightened Aperio `.svs` associated-IFD classification.
+- **Publication Export & Cross-Studio Handoffs:** Added spec-locked `osi.panel.svg/1` and `osi.panel.svg-raster/1` vector handoff bundles with XML/SVG sanitization and PHI metadata scrubbing, fixed 16-bit TIFF raster compositing and overlay z-order, and aligned handoff envelopes to `osi-handoff-v2`.
+- **AI Model Picker & Security:** Added multi-generation model and reasoning-effort pickers (including Claude 5.5 and Claude 5 presets with Claude 5.6 science warning chips), tightened MCP closed schemas (`UNKNOWN_ARGUMENT` rejections), per-launch `0600` bearer tokens, atomic symlink-safe file I/O, and `Summary-Only` default MCP privacy.
+- **Desktop Release Check & iOS Module:** Added native release checking via `/api/updates/pixelogy` (blocked in Air-Gapped mode), added the decoupled `tauri-plugin-pixelogy` iOS studio module and mobile responsive layout, and respected imported PNG display alpha without altering raw measurements.
+
+---
+
 ## [0.2.0] - 2026-12-20: Pixelogy V2
 
 ### Clean-Room Vendor, Medical & Video Codecs

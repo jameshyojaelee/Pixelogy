@@ -47,7 +47,7 @@ const fmt = (v: number | null | undefined, d = 2) =>
   v != null && Number.isFinite(v) ? v.toFixed(d) : 'N/A'
 
 // ===========================================================================
-// Mode 4 — Histology & Pathology V2 Sub-Assays (All RUO)
+// Mode 4: Histology & Pathology V2 Sub-Assays (All RUO)
 // ===========================================================================
 
 export function IhcScoringPanel({ v }: { v: Session }) {
@@ -484,7 +484,7 @@ export function StereologyPanel({ v }: { v: Session }) {
 }
 
 // ===========================================================================
-// Mode 5 — Microbiology & Plates V2 Sub-Assays
+// Mode 5: Microbiology & Plates V2 Sub-Assays
 // ===========================================================================
 
 export function KirbyBauerPanel({ v }: { v: Session }) {

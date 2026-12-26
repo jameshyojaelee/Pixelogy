@@ -1027,7 +1027,7 @@ export function AdvancedModes({ v }: { v: Session }) {
           return <SkeletonShollTab v={v} />
       }
     }
-    // Mode 8 — Preclinical 3D & Integrity
+    // Mode 8: Preclinical 3D & Integrity
     switch (activeAssay.id) {
       case 'ivis':
         return <IvisFluxPanel v={v} />

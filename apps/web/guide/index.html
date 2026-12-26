@@ -36,7 +36,7 @@
             <img src="../pixelogy-icon.svg" alt="Pixelogy" />
             <span>Pixelogy</span>
           </a>
-          <span class="guide-pill">Guide Book · v0.2.0</span>
+          <span class="guide-pill">Guide Book · v0.2.2</span>
         </div>
 
         <div class="search-wrap" id="guide-search-wrap">
@@ -192,13 +192,13 @@
         <section class="hero" aria-label="Guide book overview">
           <div class="hero-eyebrow">
             <i aria-hidden="true"></i>
-            <span>Open Science Infra · Pixelogy v0.2.0 · MIT License · 100% Offline Ready</span>
+            <span>Open Science Infra · Pixelogy v0.2.2 · MIT License · Offline Ready</span>
           </div>
           <h1>Pixelogy User Guide Book</h1>
           <p class="hero-lead">
-            A bench-ready manual for the compact (<code>27.15 MiB</code> macOS) pure-Rust scientific bio-imaging
-            workbench. Identical math with <strong>0-bit drift</strong> across Desktop, WebGPU Browser, Slurm HPC, and
-            45 MCP tools, with zero Java, Conda, or license dongles.
+            Bench manual for the compact (<code>27.3 MiB</code> macOS) pure-Rust bio-imaging workbench. The same
+            deterministic math runs across Desktop, WebGPU Browser, Slurm HPC, and 45 MCP tools, without Java, Conda,
+            or license dongles.
           </p>
           <div class="hero-meta">
             <span class="meta-pill"><strong>9</strong> Chapters</span>
@@ -255,9 +255,9 @@
           </div>
           <h2>5-Minute Quickstart &amp; Switching from Fiji / QuPath</h2>
           <p>
-            Pixelogy runs locally on your hardware with zero accounts, zero cloud uploads, and zero Python or Java
-            runtime installation. Try an image in the browser immediately, install the native desktop workbench for
-            large files and local AI bridges, or drop the static Linux binary onto a Slurm cluster.
+            Pixelogy runs locally on your machine with no accounts, cloud uploads, or Python/Java setup. Try an image in
+            the browser right away, install the desktop app for large files and local AI bridges, or run the static
+            Linux binary on a Slurm cluster.
           </p>
 
           <div class="steps">
@@ -309,7 +309,7 @@
 
                 <rect x="296" y="20" width="424" height="38" rx="9" fill="#121826" stroke="#334155" />
                 <text x="314" y="43" fill="#f8fafc" font-size="12.5" font-weight="700" font-family="system-ui, sans-serif">Desktop App (Tauri v2)</text>
-                <text x="704" y="43" text-anchor="end" fill="#5eead4" font-size="11" font-family="ui-monospace, monospace">27.15 MiB macOS · Win · Linux</text>
+                <text x="704" y="43" text-anchor="end" fill="#5eead4" font-size="11" font-family="ui-monospace, monospace">27.3 MiB macOS · Win · Linux</text>
 
                 <rect x="296" y="68" width="424" height="38" rx="9" fill="#121826" stroke="#334155" />
                 <text x="314" y="91" fill="#f8fafc" font-size="12.5" font-weight="700" font-family="system-ui, sans-serif">WebGPU Browser Studio</text>
@@ -643,9 +643,9 @@
           <div class="sub-block">
             <h3 id="byo-onnx">Bring-Your-Own Local ONNX (14 Commercial-Safe Templates, 0 Bundled Weights)</h3>
             <p>
-              To keep Pixelogy's macOS bundle at <code>27.15 MiB</code> and strictly <code>0%</code> GPL/NC, Pixelogy
-              ships <strong>zero bundled model weights</strong>. Instead, you supply local MIT, Apache-2.0, or
-              BSD-3-Clause <code>.onnx</code> models with pinned SHA-256 manifests stored privately in
+              To keep Pixelogy's macOS bundle at <code>27.3 MiB</code> and strictly <code>0%</code> GPL/NC, Pixelogy
+              ships no bundled model weights. Instead, you supply local MIT, Apache-2.0, or BSD-3-Clause
+              <code>.onnx</code> models with pinned SHA-256 manifests stored privately in
               <code>~/.pixelogy/models/</code> (<code>0700</code> dir, <code>0600</code> files).
             </p>
 
@@ -771,8 +771,7 @@ pixelogy-hpc v2 onnx-run ./nuclei.tif --model ./my-instanseg.onnx --manifest ./m
           <h2>Local Manuscript Integrity Scanner, Preclinical 3D &amp; Benchmarks</h2>
           <p>
             Screen entire manuscript folders for accidental panel duplications, flips, rotations, partial crops, and
-            blot splices <strong>100% locally</strong> without ever uploading unpublished figures to third-party cloud
-            servers.
+            blot splices locally without uploading unpublished figures to cloud servers.
           </p>
 
           <div class="sub-block">
@@ -883,9 +882,8 @@ pixelogy audit ./study.pixelogy.json --journal jbc --json</code></pre>
           </div>
           <h2>Personal AI (45 MCP Tools), Privacy Shield, Slurm HPC &amp; Open BioSuite</h2>
           <p>
-            Use the AI subscriptions you already pay for (Claude, Codex / ChatGPT, Gemini) or 100% offline local Ollama
-            models via <strong>45 annotated MCP tools</strong>, with zero extra API keys and zero macro syntax to
-            memorize.
+            Use the AI subscriptions you already have (Claude, Codex / ChatGPT, Gemini) or offline local Ollama models
+            via <strong>45 MCP tools</strong>, with no extra API keys or macro syntax required.
           </p>
 
           <div class="sub-block">
@@ -935,7 +933,7 @@ pixelogy doctor --json</code></pre>
                   <tr>
                     <td><strong>Open Local</strong><br /><code>--privacy open</code></td>
                     <td>Calibrated downsampled PNG previews allowed to your chosen host</td>
-                    <td>Zero Pixelogy telemetry; optional opt-in GitHub Release update check</td>
+                    <td>No image telemetry; Desktop checks for new releases daily (disableable in Preferences; opt-in on Web)</td>
                     <td>Interactive academic bench work with personal Claude/ChatGPT/Gemini</td>
                   </tr>
                   <tr>
@@ -962,7 +960,7 @@ pixelogy doctor --json</code></pre>
                 <span>Zero-GUI static Linux HPC CLI &amp; standalone script ejection</span>
                 <button type="button" class="copy-btn">Copy</button>
               </div>
-              <pre><code># Unpack static musl binary on any Linux cluster node (zero root, zero glibc/Conda)
+              <pre><code># Unpack static musl binary on any Linux cluster node (no root, glibc, or Conda required)
 tar -xzf pixelogy-hpc-linux-x64.tar.gz
 
 # Run V2 engines headlessly or batch-process Slurm array shards
@@ -979,8 +977,8 @@ pixelogy recipe transpile analysis.recipe.json --target ijm --out run_analysis.i
           <div class="sub-block">
             <h3 id="open-biosuite">Connected Open BioSuite Pipeline</h3>
             <p>
-              Instead of exporting dead CSVs and manually reformatting spreadsheets, Pixelogy connects over authenticated
-              localhost bridges with its Open BioSuite siblings:
+              Pixelogy can also pass data directly over authenticated localhost bridges to companion Open Science Infra
+              apps:
             </p>
 
             <figure class="figure">
@@ -1236,8 +1234,8 @@ pixelogy recipe transpile analysis.recipe.json --target ijm --out run_analysis.i
 
         <footer class="guide-footer">
           <div>
-            <strong>Pixelogy v0.2.0</strong> · MIT License · 0% GPL/LGPL/AGPL/CC-BY-NC · Works 100% Offline · Part of
-            the <strong>Open BioSuite</strong> ecosystem.
+            <strong>Pixelogy v0.2.2</strong> · MIT License · 0% GPL/LGPL/AGPL/CC-BY-NC · Works Offline · Part of
+            the <strong>Open Science Infra</strong> suite.
           </div>
           <div class="guide-footer-links">
             <a href="../">Web Studio</a> ·

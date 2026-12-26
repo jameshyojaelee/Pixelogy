@@ -871,7 +871,7 @@ aside {
   }
 }
 
-/* Wave 1 Track C — Polygon/Wand ROIs, 3D MIP Volume Viewer, Batch Folder Runner, Wave-2 Lab Controls */
+/* Wave 1 Track C: Polygon/Wand ROIs, 3D MIP Volume Viewer, Batch Folder Runner, Wave-2 Lab Controls */
 .viewport.eyedropper-active,
 .viewport.eyedropper-active .sensor {
   cursor: crosshair;
@@ -1117,7 +1117,7 @@ aside {
   border: 1px solid var(--rim);
 }
 
-/* V2 8-Mode Studio UI — Swiss Minimalist Assay Chrome */
+/* V2 8-Mode Studio UI: Assay Chrome */
 .ruo-banner {
   display: flex;
   align-items: flex-start;

@@ -19,7 +19,7 @@ export interface AssaySpec {
 }
 
 export const STUDIO_ASSAYS: readonly AssaySpec[] = [
-  // Mode 1 — Blot & Gel
+  // Mode 1: Blot & Gel
   {
     id: 'blot',
     label: 'Western / Gel',
@@ -61,7 +61,7 @@ export const STUDIO_ASSAYS: readonly AssaySpec[] = [
     keywords: ['tlc', 'rf', 'thin layer chromatography'],
   },
 
-  // Mode 2 — Fluorescence & 3D
+  // Mode 2: Fluorescence & 3D
   {
     id: 'coloc',
     label: 'Coloc & Z-Stack',
@@ -120,7 +120,7 @@ export const STUDIO_ASSAYS: readonly AssaySpec[] = [
     keywords: ['smlm', 'storm', 'palm', 'dbscan', 'frc', 'super-resolution'],
   },
 
-  // Mode 3 — Spatial IF & AI
+  // Mode 3: Spatial IF & AI
   {
     id: 'spatial',
     label: 'Gate Tree & Ripley',
@@ -164,7 +164,7 @@ export const STUDIO_ASSAYS: readonly AssaySpec[] = [
     ],
   },
 
-  // Mode 4 — Histology & Pathology (RUO)
+  // Mode 4: Histology & Pathology (RUO)
   {
     id: 'hdab',
     label: 'H-DAB & Deconv',
@@ -202,7 +202,7 @@ export const STUDIO_ASSAYS: readonly AssaySpec[] = [
     keywords: ['stereology', 'cavalieri', 'fractionator', 'gundersen', 'grid'],
   },
 
-  // Mode 5 — Microbiology & Plates
+  // Mode 5: Microbiology & Plates
   {
     id: 'colony',
     label: 'Colony & Wound',
@@ -269,7 +269,7 @@ export const STUDIO_ASSAYS: readonly AssaySpec[] = [
     keywords: ['organoid', 'core-shell', 'calcein', 'propidium iodide', 'necrotic'],
   },
 
-  // Mode 6 — Live, Kinetics & Behavior
+  // Mode 6: Live, Kinetics & Behavior
   {
     id: 'kinetics',
     label: 'ΔF/F0 & FRET',
@@ -319,7 +319,7 @@ export const STUDIO_ASSAYS: readonly AssaySpec[] = [
     keywords: ['casa', 'motility', 'vcl', 'vsl', 'vap', 'sperm'],
   },
 
-  // Mode 7 — Morphology, EM & Bioeng
+  // Mode 7: Morphology, EM & Bioeng
   {
     id: 'skeleton',
     label: 'Skeleton & Sholl',
@@ -393,7 +393,7 @@ export const STUDIO_ASSAYS: readonly AssaySpec[] = [
     keywords: ['microfluidics', 'droplet', 'encapsulation', 'contact angle', 'sessile'],
   },
 
-  // Mode 8 — Preclinical 3D & Integrity
+  // Mode 8: Preclinical 3D & Integrity
   {
     id: 'manuscript',
     label: 'Manuscript Scanner',
