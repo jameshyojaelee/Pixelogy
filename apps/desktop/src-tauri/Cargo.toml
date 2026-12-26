@@ -36,6 +36,12 @@ rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "t
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rfd = "0.15"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
 [profile.release]
 strip = true
 lto = "thin"
