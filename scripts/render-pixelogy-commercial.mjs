@@ -584,6 +584,7 @@ async function studio({ fonts, W, H, FPS }) {
   function glyph(str, px, weight = 600, track = -.05, mono = false) {
     const key = [str, px, weight, track, mono].join('/');
     if (glyphs.has(key)) return glyphs.get(key);
+    const drawStr = mono ? str.replace(/·/g, '|') : str;
     const c = canvas(1, 1), ctx = c.getContext('2d');
     const family = mono ? 'Geist Mono' : 'Plus Jakarta Sans';
     function setup() {
@@ -592,13 +593,13 @@ async function studio({ fonts, W, H, FPS }) {
       ctx.textRendering = 'geometricPrecision';
     }
     setup();
-    const advance = ctx.measureText(str).width / 2;
+    const advance = ctx.measureText(drawStr).width / 2;
     const w = Math.ceil(advance + px * .42), h = Math.ceil(px * 1.57);
     c.width = w * 2;
     c.height = h * 2;
     setup();
     ctx.fillStyle = 'white';
-    ctx.fillText(str, px * .36, 2 * px * 1.12);
+    ctx.fillText(drawStr, px * .36, 2 * px * 1.12);
     const entry = { tex: texture(c), w, h, px, advance };
     glyphs.set(key, entry);
     return entry;
@@ -682,27 +683,27 @@ async function studio({ fonts, W, H, FPS }) {
     const x = 114 - 96 * exit;
     const show = arrival((t - .20) / .72) * a;
     pixelMark(x + 26, 286 - 12 * (1 - show), 58, show);
-    type(glyph('PIXELOGY  ·  OPEN BIOSUITE', 20, 500, .12, true), x + 70, 294 - 12 * (1 - show), show, color('c2d3ea'));
+    type(glyph('PIXELOGY  |  BIO-IMAGING WORKBENCH', 20, 500, .10, true), x + 70, 294 - 12 * (1 - show), show, color('c2d3ea'));
 
-    function line(words, base, delay) {
+    function line(words, base, delay, highlight = false) {
       let cursor = x;
       for (const word of words) {
-        const g = glyph(word, 102, 600, -.042);
+        const g = glyph(word, 96, 600, -.042);
         const v = arrival((t - delay) / .84);
         const y = base + (base - 540) * (sc - 1);
         let c = white, d = c;
-        if (word === 'preserved.') { c = color('76f5d2'); d = color('fbbf24'); }
+        if (highlight) { c = color('76f5d2'); d = color('fbbf24'); }
         type(g, cursor, y + 106 * (1 - v), v * a, c, d, sc, y + 32, lerp(70, 1280, S(1.05, 3.35, t)));
         cursor += (g.advance + 22) * sc;
         delay += .12;
       }
     }
-    line(['Every', 'pixel,'], 446, .34);
-    line(['preserved.'], 568, .56);
+    line(['All', 'bio-imaging,'], 446, .34, false);
+    line(['one', 'app.'], 566, .56, true);
 
     const sub = arrival((t - .88) / .75) * a;
     type(
-      glyph('26.9 MB Rust bio-imaging  ·  Desktop, Browser & HPC', 23, 500, .016, true),
+      glyph('Paid suites + open-source tools  |  27.3 MiB Rust', 23, 500, .012, true),
       x,
       664 + 24 * (1 - sub),
       sub,
@@ -797,7 +798,7 @@ async function studio({ fonts, W, H, FPS }) {
     progress({ center: [x + 148, 351], size: [72, 16], pad: 0, zShift: 0, angles: flat, opacity: logoA, idx: 0, tint: cyan });
     quad();
 
-    type(glyph('16-bit 3D.', 104, 700, -.042), x - 4, 528 + 86 * (1 - enter) - 20 * leave, a * enter, white, mix(white, cyan, .22), 1, 560);
+    type(glyph('3D & Confocal.', 90, 700, -.042), x - 4, 524 + 86 * (1 - enter) - 20 * leave, a * enter, white, mix(white, cyan, .22), 1, 560);
 
     const hide = S(2.35, 2.72, s), show = arrival((s - 2.72) / .58);
     const desc = ['Confocal Z-stacks, 3D MIP,', 'and deconvolution.'];
@@ -805,10 +806,12 @@ async function studio({ fonts, W, H, FPS }) {
       const rv = arrival((s - .12 - j * .08) / .76);
       type(glyph(ln, 40, 500, -.019), x, 622 + 53 * j + (1 - rv) * 40 - hide * 22, a * rv * (1 - hide), soft);
     }
-    const altLbl = glyph('Open alternative to', 31, 600, -.024);
-    const altNames = glyph('Imaris, Huygens & ZEN', 39, 500, -.019);
-    type(altLbl, x, 620 + (1 - show) * 26, show * fade, mix(cyan, white, .22), mix(cyan, white, .22));
-    type(altNames, x, 676 + (1 - show) * 26, show * fade, ice, ice, min(1, 560 / altNames.advance));
+    const altLbl = glyph('Paid + open source, unified', 29, 600, -.022);
+    const altPaid = glyph('Imaris, Huygens & ZEN', 38, 600, -.019);
+    const altOss = glyph('+ Fiji, Bio-Formats & napari', 34, 500, -.018);
+    type(altLbl, x, 614 + (1 - show) * 26, show * fade, mix(cyan, white, .22), mix(cyan, white, .22));
+    type(altPaid, x, 668 + (1 - show) * 26, show * fade, ice, ice, min(1, 560 / altPaid.advance));
+    type(altOss, x, 718 + (1 - show) * 26, show * fade, soft, soft, min(1, 560 / altOss.advance));
   }
 
   // -------------------------------------------------------------------------
@@ -952,18 +955,21 @@ async function studio({ fonts, W, H, FPS }) {
     progress({ center: [x + 148, 351], size: [72, 16], pad: 0, zShift: 0, angles: flat, opacity: logoA, idx: 1, tint: amber });
     quad();
 
-    type(glyph('100% local.', 102, 700, -.042), x - 4, 528 + 86 * (1 - enter) - 20 * leave, a * enter, white, mix(white, amber, .22), 1, 560);
+    const gSwitch = glyph('Switch in 1 click.', 84, 700, -.042);
+    type(gSwitch, x - 4, 524 + 86 * (1 - enter) - 20 * leave, a * enter, white, mix(white, amber, .22), min(1, 595 / gSwitch.advance), 560);
 
     const hide = S(2.70, 3.10, s), show = arrival((s - 3.10) / .58);
-    const desc = ['Blots, histology, and local', 'manuscript screening.'];
+    const desc = ['Blots, local screening,', 'histology, and spatial AI.'];
     for (const [j, ln] of desc.entries()) {
       const rv = arrival((s - .12 - j * .08) / .76);
       type(glyph(ln, 40, 500, -.019), x, 622 + 53 * j + (1 - rv) * 40 - hide * 22, a * rv * (1 - hide), soft);
     }
-    const altLbl = glyph('Open alternative to', 31, 600, -.024);
-    const altNames = glyph('Image Lab, HALO & Proofig', 39, 500, -.019);
-    type(altLbl, x, 620 + (1 - show) * 26, show * fade, mix(amber, white, .22), mix(amber, white, .22));
-    type(altNames, x, 676 + (1 - show) * 26, show * fade, ice, ice, min(1, 565 / altNames.advance));
+    const altLbl = glyph('Paid + open source, unified', 29, 600, -.022);
+    const altPaid = glyph('Image Lab, HALO & Proofig', 38, 600, -.019);
+    const altOss = glyph('+ QuPath, Ilastik & CellProfiler', 34, 500, -.018);
+    type(altLbl, x, 614 + (1 - show) * 26, show * fade, mix(amber, white, .22), mix(amber, white, .22));
+    type(altPaid, x, 668 + (1 - show) * 26, show * fade, ice, ice, min(1, 575 / altPaid.advance));
+    type(altOss, x, 718 + (1 - show) * 26, show * fade, soft, soft, min(1, 575 / altOss.advance));
   }
 
   // -------------------------------------------------------------------------
@@ -973,19 +979,19 @@ async function studio({ fonts, W, H, FPS }) {
     const u = t - 15.6;
     if (u < -.05) return;
 
-    // Beat 4A (u = 0.0 .. 3.15): Breadth + 35+ commercial workflows consolidated
+    // Beat 4A (u = 0.0 .. 3.15): Easy to switch + zero lock-in bio-imaging interop
     if (u < 3.25) {
       const show = arrival((u + .04) / .78);
       const hide = S(2.55, 3.12, u);
       const a = show * (1 - hide);
       glow(960, 480, 1240, 360, cyan, a * .055);
-      centered(glyph('8 modes. 35+ assays. 45 MCP tools.', 84, 600, -.040), 960, 444 + 78 * (1 - show) - 26 * hide, a, white, ice, 1, 492);
+      centered(glyph('Easy to switch. Zero lock-in.', 86, 600, -.040), 960, 444 + 78 * (1 - show) - 26 * hide, a, white, color('8df4df'), 1, 492);
 
       // Luminous scanning hairline rule
       plus();
       ruleLine({
         center: [960, 520],
-        size: [1120, 28],
+        size: [1160, 28],
         angles: flat,
         pad: 0,
         zShift: 0,
@@ -999,14 +1005,14 @@ async function studio({ fonts, W, H, FPS }) {
       const s1 = arrival((u - .30) / .70) * (1 - hide);
       const s2 = arrival((u - .50) / .70) * (1 - hide);
       centered(
-        glyph('Open alternative to Image Lab · Imaris · Huygens · HALO · Incucyte · EthoVision · Proofig', 24, 500, .008, true),
+        glyph('Reads .czi .nd2 .lif .svs .qptiff .gel  |  Fiji .roi & QuPath .geojson', 24, 500, .008, true),
         960,
         594 + 26 * (1 - s1) - 16 * hide,
         s1,
         color('d4e3f4'),
       );
       centered(
-        glyph('Desktop, Browser & Slurm HPC  ·  0-bit drift  ·  Bridges pStash, FlowCyto & SigCurve', 23, 500, .016, true),
+        glyph('Fiji Keymap  |  Exports Python & .ijm  |  8 modes, 35+ assays, 45 MCP tools', 23, 500, .012, true),
         960,
         648 + 26 * (1 - s2) - 16 * hide,
         s2,
@@ -1033,7 +1039,7 @@ async function studio({ fonts, W, H, FPS }) {
 
     const sub = arrival((u - 3.55) / .72) * (1 - exit);
     centered(
-      glyph('$0 forever  ·  26.9 MB Rust  ·  No Java  ·  No dongles  ·  MIT', 25, 500, .026, true),
+      glyph('$0 forever  |  27.3 MiB Rust  |  Desktop, Browser & Slurm HPC  |  MIT', 24, 500, .020, true),
       960,
       646 + 28 * (1 - sub) - exit * 20,
       sub,
@@ -1049,13 +1055,15 @@ async function studio({ fonts, W, H, FPS }) {
     if (u < -.05) return;
     const enter = arrival((u + .04) / .90);
     const label = arrival((u - .18) / .84);
-    const url = arrival((u - .48) / .80);
+    const tag = arrival((u - .34) / .80);
+    const url = arrival((u - .50) / .80);
     const zoom = 1 + .028 * S(0, 3.6, u);
 
-    pixelMark(960, 344 - (1 - enter) * 44, 148 * zoom, enter, [1.05 * (1 - enter), 0, 0]);
-    centered(glyph('Pixelogy', 118, 700, -.044), 960, 566 + (1 - label) * 74, label, white, ice, zoom, 606, lerp(0, 2010, S(.75, 2.75, u)));
-    centered(glyph('github.com/jameshyojaelee/Pixelogy', 32, 500, .020, true), 960, 666 + (1 - url) * 24, url, color('b6d7ff'), color('8df4df'), zoom);
-    centered(glyph('Open BioSuite  ·  openscienceinfra.com', 22, 500, .040, true), 960, 718 + (1 - url) * 18, url * .84, color('93adc7'), color('93adc7'), zoom);
+    pixelMark(960, 326 - (1 - enter) * 44, 146 * zoom, enter, [1.05 * (1 - enter), 0, 0]);
+    centered(glyph('Pixelogy', 118, 700, -.044), 960, 536 + (1 - label) * 74, label, white, ice, zoom, 582, lerp(0, 2010, S(.75, 2.75, u)));
+    centered(glyph('Paid & open-source bio-imaging, in one app.', 33, 600, -.020), 960, 616 + (1 - tag) * 28, tag, color('8df4df'), color('fef3c7'), zoom);
+    centered(glyph('github.com/jameshyojaelee/Pixelogy', 30, 500, .020, true), 960, 688 + (1 - url) * 22, url, color('b6d7ff'), color('8df4df'), zoom);
+    centered(glyph('Optional bridges: pStash, SigCurve, FlowCyto & FigSmith  |  openscienceinfra.com', 19, 500, .022, true), 960, 738 + (1 - url) * 18, url * .84, color('93adc7'), color('93adc7'), zoom);
 
     const foot = arrival((u - .65) / .78);
     if (foot > .001) {

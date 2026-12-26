@@ -285,6 +285,12 @@ gel.crop((0, gy0, gw, gy0 + gw)).save(${JSON.stringify(f3)})
       path: join(CAP_DIR, 'manuscript_scanner_live.png'),
     })
     console.log('  captured manuscript_scanner_live.png')
+    await setTheme(false)
+    await settle(400)
+    await page.getByTestId('manuscript-scanner-panel').screenshot({
+      path: join(CAP_DIR, 'manuscript_scanner_dark.png'),
+    })
+    console.log('  captured manuscript_scanner_dark.png')
 
     // 4. Mode 2 Confocal 4-Ch 3D Z-Stack (6 Z-slices + live 3D Volume MIP + Split-Channel Grid)
     await openHomeButton('Confocal 4-Ch 3D Z-Stack')
@@ -328,7 +334,7 @@ gel.crop((0, gy0, gw, gy0 + gw)).save(${JSON.stringify(f3)})
         }
       }
       // Return to 2D slice for split view
-      await page.getByRole('button', { name: '2D Slice', exact: true }).first().click()
+      await page.getByRole('button', { name: '2D Slice', exact: true }).first().click({ force: true })
       await settle(450)
     }
     await page.keyboard.press('Shift+S')
@@ -337,6 +343,12 @@ gel.crop((0, gy0, gw, gy0 + gw)).save(${JSON.stringify(f3)})
       await page.locator('.split-grid, .viewport').first().screenshot({ path: join(CAP_DIR, 'confocal_split.png') })
       console.log('  captured confocal_split.png')
     })
+
+    // 4b. Real NIH HeLa Fluorescent Cells
+    await openAbsoluteFile(resolve('apps/web/public/samples/nih_fluorescent_cells.tif'))
+    await setTheme(false)
+    await settle(600)
+    await snapImageBox('hela_real')
 
     // 5. Mode 3 Interactive Brush-to-Train Random Forest Pixel Classifier (live BBBC039 U2OS Hoechst Nuclei!)
     await openHomeButton('U2OS Hoechst Nuclei (BBBC039)')
