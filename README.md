@@ -25,17 +25,6 @@
   </p>
 </div>
 
-## Install
-
-| Platform | Download | Notes |
-| :--- | :--- | :--- |
-| macOS | [Pixelogy-macOS.dmg](https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/Pixelogy-macOS.dmg) | The app is unsigned. On first launch, use System Settings → Privacy & Security → Open Anyway, or run `xattr -cr /Applications/Pixelogy.app` |
-| Windows 10/11 (x64) | [Pixelogy-Windows-Setup.exe](https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/Pixelogy-Windows-Setup.exe) | |
-| Linux (x64) | [.deb](https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/Pixelogy-Linux-x64.deb) or [.AppImage](https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/Pixelogy-Linux-x64.AppImage) | For clusters, use the [command-line build](https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/pixelogy-hpc-linux-x64.tar.gz) |
-| Browser | [Launch Web Studio](https://jameshyojaelee.github.io/Pixelogy/) | Works in Chrome, Safari, Edge, and Firefox. Images aren't uploaded |
-
-You don't need Java, Conda, or a license key.
-
 ## What you can analyze
 
 | Mode | Examples |
