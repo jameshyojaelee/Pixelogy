@@ -394,6 +394,35 @@ fn test_1click_plos_publication_package_with_excluded_lane_x_markers() {
 }
 
 #[test]
+fn scale_bar_uses_the_width_of_the_exported_crop() {
+    let (mut scene, assets) = make_sample_scene(JournalPresetId::Nature);
+    let panel = &mut scene.panels[1];
+    let full_width = assets.rasters[&panel.panel_id].dimensions().0;
+    panel.scale_bar.as_mut().unwrap().pill_background_hex = None;
+
+    // Clipping at the right edge and rounding a fractional width both yield 120 px.
+    for (x, width) in [(f64::from(full_width - 120), 240.0), (0.0, 120.4)] {
+        scene.panels[1].source_crop_px = Some(SourceCropPx {
+            x,
+            y: 0.0,
+            width,
+            height: 96.0,
+        });
+        let crop = assets.resolve_for_panel(&scene.panels[1]).unwrap();
+        assert_eq!(crop.dimensions().0, 120);
+
+        // 120 px at 0.25 µm/px spans 30 µm across 30 mm. A 20 µm bar must be 20 mm.
+        let svg = export_svg(&scene, &assets, &ExportOptions::default()).unwrap();
+        let (_, group) = svg
+            .split_once(r#"<g id="scale-bar-panel_blot_16">"#)
+            .unwrap();
+        let (bar, _) = group.split_once("</g>").unwrap();
+        assert!(bar.contains(r#"width="20.000""#), "{bar}");
+        assert!(bar.contains(">20 µm</text>"), "{bar}");
+    }
+}
+
+#[test]
 fn reg_export_p0_non_ascii_hex_sha_and_narrow_scale_bar_no_panic() {
     // 1. Non-ASCII hex color strings (6 or 8 bytes UTF-8) must never panic
     assert_eq!(parse_hex_rgba("#ééé"), [0, 0, 0, 255]);
