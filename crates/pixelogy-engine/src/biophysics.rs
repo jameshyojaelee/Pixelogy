@@ -444,8 +444,8 @@ pub fn analyze_flim_phasor(
 
     let mut g_map = vec![0.0_f64; plane_len];
     let mut s_map = vec![0.0_f64; plane_len];
-    let mut tau_phi_map_ns = vec![0.0_f64; plane_len];
-    let mut tau_m_map_ns = vec![0.0_f64; plane_len];
+    let mut tau_phi_map_ns = vec![f64::NAN; plane_len];
+    let mut tau_m_map_ns = vec![f64::NAN; plane_len];
     let mut semicircle_dist_map = vec![0.0_f64; plane_len];
     let mut intensity_map = vec![0.0_f64; plane_len];
     let mut valid_mask = vec![false; plane_len];
@@ -455,6 +455,8 @@ pub fn analyze_flim_phasor(
     let mut tie_dist_map = tie_line_setup.as_ref().map(|_| vec![0.0_f64; plane_len]);
 
     let mut valid_pixel_count = 0usize;
+    let mut valid_tau_phi_count = 0usize;
+    let mut valid_tau_m_count = 0usize;
     let mut sum_g = NeumaierSum::new();
     let mut sum_s = NeumaierSum::new();
     let mut sum_wg = NeumaierSum::new();
@@ -498,16 +500,20 @@ pub fn analyze_flim_phasor(
         let g = g_raw * cal_cos - s_raw * cal_sin;
         let s = g_raw * cal_sin + s_raw * cal_cos;
 
-        let tau_phi = if g > 1e-12 && s >= 0.0 {
-            s / (omega * g)
+        // Exclude undefined lifetimes (e.g. g <= 0, s < 0, or modulation m >= 1) from
+        // mean/median lifetime summaries instead of averaging bogus 0.0 values.
+        let tau_phi_opt = if g > 1e-12 && s >= 0.0 {
+            let tp = s / (omega * g);
+            tp.is_finite().then_some(tp)
         } else {
-            0.0
+            None
         };
         let m2 = g * g + s * s;
-        let tau_m = if m2 > 1e-24 && m2 < 1.0 {
-            det_sqrt((1.0 / m2 - 1.0).max(0.0)) / omega
+        let tau_m_opt = if m2 > 1e-24 && m2 < 1.0 {
+            let tm = det_sqrt((1.0 / m2 - 1.0).max(0.0)) / omega;
+            tm.is_finite().then_some(tm)
         } else {
-            0.0
+            None
         };
 
         let r_center = det_hypot(g - 0.5, s);
@@ -525,8 +531,8 @@ pub fn analyze_flim_phasor(
 
         g_map[p_idx] = g;
         s_map[p_idx] = s;
-        tau_phi_map_ns[p_idx] = tau_phi;
-        tau_m_map_ns[p_idx] = tau_m;
+        tau_phi_map_ns[p_idx] = tau_phi_opt.unwrap_or(f64::NAN);
+        tau_m_map_ns[p_idx] = tau_m_opt.unwrap_or(f64::NAN);
         semicircle_dist_map[p_idx] = semi_dist;
         valid_mask[p_idx] = true;
 
@@ -536,11 +542,17 @@ pub fn analyze_flim_phasor(
         sum_wg.add(intensity * g);
         sum_ws.add(intensity * s);
         sum_w.add(intensity);
-        sum_tau_phi.add(tau_phi);
-        sum_tau_m.add(tau_m);
         sum_semi_dist.add(semi_dist);
-        valid_tau_phi.push(tau_phi);
-        valid_tau_m.push(tau_m);
+        if let Some(tp) = tau_phi_opt {
+            sum_tau_phi.add(tp);
+            valid_tau_phi_count += 1;
+            valid_tau_phi.push(tp);
+        }
+        if let Some(tm) = tau_m_opt {
+            sum_tau_m.add(tm);
+            valid_tau_m_count += 1;
+            valid_tau_m.push(tm);
+        }
 
         if let Some((tau1, tau2, _p1, p2, vx, vy, v2, v_norm)) = tie_line_setup {
             let dx = g - p2[0];
@@ -619,8 +631,16 @@ pub fn analyze_flim_phasor(
         mean_s: sum_s.total() * inv_valid,
         photon_weighted_g,
         photon_weighted_s,
-        mean_tau_phi_ns: sum_tau_phi.total() * inv_valid,
-        mean_tau_m_ns: sum_tau_m.total() * inv_valid,
+        mean_tau_phi_ns: if valid_tau_phi_count > 0 {
+            sum_tau_phi.total() / (valid_tau_phi_count as f64)
+        } else {
+            0.0
+        },
+        mean_tau_m_ns: if valid_tau_m_count > 0 {
+            sum_tau_m.total() / (valid_tau_m_count as f64)
+        } else {
+            0.0
+        },
         median_tau_phi_ns: median_f64(&valid_tau_phi).unwrap_or(0.0),
         median_tau_m_ns: median_f64(&valid_tau_m).unwrap_or(0.0),
         mean_semicircle_distance: sum_semi_dist.total() * inv_valid,
@@ -1338,7 +1358,7 @@ pub fn fit_flim_decay(
 
     let fit_start_idx = match params.fit_start_idx {
         Some(idx) => {
-            if idx + 6 > total_len {
+            if idx.checked_add(6).is_none_or(|end| end > total_len) {
                 return Err(EngineError::InvalidInput(format!(
                     "fit_start_idx ({idx}) leaves fewer than 6 bins in trace of length {total_len}"
                 )));
@@ -2370,4 +2390,49 @@ pub fn compute_smlm_frc(
     };
     report.report_sha256 = hash_frc_report(&report);
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_flim_phasor_excludes_undefined_lifetimes_and_decay_overflow() {
+        // 2x1 FLIM stack with 16 time bins at 80 MHz (T = 12.5 ns):
+        // Pixel 0: clean mono-exponential decay with tau = 2.5 ns
+        // Pixel 1: impulse at bin 0 -> g = 1.0, s = 0.0, m^2 = 1.0 (tau_m undefined!)
+        let tb = 16usize;
+        let (w, h) = (2usize, 1usize);
+        let period_ns = 12.5_f64;
+        let dt = period_ns / (tb as f64);
+        let tau = 2.5_f64;
+        let mut stack = vec![0.0_f64; tb * w * h];
+        for t in 0..tb {
+            let tm = (t as f64 + 0.5) * dt;
+            stack[t * 2] = 1000.0 * (-tm / tau).exp();
+            stack[t * 2 + 1] = if t == 0 { 1000.0 } else { 0.0 };
+        }
+        let rep =
+            analyze_flim_phasor(&stack, tb, w, h, None, &FlimPhasorParams::default()).unwrap();
+        assert!(
+            rep.tau_m_map_ns[1].is_nan(),
+            "undefined tau_m at m^2>=1 must be NaN, got {}",
+            rep.tau_m_map_ns[1]
+        );
+        // Mean tau_m must reflect pixel 0 (~2.5 ns), NOT average 0.0 from pixel 1 into ~1.25 ns!
+        assert!(
+            (rep.mean_tau_m_ns - 2.5).abs() < 0.25,
+            "undefined lifetime must not dilute mean_tau_m_ns toward 0, got {}",
+            rep.mean_tau_m_ns
+        );
+
+        // Overflow check on fit_start_idx == usize::MAX must return Err cleanly (D3-36)
+        let time_ns: Vec<f64> = (0..16).map(|i| (i as f64) * 0.5).collect();
+        let counts: Vec<f64> = time_ns.iter().map(|&t| 500.0 * (-t / 2.0).exp()).collect();
+        let bad_params = FlimDecayParams {
+            fit_start_idx: Some(usize::MAX),
+            ..FlimDecayParams::default()
+        };
+        assert!(fit_flim_decay(&time_ns, &counts, &bad_params).is_err());
+    }
 }

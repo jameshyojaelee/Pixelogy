@@ -1183,6 +1183,9 @@ pub struct ArenaBehaviorReport {
     pub px_per_cm: f64,
     pub duration_s: f64,
     pub detected_frames: usize,
+    /// `true` when too few frames had a valid animal detection (`< 2` frames or `< 20%` detection rate).
+    #[serde(default)]
+    pub insufficient_detection: bool,
     pub total_distance_px: f64,
     pub total_distance_cm: f64,
     pub mean_speed_cm_s: f64,
@@ -1312,7 +1315,7 @@ pub fn analyze_arena_behavior(
     let min_area = params.min_animal_area_px.max(1);
 
     let mut trajectory: Vec<ArenaFramePoint> = Vec::with_capacity(frame_count);
-    let mut last_xy: Option<(f64, f64)> = None;
+    let mut last_det: Option<(usize, f64, f64)> = None;
     let mut detected_frames = 0usize;
     let mut diff_buf = vec![0.0_f64; plane_len];
 
@@ -1369,7 +1372,7 @@ pub fn analyze_arena_behavior(
                     wy_sums[cid].add(w * ((idx / width) as f64));
                 }
 
-                // Prefer largest valid component (respecting optional max_jump_px)
+                // Prefer largest valid component (scaling max_jump_px by elapsed frames since last detection)
                 let mut best_cid = 0usize;
                 let mut best_area = 0usize;
                 for cid in 1..=k {
@@ -1382,9 +1385,12 @@ pub fn analyze_arena_behavior(
                     }
                     let cx = wx_sums[cid].total() / wt;
                     let cy = wy_sums[cid].total() / wt;
-                    if let (Some(max_j), Some((lx, ly))) = (params.max_jump_px, last_xy) {
-                        if max_j.is_finite() && max_j > 0.0 && det_hypot(cx - lx, cy - ly) > max_j {
-                            continue;
+                    if let (Some(max_j), Some((last_t, lx, ly))) = (params.max_jump_px, last_det) {
+                        if max_j.is_finite() && max_j > 0.0 {
+                            let elapsed = t.saturating_sub(last_t).max(1) as f64;
+                            if det_hypot(cx - lx, cy - ly) > max_j * elapsed {
+                                continue;
+                            }
                         }
                     }
                     if areas[cid] > best_area {
@@ -1404,12 +1410,14 @@ pub fn analyze_arena_behavior(
 
         let (x_px, y_px, detected) = match found_xy {
             Some((cx, cy)) => {
-                last_xy = Some((cx, cy));
+                last_det = Some((t, cx, cy));
                 detected_frames += 1;
                 (cx, cy, true)
             }
             None => {
-                let (lx, ly) = last_xy.unwrap_or(((width as f64) * 0.5, (height as f64) * 0.5));
+                let (lx, ly) = last_det
+                    .map(|(_, x, y)| (x, y))
+                    .unwrap_or(((width as f64) * 0.5, (height as f64) * 0.5));
                 (lx, ly, false)
             }
         };
@@ -1425,32 +1433,44 @@ pub fn analyze_arena_behavior(
         });
     }
 
-    // Backfill leading undetected frames with first detected position if frame 0 was missed
-    if let Some(first_det) = trajectory.iter().position(|p| p.detected) {
-        let fx = trajectory[first_det].x_px;
-        let fy = trajectory[first_det].y_px;
-        for pt in trajectory.iter_mut().take(first_det) {
-            pt.x_px = fx;
-            pt.y_px = fy;
-        }
-    }
+    let detection_rate = if frame_count > 0 {
+        (detected_frames as f64) / (frame_count as f64)
+    } else {
+        0.0
+    };
+    let insufficient_detection = detected_frames < 2 || detection_rate < 0.20;
 
-    // Kinematics: distance & instantaneous speed
+    // Kinematics: distance & instantaneous speed strictly over detected frames
     let mut dist_px_sum = NeumaierSum::new();
+    let mut tracked_duration_s = 0.0_f64;
     let mut max_speed_cm_s = 0.0_f64;
-    for t in 1..frame_count {
-        let step_px = det_hypot(
-            trajectory[t].x_px - trajectory[t - 1].x_px,
-            trajectory[t].y_px - trajectory[t - 1].y_px,
-        );
-        dist_px_sum.add(step_px);
-        let spd = step_px * inv_px_cm * params.fps;
-        trajectory[t].speed_cm_s = spd;
-        if spd > max_speed_cm_s {
-            max_speed_cm_s = spd;
+    let mut prev_det_idx: Option<usize> = None;
+    for t in 0..frame_count {
+        if !trajectory[t].detected {
+            trajectory[t].speed_cm_s = 0.0;
+            continue;
         }
+        if let Some(pt_idx) = prev_det_idx {
+            let step_px = det_hypot(
+                trajectory[t].x_px - trajectory[pt_idx].x_px,
+                trajectory[t].y_px - trajectory[pt_idx].y_px,
+            );
+            let dt_step = ((t - pt_idx) as f64) * dt;
+            dist_px_sum.add(step_px);
+            tracked_duration_s += dt_step;
+            let spd = if dt_step > 1e-12 {
+                (step_px * inv_px_cm) / dt_step
+            } else {
+                0.0
+            };
+            trajectory[t].speed_cm_s = spd;
+            if spd > max_speed_cm_s {
+                max_speed_cm_s = spd;
+            }
+        }
+        prev_det_idx = Some(t);
     }
-    if frame_count >= 2 {
+    if frame_count >= 2 && trajectory[0].detected && trajectory[1].detected {
         trajectory[0].speed_cm_s = trajectory[1].speed_cm_s;
     }
 
@@ -1461,19 +1481,25 @@ pub fn analyze_arena_behavior(
     } else {
         dt
     };
-    let mean_speed_cm_s = if duration_s > 1e-12 {
-        total_distance_cm / duration_s
+    let mean_speed_cm_s = if tracked_duration_s > 1e-12 {
+        total_distance_cm / tracked_duration_s
     } else {
         0.0
     };
 
-    // Sustained freezing bouts over intervals 1..frame_count
+    // Sustained freezing bouts strictly over consecutive detected intervals (never undetected frames)
     let min_bout_frames = (det_ceil(params.freezing_min_duration_s * params.fps) as usize).max(1);
     let mut freezing_intervals = vec![false; frame_count];
-    if frame_count >= 2 {
+    let mut valid_interval_count = 0usize;
+    if frame_count >= 2 && !insufficient_detection {
         let mut run_start: Option<usize> = None;
-        for (t, pt) in trajectory.iter().enumerate().skip(1) {
-            let slow = pt.speed_cm_s <= params.freezing_speed_threshold_cm_s + 1e-12;
+        for t in 1..frame_count {
+            let both_det = trajectory[t].detected && trajectory[t - 1].detected;
+            if both_det {
+                valid_interval_count += 1;
+            }
+            let slow = both_det
+                && trajectory[t].speed_cm_s <= params.freezing_speed_threshold_cm_s + 1e-12;
             match (run_start, slow) {
                 (None, true) => run_start = Some(t),
                 (Some(s), false) => {
@@ -1494,7 +1520,8 @@ pub fn analyze_arena_behavior(
                 }
             }
         }
-        freezing_intervals[0] = freezing_intervals[1];
+        freezing_intervals[0] =
+            trajectory[0].detected && trajectory[1].detected && freezing_intervals[1];
     }
     let mut freezing_frames = 0usize;
     for t in 0..frame_count {
@@ -1503,25 +1530,27 @@ pub fn analyze_arena_behavior(
             freezing_frames += 1;
         }
     }
-    let interval_count = frame_count.saturating_sub(1);
     let freezing_time_s = (freezing_frames as f64) * dt;
-    let freezing_pct = if interval_count > 0 {
-        100.0 * (freezing_frames as f64) / (interval_count as f64)
+    let freezing_pct = if !insufficient_detection && valid_interval_count > 0 {
+        100.0 * (freezing_frames as f64) / (valid_interval_count as f64)
     } else {
         0.0
     };
 
-    // Polygon zone statistics
+    // Polygon zone statistics (strictly over detected frames)
     let mut zone_stats = Vec::with_capacity(zones.len());
     for z in zones {
         let mut dwell_frames = 0usize;
         let mut entries = 0usize;
         let mut prev_in = false;
+        let mut prev_det_pos: Option<(f64, f64)> = None;
         let mut dist_in_zone = NeumaierSum::new();
         let mut first_entry_s: Option<f64> = None;
 
-        for t in 0..frame_count {
-            let pt = &trajectory[t];
+        for pt in &trajectory {
+            if !pt.detected {
+                continue;
+            }
             let inside = point_in_polygon(pt.x_px, pt.y_px, &z.polygon_px);
             if inside {
                 dwell_frames += 1;
@@ -1531,20 +1560,18 @@ pub fn analyze_arena_behavior(
                         first_entry_s = Some(pt.time_s);
                     }
                 }
-                if t >= 1 {
-                    let step_cm = det_hypot(
-                        pt.x_px - trajectory[t - 1].x_px,
-                        pt.y_px - trajectory[t - 1].y_px,
-                    ) * inv_px_cm;
+                if let Some((px, py)) = prev_det_pos {
+                    let step_cm = det_hypot(pt.x_px - px, pt.y_px - py) * inv_px_cm;
                     dist_in_zone.add(step_cm);
                 }
             }
             prev_in = inside;
+            prev_det_pos = Some((pt.x_px, pt.y_px));
         }
 
         let dwell_time_s = (dwell_frames as f64) * dt;
-        let dwell_pct = if frame_count > 0 {
-            100.0 * (dwell_frames as f64) / (frame_count as f64)
+        let dwell_pct = if detected_frames > 0 {
+            100.0 * (dwell_frames as f64) / (detected_frames as f64)
         } else {
             0.0
         };
@@ -1559,9 +1586,12 @@ pub fn analyze_arena_behavior(
         });
     }
 
-    // 2D occupancy heatmap (seconds per pixel, optional Gaussian smoothing)
+    // 2D occupancy heatmap (seconds per pixel over detected frames, optional Gaussian smoothing)
     let mut heat_f64 = vec![0.0_f64; plane_len];
     for pt in &trajectory {
+        if !pt.detected {
+            continue;
+        }
         let ix = (det_floor(pt.x_px + 0.5) as isize).clamp(0, (width - 1) as isize) as usize;
         let iy = (det_floor(pt.y_px + 0.5) as isize).clamp(0, (height - 1) as isize) as usize;
         heat_f64[iy * width + ix] += dt;
@@ -1579,6 +1609,9 @@ pub fn analyze_arena_behavior(
     db.push_f64(mean_speed_cm_s);
     db.push_f64(max_speed_cm_s);
     db.push_f64(freezing_pct);
+    if insufficient_detection {
+        db.push_u8(1);
+    }
     db.push_usize(zone_stats.len());
     for zs in &zone_stats {
         db.push_str(&zs.name);
@@ -1596,6 +1629,7 @@ pub fn analyze_arena_behavior(
         px_per_cm: params.px_per_cm,
         duration_s,
         detected_frames,
+        insufficient_detection,
         total_distance_px,
         total_distance_cm,
         mean_speed_cm_s,
@@ -5367,4 +5401,85 @@ pub fn analyze_contact_angle(
         fit_rmse_px,
         report_sha256,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_arena_empty_never_100pct_freezing_and_dropout_jump_scaling() {
+        let (t, h, w) = (12usize, 32usize, 32usize);
+        // Empty uniform arena: 0 detections must NEVER report 100% freezing
+        let empty = vec![200.0_f32; t * h * w];
+        let zone = ArenaZone {
+            name: "center".into(),
+            polygon_px: vec![[8.0, 8.0], [24.0, 8.0], [24.0, 24.0], [8.0, 24.0]],
+        };
+        let params = ArenaBehaviorParams {
+            fps: 10.0,
+            px_per_cm: 2.0,
+            dark_animal: true,
+            ..ArenaBehaviorParams::default()
+        };
+        let rep =
+            analyze_arena_behavior(&empty, t, w, h, std::slice::from_ref(&zone), &params).unwrap();
+        assert!(rep.insufficient_detection);
+        assert_eq!(rep.detected_frames, 0);
+        assert_eq!(rep.freezing_frames, 0);
+        assert!(
+            rep.freezing_pct.abs() < 1e-9,
+            "empty arena must NEVER report 100% freezing, got {}%",
+            rep.freezing_pct
+        );
+        assert!(rep.zone_stats[0].dwell_pct.abs() < 1e-9);
+
+        // Moving dark animal with 2 dropped frames in the middle:
+        // moves 4 px/frame -> across 3 elapsed frames jumps 12 px (within scaled max_jump_px=6*3=18)
+        let mut stack = vec![200.0_f32; 8 * h * w];
+        let positions: [Option<(usize, usize)>; 8] = [
+            Some((6, 16)),
+            Some((10, 16)),
+            None,
+            None,
+            Some((22, 16)),
+            Some((26, 16)),
+            Some((26, 20)),
+            Some((26, 24)),
+        ];
+        for (fi, pos) in positions.iter().enumerate() {
+            if let Some((cx, cy)) = pos {
+                for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        let px = (*cx as i32 + dx) as usize;
+                        let py = (*cy as i32 + dy) as usize;
+                        stack[fi * h * w + py * w + px] = 20.0;
+                    }
+                }
+            }
+        }
+        let params_move = ArenaBehaviorParams {
+            fps: 10.0,
+            px_per_cm: 2.0,
+            dark_animal: true,
+            max_jump_px: Some(6.0),
+            min_animal_area_px: 4,
+            ..ArenaBehaviorParams::default()
+        };
+        let rep_move = analyze_arena_behavior(&stack, 8, w, h, &[zone], &params_move).unwrap();
+        assert!(!rep_move.insufficient_detection);
+        assert_eq!(rep_move.detected_frames, 6);
+        // Total path: 4 + 12 + 4 + 4 + 4 = 28 px (scaled jump across dropout is accepted, not rejected)
+        assert!(
+            (rep_move.total_distance_px - 28.0).abs() < 1.5,
+            "expected ~28 px total distance across dropout, got {}",
+            rep_move.total_distance_px
+        );
+        // Undetected frames must not count as freezing
+        assert!(
+            rep_move.freezing_pct < 1e-6,
+            "moving animal with dropout frames should have 0% freezing, got {}",
+            rep_move.freezing_pct
+        );
+    }
 }

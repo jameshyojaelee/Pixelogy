@@ -1195,6 +1195,10 @@ impl Default for ColocalizationParams {
     }
 }
 
+fn default_coloc_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColocalizationResult {
     pub roi_pixel_count: usize,
@@ -1208,6 +1212,10 @@ pub struct ColocalizationResult {
     pub manders_tm1_strict: f64,
     pub manders_tm2_strict: f64,
     pub costes_status: String,
+    /// `true` when Costes thresholds converged (or manual thresholds were supplied);
+    /// `false` when Costes failed (e.g. `no_positive_correlation`) so `manders_tm1/tm2` are invalidated.
+    #[serde(default = "default_coloc_true")]
+    pub costes_thresholds_valid: bool,
     pub costes_slope_a: f64,
     pub costes_intercept_b: f64,
     pub costes_threshold_a: f64,
@@ -1252,33 +1260,61 @@ fn pearson_r_compensated(a: &[f64], b: &[f64]) -> f64 {
     }
 }
 
-/// Estimate PSF autocorrelation FWHM block width (strictly `>= 2` px, never silently `1`).
-fn estimate_psf_block_size(img: &[f64], width: usize, height: usize) -> usize {
+/// Estimate PSF autocorrelation FWHM block width strictly over finite in-ROI pixels
+/// (strictly `>= 2` px, never reading outside-ROI NaNs or returning `1`).
+fn estimate_psf_block_size(
+    img: &[f64],
+    width: usize,
+    height: usize,
+    roi_mask: Option<&[bool]>,
+) -> usize {
     let n = width * height;
-    let mean = img.iter().sum::<f64>() / (n as f64);
-    let mut var = 0.0;
-    for &v in img {
-        let d = v - mean;
-        var += d * d;
+    let in_roi =
+        |idx: usize| -> bool { roi_mask.map(|m| m[idx]).unwrap_or(true) && img[idx].is_finite() };
+    let mut sum = NeumaierSum::new();
+    let mut valid_n = 0usize;
+    for (i, &val) in img.iter().enumerate().take(n) {
+        if in_roi(i) {
+            sum.add(val);
+            valid_n += 1;
+        }
     }
-    if var < 1e-12 {
+    if valid_n < 4 {
         return 3;
     }
+    let mean = sum.total() / (valid_n as f64);
+    let mut var = NeumaierSum::new();
+    for (i, &val) in img.iter().enumerate().take(n) {
+        if in_roi(i) {
+            let d = val - mean;
+            var.add(d * d);
+        }
+    }
+    let var_tot = var.total();
+    if var_tot < 1e-12 || !var_tot.is_finite() {
+        return 3;
+    }
+    let var_mean = var_tot / (valid_n as f64);
     let max_lag = 8usize.min(width / 4).min(height / 4);
     if max_lag == 0 {
         return 2;
     }
     for lag in 1..=max_lag {
-        let mut num = 0.0;
+        let mut num = NeumaierSum::new();
         let mut cnt = 0usize;
         for y in 0..height {
+            let row = y * width;
             for x in 0..(width - lag) {
-                num += (img[y * width + x] - mean) * (img[y * width + x + lag] - mean);
-                cnt += 1;
+                let i0 = row + x;
+                let i1 = i0 + lag;
+                if in_roi(i0) && in_roi(i1) {
+                    num.add((img[i0] - mean) * (img[i1] - mean));
+                    cnt += 1;
+                }
             }
         }
         let acf = if cnt > 0 {
-            (num / (cnt as f64)) / (var / (n as f64))
+            (num.total() / (cnt as f64)) / var_mean
         } else {
             0.0
         };
@@ -1462,6 +1498,7 @@ pub fn compute_colocalization(
         }
     }
 
+    let costes_thresholds_valid = params.manual_thresholds.is_some() || costes_status == "ok";
     let (eff_ta, eff_tb) = params.manual_thresholds.unwrap_or((t_a, t_b));
 
     // Unthresholded and Thresholded Manders (Coloc2 & strict dual-threshold)
@@ -1487,17 +1524,19 @@ pub fn compute_colocalization(
         if av > 0.0 {
             sum_b_apos.add(bv);
         }
-        if bv > eff_tb {
-            sum_a_bt.add(av);
-            sum_b_bt.add(bv);
-        }
-        if av > eff_ta {
-            sum_b_at.add(bv);
-            sum_a_at.add(av);
-        }
-        if av > eff_ta && bv > eff_tb {
-            sum_a_both.add(av);
-            sum_b_both.add(bv);
+        if costes_thresholds_valid {
+            if bv > eff_tb {
+                sum_a_bt.add(av);
+                sum_b_bt.add(bv);
+            }
+            if av > eff_ta {
+                sum_b_at.add(bv);
+                sum_a_at.add(av);
+            }
+            if av > eff_ta && bv > eff_tb {
+                sum_a_both.add(av);
+                sum_b_both.add(bv);
+            }
         }
     }
 
@@ -1511,59 +1550,59 @@ pub fn compute_colocalization(
     } else {
         0.0
     };
-    let tm1 = if sum_a_all.total() > 0.0 {
+    // When Costes failed (and no manual thresholds were supplied), do NOT emit bogus tM1 = tM2 = 1.0.
+    let tm1 = if costes_thresholds_valid && sum_a_all.total() > 0.0 {
         sum_a_bt.total() / sum_a_all.total()
     } else {
         0.0
     };
-    let tm2 = if sum_b_all.total() > 0.0 {
+    let tm2 = if costes_thresholds_valid && sum_b_all.total() > 0.0 {
         sum_b_at.total() / sum_b_all.total()
     } else {
         0.0
     };
-    let tm1_strict = if sum_a_at.total() > 0.0 {
+    let tm1_strict = if costes_thresholds_valid && sum_a_at.total() > 0.0 {
         sum_a_both.total() / sum_a_at.total()
     } else {
         0.0
     };
-    let tm2_strict = if sum_b_bt.total() > 0.0 {
+    let tm2_strict = if costes_thresholds_valid && sum_b_bt.total() > 0.0 {
         sum_b_both.total() / sum_b_bt.total()
     } else {
         0.0
     };
 
-    // Costes PSF-block randomization significance test (strictly block_size >= 2)
+    // Costes PSF-block randomization significance test (strictly finite in-ROI pixels only;
+    // never reads outside-ROI NaNs or unmasked background).
     let block_w = params
         .psf_block_size_px
-        .unwrap_or_else(|| estimate_psf_block_size(channel_b, width, height))
+        .unwrap_or_else(|| estimate_psf_block_size(channel_b, width, height, roi_mask))
         .max(2)
         .min(width.min(height).max(2));
 
     let bx_count = width.div_ceil(block_w);
     let by_count = height.div_ceil(block_w);
-    // Group ROI-intersecting blocks by exact `(bw, bh)` dimensions so 100% of destination
-    // pixels are overwritten on every permutation with zero partial-block unscrambled leakage.
-    let mut block_groups: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
+    // Partition into (1) fully in-ROI 2D PSF blocks grouped by exact (bw, bh) dimensions,
+    // and (2) remaining boundary/partial in-ROI pixels grouped into strictly in-ROI contiguous chunks.
+    let mut full_block_groups: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
+    let mut covered_by_full_block = vec![false; n];
     for by in 0..by_count {
         for bx in 0..bx_count {
             let y0 = by * block_w;
             let y1 = (y0 + block_w).min(height);
             let x0 = bx * block_w;
             let x1 = (x0 + block_w).min(width);
-            let mut has_roi = false;
-            for y in y0..y1 {
+            let mut all_in_roi = true;
+            'check_blk: for y in y0..y1 {
                 for x in x0..x1 {
-                    if roi_mask.map(|m| m[y * width + x]).unwrap_or(true) {
-                        has_roi = true;
-                        break;
+                    if !roi_mask.map(|m| m[y * width + x]).unwrap_or(true) {
+                        all_in_roi = false;
+                        break 'check_blk;
                     }
                 }
-                if has_roi {
-                    break;
-                }
             }
-            if has_roi {
-                block_groups
+            if all_in_roi {
+                full_block_groups
                     .entry((x1 - x0, y1 - y0))
                     .or_default()
                     .push((x0, y0));
@@ -1571,42 +1610,69 @@ pub fn compute_colocalization(
         }
     }
 
-    let has_permutable_blocks = block_groups.values().any(|g| g.len() >= 2);
-    if !has_permutable_blocks && costes_status == "ok" {
-        costes_status = "insufficient_psf_blocks".into();
-    }
-
-    let n_perm = params.n_permutations.max(1);
-    let mut rng = deterministic_rng(params.seed);
     struct BlockGroup {
         bw: usize,
         bh: usize,
         coords: Vec<(usize, usize)>,
         perm_indices: Vec<usize>,
     }
-    let mut grouped_perms: Vec<BlockGroup> = block_groups
-        .into_iter()
-        .map(|((bw, bh), coords)| {
+    let mut grouped_perms: Vec<BlockGroup> = Vec::new();
+    for ((bw, bh), coords) in full_block_groups {
+        if coords.len() >= 2 {
+            for &(x0, y0) in &coords {
+                for oy in 0..bh {
+                    for ox in 0..bw {
+                        covered_by_full_block[(y0 + oy) * width + (x0 + ox)] = true;
+                    }
+                }
+            }
             let perm_indices: Vec<usize> = (0..coords.len()).collect();
-            BlockGroup {
+            grouped_perms.push(BlockGroup {
                 bw,
                 bh,
                 coords,
                 perm_indices,
-            }
-        })
-        .collect();
+            });
+        }
+    }
+
+    // Collect any remaining in-ROI pixels (partial boundary blocks or singleton full blocks)
+    // and partition strictly into full PSF-area chunks (`block_w * block_w`) so permutation
+    // never breaks PSF block size and never reads outside-ROI NaNs.
+    let mut rem_roi_indices: Vec<usize> = Vec::new();
+    for &idx in &roi_indices {
+        if !covered_by_full_block[idx] {
+            rem_roi_indices.push(idx);
+        }
+    }
+    let psf_block_area = block_w.saturating_mul(block_w).max(4);
+    let mut rem_chunks: Vec<Vec<usize>> = Vec::new();
+    let full_chunks = rem_roi_indices.len() / psf_block_area;
+    if full_chunks >= 2 {
+        for c in 0..full_chunks {
+            rem_chunks.push(rem_roi_indices[c * psf_block_area..(c + 1) * psf_block_area].to_vec());
+        }
+    }
+    let mut rem_chunk_perm: Vec<usize> = (0..rem_chunks.len()).collect();
+
+    let has_permutable_blocks = !grouped_perms.is_empty() || rem_chunks.len() >= 2;
+    if !has_permutable_blocks && costes_status == "ok" {
+        costes_status = "insufficient_psf_blocks".into();
+    }
+
+    let n_perm = params.n_permutations.max(1);
+    let mut rng = deterministic_rng(params.seed);
+    // Initialize b_scr strictly at finite in-ROI indices so outside-ROI NaNs are never read.
     let mut b_scr = vec![0.0_f64; n];
     let mut b_scr_roi = vec![0.0_f64; m_roi];
     let mut ge_count: usize = 0;
     let mut null_rs = Vec::with_capacity(n_perm);
 
     for _ in 0..n_perm {
-        b_scr.copy_from_slice(channel_b);
+        for (k, &idx) in roi_indices.iter().enumerate() {
+            b_scr[idx] = b_roi[k];
+        }
         for grp in &mut grouped_perms {
-            if grp.coords.len() < 2 {
-                continue;
-            }
             deterministic_shuffle(&mut rng, &mut grp.perm_indices);
             for (dst_slot, &src_slot) in grp.perm_indices.iter().enumerate() {
                 let (dst_x0, dst_y0) = grp.coords[dst_slot];
@@ -1616,6 +1682,16 @@ pub fn compute_colocalization(
                         b_scr[(dst_y0 + oy) * width + (dst_x0 + ox)] =
                             channel_b[(src_y0 + oy) * width + (src_x0 + ox)];
                     }
+                }
+            }
+        }
+        if rem_chunks.len() >= 2 {
+            deterministic_shuffle(&mut rng, &mut rem_chunk_perm);
+            for (dst_c, &src_c) in rem_chunk_perm.iter().enumerate() {
+                let dst_chunk = &rem_chunks[dst_c];
+                let src_chunk = &rem_chunks[src_c];
+                for k in 0..dst_chunk.len() {
+                    b_scr[dst_chunk[k]] = channel_b[src_chunk[k]];
                 }
             }
         }
@@ -1647,6 +1723,7 @@ pub fn compute_colocalization(
         manders_tm1_strict: tm1_strict,
         manders_tm2_strict: tm2_strict,
         costes_status,
+        costes_thresholds_valid,
         costes_slope_a: slope_a,
         costes_intercept_b: intercept_b,
         costes_threshold_a: t_a,
@@ -1826,28 +1903,56 @@ pub enum ThresholdMethod {
 }
 
 fn build_norm_hist(values: &[f64], bins: usize) -> Option<(Vec<f64>, f64, f64)> {
-    let mut min_v = f64::INFINITY;
-    let mut max_v = f64::NEG_INFINITY;
-    let mut count = 0usize;
-    for &v in values {
-        if v.is_finite() {
-            if v < min_v {
-                min_v = v;
-            }
-            if v > max_v {
-                max_v = v;
-            }
-            count += 1;
-        }
-    }
-    if count == 0 || max_v <= min_v {
+    let mut finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    let count = finite.len();
+    if count == 0 {
         return None;
     }
-    let span = max_v - min_v;
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for &v in &finite {
+        if v < min_v {
+            min_v = v;
+        }
+        if v > max_v {
+            max_v = v;
+        }
+    }
+    if max_v <= min_v {
+        return None;
+    }
+
+    // Guard 256-bin histogram against isolated extreme hot/dead pixels (e.g. a single 65535
+    // pixel compressing 99.9% of the real dynamic range into bin 0).
+    let mut eff_min = min_v;
+    let mut eff_max = max_v;
+    if count >= 32 {
+        finite.sort_by(|a, b| a.total_cmp(b));
+        let k = (count / 250).max(1).min(count / 4);
+        let robust_lo = finite[k];
+        let robust_hi = finite[count - 1 - k];
+        let robust_span = robust_hi - robust_lo;
+        if robust_span > 0.0 && robust_span.is_finite() {
+            if (max_v - robust_lo) > 8.0 * robust_span {
+                eff_max = robust_hi;
+            }
+            if (robust_hi - min_v) > 8.0 * robust_span {
+                eff_min = robust_lo;
+            }
+        }
+    }
+    if eff_max <= eff_min {
+        eff_min = min_v;
+        eff_max = max_v;
+    }
+
+    let span = eff_max - eff_min;
     let mut h = vec![0.0_f64; bins];
     for &v in values {
         if v.is_finite() {
-            let idx = (det_floor(((v - min_v) / span) * (bins as f64)) as usize).min(bins - 1);
+            let clamped = v.clamp(eff_min, eff_max);
+            let idx =
+                (det_floor(((clamped - eff_min) / span) * (bins as f64)) as usize).min(bins - 1);
             h[idx] += 1.0;
         }
     }
@@ -1855,7 +1960,7 @@ fn build_norm_hist(values: &[f64], bins: usize) -> Option<(Vec<f64>, f64, f64)> 
     for p in &mut h {
         *p *= inv;
     }
-    Some((h, min_v, max_v))
+    Some((h, eff_min, eff_max))
 }
 
 #[inline]
@@ -2948,14 +3053,24 @@ pub fn compute_nc_translocation(
         let (nc_ratio, log2_nc_ratio, nci) = if cv.is_empty() {
             (None, None, None)
         } else {
-            let net_n = (nm - local_bg).max(eps);
-            let net_c = (cm - local_bg).max(eps);
-            let ratio = net_n / net_c;
-            (
-                Some(ratio),
-                Some(det_log2(ratio)),
-                Some((net_n - net_c) / (net_n + net_c)),
-            )
+            let net_n = nm - local_bg;
+            let net_c = cm - local_bg;
+            if net_c <= eps {
+                // Cytoplasm net signal is at or below background/noise floor:
+                // N/C ratio is indeterminate (never divide by 1e-6 to emit 1e7).
+                let nci_val = if net_n > eps { Some(1.0) } else { None };
+                (None, None, nci_val)
+            } else if net_n <= eps {
+                // Nuclear signal at or below background while cytoplasm is positive.
+                (Some(0.0), None, Some(-1.0))
+            } else {
+                let ratio = net_n / net_c;
+                (
+                    Some(ratio),
+                    Some(det_log2(ratio)),
+                    Some((net_n - net_c) / (net_n + net_c)),
+                )
+            }
         };
         out.push(NcTranslocationCell {
             cell_id,
@@ -3484,5 +3599,91 @@ mod tests {
         }
         // Out-of-bounds seed must fail cleanly
         assert!(magic_wand_flood_fill(&img, w, h, 32, 0, 10.0).is_err());
+    }
+
+    #[test]
+    fn test_nc_translocation_cyto_at_or_below_bg_returns_none() {
+        // 4 pixels: 2 nuclear (signal=500), 2 cytoplasmic (signal=95 <= local_bg=100)
+        let signal = vec![500.0, 500.0, 95.0, 95.0];
+        let nuc = vec![1, 1, 0, 0];
+        let cyto = vec![0, 0, 1, 1];
+        let cells = compute_nc_translocation(&signal, &nuc, &cyto, 100.0).unwrap();
+        assert_eq!(cells.len(), 1);
+        assert!(
+            cells[0].nc_ratio.is_none(),
+            "cytoplasm <= background must return nc_ratio=None, not 1e7, got {:?}",
+            cells[0].nc_ratio
+        );
+        assert!(cells[0].log2_nc_ratio.is_none());
+    }
+
+    #[test]
+    fn test_costes_failed_invalid_tm_and_outside_roi_nans() {
+        // Anti-correlated channels: Costes fails with no_positive_correlation; tM1/tM2 must not be 1.0
+        let (w, h) = (16usize, 16usize);
+        let mut a = vec![0.0_f64; w * h];
+        let mut b = vec![0.0_f64; w * h];
+        for i in 0..(w * h) {
+            let v = ((i % w) as f64) * 10.0 + ((i / w) as f64) * 5.0;
+            a[i] = v + 10.0;
+            b[i] = 300.0 - v;
+        }
+        let params = ColocalizationParams {
+            n_permutations: 20,
+            ..ColocalizationParams::default()
+        };
+        let res = compute_colocalization(&a, &b, w, h, None, &params).unwrap();
+        assert!(!res.costes_thresholds_valid);
+        assert!(
+            res.manders_tm1 < 1e-6 && res.manders_tm2 < 1e-6,
+            "failed Costes must not report tM1=tM2=1.0, got ({}, {})",
+            res.manders_tm1,
+            res.manders_tm2
+        );
+
+        // Positive correlation inside ROI with NaN outside ROI: Costes must ignore outside-ROI NaNs
+        let mut ch_a = vec![f64::NAN; w * h];
+        let mut ch_b = vec![f64::NAN; w * h];
+        let mut roi = vec![false; w * h];
+        for y in 2..14 {
+            for x in 2..14 {
+                let idx = y * w + x;
+                roi[idx] = true;
+                let v = ((x * 7 + y * 13) % 50) as f64 + 20.0;
+                ch_a[idx] = v;
+                ch_b[idx] = v * 1.1 + ((x + y) % 5) as f64;
+            }
+        }
+        let res_roi = compute_colocalization(&ch_a, &ch_b, w, h, Some(&roi), &params).unwrap();
+        assert!(res_roi.costes_p_value.is_finite());
+        assert!(res_roi.costes_z_score.is_finite());
+        assert!(res_roi.pearson_r > 0.95);
+    }
+
+    #[test]
+    fn test_hot_pixel_65535_otsu_yen_triangle_robustness() {
+        let mut vals = Vec::with_capacity(501);
+        for i in 0..250 {
+            vals.push(20.0 + (i % 10) as f64);
+        }
+        for i in 0..250 {
+            vals.push(180.0 + (i % 10) as f64);
+        }
+        vals.push(65535.0); // single extreme hot pixel
+        let t_otsu = threshold_otsu(&vals).unwrap();
+        let t_yen = threshold_yen(&vals).unwrap();
+        let t_tri = threshold_triangle(&vals).unwrap();
+        assert!(
+            t_otsu > 30.0 && t_otsu < 185.0,
+            "hot pixel corrupted Otsu threshold: {t_otsu}"
+        );
+        assert!(
+            t_yen > 25.0 && t_yen < 200.0,
+            "hot pixel corrupted Yen threshold: {t_yen}"
+        );
+        assert!(
+            t_tri > 20.0 && t_tri < 200.0,
+            "hot pixel corrupted Triangle threshold: {t_tri}"
+        );
     }
 }

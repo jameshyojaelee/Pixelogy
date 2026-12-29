@@ -2278,6 +2278,8 @@ pub struct SingleExpFit {
     pub aicc: f64,
     pub fitted_post_bleach: Vec<f64>,
     pub iterations: usize,
+    #[serde(default)]
+    pub hit_parameter_bounds: bool,
 }
 
 /// Bi-exponential FRAP recovery fit: `I(t) = I_post + A1*(1 - exp(-k1*t)) + A2*(1 - exp(-k2*t))`.
@@ -2302,6 +2304,8 @@ pub struct BiExpFit {
     pub aicc: f64,
     pub fitted_post_bleach: Vec<f64>,
     pub iterations: usize,
+    #[serde(default)]
+    pub hit_parameter_bounds: bool,
 }
 
 /// SigCurve-compatible column (`sigcurve-handoff-v1` schema).
@@ -2354,6 +2358,11 @@ pub struct FrapReport {
     pub mobile_fraction: f64,
     pub immobile_fraction: f64,
     pub t_half_s: f64,
+    /// `true` when the preferred FRAP curve fit hit parameter bounds or did not reach a plateau.
+    #[serde(default)]
+    pub hit_parameter_bounds: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_warning: Option<String>,
     /// Preferred-model fitted curve aligned to `time_s` (`None` pre-bleach, `Some` post-bleach).
     pub fitted_curve: Vec<Option<f64>>,
     pub sigcurve_table: SigCurveTable,
@@ -2546,12 +2555,25 @@ fn fit_single_exponential_lm(tau: &[f64], y: &[f64], max_iter: usize, tol: f64) 
     };
     let rmse = det_sqrt((best_rss / (n as f64)).max(0.0));
     let denom = 1.0 - best_p[0];
-    let mobile_fraction = if denom > 1e-6 && best_p[1] > 1e-12 {
-        (best_p[1] / denom).clamp(0.0, 2.0)
+    let raw_mobile = if denom > 1e-6 && best_p[1] > 1e-12 {
+        best_p[1] / denom
     } else {
         0.0
     };
-    let immobile_fraction = 1.0 - mobile_fraction;
+    let amp_hit_bound = best_p[1] >= 3.0 - 1e-6;
+    let k_hit_bound = best_p[1] > 1e-12 && (best_p[2] <= k_min * 1.05 || best_p[2] >= k_max * 0.95);
+    let ipost_hit_bound = best_p[0] <= -0.5 + 1e-6 || best_p[0] >= 0.9999 - 1e-6;
+    let unplateaued = best_p[1] > 1e-12 && (best_p[2] * t_span) < 0.15;
+    let mobile_exceeded = raw_mobile > 1.05;
+    let hit_parameter_bounds =
+        amp_hit_bound || k_hit_bound || ipost_hit_bound || unplateaued || mobile_exceeded;
+
+    let mobile_fraction = if hit_parameter_bounds {
+        raw_mobile.clamp(0.0, 1.0)
+    } else {
+        raw_mobile.clamp(0.0, 1.05)
+    };
+    let immobile_fraction = (1.0 - mobile_fraction).max(0.0);
     let t_half_s = if best_p[1] > 1e-12 {
         LN_2 / best_p[2]
     } else {
@@ -2573,6 +2595,7 @@ fn fit_single_exponential_lm(tau: &[f64], y: &[f64], max_iter: usize, tol: f64) 
         aicc,
         fitted_post_bleach: fitted,
         iterations: best_iters,
+        hit_parameter_bounds,
     }
 }
 
@@ -2737,12 +2760,29 @@ fn fit_bi_exponential_lm(
         (0.0, 0.0)
     };
     let denom = 1.0 - best_p[0];
-    let mobile_fraction = if denom > 1e-6 && a_tot > 1e-12 {
-        (a_tot / denom).clamp(0.0, 2.0)
+    let raw_mobile = if denom > 1e-6 && a_tot > 1e-12 {
+        a_tot / denom
     } else {
         0.0
     };
-    let immobile_fraction = 1.0 - mobile_fraction;
+    let amp_hit_bound = best_p[1] >= 3.0 - 1e-6 || best_p[3] >= 3.0 - 1e-6;
+    let k1_active = best_p[1] > 1e-3 * a_tot.max(1e-12);
+    let k2_active = best_p[3] > 1e-3 * a_tot.max(1e-12);
+    let k_hit_bound = (k1_active && (best_p[2] <= k_min * 1.05 || best_p[2] >= k_max * 0.95))
+        || (k2_active && (best_p[4] <= k_min * 1.05 || best_p[4] >= k_max * 0.95));
+    let ipost_hit_bound = best_p[0] <= -0.5 + 1e-6 || best_p[0] >= 0.9999 - 1e-6;
+    let unplateaued =
+        (k1_active && (best_p[2] * t_span) < 0.15) || (k2_active && (best_p[4] * t_span) < 0.15);
+    let mobile_exceeded = raw_mobile > 1.05;
+    let hit_parameter_bounds =
+        amp_hit_bound || k_hit_bound || ipost_hit_bound || unplateaued || mobile_exceeded;
+
+    let mobile_fraction = if hit_parameter_bounds {
+        raw_mobile.clamp(0.0, 1.0)
+    } else {
+        raw_mobile.clamp(0.0, 1.05)
+    };
+    let immobile_fraction = (1.0 - mobile_fraction).max(0.0);
     let t_half_s = solve_bi_exp_t_half(best_p[1], best_p[2], best_p[3], best_p[4]);
     let t_half_fast_s = if best_p[1] > 1e-12 {
         LN_2 / best_p[2]
@@ -2776,6 +2816,7 @@ fn fit_bi_exponential_lm(
         aicc,
         fitted_post_bleach: fitted,
         iterations: best_iters,
+        hit_parameter_bounds,
     }
 }
 
@@ -2817,6 +2858,9 @@ fn hash_frap_report(rep: &FrapReport) -> String {
     h.push_f64(rep.mobile_fraction);
     h.push_f64(rep.immobile_fraction);
     h.push_f64(rep.t_half_s);
+    if rep.hit_parameter_bounds {
+        h.push_bool(true);
+    }
     for &opt in &rep.fitted_curve {
         h.push_opt_f64(opt);
     }
@@ -2859,7 +2903,12 @@ pub fn analyze_frap_traces(
             });
         }
     }
-    if params.bleach_frame_idx == 0 || params.bleach_frame_idx + 3 > t_len {
+    if params.bleach_frame_idx == 0
+        || params
+            .bleach_frame_idx
+            .checked_add(3)
+            .is_none_or(|end| end > t_len)
+    {
         return Err(EngineError::InvalidInput(format!(
             "bleach_frame_idx ({}) must satisfy 1 <= bleach_frame_idx <= frames - 3 ({})",
             params.bleach_frame_idx, t_len
@@ -2998,19 +3047,30 @@ pub fn analyze_frap_traces(
         FrapModelKind::SingleExponential
     };
 
-    let (mobile_fraction, immobile_fraction, t_half_s, pref_post) = match preferred_model {
-        FrapModelKind::SingleExponential => (
-            single_exp.mobile_fraction,
-            single_exp.immobile_fraction,
-            single_exp.t_half_s,
-            &single_exp.fitted_post_bleach,
-        ),
-        FrapModelKind::BiExponential => (
-            bi_exp.mobile_fraction,
-            bi_exp.immobile_fraction,
-            bi_exp.t_half_s,
-            &bi_exp.fitted_post_bleach,
-        ),
+    let (mobile_fraction, immobile_fraction, t_half_s, hit_parameter_bounds, pref_post) =
+        match preferred_model {
+            FrapModelKind::SingleExponential => (
+                single_exp.mobile_fraction,
+                single_exp.immobile_fraction,
+                single_exp.t_half_s,
+                single_exp.hit_parameter_bounds,
+                &single_exp.fitted_post_bleach,
+            ),
+            FrapModelKind::BiExponential => (
+                bi_exp.mobile_fraction,
+                bi_exp.immobile_fraction,
+                bi_exp.t_half_s,
+                bi_exp.hit_parameter_bounds,
+                &bi_exp.fitted_post_bleach,
+            ),
+        };
+    let fit_warning = if hit_parameter_bounds {
+        Some(
+            "FRAP recovery fit hit parameter bounds or did not reach a plateau within the observation window; extrapolated mobile_fraction and t_half_s are unreliable."
+                .to_string(),
+        )
+    } else {
+        None
     };
 
     let mut fitted_curve = vec![None; t_len];
@@ -3086,6 +3146,8 @@ pub fn analyze_frap_traces(
         mobile_fraction,
         immobile_fraction,
         t_half_s,
+        hit_parameter_bounds,
+        fit_warning,
         fitted_curve,
         sigcurve_table,
         report_sha256: String::new(),
@@ -3238,5 +3300,65 @@ pub fn analyze_frap(input: &FrapInput<'_>, params: &FrapParams) -> EngineResult<
             *background_mask,
             params,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_frap_linear_unplateaued_flags_bounds_and_bleach_overflow() {
+        // Pre-bleach = 1.0 (3 frames), post-bleach rises linearly without plateauing
+        let time_s = vec![
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+        ];
+        let bleach = vec![
+            100.0, 100.0, 100.0, 20.0, 24.0, 28.0, 32.0, 36.0, 40.0, 44.0, 48.0, 52.0, 56.0,
+        ];
+        let params = FrapParams {
+            bleach_frame_idx: 3,
+            ..FrapParams::default()
+        };
+        let rep = analyze_frap(
+            &FrapInput::Traces {
+                time_s: &time_s,
+                bleach: &bleach,
+                reference: None,
+                background: None,
+            },
+            &params,
+        )
+        .unwrap();
+        assert!(
+            rep.hit_parameter_bounds,
+            "linear unplateaued FRAP recovery must flag hit_parameter_bounds"
+        );
+        assert!(
+            rep.fit_warning.is_some(),
+            "linear unplateaued FRAP recovery must populate fit_warning"
+        );
+        assert!(
+            rep.single_exp.mobile_fraction <= 1.0 && rep.single_exp.immobile_fraction >= 0.0,
+            "mobile/immobile fractions must remain in physical [0, 1] range, got ({}, {})",
+            rep.single_exp.mobile_fraction,
+            rep.single_exp.immobile_fraction
+        );
+
+        // Overflow check on bleach_frame_idx == usize::MAX must return Err cleanly (D3-35)
+        let bad_params = FrapParams {
+            bleach_frame_idx: usize::MAX,
+            ..FrapParams::default()
+        };
+        assert!(analyze_frap(
+            &FrapInput::Traces {
+                time_s: &time_s,
+                bleach: &bleach,
+                reference: None,
+                background: None,
+            },
+            &bad_params,
+        )
+        .is_err());
     }
 }

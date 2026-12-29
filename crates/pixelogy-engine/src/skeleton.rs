@@ -89,14 +89,21 @@ pub struct SkeletonReport {
     pub max_intersections: usize,
 }
 
-/// Classic Zhang–Suen iterative 2D morphological thinning preserving 8-connectivity.
+/// Classic Zhang-Suen iterative 2D morphological thinning preserving 8-connectivity.
+/// Validates `binary.len() == width * height` safely before indexing (returning an empty
+/// mask if dimensions overflow or mismatch `binary.len()`).
 pub fn zhang_suen_thinning(
     binary: &[bool],
     width: usize,
     height: usize,
     max_iters: usize,
 ) -> Vec<u8> {
-    let n = width * height;
+    let Some(n) = width.checked_mul(height) else {
+        return Vec::new();
+    };
+    if binary.len() != n {
+        return Vec::new();
+    }
     let mut img: Vec<u8> = binary.iter().map(|&b| u8::from(b)).collect();
     if width < 3 || height < 3 || n == 0 {
         return img;
@@ -166,8 +173,10 @@ pub fn zhang_suen_thinning(
 
 /// Count 4-connected interior background holes enclosed by an 8-connected skeleton.
 fn count_enclosed_loops(skel: &[u8], width: usize, height: usize) -> usize {
-    let n = width * height;
-    if width < 3 || height < 3 {
+    let Some(n) = width.checked_mul(height) else {
+        return 0;
+    };
+    if width < 3 || height < 3 || skel.len() != n {
         return 0;
     }
     let mut visited = vec![false; n];
@@ -615,5 +624,20 @@ mod tests {
             rep2.enclosed_loops_count, 1,
             "closed tube ring should register exactly 1 enclosed loop"
         );
+    }
+
+    #[test]
+    fn test_skeleton_validates_mask_length_and_overflow() {
+        // Mismatched mask length must not panic
+        let short_mask = vec![true; 5];
+        let short_skel = vec![1u8; 5];
+        let thinned = zhang_suen_thinning(&short_mask, 10, 10, 10);
+        assert!(thinned.is_empty());
+        assert_eq!(count_enclosed_loops(&short_skel, 10, 10), 0);
+
+        // Overflowing width * height must not panic
+        let thinned_ov = zhang_suen_thinning(&short_mask, usize::MAX, 2, 10);
+        assert!(thinned_ov.is_empty());
+        assert_eq!(count_enclosed_loops(&short_skel, usize::MAX, 2), 0);
     }
 }

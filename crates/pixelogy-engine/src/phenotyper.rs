@@ -55,6 +55,10 @@ pub struct PhenotyperConfig {
     pub l2_reg: f64,
     pub seed: u64,
     pub holdout: HoldoutStrategy,
+    /// Optional feature extraction radius in pixels (e.g. `ring_radius_px`) used to check
+    /// whether `SpatialBlockGap::gap_px` is at least `2 * feature_radius_px`.
+    #[serde(default)]
+    pub feature_radius_px: Option<f64>,
 }
 
 impl Default for PhenotyperConfig {
@@ -65,6 +69,7 @@ impl Default for PhenotyperConfig {
             l2_reg: 1e-3,
             seed: 42,
             holdout: HoldoutStrategy::default(),
+            feature_radius_px: None,
         }
     }
 }
@@ -84,6 +89,18 @@ pub struct HoldoutValidationReport {
     pub train_count: usize,
     pub gap_excluded_count: usize,
     pub val_count: usize,
+    #[serde(default)]
+    pub eligible_val_count: usize,
+    #[serde(default)]
+    pub evaluated_val_count: usize,
+    #[serde(default)]
+    pub total_folds: usize,
+    #[serde(default)]
+    pub evaluated_folds: usize,
+    #[serde(default)]
+    pub skipped_folds: usize,
+    #[serde(default)]
+    pub evaluated_classes: usize,
     pub accuracy: f64,
     pub balanced_accuracy: f64,
     pub macro_f1: f64,
@@ -436,14 +453,18 @@ pub fn predict_cell_sample(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn summarize_confusion(
     classes: &[String],
     confusion: &[Vec<usize>],
     strategy: String,
     train_count: usize,
     gap_excluded_count: usize,
-    val_count: usize,
-    warning: Option<String>,
+    eligible_val_count: usize,
+    total_folds: usize,
+    evaluated_folds: usize,
+    skipped_folds: usize,
+    initial_warnings: Vec<String>,
 ) -> HoldoutValidationReport {
     let k = classes.len();
     let mut total = 0usize;
@@ -510,18 +531,53 @@ fn summarize_confusion(
         0.0
     };
 
+    let mut warnings = initial_warnings;
+    let mut validated = total > 0 && evaluated_folds > 0;
+    if total > 0 && active < 2 {
+        validated = false;
+        warnings.push(format!(
+            "Validation set contained only {active} class(es); at least 2 classes are required for validated holdout metrics."
+        ));
+    }
+    if skipped_folds > 0 {
+        let insufficient_sample_cov = eligible_val_count == 0 || total * 2 < eligible_val_count;
+        let insufficient_fold_cov = total_folds == 0 || evaluated_folds * 2 < total_folds;
+        if insufficient_sample_cov || insufficient_fold_cov {
+            validated = false;
+            warnings.push(format!(
+                "Skipped {skipped_folds}/{total_folds} validation fold(s) leaving insufficient coverage ({total}/{eligible_val_count} eligible samples evaluated)."
+            ));
+        } else {
+            warnings.push(format!(
+                "Skipped {skipped_folds}/{total_folds} validation fold(s); evaluated {total}/{eligible_val_count} eligible samples."
+            ));
+        }
+    }
+
+    let warning = if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join(" "))
+    };
+
     HoldoutValidationReport {
         strategy,
         train_count,
         gap_excluded_count,
-        val_count,
+        val_count: total,
+        eligible_val_count,
+        evaluated_val_count: total,
+        total_folds,
+        evaluated_folds,
+        skipped_folds,
+        evaluated_classes: active,
         accuracy,
         balanced_accuracy,
         macro_f1,
         classes: classes.to_vec(),
         confusion_matrix: confusion.to_vec(),
         per_class,
-        validated: total > 0,
+        validated,
         warning,
     }
 }
@@ -632,6 +688,32 @@ pub fn train_and_validate_cell_phenotyper(
         .collect();
     let k = classes.len();
 
+    let check_spatial_gap_warning = |gap_px: f64, warnings: &mut Vec<String>| {
+        if let Some(radius) = config.feature_radius_px {
+            if radius.is_finite() && radius > 0.0 {
+                let min_safe_gap = 2.0 * radius;
+                if gap_px < min_safe_gap {
+                    warnings.push(format!(
+                        "Spatial exclusion gap ({gap_px:.1}px) is smaller than 2 * feature_radius_px ({min_safe_gap:.1}px); train and validation cells may share overlapping feature neighborhoods."
+                    ));
+                }
+            }
+        } else if gap_px <= 0.0 {
+            warnings.push(
+                "Spatial exclusion gap is <= 0px; adjacent cells across the holdout boundary may leak spatial context."
+                    .to_string(),
+            );
+        }
+    };
+
+    let distinct_class_count = |subset: &[&CellFeatureSample]| -> usize {
+        subset
+            .iter()
+            .filter_map(|s| s.label.as_deref())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+
     let validation = match config.holdout {
         HoldoutStrategy::LeaveSlideOut => {
             let slides: Vec<String> = labeled
@@ -641,12 +723,20 @@ pub fn train_and_validate_cell_phenotyper(
                 .into_iter()
                 .collect();
             if slides.len() < 2 {
+                let fallback_gap = 24.0;
                 let pts: Vec<(f64, f64)> = labeled.iter().map(|s| (s.x_px, s.y_px)).collect();
-                let (tr, gap_ex, va) = split_spatial_block_with_gap(&pts, 0.20, 24.0);
+                let (tr, gap_ex, va) = split_spatial_block_with_gap(&pts, 0.20, fallback_gap);
                 let mut confusion = vec![vec![0usize; k]; k];
-                if tr.len() >= 2 && !va.is_empty() {
-                    let tr_samples: Vec<&CellFeatureSample> =
-                        tr.iter().map(|&i| labeled[i]).collect();
+                let mut warnings = vec![
+                    "Only 1 slide provided; fell back to spatial-gap holdout validation."
+                        .to_string(),
+                ];
+                check_spatial_gap_warning(fallback_gap, &mut warnings);
+                let tr_samples: Vec<&CellFeatureSample> = tr.iter().map(|&i| labeled[i]).collect();
+                let (eval_folds, skip_folds) = if tr_samples.len() >= 2
+                    && distinct_class_count(&tr_samples) >= 2
+                    && !va.is_empty()
+                {
                     let fold_model =
                         fit_softmax_model(&tr_samples, &class_to_idx, &classes, config);
                     for &vi in &va {
@@ -655,7 +745,14 @@ pub fn train_and_validate_cell_phenotyper(
                         let pi = class_to_idx[&pred.predicted_class];
                         confusion[ti][pi] += 1;
                     }
-                }
+                    (1, 0)
+                } else {
+                    warnings.push(
+                            "Insufficient multi-class training samples after spatial gap exclusion for holdout validation."
+                                .to_string(),
+                        );
+                    (0, 1)
+                };
                 summarize_confusion(
                     &classes,
                     &confusion,
@@ -663,14 +760,15 @@ pub fn train_and_validate_cell_phenotyper(
                     tr.len(),
                     gap_ex.len(),
                     va.len(),
-                    Some(
-                        "Only 1 slide provided; fell back to spatial-gap holdout validation."
-                            .to_string(),
-                    ),
+                    1,
+                    eval_folds,
+                    skip_folds,
+                    warnings,
                 )
             } else {
                 let mut confusion = vec![vec![0usize; k]; k];
-                let mut total_val = 0usize;
+                let mut evaluated_folds = 0usize;
+                let mut skipped_folds = 0usize;
                 for held_slide in &slides {
                     let tr_samples: Vec<&CellFeatureSample> = labeled
                         .iter()
@@ -682,9 +780,14 @@ pub fn train_and_validate_cell_phenotyper(
                         .copied()
                         .filter(|s| &s.slide_id == held_slide)
                         .collect();
-                    if tr_samples.len() < 2 || va_samples.is_empty() {
+                    if tr_samples.len() < 2
+                        || distinct_class_count(&tr_samples) < 2
+                        || va_samples.is_empty()
+                    {
+                        skipped_folds += 1;
                         continue;
                     }
+                    evaluated_folds += 1;
                     let fold_model =
                         fit_softmax_model(&tr_samples, &class_to_idx, &classes, config);
                     for vs in va_samples {
@@ -692,7 +795,6 @@ pub fn train_and_validate_cell_phenotyper(
                         let ti = class_to_idx[vs.label.as_ref().unwrap()];
                         let pi = class_to_idx[&pred.predicted_class];
                         confusion[ti][pi] += 1;
-                        total_val += 1;
                     }
                 }
                 summarize_confusion(
@@ -701,8 +803,11 @@ pub fn train_and_validate_cell_phenotyper(
                     "leave_slide_out".to_string(),
                     labeled.len(),
                     0,
-                    total_val,
-                    None,
+                    labeled.len(),
+                    slides.len(),
+                    evaluated_folds,
+                    skipped_folds,
+                    Vec::new(),
                 )
             }
         }
@@ -713,13 +818,19 @@ pub fn train_and_validate_cell_phenotyper(
             let pts: Vec<(f64, f64)> = labeled.iter().map(|s| (s.x_px, s.y_px)).collect();
             let (tr, gap_ex, va) = split_spatial_block_with_gap(&pts, val_fraction, gap_px);
             let mut confusion = vec![vec![0usize; k]; k];
-            let warning = if tr.len() < 2 || va.is_empty() {
-                Some(
-                    "Insufficient samples after spatial gap exclusion for holdout validation."
-                        .to_string(),
-                )
+            let mut warnings = Vec::new();
+            check_spatial_gap_warning(gap_px, &mut warnings);
+            let tr_samples: Vec<&CellFeatureSample> = tr.iter().map(|&i| labeled[i]).collect();
+            let (eval_folds, skip_folds) = if tr_samples.len() < 2
+                || distinct_class_count(&tr_samples) < 2
+                || va.is_empty()
+            {
+                warnings.push(
+                        "Insufficient multi-class samples after spatial gap exclusion for holdout validation."
+                            .to_string(),
+                    );
+                (0, 1)
             } else {
-                let tr_samples: Vec<&CellFeatureSample> = tr.iter().map(|&i| labeled[i]).collect();
                 let fold_model = fit_softmax_model(&tr_samples, &class_to_idx, &classes, config);
                 for &vi in &va {
                     let pred = predict_cell_sample(&fold_model, labeled[vi])?;
@@ -727,7 +838,7 @@ pub fn train_and_validate_cell_phenotyper(
                     let pi = class_to_idx[&pred.predicted_class];
                     confusion[ti][pi] += 1;
                 }
-                None
+                (1, 0)
             };
             summarize_confusion(
                 &classes,
@@ -736,7 +847,10 @@ pub fn train_and_validate_cell_phenotyper(
                 tr.len(),
                 gap_ex.len(),
                 va.len(),
-                warning,
+                1,
+                eval_folds,
+                skip_folds,
+                warnings,
             )
         }
     };
@@ -805,5 +919,63 @@ mod tests {
         let rep_lso = train_and_validate_cell_phenotyper(&samples, &cfg_lso).unwrap();
         assert_eq!(rep_lso.validation.strategy, "leave_slide_out");
         assert!(rep_lso.validation.accuracy >= 0.95);
+    }
+
+    #[test]
+    fn test_phenotyper_single_class_val_and_gap_radius_warning() {
+        // Put all class A on slide A and all class B on slide B: leave-slide-out yields
+        // single-class training folds, so all folds are skipped and validated MUST be false.
+        let mut samples = Vec::new();
+        for i in 0..12u32 {
+            samples.push(CellFeatureSample {
+                cell_id: i + 1,
+                slide_id: "slide_a".into(),
+                x_px: (i as f64) * 5.0,
+                y_px: 10.0,
+                features: vec![1.0, 0.0, 0.1 * (i as f64)],
+                label: Some("ClassA".into()),
+            });
+            samples.push(CellFeatureSample {
+                cell_id: 100 + i + 1,
+                slide_id: "slide_b".into(),
+                x_px: (i as f64) * 5.0,
+                y_px: 100.0,
+                features: vec![0.0, 1.0, 0.1 * (i as f64)],
+                label: Some("ClassB".into()),
+            });
+        }
+        let cfg_lso = PhenotyperConfig {
+            holdout: HoldoutStrategy::LeaveSlideOut,
+            ..PhenotyperConfig::default()
+        };
+        let rep = train_and_validate_cell_phenotyper(&samples, &cfg_lso).unwrap();
+        assert!(
+            !rep.validation.validated,
+            "single-class/skipped holdout folds must NEVER set validated=true"
+        );
+        assert_eq!(rep.validation.skipped_folds, 2);
+        assert_eq!(rep.validation.evaluated_val_count, 0);
+        assert_eq!(rep.validation.eligible_val_count, 24);
+
+        // Spatial exclusion gap smaller than 2 * feature_radius_px must emit a leakage warning
+        let cfg_gap = PhenotyperConfig {
+            holdout: HoldoutStrategy::SpatialBlockGap {
+                val_fraction: 0.3,
+                gap_px: 8.0,
+            },
+            feature_radius_px: Some(12.0),
+            ..PhenotyperConfig::default()
+        };
+        let rep_gap = train_and_validate_cell_phenotyper(&samples, &cfg_gap).unwrap();
+        assert!(
+            rep_gap
+                .validation
+                .warning
+                .as_deref()
+                .unwrap_or("")
+                .contains("feature_radius"),
+            "expected spatial gap radius warning, got {:?}",
+            rep_gap.validation.warning
+        );
     }
 }

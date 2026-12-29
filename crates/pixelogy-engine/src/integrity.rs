@@ -457,15 +457,11 @@ fn is_green_primary(rgb: [f64; 3]) -> bool {
 
 const DUP_GRID: usize = 32;
 
-fn resample_patch_bilinear(
-    src: &[f64],
-    w: usize,
-    h: usize,
-    dst_w: usize,
-    dst_h: usize,
-) -> Vec<f64> {
+/// Area-averaged downsampling (and bilinear upsampling) of a 2D patch into `dst_w x dst_h`,
+/// preventing aliasing on fine textures while handling non-finite pixels cleanly.
+fn resample_patch_area(src: &[f64], w: usize, h: usize, dst_w: usize, dst_h: usize) -> Vec<f64> {
     let mut out = vec![0.0_f64; dst_w * dst_h];
-    if w == 0 || h == 0 || w.checked_mul(h) != Some(src.len()) {
+    if w == 0 || h == 0 || dst_w == 0 || dst_h == 0 || w.checked_mul(h) != Some(src.len()) {
         return out;
     }
     let mut finite_sum = NeumaierSum::new();
@@ -489,39 +485,84 @@ fn resample_patch_bilinear(
             fallback
         }
     };
-    for y in 0..dst_h {
-        let fy = if dst_h > 1 {
-            (y as f64) * ((h - 1) as f64) / ((dst_h - 1) as f64)
-        } else {
-            0.0
-        };
-        let y0 = det_floor(fy) as usize;
-        let y1 = (y0 + 1).min(h - 1);
-        let wy = fy - (y0 as f64);
-        for x in 0..dst_w {
-            let fx = if dst_w > 1 {
-                (x as f64) * ((w - 1) as f64) / ((dst_w - 1) as f64)
+
+    if w <= dst_w && h <= dst_h {
+        // Upsampling or 1:1 copy: exact bilinear interpolation
+        for y in 0..dst_h {
+            let fy = if dst_h > 1 {
+                (y as f64) * ((h - 1) as f64) / ((dst_h - 1) as f64)
             } else {
                 0.0
             };
-            let x0 = det_floor(fx) as usize;
-            let x1 = (x0 + 1).min(w - 1);
-            let wx = fx - (x0 as f64);
-            let v00 = sample(y0 * w + x0);
-            let v10 = sample(y0 * w + x1);
-            let v01 = sample(y1 * w + x0);
-            let v11 = sample(y1 * w + x1);
-            let top = v00 * (1.0 - wx) + v10 * wx;
-            let bot = v01 * (1.0 - wx) + v11 * wx;
-            out[y * dst_w + x] = top * (1.0 - wy) + bot * wy;
+            let y0 = det_floor(fy) as usize;
+            let y1 = (y0 + 1).min(h - 1);
+            let wy = fy - (y0 as f64);
+            for x in 0..dst_w {
+                let fx = if dst_w > 1 {
+                    (x as f64) * ((w - 1) as f64) / ((dst_w - 1) as f64)
+                } else {
+                    0.0
+                };
+                let x0 = det_floor(fx) as usize;
+                let x1 = (x0 + 1).min(w - 1);
+                let wx = fx - (x0 as f64);
+                let v00 = sample(y0 * w + x0);
+                let v10 = sample(y0 * w + x1);
+                let v01 = sample(y1 * w + x0);
+                let v11 = sample(y1 * w + x1);
+                let top = v00 * (1.0 - wx) + v10 * wx;
+                let bot = v01 * (1.0 - wx) + v11 * wx;
+                out[y * dst_w + x] = top * (1.0 - wy) + bot * wy;
+            }
+        }
+        return out;
+    }
+
+    // Exact area-weighted box integration across each destination pixel footprint
+    let scale_x = (w as f64) / (dst_w as f64);
+    let scale_y = (h as f64) / (dst_h as f64);
+    for dy in 0..dst_h {
+        let sy0 = (dy as f64) * scale_y;
+        let sy1 = ((dy + 1) as f64) * scale_y;
+        let iy0 = (det_floor(sy0) as usize).min(h - 1);
+        let iy1 = (det_floor(sy1 - 1e-12).max(0.0) as usize).min(h - 1);
+        for dx in 0..dst_w {
+            let sx0 = (dx as f64) * scale_x;
+            let sx1 = ((dx + 1) as f64) * scale_x;
+            let ix0 = (det_floor(sx0) as usize).min(w - 1);
+            let ix1 = (det_floor(sx1 - 1e-12).max(0.0) as usize).min(w - 1);
+
+            let mut acc = NeumaierSum::new();
+            let mut wsum = 0.0_f64;
+            for sy in iy0..=iy1 {
+                let wy = ((sy as f64 + 1.0).min(sy1) - (sy as f64).max(sy0)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let row = sy * w;
+                for sx in ix0..=ix1 {
+                    let wx = ((sx as f64 + 1.0).min(sx1) - (sx as f64).max(sx0)).max(0.0);
+                    if wx <= 0.0 {
+                        continue;
+                    }
+                    let wt = wx * wy;
+                    acc.add(wt * sample(row + sx));
+                    wsum += wt;
+                }
+            }
+            out[dy * dst_w + dx] = if wsum > 1e-12 {
+                acc.total() / wsum
+            } else {
+                fallback
+            };
         }
     }
     out
 }
 
-/// Compute 64-bit horizontal-gradient perceptual dHash on a `9 x 8` resampled thumbnail.
+/// Compute 64-bit horizontal-gradient perceptual dHash on a `9 x 8` area-resampled thumbnail.
 pub fn compute_dhash64(patch: &[f64], width: usize, height: usize) -> u64 {
-    let small = resample_patch_bilinear(patch, width, height, 9, 8);
+    let small = resample_patch_area(patch, width, height, 9, 8);
     let mut bits: u64 = 0;
     let mut bit_idx = 0u32;
     for y in 0..8 {
@@ -648,17 +689,159 @@ fn normalized_cross_correlation(a: &[f64], b: &[f64]) -> Option<f64> {
     Some(ncc.clamp(-1.0, 1.0))
 }
 
-/// Compare two image patches across all 8 dihedral rotations & flips (and grayscale
-/// contrast inversion) using perceptual dHash + NCC.
-/// Returns `(best_transform_name, best_signed_ncc, best_phash_hamming)`.
-pub fn compare_patches_dihedral(
+struct PatchComparisonMetrics {
+    transform: &'static str,
+    ncc: f64,
+    detrended_ncc: f64,
+    high_pass_ncc: f64,
+    dhash_hamming: u32,
+}
+
+/// Compute planar-detrended NCC and 3x3 high-pass detail NCC on two aligned `w x h` sub-grids.
+fn compute_detrended_and_hp_ncc(a: &[f64], b: &[f64], w: usize, h: usize) -> (f64, f64) {
+    if w < 4 || h < 4 || a.len() != w * h || b.len() != w * h {
+        return (0.0, 0.0);
+    }
+    let n = (w * h) as f64;
+    let cx_mid = 0.5 * ((w - 1) as f64);
+    let cy_mid = 0.5 * ((h - 1) as f64);
+    let mut sa = NeumaierSum::new();
+    let mut sb = NeumaierSum::new();
+    let mut sax = NeumaierSum::new();
+    let mut say = NeumaierSum::new();
+    let mut sbx = NeumaierSum::new();
+    let mut sby = NeumaierSum::new();
+    for y in 0..h {
+        let yc = (y as f64) - cy_mid;
+        let row = y * w;
+        for x in 0..w {
+            let xc = (x as f64) - cx_mid;
+            let va = a[row + x];
+            let vb = b[row + x];
+            sa.add(va);
+            sb.add(vb);
+            sax.add(xc * va);
+            say.add(yc * va);
+            sbx.add(xc * vb);
+            sby.add(yc * vb);
+        }
+    }
+    let ma = sa.total() / n;
+    let mb = sb.total() / n;
+    let denom_x = (h as f64) * ((w as f64) * ((w * w) as f64 - 1.0) / 12.0);
+    let denom_y = (w as f64) * ((h as f64) * ((h * h) as f64 - 1.0) / 12.0);
+    let ax = if denom_x > 1e-12 {
+        sax.total() / denom_x
+    } else {
+        0.0
+    };
+    let ay = if denom_y > 1e-12 {
+        say.total() / denom_y
+    } else {
+        0.0
+    };
+    let bx = if denom_x > 1e-12 {
+        sbx.total() / denom_x
+    } else {
+        0.0
+    };
+    let by = if denom_y > 1e-12 {
+        sby.total() / denom_y
+    } else {
+        0.0
+    };
+
+    let mut d_num = NeumaierSum::new();
+    let mut d_da2 = NeumaierSum::new();
+    let mut d_db2 = NeumaierSum::new();
+    for y in 0..h {
+        let yc = (y as f64) - cy_mid;
+        let row = y * w;
+        for x in 0..w {
+            let xc = (x as f64) - cx_mid;
+            let dva = (a[row + x] - ma) - ax * xc - ay * yc;
+            let dvb = (b[row + x] - mb) - bx * xc - by * yc;
+            d_num.add(dva * dvb);
+            d_da2.add(dva * dva);
+            d_db2.add(dvb * dvb);
+        }
+    }
+    let det_denom = det_sqrt(d_da2.total().max(0.0) * d_db2.total().max(0.0));
+    let detrended_ncc = if det_denom > 1e-12 {
+        (d_num.total() / det_denom).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // 3x3 high-pass residual (I - box3x3(I)) removes planar ramps AND radial quadratic vignetting.
+    let mut hp_a = Vec::with_capacity((w - 2) * (h - 2));
+    let mut hp_b = Vec::with_capacity((w - 2) * (h - 2));
+    for y in 1..(h - 1) {
+        let r0 = (y - 1) * w;
+        let r1 = y * w;
+        let r2 = (y + 1) * w;
+        for x in 1..(w - 1) {
+            let avg_a = (a[r0 + x - 1]
+                + a[r0 + x]
+                + a[r0 + x + 1]
+                + a[r1 + x - 1]
+                + a[r1 + x]
+                + a[r1 + x + 1]
+                + a[r2 + x - 1]
+                + a[r2 + x]
+                + a[r2 + x + 1])
+                / 9.0;
+            let avg_b = (b[r0 + x - 1]
+                + b[r0 + x]
+                + b[r0 + x + 1]
+                + b[r1 + x - 1]
+                + b[r1 + x]
+                + b[r1 + x + 1]
+                + b[r2 + x - 1]
+                + b[r2 + x]
+                + b[r2 + x + 1])
+                / 9.0;
+            hp_a.push(a[r1 + x] - avg_a);
+            hp_b.push(b[r1 + x] - avg_b);
+        }
+    }
+    let high_pass_ncc = normalized_cross_correlation(&hp_a, &hp_b).unwrap_or(0.0);
+    (detrended_ncc, high_pass_ncc)
+}
+
+fn transform_rect(buf: &[f64], w: usize, h: usize, op: u8) -> (Vec<f64>, usize, usize) {
+    let (ow, oh) = if matches!(op, 1 | 3 | 6 | 7) {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    let mut out = vec![0.0_f64; ow * oh];
+    for y in 0..oh {
+        for x in 0..ow {
+            let (sx, sy) = match op {
+                0 => (x, y),
+                1 => (y, h - 1 - x),
+                2 => (w - 1 - x, h - 1 - y),
+                3 => (w - 1 - y, x),
+                4 => (w - 1 - x, y),
+                5 => (x, h - 1 - y),
+                6 => (y, x),
+                _ => (w - 1 - y, h - 1 - x),
+            };
+            out[y * ow + x] = buf[sy * w + sx];
+        }
+    }
+    (out, ow, oh)
+}
+
+fn compare_patches_dihedral_detailed(
     patch_a: &[f64],
     w_a: usize,
     h_a: usize,
     patch_b: &[f64],
     w_b: usize,
     h_b: usize,
-) -> Option<(&'static str, f64, u32)> {
+) -> Option<PatchComparisonMetrics> {
     if w_a == 0
         || h_a == 0
         || w_b == 0
@@ -668,40 +851,193 @@ pub fn compare_patches_dihedral(
     {
         return None;
     }
-    let grid_a = resample_patch_bilinear(patch_a, w_a, h_a, DUP_GRID, DUP_GRID);
-    let grid_b = resample_patch_bilinear(patch_b, w_b, h_b, DUP_GRID, DUP_GRID);
-    let hash_a = compute_dhash64(&grid_a, DUP_GRID, DUP_GRID);
 
-    let mut best_name = "identity";
+    let grid_a = resample_patch_area(patch_a, w_a, h_a, DUP_GRID, DUP_GRID);
+    let grid_b = resample_patch_area(patch_b, w_b, h_b, DUP_GRID, DUP_GRID);
+
+    let mut best_op = 0u8;
+    let mut best_dx = 0isize;
+    let mut best_dy = 0isize;
     let mut best_ncc = 0.0_f64;
     let mut best_abs_ncc = -1.0_f64;
-    let mut best_hamming = 64u32;
+    let mut best_sub_a: Vec<f64> = Vec::new();
+    let mut best_sub_b: Vec<f64> = Vec::new();
+    let mut best_sub_w = DUP_GRID;
+    let mut best_sub_h = DUP_GRID;
+
+    // Search all 8 dihedral orientations with small shift tolerance (±3 cells on 32x32 grid)
+    // so 4 px shifted duplicates are aligned before correlation and dHash evaluation.
+    let max_shift: isize = 3;
+    let mut sub_a_buf = Vec::with_capacity(DUP_GRID * DUP_GRID);
+    let mut sub_b_buf = Vec::with_capacity(DUP_GRID * DUP_GRID);
 
     for op in &DIHEDRAL_OPS {
         let tb = transform_square(&grid_b, DUP_GRID, op.code);
-        let ncc = normalized_cross_correlation(&grid_a, &tb)?;
-        let abs_ncc = det_fabs(ncc);
-        if abs_ncc > best_abs_ncc {
-            best_abs_ncc = abs_ncc;
-            best_ncc = ncc;
-            if ncc < 0.0 {
-                let neg_tb: Vec<f64> = tb.iter().map(|&v| -v).collect();
-                let hb = compute_dhash64(&neg_tb, DUP_GRID, DUP_GRID);
-                best_hamming = (hash_a ^ hb).count_ones();
-                best_name = op.inv_name;
-            } else {
-                let hb = compute_dhash64(&tb, DUP_GRID, DUP_GRID);
-                best_hamming = (hash_a ^ hb).count_ones();
-                best_name = op.name;
+        for dy in -max_shift..=max_shift {
+            let ay0 = dy.max(0) as usize;
+            let by0 = (-dy).max(0) as usize;
+            let sh = DUP_GRID - dy.unsigned_abs();
+            for dx in -max_shift..=max_shift {
+                let ax0 = dx.max(0) as usize;
+                let bx0 = (-dx).max(0) as usize;
+                let sw = DUP_GRID - dx.unsigned_abs();
+                sub_a_buf.clear();
+                sub_b_buf.clear();
+                for y in 0..sh {
+                    let ra = (ay0 + y) * DUP_GRID + ax0;
+                    let rb = (by0 + y) * DUP_GRID + bx0;
+                    sub_a_buf.extend_from_slice(&grid_a[ra..ra + sw]);
+                    sub_b_buf.extend_from_slice(&tb[rb..rb + sw]);
+                }
+                if let Some(ncc) = normalized_cross_correlation(&sub_a_buf, &sub_b_buf) {
+                    let abs_ncc = det_fabs(ncc);
+                    // Prefer zero-shift on ties
+                    let tie_bonus = if dx == 0 && dy == 0 { 1e-6 } else { 0.0 };
+                    if abs_ncc + tie_bonus > best_abs_ncc {
+                        best_abs_ncc = abs_ncc;
+                        best_ncc = ncc;
+                        best_op = op.code;
+                        best_dx = dx;
+                        best_dy = dy;
+                        best_sub_w = sw;
+                        best_sub_h = sh;
+                        best_sub_a.clear();
+                        best_sub_a.extend_from_slice(&sub_a_buf);
+                        best_sub_b.clear();
+                        best_sub_b.extend_from_slice(&sub_b_buf);
+                    }
+                }
             }
         }
     }
 
-    if best_abs_ncc >= 0.0 && best_ncc.is_finite() {
-        Some((best_name, best_ncc, best_hamming))
-    } else {
-        None
+    if best_abs_ncc < 0.0 || !best_ncc.is_finite() {
+        return None;
     }
+
+    // Refine at native resolution when dimensions match and are moderate (<= 160 px),
+    // giving exact 0-px alignment for 4 px shifted duplicates and unblurred high-pass detail.
+    let (mut eval_a, mut eval_b, mut eval_w, mut eval_h) =
+        (best_sub_a, best_sub_b, best_sub_w, best_sub_h);
+    let mut final_ncc = best_ncc;
+    if w_a <= 160 && h_a <= 160 && w_b <= 160 && h_b <= 160 {
+        let (tb_nat, tw, th) = transform_rect(patch_b, w_b, h_b, best_op);
+        if tw == w_a && th == h_a {
+            let est_dx = ((best_dx as f64) * (w_a as f64) / (DUP_GRID as f64)).round() as isize;
+            let est_dy = ((best_dy as f64) * (h_a as f64) / (DUP_GRID as f64)).round() as isize;
+            let max_nat_dx = (w_a / 6).min(12) as isize;
+            let max_nat_dy = (h_a / 6).min(12) as isize;
+            let mut nat_best_abs = -1.0_f64;
+            let mut nat_best_ncc = 0.0_f64;
+            let mut nat_best_shift = (0isize, 0isize);
+            let mut na_buf = Vec::with_capacity(w_a * h_a);
+            let mut nb_buf = Vec::with_capacity(w_a * h_a);
+            for oy in -2isize..=2 {
+                let ndy = est_dy + oy;
+                if ndy.abs() > max_nat_dy {
+                    continue;
+                }
+                let ay0 = ndy.max(0) as usize;
+                let by0 = (-ndy).max(0) as usize;
+                let sh = h_a - ndy.unsigned_abs();
+                if sh < 8 {
+                    continue;
+                }
+                for ox in -2isize..=2 {
+                    let ndx = est_dx + ox;
+                    if ndx.abs() > max_nat_dx {
+                        continue;
+                    }
+                    let ax0 = ndx.max(0) as usize;
+                    let bx0 = (-ndx).max(0) as usize;
+                    let sw = w_a - ndx.unsigned_abs();
+                    if sw < 8 {
+                        continue;
+                    }
+                    na_buf.clear();
+                    nb_buf.clear();
+                    for y in 0..sh {
+                        let ra = (ay0 + y) * w_a + ax0;
+                        let rb = (by0 + y) * w_a + bx0;
+                        na_buf.extend_from_slice(&patch_a[ra..ra + sw]);
+                        nb_buf.extend_from_slice(&tb_nat[rb..rb + sw]);
+                    }
+                    if let Some(ncc) = normalized_cross_correlation(&na_buf, &nb_buf) {
+                        let abs_n = det_fabs(ncc);
+                        if abs_n > nat_best_abs {
+                            nat_best_abs = abs_n;
+                            nat_best_ncc = ncc;
+                            nat_best_shift = (ndx, ndy);
+                        }
+                    }
+                }
+            }
+            if nat_best_abs > 0.0 {
+                let (ndx, ndy) = nat_best_shift;
+                let ay0 = ndy.max(0) as usize;
+                let by0 = (-ndy).max(0) as usize;
+                let ax0 = ndx.max(0) as usize;
+                let bx0 = (-ndx).max(0) as usize;
+                let sw = w_a - ndx.unsigned_abs();
+                let sh = h_a - ndy.unsigned_abs();
+                let mut fa_raw = Vec::with_capacity(sw * sh);
+                let mut fb_raw = Vec::with_capacity(sw * sh);
+                for y in 0..sh {
+                    let ra = (ay0 + y) * w_a + ax0;
+                    let rb = (by0 + y) * w_a + bx0;
+                    fa_raw.extend_from_slice(&patch_a[ra..ra + sw]);
+                    fb_raw.extend_from_slice(&tb_nat[rb..rb + sw]);
+                }
+                // Sanitize non-finite entries before detrended/HP/dHash checks
+                let fa = resample_patch_area(&fa_raw, sw, sh, sw, sh);
+                let fb = resample_patch_area(&fb_raw, sw, sh, sw, sh);
+                if nat_best_abs >= best_abs_ncc - 0.02 {
+                    final_ncc = nat_best_ncc;
+                }
+                eval_a = fa;
+                eval_b = fb;
+                eval_w = sw;
+                eval_h = sh;
+            }
+        }
+    }
+
+    let (detrended_ncc, high_pass_ncc) =
+        compute_detrended_and_hp_ncc(&eval_a, &eval_b, eval_w, eval_h);
+    let hash_a = compute_dhash64(&eval_a, eval_w, eval_h);
+    let op_spec = &DIHEDRAL_OPS[best_op as usize];
+    let (transform, dhash_hamming) = if final_ncc < 0.0 {
+        let neg_b: Vec<f64> = eval_b.iter().map(|&v| -v).collect();
+        let hash_b = compute_dhash64(&neg_b, eval_w, eval_h);
+        (op_spec.inv_name, (hash_a ^ hash_b).count_ones())
+    } else {
+        let hash_b = compute_dhash64(&eval_b, eval_w, eval_h);
+        (op_spec.name, (hash_a ^ hash_b).count_ones())
+    };
+
+    Some(PatchComparisonMetrics {
+        transform,
+        ncc: final_ncc,
+        detrended_ncc,
+        high_pass_ncc,
+        dhash_hamming,
+    })
+}
+
+/// Compare two image patches across all 8 dihedral rotations & flips (and grayscale
+/// contrast inversion) using area-averaged downsampling, shift-tolerant alignment,
+/// perceptual dHash, and NCC.
+/// Returns `(best_transform_name, best_signed_ncc, best_phash_hamming)`.
+pub fn compare_patches_dihedral(
+    patch_a: &[f64],
+    w_a: usize,
+    h_a: usize,
+    patch_b: &[f64],
+    w_b: usize,
+    h_b: usize,
+) -> Option<(&'static str, f64, u32)> {
+    let m = compare_patches_dihedral_detailed(patch_a, w_a, h_a, patch_b, w_b, h_b)?;
+    Some((m.transform, m.ncc, m.dhash_hamming))
 }
 
 fn crop_overlap_fraction(a: [u32; 4], b: [u32; 4]) -> f64 {
@@ -1370,16 +1706,19 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                     pb.patch_width,
                     pb.patch_height,
                 ) {
-                    if let Some((transform, ncc, hamming)) =
-                        compare_patches_dihedral(&da, wa, ha, &db, wb, hb)
-                    {
-                        if det_fabs(ncc) > 0.92 {
+                    if let Some(m) = compare_patches_dihedral_detailed(&da, wa, ha, &db, wb, hb) {
+                        let sign_consistent = if m.ncc >= 0.0 {
+                            m.detrended_ncc >= 0.80 && m.high_pass_ncc >= 0.50
+                        } else {
+                            m.detrended_ncc <= -0.80 && m.high_pass_ncc <= -0.50
+                        };
+                        if det_fabs(m.ncc) > 0.92 && m.dhash_hamming <= 16 && sign_consistent {
                             dup_matches.push(DuplicationMatch {
                                 panel_a: pa.panel_id.clone(),
                                 panel_b: pb.panel_id.clone(),
-                                transform: transform.into(),
-                                ncc,
-                                phash_hamming: hamming,
+                                transform: m.transform.into(),
+                                ncc: m.ncc,
+                                phash_hamming: m.dhash_hamming,
                             });
                             push_finding(
                                 &mut findings,
@@ -1387,8 +1726,8 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                                 AuditSeverity::Error,
                                 vec![pa.panel_id.clone(), pb.panel_id.clone()],
                                 format!(
-                                    "Potential accidental duplication between '{}' and '{}': NCC = {:.4} (transform={}, dHash_hamming={}).",
-                                    pa.panel_id, pb.panel_id, ncc, transform, hamming
+                                    "Potential accidental duplication between '{}' and '{}': NCC = {:.4}, detrended = {:.4}, hp = {:.4} (transform={}, dHash_hamming={}).",
+                                    pa.panel_id, pb.panel_id, m.ncc, m.detrended_ncc, m.high_pass_ncc, m.transform, m.dhash_hamming
                                 ),
                                 "Inspect both panels side-by-side and verify independent raw source images prior to journal screening.".into(),
                             );
@@ -2091,5 +2430,144 @@ mod tests {
         assert_eq!(a, b);
         assert!(a.contains("Nature Reporting Summary"));
         assert!(a.contains("Total Protein Normalization"));
+    }
+
+    #[test]
+    fn test_int009_independent_blots_and_vignettes_clean_4px_shift_caught() {
+        let make_panel = |id: &str, w: usize, h: usize, px: Vec<f64>| AuditPanel {
+            panel_id: id.into(),
+            label: id.into(),
+            modality: PanelModality::WesternBlot,
+            source_asset_id: Some(format!("src_{id}")),
+            raw_sha256_verified: true,
+            comparison_group_id: None,
+            inset_parent_id: None,
+            source_crop: None,
+            channels: Vec::new(),
+            quant: AuditQuantInfo {
+                is_quantitative: false,
+                background_method: None,
+                background_radius_px: None,
+                threshold_method: None,
+                zero_clamped_negatives: false,
+                saturated_pixel_count: None,
+                declared_bit_depth: None,
+            },
+            blot: None,
+            scale_bar: None,
+            gamma_disclosed_in_legend: false,
+            patch_width: Some(w),
+            patch_height: Some(h),
+            patch_pixels: Some(px),
+            patch_u16_pixels: None,
+            is_brightfield: false,
+        };
+
+        // 1. Two independent single-band blots with distinct high-frequency noise: must NOT flag INT-009
+        let (w, h) = (64usize, 64usize);
+        let mut s1 = 1001u32;
+        let mut s2 = 9009u32;
+        let next = |st: &mut u32| -> f64 {
+            *st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+            (((*st >> 16) as f64) / 65536.0) - 0.5
+        };
+        let mut blot_a = vec![0.0_f64; w * h];
+        let mut blot_b = vec![0.0_f64; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let dy = (y as f64) - 32.0;
+                let dx = (x as f64) - 32.0;
+                let band = 180.0 * (-(dy * dy) / 28.0 - (dx * dx) / 180.0).exp();
+                blot_a[y * w + x] = 220.0 - band + 8.0 * next(&mut s1);
+                blot_b[y * w + x] = 220.0 - band + 8.0 * next(&mut s2);
+            }
+        }
+        let rep_blots = run_integrity_audit(&IntegrityAuditInput {
+            journal_profile: JournalProfile::NaturePortfolio,
+            strict_cvd: false,
+            panels: vec![
+                make_panel("blot_a", w, h, blot_a),
+                make_panel("blot_b", w, h, blot_b),
+            ],
+            technical_spec: None,
+            is_brightfield: false,
+        });
+        assert!(
+            rep_blots.duplication_matches.is_empty(),
+            "independent single-band blots must not trigger INT-009: {:?}",
+            rep_blots.duplication_matches
+        );
+
+        // 2. Two independent vignetted fields with distinct noise/texture: must NOT flag INT-009
+        let mut vig_a = vec![0.0_f64; w * h];
+        let mut vig_b = vec![0.0_f64; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let r2 = ((x as f64) - 32.0).powi(2) + ((y as f64) - 32.0).powi(2);
+                let vig = 200.0 * (-r2 / 900.0).exp();
+                vig_a[y * w + x] = vig + 10.0 * next(&mut s1);
+                vig_b[y * w + x] = vig + 10.0 * next(&mut s2);
+            }
+        }
+        let rep_vig = run_integrity_audit(&IntegrityAuditInput {
+            journal_profile: JournalProfile::NaturePortfolio,
+            strict_cvd: false,
+            panels: vec![
+                make_panel("vig_a", w, h, vig_a),
+                make_panel("vig_b", w, h, vig_b),
+            ],
+            technical_spec: None,
+            is_brightfield: false,
+        });
+        assert!(
+            rep_vig.duplication_matches.is_empty(),
+            "independent vignetted fields must not trigger INT-009: {:?}",
+            rep_vig.duplication_matches
+        );
+
+        // 3. Textured field duplicated with a 4-px shift: MUST be caught by INT-009
+        let (bw, bh) = (72usize, 72usize);
+        let mut big = vec![0.0_f64; bw * bh];
+        let mut st = 5555u32;
+        let mut blobs = Vec::new();
+        for _ in 0..24 {
+            let cx = 6.0 + (next(&mut st) + 0.5) * 60.0;
+            let cy = 6.0 + (next(&mut st) + 0.5) * 60.0;
+            let rad = 3.0 + (next(&mut st) + 0.5) * 5.0;
+            let amp = 40.0 + (next(&mut st) + 0.5) * 80.0;
+            blobs.push((cx, cy, rad * rad, amp));
+        }
+        for y in 0..bh {
+            for x in 0..bw {
+                let mut v = 30.0 + 4.0 * next(&mut st);
+                for &(cx, cy, r2, amp) in &blobs {
+                    let d2 = ((x as f64) - cx).powi(2) + ((y as f64) - cy).powi(2);
+                    v += amp * (-d2 / r2).exp();
+                }
+                big[y * bw + x] = v;
+            }
+        }
+        let mut p1 = vec![0.0_f64; w * h];
+        let mut p2 = vec![0.0_f64; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                p1[y * w + x] = big[y * bw + x];
+                p2[y * w + x] = big[(y + 4) * bw + (x + 4)];
+            }
+        }
+        let rep_shift = run_integrity_audit(&IntegrityAuditInput {
+            journal_profile: JournalProfile::NaturePortfolio,
+            strict_cvd: false,
+            panels: vec![
+                make_panel("shift_a", w, h, p1),
+                make_panel("shift_b", w, h, p2),
+            ],
+            technical_spec: None,
+            is_brightfield: false,
+        });
+        assert!(
+            !rep_shift.duplication_matches.is_empty(),
+            "4-px shifted duplicate MUST be caught by INT-009"
+        );
     }
 }

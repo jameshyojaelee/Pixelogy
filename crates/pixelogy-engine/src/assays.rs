@@ -1029,6 +1029,12 @@ pub struct ScratchWoundSeriesReport {
     pub front_velocity_um_per_h: f64,
     pub area_closure_rate_um2_per_h: f64,
     pub linear_fit_r_squared: f64,
+    /// Detected scratch-wound orientation (`true` = horizontal gap running along X; `false` = vertical along Y).
+    #[serde(default)]
+    pub is_horizontal: bool,
+    /// Detected wound span along its primary length axis at `t = 0` (pixels).
+    #[serde(default)]
+    pub wound_length_px: f64,
     pub timepoints: Vec<WoundTimepointMetrics>,
 }
 
@@ -1091,6 +1097,10 @@ pub fn quantify_scratch_wound_series_with_masks(
     let mut frame_masks = Vec::with_capacity(frames.len());
     let mut initial_area: usize = 0;
     let mut initial_wound_mask = vec![false; n];
+    let mut is_horizontal = false;
+    let mut length_min = 0usize;
+    let mut length_max = height.saturating_sub(1);
+    let mut wound_length_px = height as f64;
     let px_um2 = params.pixel_size_um * params.pixel_size_um;
 
     for (t_idx, frame) in frames.iter().enumerate() {
@@ -1106,39 +1116,65 @@ pub fn quantify_scratch_wound_series_with_masks(
         let mut active_labels = vec![false; (count as usize) + 1];
 
         if t_idx == 0 {
-            // Select the central scratch-wound component at t=0 (closest to horizontal center & largest vertical span)
+            // Select the central scratch-wound component at t=0 supporting BOTH vertical and horizontal scratches
             let mut best_label = 0u32;
             let mut best_score = 0.0_f64;
+            let mut best_bounds = (
+                0usize,
+                width.saturating_sub(1),
+                0usize,
+                height.saturating_sub(1),
+            );
             if count > 0 {
-                let mut stats: Vec<(usize, f64, usize, usize)> =
-                    vec![(0, 0.0, height, 0); (count as usize) + 1];
+                // (area, sum_x, sum_y, x_min, x_max, y_min, y_max)
+                let mut stats: Vec<(usize, f64, f64, usize, usize, usize, usize)> =
+                    vec![(0, 0.0, 0.0, width, 0, height, 0); (count as usize) + 1];
                 for y in 0..height {
                     for x in 0..width {
                         let l = labels[y * width + x] as usize;
                         if l > 0 {
-                            stats[l].0 += 1;
-                            stats[l].1 += x as f64;
-                            if y < stats[l].2 {
-                                stats[l].2 = y;
+                            let st = &mut stats[l];
+                            st.0 += 1;
+                            st.1 += x as f64;
+                            st.2 += y as f64;
+                            if x < st.3 {
+                                st.3 = x;
                             }
-                            if y > stats[l].3 {
-                                stats[l].3 = y;
+                            if x > st.4 {
+                                st.4 = x;
+                            }
+                            if y < st.5 {
+                                st.5 = y;
+                            }
+                            if y > st.6 {
+                                st.6 = y;
                             }
                         }
                     }
                 }
                 let mid_x = (width as f64) * 0.5;
-                for (l, &(area, sum_x, y_min, y_max)) in stats.iter().enumerate().skip(1) {
+                let mid_y = (height as f64) * 0.5;
+                for (l, &(area, sum_x, sum_y, x_min, x_max, y_min, y_max)) in
+                    stats.iter().enumerate().skip(1)
+                {
                     if area == 0 {
                         continue;
                     }
                     let cx = sum_x / (area as f64);
-                    let dist_center = det_fabs(cx - mid_x) / (width as f64);
+                    let cy = sum_y / (area as f64);
+                    let dist_center_x = det_fabs(cx - mid_x) / (width as f64);
+                    let dist_center_y = det_fabs(cy - mid_y) / (height as f64);
+                    let x_span = (x_max.saturating_sub(x_min) + 1) as f64;
                     let y_span = (y_max.saturating_sub(y_min) + 1) as f64;
-                    let score = (area as f64) * (y_span / (height as f64)) / (0.25 + dist_center);
+                    let vert_score =
+                        (area as f64) * (y_span / (height as f64)) / (0.25 + dist_center_x);
+                    let horiz_score =
+                        (area as f64) * (x_span / (width as f64)) / (0.25 + dist_center_y);
+                    let score = vert_score.max(horiz_score);
                     if score > best_score {
                         best_score = score;
                         best_label = l as u32;
+                        best_bounds = (x_min, x_max, y_min, y_max);
                     }
                 }
             }
@@ -1150,6 +1186,23 @@ pub fn quantify_scratch_wound_series_with_masks(
             active_labels[best_label as usize] = true;
             for i in 0..n {
                 initial_wound_mask[i] = labels[i] == best_label;
+            }
+            let (x_min, x_max, y_min, y_max) = best_bounds;
+            let x_span = x_max.saturating_sub(x_min) + 1;
+            let y_span = y_max.saturating_sub(y_min) + 1;
+            is_horizontal = if x_span != y_span {
+                x_span > y_span
+            } else {
+                (x_span as f64) / (width as f64) > (y_span as f64) / (height as f64)
+            };
+            if is_horizontal {
+                length_min = x_min;
+                length_max = x_max;
+                wound_length_px = (x_span.max(1)) as f64;
+            } else {
+                length_min = y_min;
+                length_max = y_max;
+                wound_length_px = (y_span.max(1)) as f64;
             }
         } else {
             // For t > 0, include ALL cleaned gap components intersecting the t=0 wound footprint
@@ -1163,21 +1216,40 @@ pub fn quantify_scratch_wound_series_with_masks(
         }
 
         let mut wound_area_px = 0usize;
-        let mut row_widths = Vec::with_capacity(height);
         let mut frame_mask = vec![0u8; n];
-        for y in 0..height {
-            let mut row_w = 0usize;
-            for x in 0..width {
-                let idx = y * width + x;
-                let l = labels[idx] as usize;
-                if l > 0 && active_labels[l] {
-                    row_w += 1;
-                    frame_mask[idx] = 1;
-                }
+        for i in 0..n {
+            let l = labels[i] as usize;
+            if l > 0 && active_labels[l] {
+                wound_area_px += 1;
+                frame_mask[i] = 1;
             }
-            wound_area_px += row_w;
-            row_widths.push(row_w as f64);
         }
+
+        let cross_widths: Vec<f64> = if is_horizontal {
+            let mut cols = Vec::with_capacity(length_max.saturating_sub(length_min) + 1);
+            for x in length_min..=length_max {
+                let mut col_h = 0usize;
+                for y in 0..height {
+                    if frame_mask[y * width + x] != 0 {
+                        col_h += 1;
+                    }
+                }
+                cols.push(col_h as f64);
+            }
+            cols
+        } else {
+            let mut rows = Vec::with_capacity(length_max.saturating_sub(length_min) + 1);
+            for y in length_min..=length_max {
+                let mut row_w = 0usize;
+                for x in 0..width {
+                    if frame_mask[y * width + x] != 0 {
+                        row_w += 1;
+                    }
+                }
+                rows.push(row_w as f64);
+            }
+            rows
+        };
         frame_masks.push(frame_mask);
 
         if t_idx == 0 {
@@ -1188,8 +1260,8 @@ pub fn quantify_scratch_wound_series_with_masks(
             }
             initial_area = wound_area_px;
         }
-        let mean_width_px = (wound_area_px as f64) / (height as f64);
-        let (_, width_std_px) = mean_std_f64(&row_widths).unwrap_or((mean_width_px, 0.0));
+        let mean_width_px = (wound_area_px as f64) / wound_length_px.max(1.0);
+        let (_, width_std_px) = mean_std_f64(&cross_widths).unwrap_or((mean_width_px, 0.0));
         let pct_closure =
             (100.0 * (1.0 - (wound_area_px as f64) / (initial_area as f64))).clamp(-100.0, 100.0);
 
@@ -1270,6 +1342,8 @@ pub fn quantify_scratch_wound_series_with_masks(
             front_velocity_um_per_h: front_vel_px * params.pixel_size_um,
             area_closure_rate_um2_per_h: area_rate_um2,
             linear_fit_r_squared: r2,
+            is_horizontal,
+            wound_length_px,
             timepoints,
         },
         frame_masks,
@@ -1414,5 +1488,58 @@ mod tests {
             rep.front_velocity_px_per_h
         );
         assert!(rep.linear_fit_r_squared > 0.95);
+    }
+
+    #[test]
+    fn test_scratch_wound_horizontal_orientation_width() {
+        // Non-square 160x80 image with a HORIZONTAL scratch wound of height 20 px across the
+        // full 160-px width (closing by 2 px/frame = 1 px/frame per front -> v = 0.5 px/h at dt=2h).
+        let (w, h) = (160usize, 80usize);
+        let mut frames = Vec::new();
+        for t in 0..4usize {
+            let half_gap = 10usize - t;
+            let mut img = vec![0.0_f64; w * h];
+            for y in 0..h {
+                let in_gap = y >= (40 - half_gap) && y < (40 + half_gap);
+                for x in 0..w {
+                    img[y * w + x] = if in_gap {
+                        50.0
+                    } else if (x + y) % 2 == 0 {
+                        220.0
+                    } else {
+                        20.0
+                    };
+                }
+            }
+            frames.push(img);
+        }
+        let refs: Vec<&[f64]> = frames.iter().map(|v| v.as_slice()).collect();
+        let rep = quantify_scratch_wound_series(
+            &refs,
+            w,
+            h,
+            &ScratchWoundParams {
+                texture_half_window_px: 3,
+                pixel_size_um: 1.0,
+                dt_hours: 1.0,
+                locked_texture_threshold: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            rep.is_horizontal,
+            "horizontal wound must be detected as is_horizontal=true"
+        );
+        assert!(
+            rep.wound_length_px > 120.0 && rep.wound_length_px <= (w as f64),
+            "wound_length_px must track horizontal span (~{w}), got {}",
+            rep.wound_length_px
+        );
+        // True initial width is ~20 px (not area / height = 40 px!)
+        let w0 = rep.timepoints[0].mean_width_px;
+        assert!(
+            (w0 - 20.0).abs() < 6.0,
+            "horizontal wound width should be ~20 px (area/width), got {w0}"
+        );
     }
 }

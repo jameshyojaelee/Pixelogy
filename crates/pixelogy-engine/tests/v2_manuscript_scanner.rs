@@ -1006,9 +1006,9 @@ fn test_native_wasm_golden_sha256_parity_fixture() {
     assert_eq!(report_1.summary.vertical_splice_seams, 1);
     assert_eq!(report_1.splice_seams[0].coordinate, 48);
 
-    // Pin exact Native <-> WASM 0-bit golden provenance SHA-256 digest
+    // Pin exact Native <-> WASM 0-bit golden provenance SHA-256 digest (binds PARAMS_V1 per D3-46)
     assert_eq!(
         report_1.provenance_sha256,
-        "9d00bf928d70e4ba8f5989cb742e973cb649f63ebaad42398da510f4f34ee1e6"
+        "02786f096141fbbe71daf29f4f3456916f9b947ca8073d05d38ebb545b9a8d48"
     );
 }

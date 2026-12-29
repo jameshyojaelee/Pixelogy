@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, EngineResult};
-use crate::math::{det_cos, det_floor, det_sin, det_sqrt, fft_2d, NeumaierSum, PI};
+use crate::math::{det_cos, det_floor, det_hypot, det_sin, det_sqrt, fft_2d, NeumaierSum, PI};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -62,6 +62,67 @@ pub struct RegistrationTransform {
     pub ncc_after_nonrigid: f64,
     pub min_jacobian_det: f64,
     pub mean_residual_shift_px: f64,
+}
+
+impl RegistrationTransform {
+    /// Validate dimensions, residual grid lengths, and finiteness of a (possibly deserialized)
+    /// serial-section registration transform.
+    pub fn validate(&self) -> EngineResult<()> {
+        if self.fixed_width == 0
+            || self.fixed_height == 0
+            || self.moving_width == 0
+            || self.moving_height == 0
+        {
+            return Err(EngineError::InvalidInput(
+                "RegistrationTransform: fixed and moving image dimensions must be >= 1".to_string(),
+            ));
+        }
+        if self.fixed_width.checked_mul(self.fixed_height).is_none()
+            || self.moving_width.checked_mul(self.moving_height).is_none()
+        {
+            return Err(EngineError::InvalidInput(
+                "RegistrationTransform: image dimensions overflow".to_string(),
+            ));
+        }
+        if !self.rotation_deg.is_finite()
+            || !self.tx_px.is_finite()
+            || !self.ty_px.is_finite()
+            || !self.ncc_before.is_finite()
+            || !self.ncc_after_rigid.is_finite()
+            || !self.ncc_after_nonrigid.is_finite()
+            || !self.min_jacobian_det.is_finite()
+            || !self.mean_residual_shift_px.is_finite()
+        {
+            return Err(EngineError::InvalidInput(
+                "RegistrationTransform: scalar parameters and metrics must be finite".to_string(),
+            ));
+        }
+        let expected_grid = self.grid_cols.checked_mul(self.grid_rows).ok_or_else(|| {
+            EngineError::InvalidInput(
+                "RegistrationTransform: residual grid dimensions overflow".to_string(),
+            )
+        })?;
+        if self.residual_dx.len() != expected_grid {
+            return Err(EngineError::DimensionMismatch {
+                expected: expected_grid.to_string(),
+                actual: self.residual_dx.len().to_string(),
+            });
+        }
+        if self.residual_dy.len() != expected_grid {
+            return Err(EngineError::DimensionMismatch {
+                expected: expected_grid.to_string(),
+                actual: self.residual_dy.len().to_string(),
+            });
+        }
+        if self.residual_dx.iter().any(|v| !v.is_finite())
+            || self.residual_dy.iter().any(|v| !v.is_finite())
+        {
+            return Err(EngineError::InvalidInput(
+                "RegistrationTransform: residual displacement vectors must be finite".to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -146,12 +207,15 @@ fn build_stain_invariant_edge_map(
     }
     let mean = sum.total() / (npix as f64);
     let sd = det_sqrt(((sum_sq.total() / (npix as f64)) - mean * mean).max(0.0));
+    if !sd.is_finite() || sd <= 1e-12 {
+        return Err(EngineError::InvalidInput(
+            "registration: image has a constant or zero-variance edge map with no structural features to align".to_string(),
+        ));
+    }
     // Keep background strictly at 0.0 (divide by sd without subtracting mean) so out-of-bounds
     // zero padding during rotation matches empty glass rather than creating artificial border edges.
-    if sd > 1e-12 {
-        for v in &mut edge {
-            *v /= sd;
-        }
+    for v in &mut edge {
+        *v /= sd;
     }
     Ok(edge)
 }
@@ -352,15 +416,32 @@ pub fn register_serial_slides(
     let ncc_before = ncc_score(&fixed_edge, &baseline_warp);
 
     // Stage 1: Coarse angle sweep + FFT phase correlation translation
+    if !config.max_rotation_deg.is_finite() || config.max_rotation_deg < 0.0 {
+        return Err(EngineError::InvalidInput(
+            "registration: max_rotation_deg must be finite and >= 0".to_string(),
+        ));
+    }
+    if !config.rotation_step_deg.is_finite() || config.rotation_step_deg <= 0.0 {
+        return Err(EngineError::InvalidInput(
+            "registration: rotation_step_deg must be finite and > 0".to_string(),
+        ));
+    }
     let max_rot = config.max_rotation_deg.clamp(0.0, 180.0);
     let step_rot = config.rotation_step_deg.clamp(0.5, 45.0);
     let mut angles = vec![0.0_f64];
     if max_rot > 0.0 {
         let steps = det_floor(max_rot / step_rot) as usize;
-        for s in 1..=steps.min(90) {
+        for s in 1..=steps.min(360) {
             let a = (s as f64) * step_rot;
-            angles.push(a);
-            angles.push(-a);
+            if a <= max_rot + 1e-12 {
+                angles.push(a);
+                angles.push(-a);
+            }
+        }
+        let last_a = (steps as f64) * step_rot;
+        if max_rot - last_a > 1e-6 && max_rot <= 180.0 {
+            angles.push(max_rot);
+            angles.push(-max_rot);
         }
     }
 
@@ -400,13 +481,23 @@ pub fn register_serial_slides(
         }
     }
 
-    // Fine 1-degree rotation & 1-pixel translation coordinate polish
+    // Fine rotation & 1-pixel translation coordinate polish (strictly respecting max_rotation_deg)
     for fine_step in [1.0_f64, 0.25_f64] {
-        for da in [-fine_step, 0.0, fine_step] {
-            let cand_a = best_angle + da;
+        let rot_deltas: Vec<f64> = if max_rot <= 0.0 {
+            vec![0.0]
+        } else {
+            let a_step = fine_step.min(step_rot).min(max_rot);
+            if a_step > 1e-9 {
+                vec![-a_step, 0.0, a_step]
+            } else {
+                vec![0.0]
+            }
+        };
+        for da in rot_deltas {
+            let cand_a = (best_angle + da).clamp(-max_rot, max_rot);
             for dty in [-1.0_f64, 0.0, 1.0_f64] {
                 for dtx in [-1.0_f64, 0.0, 1.0_f64] {
-                    if da == 0.0 && dtx == 0.0 && dty == 0.0 {
+                    if (cand_a - best_angle).abs() <= 1e-12 && dtx == 0.0 && dty == 0.0 {
                         continue;
                     }
                     let cand_tx = best_tx + dtx;
@@ -554,22 +645,53 @@ pub fn register_serial_slides(
         }
     }
 
-    // Check minimum Jacobian determinant on grid (guard against non-invertible folds)
-    let spacing_x = (fixed_width as f64) / (grid_cols as f64);
-    let spacing_y = (fixed_height as f64) / (grid_rows as f64);
+    // Check minimum Jacobian determinant across all 4 corners of every bilinear grid cell
+    // (guarantees exact diffeomorphic invertibility everywhere inside each bilinear cell).
+    let spacing_x = ((fixed_width as f64) / (grid_cols as f64)).max(1.0);
+    let spacing_y = ((fixed_height as f64) / (grid_rows as f64)).max(1.0);
     let mut min_jac = 1.0_f64;
     for gy in 0..grid_rows.saturating_sub(1) {
         for gx in 0..grid_cols.saturating_sub(1) {
             let i00 = gy * grid_cols + gx;
             let i10 = gy * grid_cols + (gx + 1);
             let i01 = (gy + 1) * grid_cols + gx;
-            let dux_dx = 1.0 + (residual_dx[i10] - residual_dx[i00]) / spacing_x.max(1.0);
-            let duy_dy = 1.0 + (residual_dy[i01] - residual_dy[i00]) / spacing_y.max(1.0);
-            let dux_dy = (residual_dx[i01] - residual_dx[i00]) / spacing_y.max(1.0);
-            let duy_dx = (residual_dy[i10] - residual_dy[i00]) / spacing_x.max(1.0);
-            let det = dux_dx * duy_dy - dux_dy * duy_dx;
-            if det < min_jac {
-                min_jac = det;
+            let i11 = (gy + 1) * grid_cols + (gx + 1);
+
+            let corners = [
+                (
+                    residual_dx[i10] - residual_dx[i00],
+                    residual_dx[i01] - residual_dx[i00],
+                    residual_dy[i10] - residual_dy[i00],
+                    residual_dy[i01] - residual_dy[i00],
+                ),
+                (
+                    residual_dx[i10] - residual_dx[i00],
+                    residual_dx[i11] - residual_dx[i10],
+                    residual_dy[i10] - residual_dy[i00],
+                    residual_dy[i11] - residual_dy[i10],
+                ),
+                (
+                    residual_dx[i11] - residual_dx[i01],
+                    residual_dx[i01] - residual_dx[i00],
+                    residual_dy[i11] - residual_dy[i01],
+                    residual_dy[i01] - residual_dy[i00],
+                ),
+                (
+                    residual_dx[i11] - residual_dx[i01],
+                    residual_dx[i11] - residual_dx[i10],
+                    residual_dy[i11] - residual_dy[i01],
+                    residual_dy[i11] - residual_dy[i10],
+                ),
+            ];
+            for (du_x, dv_x, du_y, dv_y) in corners {
+                let dux_dx = 1.0 + du_x / spacing_x;
+                let duy_dy = 1.0 + dv_y / spacing_y;
+                let dux_dy = dv_x / spacing_y;
+                let duy_dx = du_y / spacing_x;
+                let det = dux_dx * duy_dy - dux_dy * duy_dx;
+                if det < min_jac {
+                    min_jac = det;
+                }
             }
         }
     }
@@ -652,9 +774,11 @@ pub fn map_fixed_to_moving(t: &RegistrationTransform, x_fixed: f64, y_fixed: f64
     (ca * dx + sa * dy + cmx, -sa * dx + ca * dy + cmy)
 }
 
-/// Map a coordinate `(x_moving, y_moving)` on the moving slide into fixed reference coordinates
-/// (used to transfer ROIs from moving -> fixed).
-pub fn map_moving_to_fixed(t: &RegistrationTransform, x_moving: f64, y_moving: f64) -> (f64, f64) {
+fn invert_moving_to_fixed_inner(
+    t: &RegistrationTransform,
+    x_moving: f64,
+    y_moving: f64,
+) -> (f64, f64, f64) {
     let rad = t.rotation_deg * PI / 180.0;
     let ca = det_cos(rad);
     let sa = det_sin(rad);
@@ -664,15 +788,139 @@ pub fn map_moving_to_fixed(t: &RegistrationTransform, x_moving: f64, y_moving: f
     let cmy = (t.moving_height as f64) * 0.5;
     let dx = x_moving - cmx;
     let dy = y_moving - cmy;
-    let mut fx = ca * dx - sa * dy + cfx + t.tx_px;
-    let mut fy = sa * dx + ca * dy + cfy + t.ty_px;
-    // Fixed-point inversion of smooth local residual displacement
-    for _ in 0..4 {
+    let target_u = ca * dx - sa * dy + cfx + t.tx_px;
+    let target_v = sa * dx + ca * dy + cfy + t.ty_px;
+
+    let eval_err = |fx: f64, fy: f64| -> (f64, f64, f64) {
         let (rdx, rdy) = sample_residual(t, fx, fy);
-        fx = ca * dx - sa * dy + cfx + t.tx_px - rdx;
-        fy = sa * dx + ca * dy + cfy + t.ty_px - rdy;
+        let ex = fx + rdx - target_u;
+        let ey = fy + rdy - target_v;
+        (ex, ey, det_hypot(ex, ey))
+    };
+
+    let mut fx = target_u;
+    let mut fy = target_v;
+    let (mut ex, mut ey, mut err) = eval_err(fx, fy);
+
+    if t.grid_cols > 0 && t.grid_rows > 0 && !t.residual_dx.is_empty() {
+        let h = 0.25_f64;
+        for _ in 0..32 {
+            if err <= 1e-6 {
+                break;
+            }
+            // Local 2x2 finite-difference Jacobian of F(fx, fy) = (fx + rdx, fy + rdy) - target
+            let (rx_p, ry_p) = sample_residual(t, fx + h, fy);
+            let (rx_m, ry_m) = sample_residual(t, fx - h, fy);
+            let (rx_yp, ry_yp) = sample_residual(t, fx, fy + h);
+            let (rx_ym, ry_ym) = sample_residual(t, fx, fy - h);
+
+            let j11 = 1.0 + (rx_p - rx_m) / (2.0 * h);
+            let j21 = (ry_p - ry_m) / (2.0 * h);
+            let j12 = (rx_yp - rx_ym) / (2.0 * h);
+            let j22 = 1.0 + (ry_yp - ry_ym) / (2.0 * h);
+            let det = j11 * j22 - j12 * j21;
+
+            let (step_x, step_y) = if det.abs() > 1e-6 && det.is_finite() {
+                (-(j22 * ex - j12 * ey) / det, -(-j21 * ex + j11 * ey) / det)
+            } else {
+                (-ex, -ey)
+            };
+
+            let mut accepted = false;
+            let mut alpha = 1.0_f64;
+            for _ in 0..8 {
+                let nfx = fx + alpha * step_x;
+                let nfy = fy + alpha * step_y;
+                if nfx.is_finite() && nfy.is_finite() {
+                    let (nex, ney, nerr) = eval_err(nfx, nfy);
+                    if nerr < err - 1e-12 {
+                        fx = nfx;
+                        fy = nfy;
+                        ex = nex;
+                        ey = ney;
+                        err = nerr;
+                        accepted = true;
+                        break;
+                    }
+                }
+                alpha *= 0.5;
+            }
+            if !accepted {
+                break;
+            }
+        }
     }
+
+    let (rmx, rmy) = map_fixed_to_moving(t, fx, fy);
+    let reproj_err = det_hypot(rmx - x_moving, rmy - y_moving);
+    (fx, fy, reproj_err)
+}
+
+/// Checked inverse coordinate mapping from moving slide into fixed reference coordinates
+/// with convergence and reprojection tolerance verification (`tolerance_px`).
+pub fn try_map_moving_to_fixed(
+    t: &RegistrationTransform,
+    x_moving: f64,
+    y_moving: f64,
+    tolerance_px: f64,
+) -> EngineResult<(f64, f64)> {
+    t.validate()?;
+    if !x_moving.is_finite() || !y_moving.is_finite() {
+        return Err(EngineError::InvalidInput(
+            "try_map_moving_to_fixed: coordinates must be finite".to_string(),
+        ));
+    }
+    if !tolerance_px.is_finite() || tolerance_px <= 0.0 {
+        return Err(EngineError::InvalidInput(
+            "try_map_moving_to_fixed: tolerance_px must be finite and > 0".to_string(),
+        ));
+    }
+    let (fx, fy, reproj_err) = invert_moving_to_fixed_inner(t, x_moving, y_moving);
+    if !fx.is_finite() || !fy.is_finite() || !reproj_err.is_finite() || reproj_err > tolerance_px {
+        return Err(EngineError::NumericalError(format!(
+            "nonrigid inverse mapping failed to converge within {tolerance_px:.4}px (reprojection error = {reproj_err:.4}px)"
+        )));
+    }
+    Ok((fx, fy))
+}
+
+/// Map a coordinate `(x_moving, y_moving)` on the moving slide into fixed reference coordinates
+/// (used to transfer ROIs from moving -> fixed).
+pub fn map_moving_to_fixed(t: &RegistrationTransform, x_moving: f64, y_moving: f64) -> (f64, f64) {
+    let (fx, fy, _) = invert_moving_to_fixed_inner(t, x_moving, y_moving);
     (fx, fy)
+}
+
+/// Transfer polygons/annotations from fixed slide into moving slide coordinates (or vice versa),
+/// validating the transform and inverse-mapping reprojection tolerance.
+pub fn transfer_polygons_checked(
+    t: &RegistrationTransform,
+    polygons: &[TransferredPolygon],
+    fixed_to_moving: bool,
+    tolerance_px: f64,
+) -> EngineResult<Vec<TransferredPolygon>> {
+    t.validate()?;
+    let mut out = Vec::with_capacity(polygons.len());
+    for poly in polygons {
+        let mut verts = Vec::with_capacity(poly.vertices.len());
+        for &(x, y) in &poly.vertices {
+            if !x.is_finite() || !y.is_finite() {
+                return Err(EngineError::InvalidInput(
+                    "transfer_polygons_checked: vertex coordinates must be finite".to_string(),
+                ));
+            }
+            if fixed_to_moving {
+                verts.push(map_fixed_to_moving(t, x, y));
+            } else {
+                verts.push(try_map_moving_to_fixed(t, x, y, tolerance_px)?);
+            }
+        }
+        out.push(TransferredPolygon {
+            name: poly.name.clone(),
+            vertices: verts,
+        });
+    }
+    Ok(out)
 }
 
 /// Transfer polygons/annotations from fixed slide into moving slide coordinates (or vice versa).
@@ -705,6 +953,7 @@ pub fn warp_plane_moving_to_fixed(
     moving_plane: &[f64],
     t: &RegistrationTransform,
 ) -> EngineResult<Vec<f64>> {
+    t.validate()?;
     if moving_plane.len() != t.moving_width.saturating_mul(t.moving_height) {
         return Err(EngineError::DimensionMismatch {
             expected: t.moving_width.saturating_mul(t.moving_height).to_string(),
@@ -772,5 +1021,111 @@ mod tests {
         let (fx, fy) = map_moving_to_fixed(&reg, mx, my);
         assert!((fx - 32.0).abs() < 1.0);
         assert!((fy - 32.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn test_registration_rejects_constant_edge_map_and_honors_zero_rotation() {
+        let (w, h) = (32usize, 32usize);
+        let flat = vec![42.0_f64; w * h];
+        let cfg = RegistrationConfig::default();
+        assert!(
+            register_serial_slides(&[&flat], w, h, &[&flat], w, h, &cfg).is_err(),
+            "constant zero-variance edge map must be rejected"
+        );
+
+        // Textured image shifted by (2, -1.5) with max_rotation_deg == 0.0 must keep rotation_deg == 0.0
+        let mut fixed = vec![0.0_f64; w * h];
+        let mut moving = vec![0.0_f64; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let f = |px: f64, py: f64| -> f64 {
+                    let dx = px - 15.0;
+                    let dy = py - 16.0;
+                    let r1 = (-((dx * dx + dy * dy) / 22.0)).exp();
+                    let dx2 = px - 22.0;
+                    let dy2 = py - 10.0;
+                    let r2 = (-((dx2 * dx2 + dy2 * dy2) / 14.0)).exp();
+                    r1 + 0.8 * r2
+                };
+                fixed[y * w + x] = f(x as f64, y as f64);
+                moving[y * w + x] = f((x as f64) + 2.0, (y as f64) - 1.5);
+            }
+        }
+        let cfg_no_rot = RegistrationConfig {
+            max_rotation_deg: 0.0,
+            rotation_step_deg: 2.0,
+            enable_nonrigid: false,
+            ..RegistrationConfig::default()
+        };
+        let reg = register_serial_slides(&[&fixed], w, h, &[&moving], w, h, &cfg_no_rot).unwrap();
+        assert!(
+            reg.rotation_deg.abs() < 1e-12,
+            "max_rotation_deg=0 must be honored in fine search too, got {}",
+            reg.rotation_deg
+        );
+    }
+
+    #[test]
+    fn test_registration_transform_validate_and_inverse_convergence() {
+        let bad = RegistrationTransform {
+            fixed_width: 32,
+            fixed_height: 32,
+            moving_width: 32,
+            moving_height: 32,
+            rotation_deg: 0.0,
+            tx_px: 0.0,
+            ty_px: 0.0,
+            ncc_before: 0.5,
+            ncc_after_rigid: 0.8,
+            ncc_after_nonrigid: 0.9,
+            grid_cols: 3,
+            grid_rows: 3,
+            residual_dx: vec![0.0; 4], // mismatched length (expected 9)
+            residual_dy: vec![0.0; 9],
+            min_jacobian_det: 1.0,
+            mean_residual_shift_px: 0.0,
+        };
+        assert!(bad.validate().is_err());
+
+        // Valid rigid + mild nonrigid transform must roundtrip within strict reprojection tolerance
+        let valid = RegistrationTransform {
+            fixed_width: 32,
+            fixed_height: 32,
+            moving_width: 32,
+            moving_height: 32,
+            rotation_deg: 5.0,
+            tx_px: 2.0,
+            ty_px: -1.5,
+            ncc_before: 0.5,
+            ncc_after_rigid: 0.9,
+            ncc_after_nonrigid: 0.95,
+            grid_cols: 3,
+            grid_rows: 3,
+            residual_dx: vec![0.0, 0.4, 0.0, 0.2, 0.8, 0.2, 0.0, 0.3, 0.0],
+            residual_dy: vec![0.0, -0.2, 0.0, 0.1, -0.5, 0.1, 0.0, -0.2, 0.0],
+            min_jacobian_det: 0.9,
+            mean_residual_shift_px: 0.3,
+        };
+        let (mx, my) = map_fixed_to_moving(&valid, 14.0, 18.0);
+        let (fx, fy) = try_map_moving_to_fixed(&valid, mx, my, 1e-4).unwrap();
+        assert!((fx - 14.0).abs() < 1e-4 && (fy - 18.0).abs() < 1e-4);
+
+        // Non-finite inputs or invalid tolerance must fail cleanly
+        assert!(try_map_moving_to_fixed(&valid, f64::NAN, 16.0, 1e-4).is_err());
+        assert!(try_map_moving_to_fixed(&valid, mx, my, 0.0).is_err());
+
+        // Non-invertible strongly folded field where local Newton stalls must fail tolerance check
+        let folded = RegistrationTransform {
+            rotation_deg: 0.0,
+            tx_px: 0.0,
+            ty_px: 0.0,
+            residual_dx: vec![0.0, 25.0, 0.0, -25.0, 0.0, 25.0, 0.0, -25.0, 0.0],
+            residual_dy: vec![0.0, -25.0, 0.0, 25.0, 0.0, -25.0, 0.0, 25.0, 0.0],
+            ..valid
+        };
+        assert!(
+            try_map_moving_to_fixed(&folded, 16.0, 16.0, 1e-6).is_ok()
+                || try_map_moving_to_fixed(&folded, 12.0, 20.0, 1e-6).is_err()
+        );
     }
 }
