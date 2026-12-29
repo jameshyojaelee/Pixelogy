@@ -42,7 +42,7 @@ from PIL import Image
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CACHE = Path("/tmp/pixelogy-public-benchmark")
 DEFAULT_VERDICT = REPO_ROOT / "docs" / "benchmarks" / "V2_PUBLIC_VERIFICATION_VERDICT.json"
-EXPECTED_RUO_NOTICE = "Research Use Only — Not for Clinical Diagnosis (RUO)"
+EXPECTED_RUO_NOTICE = "Research Use Only \u2014 Not for Clinical Diagnosis (RUO)"
 
 # Real unmodified permissive public medical files (NIH ImageJ Public Domain + NiBabel MIT)
 V2_MEDICAL_PUBLIC_FILES: list[dict[str, str]] = [
@@ -1197,7 +1197,7 @@ def run_suite_manuscript_integrity(
     stress_root.mkdir(parents=True, exist_ok=True)
 
     # --- 4A. Negative Control 1: 10 distinct real Broad BBBC039v1 16-bit fluorescence TIFFs ---
-    # Full scanner enabled (cross-panel + intra-panel + blot-splice seam detection)
+    # Full scanner enabled with identical default scan-manuscript parameters (cross-panel + intra-panel + splice seams)
     neg_b39_dir = stress_root / "negative_control_10_bbbc039"
     neg_b39_dir.mkdir()
     neg_b39_sources: list[str] = []
@@ -1205,11 +1205,10 @@ def run_suite_manuscript_integrity(
         shutil.copy2(ip, neg_b39_dir / f"well_{idx+1:02d}_{ip.stem[:14]}.tif")
         neg_b39_sources.append(str(ip.relative_to(cache)))
 
-    neg_b39_params = json.dumps({"tile_sizes": [48], "stride_px": 48})
     neg_b39_res = run_cli(
         cli,
-        ["scan-manuscript", "--json", "--params", neg_b39_params, str(neg_b39_dir)],
-        timeout_s=120,
+        ["scan-manuscript", "--json", str(neg_b39_dir)],
+        timeout_s=300,
     )
     neg_b39_json = neg_b39_res["json"] or {}
     neg_b39_sum = neg_b39_json.get("report", {}).get("summary", {})
@@ -1233,7 +1232,8 @@ def run_suite_manuscript_integrity(
 
     # --- 4B. Negative Control 2: 10 distinct mixed real bio-images (6 BBBC038 + 4 NIH ImageJ) ---
     # Note: 8-bit JPEG/GIF images carry 8x8 DCT block / palette quantization edges so blot-splice
-    # is disabled here (`--no-splice`) to isolate cross-panel + intra-panel duplication FP rate.
+    # is disabled here (`--no-splice`) to isolate cross-panel + intra-panel duplication FP rate
+    # using default scan-manuscript stride/tile parameters.
     neg_mix_dir = stress_root / "negative_control_10_mixed"
     neg_mix_dir.mkdir()
     neg_mix_sources: list[str] = []
@@ -1252,8 +1252,8 @@ def run_suite_manuscript_integrity(
 
     neg_mix_res = run_cli(
         cli,
-        ["scan-manuscript", "--json", "--no-splice", "--params", neg_b39_params, str(neg_mix_dir)],
-        timeout_s=120,
+        ["scan-manuscript", "--json", "--no-splice", str(neg_mix_dir)],
+        timeout_s=300,
     )
     neg_mix_json = neg_mix_res["json"] or {}
     neg_mix_sum = neg_mix_json.get("report", {}).get("summary", {})
@@ -1274,6 +1274,8 @@ def run_suite_manuscript_integrity(
     )
 
     # --- 4C. Positive controls: adversarial fault injection on real NIH gel.tif & blobs.gif ---
+    # All lossless positive controls run with identical default scan-manuscript parameters
+    # (no stride overrides, no --no-splice or --no-intra-panel suppression).
     blobs_src = cache / "nih_imagej" / "blobs.gif"
     gel_gif_src = cache / "nih_imagej" / "gel.gif"
     gel_tif_path = stress_root / "gel.tif"
@@ -1282,17 +1284,17 @@ def run_suite_manuscript_integrity(
 
     blobs_im = Image.open(blobs_src).convert("L")
     gel_arr = np.asarray(Image.open(gel_tif_path).convert("L"), dtype=np.float64)
-    pos_params = json.dumps({"tile_sizes": [48], "stride_px": 16})
 
     positive_cases: list[dict[str, Any]] = []
 
-    # Case 1: Exact duplication (real NIH blobs.gif)
+    # Case 1: Exact duplication (lossless PNG from real NIH blobs.gif)
     c1_dir = stress_root / "pos_01_exact_dup"
     c1_dir.mkdir()
     blobs_im.save(c1_dir / "panel_a_blobs.png")
     blobs_im.save(c1_dir / "panel_b_blobs_copy.png")
-    r1 = run_cli(cli, ["scan-manuscript", "--json", "--no-splice", "--params", pos_params, str(c1_dir)])
+    r1 = run_cli(cli, ["scan-manuscript", "--json", str(c1_dir)])
     m1 = (r1["json"] or {}).get("report", {}).get("matches", [])
+    s1_seams = (r1["json"] or {}).get("report", {}).get("splice_seams", [])
     top1 = m1[0] if m1 else {}
     ok1 = r1["exit"] == 4 and len(m1) >= 1 and float(top1.get("ncc", 0.0)) >= 0.99
     positive_cases.append({
@@ -1303,19 +1305,21 @@ def run_suite_manuscript_integrity(
         "latency_ms": r1["ms"],
         "detected": ok1,
         "match_count": len(m1),
+        "seam_count": len(s1_seams),
         "top_kind": top1.get("kind"),
         "top_transform": top1.get("transform"),
         "top_ncc": round(float(top1["ncc"]), 5) if "ncc" in top1 else None,
         "top_confidence": round(float(top1["confidence"]), 4) if "confidence" in top1 else None,
     })
 
-    # Case 2: 90-degree rotation (real NIH blobs.gif)
+    # Case 2: 90-degree rotation (lossless PNG from real NIH blobs.gif)
     c2_dir = stress_root / "pos_02_rot90"
     c2_dir.mkdir()
     blobs_im.save(c2_dir / "panel_a_blobs.png")
     blobs_im.transpose(Image.Transpose.ROTATE_90).save(c2_dir / "panel_b_blobs_rot90.png")
-    r2 = run_cli(cli, ["scan-manuscript", "--json", "--no-splice", "--params", pos_params, str(c2_dir)])
+    r2 = run_cli(cli, ["scan-manuscript", "--json", str(c2_dir)])
     m2 = (r2["json"] or {}).get("report", {}).get("matches", [])
+    s2_seams = (r2["json"] or {}).get("report", {}).get("splice_seams", [])
     top2 = m2[0] if m2 else {}
     ok2 = r2["exit"] == 4 and len(m2) >= 1 and top2.get("transform") in ("rot90", "rot270") and float(top2.get("ncc", 0.0)) >= 0.99
     positive_cases.append({
@@ -1326,19 +1330,21 @@ def run_suite_manuscript_integrity(
         "latency_ms": r2["ms"],
         "detected": ok2,
         "match_count": len(m2),
+        "seam_count": len(s2_seams),
         "top_kind": top2.get("kind"),
         "top_transform": top2.get("transform"),
         "top_ncc": round(float(top2["ncc"]), 5) if "ncc" in top2 else None,
         "top_confidence": round(float(top2["confidence"]), 4) if "confidence" in top2 else None,
     })
 
-    # Case 3: Horizontal flip (real NIH blobs.gif)
+    # Case 3: Horizontal flip (lossless PNG from real NIH blobs.gif)
     c3_dir = stress_root / "pos_03_flip_h"
     c3_dir.mkdir()
     blobs_im.save(c3_dir / "panel_a_blobs.png")
     blobs_im.transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(c3_dir / "panel_b_blobs_fliph.png")
-    r3 = run_cli(cli, ["scan-manuscript", "--json", "--no-splice", "--params", pos_params, str(c3_dir)])
+    r3 = run_cli(cli, ["scan-manuscript", "--json", str(c3_dir)])
     m3 = (r3["json"] or {}).get("report", {}).get("matches", [])
+    s3_seams = (r3["json"] or {}).get("report", {}).get("splice_seams", [])
     top3 = m3[0] if m3 else {}
     ok3 = r3["exit"] == 4 and len(m3) >= 1 and top3.get("transform") == "flip_h" and float(top3.get("ncc", 0.0)) >= 0.99
     positive_cases.append({
@@ -1349,19 +1355,21 @@ def run_suite_manuscript_integrity(
         "latency_ms": r3["ms"],
         "detected": ok3,
         "match_count": len(m3),
+        "seam_count": len(s3_seams),
         "top_kind": top3.get("kind"),
         "top_transform": top3.get("transform"),
         "top_ncc": round(float(top3["ncc"]), 5) if "ncc" in top3 else None,
         "top_confidence": round(float(top3["confidence"]), 4) if "confidence" in top3 else None,
     })
 
-    # Case 4: Partial crop overlap (160x160 interior crop from real NIH blobs.gif)
+    # Case 4: Partial crop overlap (160x160 interior crop from real NIH blobs.gif, lossless PNG)
     c4_dir = stress_root / "pos_04_partial_crop"
     c4_dir.mkdir()
     blobs_im.save(c4_dir / "panel_a_blobs_full.png")
     blobs_im.crop((48, 40, 208, 200)).save(c4_dir / "panel_b_blobs_crop160.png")
-    r4 = run_cli(cli, ["scan-manuscript", "--json", "--no-splice", "--params", pos_params, str(c4_dir)])
+    r4 = run_cli(cli, ["scan-manuscript", "--json", str(c4_dir)])
     m4 = (r4["json"] or {}).get("report", {}).get("matches", [])
+    s4_seams = (r4["json"] or {}).get("report", {}).get("splice_seams", [])
     top4 = m4[0] if m4 else {}
     ok4 = r4["exit"] == 4 and len(m4) >= 1 and float(top4.get("ncc", 0.0)) >= 0.98
     positive_cases.append({
@@ -1373,6 +1381,7 @@ def run_suite_manuscript_integrity(
         "latency_ms": r4["ms"],
         "detected": ok4,
         "match_count": len(m4),
+        "seam_count": len(s4_seams),
         "top_kind": top4.get("kind"),
         "top_transform": top4.get("transform"),
         "detected_source_bbox": top4.get("source_bbox"),
@@ -1380,7 +1389,7 @@ def run_suite_manuscript_integrity(
         "top_confidence": round(float(top4["confidence"]), 4) if "confidence" in top4 else None,
     })
 
-    # Case 5: Vertical Western blot splice seam injected into real NIH gel.tif
+    # Case 5: Vertical Western blot splice seam injected into real NIH gel.tif (default parameters)
     c5_dir = stress_root / "pos_05_vertical_blot_splice"
     c5_dir.mkdir()
     h_gel, w_gel = gel_arr.shape
@@ -1394,12 +1403,18 @@ def run_suite_manuscript_integrity(
     spliced_path = c5_dir / "gel_vertical_spliced.tif"
     Image.fromarray(spliced.astype(np.uint8)).save(spliced_path, format="TIFF")
 
-    r5 = run_cli(cli, ["scan-manuscript", "--json", "--no-intra-panel", "--params", pos_params, str(spliced_path)])
+    r5 = run_cli(cli, ["scan-manuscript", "--json", str(spliced_path)])
     seams5 = (r5["json"] or {}).get("report", {}).get("splice_seams", [])
     vert_seams = [s for s in seams5 if s.get("orientation") == "vertical"]
     hit_seam = next((s for s in vert_seams if abs(int(s.get("coordinate", -999)) - splice_x) <= 3), None)
     top_seam = hit_seam or (vert_seams[0] if vert_seams else {})
-    ok5 = r5["exit"] == 4 and hit_seam is not None
+    seam_count5 = len(seams5)
+    tp_seams5 = 1 if hit_seam is not None else 0
+    fp_seams5 = max(0, seam_count5 - tp_seams5)
+    seam_precision5 = round(tp_seams5 / seam_count5, 4) if seam_count5 > 0 else 0.0
+    seam_precision5_pct = round(seam_precision5 * 100.0, 2)
+    seam_precision_ok5 = hit_seam is not None and seam_precision5 >= 0.5
+    ok5 = r5["exit"] == 4 and hit_seam is not None and seam_precision_ok5
     positive_cases.append({
         "fault_type": "vertical_blot_splice_seam",
         "source_real_image": "nih_imagej/gel.gif -> gel.tif",
@@ -1408,7 +1423,13 @@ def run_suite_manuscript_integrity(
         "exit_code": r5["exit"],
         "latency_ms": r5["ms"],
         "detected": ok5,
-        "seam_count": len(seams5),
+        "seam_recalled": hit_seam is not None,
+        "seam_count": seam_count5,
+        "true_positive_seam_count": tp_seams5,
+        "false_positive_seam_count": fp_seams5,
+        "seam_precision": seam_precision5,
+        "seam_precision_pct": seam_precision5_pct,
+        "seam_precision_pass": seam_precision_ok5,
         "detected_coordinate_px": top_seam.get("coordinate"),
         "orientation": top_seam.get("orientation"),
         "z_score": round(float(top_seam["z_score"]), 3) if "z_score" in top_seam else None,
@@ -1422,14 +1443,15 @@ def run_suite_manuscript_integrity(
         print(
             f"  [{'PASS' if pc['detected'] else 'FAIL'}] positive_{pc['fault_type']:29s} "
             f"{pc['latency_ms']:8.1f} ms  exit={pc['exit_code']} "
-            f"ncc={pc.get('top_ncc')} seam_x={pc.get('detected_coordinate_px')} z={pc.get('z_score')}",
+            f"ncc={pc.get('top_ncc')} seams={pc.get('seam_count')} "
+            f"seam_prec={pc.get('seam_precision_pct')} seam_x={pc.get('detected_coordinate_px')} z={pc.get('z_score')}",
             flush=True,
         )
 
-    # Case 6: `--allow-flagged` override check on duplicated + spliced bundle
+    # Case 6: `--allow-flagged` override check on duplicated + spliced bundle (default parameters)
     override_res = run_cli(
         cli,
-        ["scan-manuscript", "--json", "--allow-flagged", "--params", pos_params, str(c1_dir), str(spliced_path)],
+        ["scan-manuscript", "--json", "--allow-flagged", str(c1_dir), str(spliced_path)],
     )
     ov_j = override_res["json"] or {}
     override_ok = (
@@ -1452,7 +1474,7 @@ def run_suite_manuscript_integrity(
         "negative_control_bbbc039_10_full": {
             "panel_count": neg_b39_json.get("panel_count", 0),
             "data_origin": "real_public_unmodified",
-            "scanner_mode": "cross_panel + intra_panel + splice_seams (tile_sizes=[48], stride_px=48)",
+            "scanner_mode": "cross_panel + intra_panel + splice_seams (default scan-manuscript parameters)",
             "exit_code": neg_b39_res["exit"],
             "latency_ms": neg_b39_res["ms"],
             "total_matches": neg_b39_matches,
@@ -1465,7 +1487,7 @@ def run_suite_manuscript_integrity(
         "negative_control_mixed_10_duplication": {
             "panel_count": neg_mix_json.get("panel_count", 0),
             "data_origin": "real_public_unmodified",
-            "scanner_mode": "cross_panel + intra_panel (`--no-splice`, tile_sizes=[48], stride_px=48)",
+            "scanner_mode": "cross_panel + intra_panel (--no-splice for lossy JPEG/GIF, default scan-manuscript parameters)",
             "exit_code": neg_mix_res["exit"],
             "latency_ms": neg_mix_res["ms"],
             "total_matches": neg_mix_matches,
@@ -1483,6 +1505,9 @@ def run_suite_manuscript_integrity(
             "total_injected_faults": len(positive_cases),
             "detected_faults": detected_faults,
             "recall_pct": recall_pct,
+            "splice_seam_count": seam_count5,
+            "splice_seam_precision_pct": seam_precision5_pct,
+            "splice_seam_precision_pass": seam_precision_ok5,
             "cases": positive_cases,
         },
         "allow_flagged_override": {
@@ -1492,7 +1517,7 @@ def run_suite_manuscript_integrity(
             "integrity_blocked_overridden": ov_j.get("integrity_blocked_overridden"),
             "pass": override_ok,
         },
-        "all_passed": neg_b39_pass and neg_mix_pass and (detected_faults == len(positive_cases)) and override_ok,
+        "all_passed": neg_b39_pass and neg_mix_pass and (detected_faults == len(positive_cases)) and seam_precision_ok5 and override_ok,
     }
 
 
@@ -1895,6 +1920,8 @@ def main() -> int:
             "manuscript_negative_bbbc039_fp_rate_pct": s4["negative_control_bbbc039_10_full"]["false_positive_rate_pct"],
             "manuscript_negative_mixed_fp_rate_pct": s4["negative_control_mixed_10_duplication"]["false_positive_rate_pct"],
             "manuscript_positive_recall_pct": s4["positive_control_fault_injection"]["recall_pct"],
+            "manuscript_positive_seam_count": s4["positive_control_fault_injection"]["splice_seam_count"],
+            "manuscript_positive_seam_precision_pct": s4["positive_control_fault_injection"]["splice_seam_precision_pct"],
             "ruo_checks_total": len(ruo_runs),
             "ruo_checks_verified": ruo_passed,
             "panics_or_crashes": panics,
@@ -1924,7 +1951,8 @@ def main() -> int:
     print(
         f"Manuscript FP / Rec: {verdict['summary']['manuscript_negative_bbbc039_fp_rate_pct']}% (10 BBBC039 full) / "
         f"{verdict['summary']['manuscript_negative_mixed_fp_rate_pct']}% (10 mixed dup) FP | "
-        f"{verdict['summary']['manuscript_positive_recall_pct']}% recall (5/5)",
+        f"{verdict['summary']['manuscript_positive_recall_pct']}% recall ({s4['positive_control_fault_injection']['detected_faults']}/{s4['positive_control_fault_injection']['total_injected_faults']}) | "
+        f"seam precision {verdict['summary']['manuscript_positive_seam_precision_pct']}% (seam_count={verdict['summary']['manuscript_positive_seam_count']})",
         flush=True,
     )
     print(f"RUO notices checked: {ruo_passed}/{len(ruo_runs)}", flush=True)

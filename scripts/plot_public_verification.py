@@ -202,7 +202,7 @@ def plot_gt_accuracy(verdict: dict, records: list[dict], out_dir: Path) -> Path:
     ax1.set_ylim(0, lim39)
     ax1.set_xlabel("Human-Annotated Ground Truth Nuclei (Broad BBBC039)")
     ax1.set_ylabel("Pixelogy Predicted Nuclei (Pure-Rust Watershed)")
-    ax1.set_title("A. Broad BBBC039v1 — 16-bit Hoechst Fluorescence", loc="left", pad=10)
+    ax1.set_title("A. Broad BBBC039v1: 16-bit Hoechst Fluorescence", loc="left", pad=10)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
     box39 = (
@@ -241,7 +241,7 @@ def plot_gt_accuracy(verdict: dict, records: list[dict], out_dir: Path) -> Path:
     ax2.set_ylim(0, lim38)
     ax2.set_xlabel("Human-Annotated Ground Truth Nuclei (Broad BBBC038)")
     ax2.set_ylabel("Pixelogy Predicted Nuclei (Pure-Rust Classical)")
-    ax2.set_title("B. Broad BBBC038v1 — 670 Multi-Modal Wet-Lab Images", loc="left", pad=10)
+    ax2.set_title("B. Broad BBBC038v1: 670 Multi-Modal Wet-Lab Images", loc="left", pad=10)
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
     box38 = (

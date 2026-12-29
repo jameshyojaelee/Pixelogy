@@ -8,7 +8,7 @@
  *   Beat times below are local (film time minus INTRO):
  *   - 0.0-3.0s:   Click one gland. Find the rest. (Full-bleed H-DAB lit at frame 0 + 8px similarity ripple)
  *   - 3.0-5.5s:   Outline it in one click. (Smart Tissue Wand cyan contour draw)
- *   - 5.5-9.0s:   Measure from the margin out. (Exact signed distance rings + 388 segmented nuclei pop)
+ *   - 5.5-9.0s:   Measure from the margin out. (6 concentric signed distance bands, exact EDT)
  *   - 9.0-12.5s:  Separate stains. Score tissue. (Optical wipe: RGB -> isolated DAB OD -> 4-tier positivity)
  *   - 12.5-16.0s: From tissue to single cells. (BPAE fluorescent puncta -> BBBC039 U2OS nuclei + k-NN graph)
  *   - 16.0-19.0s: Display != Quantification (Demo 16-bit blot brightness sweep + locked area + HiLo magenta)
@@ -17,7 +17,7 @@
  *   - 25.0-28.0s: Pixelogy / Blots. Cells. Slides. Figures. One app. / Free. Local. MIT. (racks out to intro frame 0)
  *
  * Outputs:
- *   - /Users/hyojaelee/Downloads/pixelogy-commercial.mp4  (30.75s 1080p60 18 Mbps BT.709 H.264 +faststart for X)
+ *   - ~/Downloads/pixelogy-commercial.mp4                 (30.75s 1080p60 18 Mbps BT.709 H.264 +faststart for X)
  *   - assets/pixelogy-commercial.webp                     (15.5s high-impact full-keyframe WebP for GitHub README)
  *   - assets/pixelogy-commercial-poster.png               (1920x1080 lit opening hero poster)
  *   - /tmp/pixelogy-commercial-v3/contact-sheet.png       (20-frame 4x5 QC contact sheet)

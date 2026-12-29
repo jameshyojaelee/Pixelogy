@@ -84,6 +84,15 @@ jobs:
           }
           versions['apps/desktop/src-tauri/Cargo.toml'] = deskMatch[1];
 
+          const pluginCargo = fs.readFileSync('crates/tauri-plugin-pixelogy/Cargo.toml', 'utf8');
+          const pluginPkg = pluginCargo.split(/^\[/m).find((s) => s.startsWith('package]')) || '';
+          const pluginMatch = pluginPkg.match(/^\s*version\s*=\s*"([^"]+)"/m);
+          if (!pluginMatch) {
+            console.error('Could not find [package] version in crates/tauri-plugin-pixelogy/Cargo.toml');
+            process.exit(1);
+          }
+          versions['crates/tauri-plugin-pixelogy/Cargo.toml'] = pluginMatch[1];
+
           const expected = versions['package.json'];
           let ok = true;
           for (const [file, ver] of Object.entries(versions)) {
@@ -157,6 +166,7 @@ jobs:
         run: |
           mkdir -p apps/web/dist
           cargo deny --manifest-path apps/desktop/src-tauri/Cargo.toml check licenses
+          cargo deny --manifest-path crates/tauri-plugin-pixelogy/Cargo.toml --config apps/desktop/src-tauri/deny.toml check licenses
           cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 
@@ -280,7 +290,7 @@ jobs:
           file ./pixelogy-hpc | grep -qi "static"
           ./pixelogy-hpc --version
           ./pixelogy-hpc scan-manuscript --help >/dev/null
-          tar -czf pixelogy-hpc-linux-x64.tar.gz pixelogy-hpc
+          tar -czf pixelogy-hpc-linux-x64.tar.gz pixelogy-hpc LICENSE NOTICE
 
       - name: Upload HPC CLI artifact
         uses: actions/upload-artifact@v4
