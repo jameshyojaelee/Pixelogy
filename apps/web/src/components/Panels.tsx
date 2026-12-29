@@ -60,6 +60,9 @@ function keymap({ u, v }: Props): [string, string, () => void][] {
       ['Reviewer #2', '', () => u.setPanel('Reviewer #2')],
       ['Figure composer', '', () => u.setPanel('Figure composer')],
       ['RecipeV1 · Python / IJM', '', () => u.setPanel('Recipe inspector')],
+      ['Import .roi/.zip/.geojson', '', u.open],
+      ['Export Fiji (.roi/.zip)', '', () => void v.exportFijiRois()],
+      ['Export QuPath (.geojson)', '', v.exportQuPathGeoJson],
     )
   return actions
 }
@@ -117,7 +120,7 @@ function Shortcuts(props: Props) {
   )
 }
 function Palette(props: Props) {
-  const { u } = props
+  const { u, v } = props
   const [filter, search] = useState(''),
     [index, choose] = useState(0)
   const list = useRef<HTMLDivElement>(null)
@@ -172,6 +175,42 @@ function Palette(props: Props) {
           }}
         />
       </label>
+      {v && (
+        <div className="row" style={{ flexWrap: 'wrap' }} aria-label="ROI import and export">
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => {
+              u.setPanel(undefined)
+              u.open()
+            }}
+          >
+            Import .roi/.zip/.geojson
+          </button>
+          <button
+            type="button"
+            className="secondary"
+            disabled={!v.s.rois.length}
+            onClick={() => {
+              u.setPanel(undefined)
+              void v.exportFijiRois()
+            }}
+          >
+            Export Fiji (.roi/.zip)
+          </button>
+          <button
+            type="button"
+            className="secondary"
+            disabled={!v.s.rois.length}
+            onClick={() => {
+              u.setPanel(undefined)
+              v.exportQuPathGeoJson()
+            }}
+          >
+            Export QuPath (.geojson)
+          </button>
+        </div>
+      )}
       <div className="results" ref={list}>
         {options.map(([label, key], i) => (
           <button

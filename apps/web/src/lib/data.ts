@@ -63,32 +63,23 @@ import { detect as fallbackDetect, roiMask, wells } from './measure'
 import { syntheticFallback } from './syntheticFallback'
 import { extractVideoFramesFromBlob, isSupportedVideoFile } from './video'
 import { base64ToBytes, invokeOpenImagePath, osiVaultReadBytes } from './desktop-bridge'
+import { importRoiFile, type InteropRoi, type RoiFileKind } from './roi-interop'
 
-export function readRoi(buffer: ArrayBuffer, d: Dataset): Roi {
-  const v = new DataView(buffer)
-  if (buffer.byteLength < 64 || v.getUint32(0) !== 0x496f7574) throw Error('Invalid ImageJ ROI')
-  const type = v.getUint8(6)
-  if (![1, 2, 3].includes(type))
-    throw Error('Only rectangle, oval and line ImageJ regions can be imported in this view.')
-  const line = type === 3
-  const x = line ? Math.round(v.getFloat32(18)) : v.getUint16(10),
-    y = line ? Math.round(v.getFloat32(22)) : v.getUint16(8)
-  const w = (line ? Math.round(v.getFloat32(26)) : v.getUint16(14)) - x,
-    h = (line ? Math.round(v.getFloat32(30)) : v.getUint16(12)) - y
-  if (
-    ![x, y, w, h].every(Number.isFinite) ||
-    x < 0 ||
-    y < 0 ||
-    x + w > d.width ||
-    y + h > d.height ||
-    x >= d.width ||
-    y >= d.height ||
-    x + w < 0 ||
-    y + h < 0 ||
-    (!line && (w <= 0 || h <= 0))
-  )
-    throw Error('ROI lies outside the source image')
-  return { x, y, w, h, kind: line ? 'Line' : type === 1 ? 'Rectangle' : 'Oval' }
+export async function readRoiFile(
+  bytes: Uint8Array,
+  kind: RoiFileKind,
+  d: Pick<Dataset, 'width' | 'height'>,
+): Promise<{ rois: InteropRoi[]; skipped: number; message: string }> {
+  if (kind !== 'qupath') {
+    const ready = await ensureWasmReady()
+    if (!ready) throw Error('ImageJ/Fiji ROI decoder requires WebAssembly support.')
+  }
+  return importRoiFile(bytes, kind, d)
+}
+
+export async function readRoi(buffer: ArrayBuffer, d: Pick<Dataset, 'width' | 'height'>): Promise<InteropRoi[]> {
+  const result = await readRoiFile(new Uint8Array(buffer), 'fiji-roi', d)
+  return result.rois
 }
 
 let wasmReadyPromise: Promise<boolean> | null = null

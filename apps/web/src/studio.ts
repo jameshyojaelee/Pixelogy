@@ -57,6 +57,7 @@ import {
 } from '@pixelogy/data'
 import {
   clamp,
+  download,
   effectivePixelSize,
   extraModes,
   initial,
@@ -83,9 +84,15 @@ import {
   openPathFromPlugin,
   openRealSample,
   openSource,
-  readRoi,
+  readRoiFile,
   type WasmAnalysisSnapshot,
 } from './lib/data'
+import {
+  exportRoisToFiji,
+  exportRoisToQuPathGeoJson,
+  roiFileKind,
+  type InteropRoi,
+} from './lib/roi-interop'
 
 export type Tool = Roi['kind'] | 'Select' | 'Pan' | 'Brush'
 export type Tab = 'Display' | 'Analysis' | 'ROIs'
@@ -312,7 +319,7 @@ export function useStudio() {
     [],
   )
   const [bridge, setBridge] = useState(0)
-  const [imported, setImported] = useState<Roi>()
+  const [imported, setImported] = useState<InteropRoi[]>()
   const [pendingAssay, setPendingAssay] = useState<{ mode: AnyMode; subMode: string } | null>(null)
   const [checkUpdatesOnStartup, setCheckUpdatesOnStartupState] = useState<boolean>(() =>
     readCheckUpdatesOnStartup(undefined, isTauriDesktop()),
@@ -493,11 +500,19 @@ export function useStudio() {
       setPanel(undefined)
       setBusy(true)
       try {
-        if (source instanceof File && /\.roi$/i.test(source.name)) {
-          if (!data) throw Error('Open the matching image before importing a region.')
-          const buffer = await source.arrayBuffer()
-          if (ticket === loadId.current) setImported(readRoi(buffer, data))
-          return
+        if (source instanceof File) {
+          let cachedBytes: Uint8Array | undefined
+          const getBytes = async () => (cachedBytes ??= new Uint8Array(await source.arrayBuffer()))
+          const kind = await roiFileKind(source.name, getBytes)
+          if (kind) {
+            if (!data) throw Error('Open the matching image before importing regions.')
+            const result = await readRoiFile(await getBytes(), kind, data)
+            if (ticket === loadId.current) {
+              setImported(result.rois)
+              notify(result.message)
+            }
+            return
+          }
         }
         const d = typeof source === 'number' ? await openFixture(source) : await openSource(source)
         if (ticket === loadId.current) show(d)
@@ -618,14 +633,24 @@ export function useStudio() {
       setPanel(undefined)
       setBusy(true)
       try {
-        const lower = (displayName || filePath).toLowerCase()
-        if (lower.endsWith('.roi')) {
-          if (!data) throw Error('Open the matching image before importing a region.')
+        const targetName = displayName || filePath
+        if (/\.(roi|zip|geojson)$/i.test(targetName)) {
           const raw = await osiVaultReadBytes(filePath)
-          if (!raw) throw Error('Unable to read ROI file from vault.')
-          const bytes = base64ToBytes(raw.bytesBase64)
-          if (ticket === loadId.current) setImported(readRoi(bytes.slice().buffer, data))
-          return
+          if (raw) {
+            const bytes = base64ToBytes(raw.bytesBase64)
+            const kind = await roiFileKind(targetName, async () => bytes)
+            if (kind) {
+              if (!data) throw Error('Open the matching image before importing regions.')
+              const result = await readRoiFile(bytes, kind, data)
+              if (ticket === loadId.current) {
+                setImported(result.rois)
+                notify(result.message)
+              }
+              return
+            }
+          } else if (/\.(roi|geojson)$/i.test(targetName)) {
+            throw Error('Unable to read ROI file from vault.')
+          }
         }
         const loaded = await openPathFromPlugin(filePath, displayName)
         const finalDoc = preferredMode ? { ...loaded, mode: preferredMode } : loaded
@@ -1170,12 +1195,57 @@ export function useSession(u: Studio, source: Dataset) {
   const plot = () => u.setQuant(true)
 
   useEffect(() => {
-    if (u.imported) {
-      rois([...s.rois, u.imported])
+    if (u.imported?.length) {
+      rois([...s.rois, ...u.imported])
       u.setImported(undefined)
       setTab('ROIs')
     }
   }, [u.imported])
+
+  const exportFijiRois = useCallback(async () => {
+    if (!s.rois.length) {
+      u.notify('Draw or import at least one ROI before exporting.')
+      return
+    }
+    try {
+      const { bytes, extension, count } = await exportRoisToFiji(s.rois as InteropRoi[])
+      const stem = d.name.replace(/\.[^.]+$/, '') || 'pixelogy'
+      const filename = extension === '.roi' ? `${stem}.roi` : `${stem}-RoiSet.zip`
+      download(
+        filename,
+        new Blob([bytes.slice()], {
+          type: extension === '.zip' ? 'application/zip' : 'application/octet-stream',
+        }),
+      )
+      u.notify(`Exported ${count} ROI${count === 1 ? '' : 's'} as Fiji ${extension}`)
+    } catch (e) {
+      u.notify('Fiji ROI export failed: ' + (e instanceof Error ? e.message : String(e)))
+    }
+  }, [s.rois, d.name, u])
+
+  const exportQuPathGeoJson = useCallback(() => {
+    if (!s.rois.length) {
+      u.notify('Draw or import at least one ROI before exporting.')
+      return
+    }
+    try {
+      const collection = exportRoisToQuPathGeoJson(s.rois as InteropRoi[])
+      if (!collection.features.length) {
+        u.notify('No exportable ROIs found.')
+        return
+      }
+      const stem = d.name.replace(/\.[^.]+$/, '') || 'pixelogy'
+      download(
+        `${stem}.geojson`,
+        new Blob([JSON.stringify(collection, null, 2)], { type: 'application/geo+json' }),
+      )
+      u.notify(
+        `Exported ${collection.features.length} ROI${collection.features.length === 1 ? '' : 's'} as QuPath GeoJSON`,
+      )
+    } catch (e) {
+      u.notify('QuPath GeoJSON export failed: ' + (e instanceof Error ? e.message : String(e)))
+    }
+  }, [s.rois, d.name, u])
 
   useEffect(() => {
     function key(e: KeyboardEvent) {
@@ -1279,133 +1349,18 @@ export function useSession(u: Studio, source: Dataset) {
   })
 
   function recipe(patch: Partial<Stage> = {}) {
-    const s = { ...history[index], ...patch }
-    const { laneIdx, targetIdx } = laneSelection(s)
-    const autoPlate = !s.manualColony && !s.spheroid && !!wasmSnap?.colony
-    const effPx = effectivePixelSize(d, s)
-    const hasLaneEdits = s.laneAdjustments && Object.keys(s.laneAdjustments).length > 0
-    return RecipeV1Schema.parse({
-      schemaVersion: 'bioimg-recipe-v1',
-      recipeId: 'session-' + createdAt.replace(/[^a-zA-Z0-9]/g, '').slice(0, 14),
-      name: d.name,
+    const current = history[index]
+    const next = { ...current, ...patch }
+    return buildSessionRecipe({
+      d,
+      s: next,
+      ch,
+      selected,
       createdAt,
-      engineVersion: '0.2.0',
-      determinism: {
-        prng: 'chacha8',
-        floatPolicy: 'exact-u64-i128-and-neumaier-f64',
-        seed: d.seed ?? 42,
-        rawInputHashRequired: !!d.sha256,
-      },
-      steps: [
-        {
-          stepId: 'source',
-          op: 'io.open',
-          params: {
-            name: d.name,
-            sha256: d.sha256,
-            fixture: d.fixture,
-            fixtureId: d.fixtureId,
-            z: s.z,
-            t: s.t,
-            channel: ch,
-            engine: d.engine,
-            ...(effPx ? { pixelSizeUm: effPx } : {}),
-          },
-        },
-        ...(s.pstash
-          ? [{ stepId: 'ladder', op: 'handoff.importPstash', params: s.pstash, inputs: ['source'] }]
-          : []),
-        ...s.reviews.flatMap(({ regions, z, status }, i) => [
-          {
-            stepId: 'proposal' + i,
-            op: 'overlay.propose',
-            inputs: ['source'],
-            params: { status: 'proposed', z, regions },
-          },
-          {
-            stepId: 'review' + i,
-            op: status === 'rejected' ? 'overlay.reject' : 'overlay.accept',
-            inputs: ['proposal' + i],
-            params: { status },
-          },
-        ]),
-        ...s.rois.map((r, i) => ({ stepId: 'roi' + i, op: 'roi.create', inputs: ['source'], params: r })),
-        {
-          stepId: 'qc',
-          op: 'audit.checkSaturation',
-          inputs: ['source'],
-          params: { ceiling: Number.isFinite(s.detector) ? s.detector : null },
-        },
-        ...(d.mode === modes[0]
-          ? [
-              {
-                stepId: 'bg',
-                op: 'preprocess.subtractBackground',
-                inputs: ['source'],
-                params: {
-                  method: s.background.toLowerCase().replace(/[- ]/g, '_'),
-                  radiusPx: 50,
-                  lightBackground: lightBackground(d, s.z, s.polarity, ch),
-                },
-              },
-            ]
-          : []),
-        {
-          stepId: 'analysis',
-          op:
-            d.mode === modes[0]
-              ? 'blot.quantifyBands'
-              : d.mode === modes[1]
-                ? 'quant.colocalization'
-                : d.mode === modes[2]
-                  ? 'quant.spatialRipley'
-                  : d.mode === modes[3]
-                    ? 'segment.threshold'
-                    : d.mode === extraModes[0]
-                      ? 'quant.kymograph'
-                      : d.mode === extraModes[1]
-                        ? 'quant.singleCellTable'
-                        : d.mode === extraModes[2]
-                          ? 'audit.reviewer2'
-                          : s.spheroid
-                            ? 'quant.spheroid'
-                            : 'quant.colony',
-          inputs: ['source', ...s.rois.map((_, i) => 'roi' + i)],
-          params: {
-            channel: ch,
-            channel1: s.channelA,
-            channel2: s.channelB,
-            t: s.t,
-            z: s.z,
-            roiIndex: s.scope && s.rois[selected] ? selected : undefined,
-            nuclearChannel: s.nuclear,
-            ...(effPx ? { pixelSizeUm: effPx } : {}),
-            ...(d.mode===modes[0]?{referenceLane:s.reference+1,excludedLanes:s.excluded.map(i=>i+1),...(hasLaneEdits?{laneAdjustments:s.laneAdjustments}:{})}:{}),
-            ...(d.mode===modes[1]?{autoGate:s.autoGate,minSnr:s.snr,signalChannel:s.signal,ringWidthPx:s.ringWidth,segmentation:s.segmentation}:{}),
-            ...(d.mode===modes[2]?{gateFeature:s.gateFeature,gatePreset:s.gatePreset,gateCut:gates.gate?.cut,markerChannel:s.signal,gatedRipley:s.gatedRipley,ringWidthPx:s.ringWidth}:{}),
-            ...(d.mode===modes[3]?{tierOd:s.tiers}:{}),
-            ...(d.mode===modes[4]?{minAreaPx:s.minArea,maxAreaPx:s.maxArea,minCircularity:s.minCirc,woundView:s.woundView}:{}),
-            layout: s.layout,
-            dtHours: s.dtHours,
-            scoring: s.scoring,
-            ...((d.mode === modes[2] && s.segmentation !== 'manual') || autoPlate
-              ? { thresholdMethod: autoPlate ? 'otsu' : s.segmentation }
-              : { threshold: s.threshold }),
-            rim: s.rim,
-            stain: s.stain,
-            norm: s.norm,
-            lane: laneIdx,
-            target: targetIdx,
-            detector: Number.isFinite(s.detector) ? s.detector : null,
-            psfPx:
-              s.channelA === history[index].channelA && s.channelB === history[index].channelB
-                ? wasmSnap?.colocalization?.costes_psf_block_size_px
-                : undefined,
-            costesRandomizations: 40,
-          },
-          parityBadge: 'APPROXIMATE',
-        },
-      ],
+      wasmSnap,
+      gateCut: gates.gate?.cut,
+      sameColocChannels:
+        next.channelA === current.channelA && next.channelB === current.channelB,
     })
   }
 
@@ -1473,5 +1428,217 @@ export function useSession(u: Studio, source: Dataset) {
     auto,
     slice,
     recipe,
+    exportFijiRois,
+    exportQuPathGeoJson,
   }
+}
+
+export function buildSessionRecipe({
+  d,
+  s,
+  ch,
+  selected = -1,
+  createdAt = new Date().toISOString(),
+  wasmSnap,
+  gateCut,
+  sameColocChannels = true,
+}: {
+  d: Dataset
+  s: Stage
+  ch: number
+  selected?: number
+  createdAt?: string
+  wasmSnap?: WasmAnalysisSnapshot
+  gateCut?: number
+  sameColocChannels?: boolean
+}) {
+  const { laneIdx, targetIdx } = laneSelection(s)
+  const autoPlate = !s.manualColony && !s.spheroid && !!wasmSnap?.colony
+  const effPx = effectivePixelSize(d, s)
+  const hasLaneEdits = s.laneAdjustments && Object.keys(s.laneAdjustments).length > 0
+  const expectedLaneCount =
+    wasmSnap?.blot?.lane_count ?? Math.max(1, s.rois.filter((r) => r.kind === 'Lane').length || 6)
+  const roiInputs = s.rois.map((_, i) => 'roi' + i)
+  const analysisInputs =
+    d.mode === modes[0]
+      ? ['source', 'bg', 'lanes', ...roiInputs]
+      : d.mode === extraModes[1]
+        ? ['source', 'segment', ...roiInputs]
+        : ['source', ...roiInputs]
+
+  return RecipeV1Schema.parse({
+    schemaVersion: 'bioimg-recipe-v1',
+    recipeId: 'session-' + createdAt.replace(/[^a-zA-Z0-9]/g, '').slice(0, 14),
+    name: d.name,
+    createdAt,
+    engineVersion: '0.2.0',
+    determinism: {
+      prng: 'chacha8',
+      floatPolicy: 'exact-u64-i128-and-neumaier-f64',
+      seed: d.seed ?? 42,
+      rawInputHashRequired: !!d.sha256,
+    },
+    steps: [
+      {
+        stepId: 'source',
+        op: 'io.open',
+        params: {
+          name: d.name,
+          sha256: d.sha256,
+          fixture: d.fixture,
+          fixtureId: d.fixtureId,
+          z: s.z,
+          t: s.t,
+          channel: ch,
+          engine: d.engine,
+          ...(effPx ? { pixelSizeUm: effPx } : {}),
+        },
+      },
+      ...(s.pstash
+        ? [{ stepId: 'ladder', op: 'handoff.importPstash', params: s.pstash, inputs: ['source'] }]
+        : []),
+      ...s.reviews.flatMap(({ regions, z, status }, i) => [
+        {
+          stepId: 'proposal' + i,
+          op: 'overlay.propose',
+          inputs: ['source'],
+          params: { status: 'proposed', z, regions },
+        },
+        {
+          stepId: 'review' + i,
+          op: status === 'rejected' ? 'overlay.reject' : 'overlay.accept',
+          inputs: ['proposal' + i],
+          params: { status },
+        },
+      ]),
+      ...s.rois.map((r, i) => ({ stepId: 'roi' + i, op: 'roi.create', inputs: ['source'], params: r })),
+      {
+        stepId: 'qc',
+        op: 'audit.checkSaturation',
+        inputs: ['source'],
+        params: { ceiling: Number.isFinite(s.detector) ? s.detector : null },
+      },
+      ...(d.mode === modes[0]
+        ? [
+            {
+              stepId: 'bg',
+              op: 'preprocess.subtractBackground',
+              inputs: ['source'],
+              params: {
+                method: s.background.toLowerCase().replace(/[- ]/g, '_'),
+                radiusPx: 50,
+                lightBackground: lightBackground(d, s.z, s.polarity, ch),
+              },
+            },
+            {
+              stepId: 'lanes',
+              op: 'blot.detectLanes',
+              inputs: ['bg'],
+              params: {
+                channel: ch,
+                expectedLaneCount,
+              },
+              parityBadge: 'APPROXIMATE',
+            },
+          ]
+        : []),
+      ...(d.mode === extraModes[1]
+        ? [
+            {
+              stepId: 'segment',
+              op: 'segment.threshold',
+              inputs: ['source'],
+              params: {
+                channel: ch,
+                method: s.segmentation,
+                ...(s.segmentation === 'manual' ? { threshold: s.threshold } : {}),
+              },
+              parityBadge: 'EXACT',
+            },
+          ]
+        : []),
+      {
+        stepId: 'analysis',
+        op:
+          d.mode === modes[0]
+            ? 'blot.quantifyBands'
+            : d.mode === modes[1]
+              ? 'quant.colocalization'
+              : d.mode === modes[2]
+                ? 'quant.spatialRipley'
+                : d.mode === modes[3]
+                  ? 'segment.threshold'
+                  : d.mode === extraModes[0]
+                    ? 'quant.kymograph'
+                    : d.mode === extraModes[1]
+                      ? 'quant.singleCellTable'
+                      : d.mode === extraModes[2]
+                        ? 'audit.reviewer2'
+                        : s.spheroid
+                          ? 'quant.spheroid'
+                          : 'quant.colony',
+        inputs: analysisInputs,
+        params: {
+          channel: ch,
+          channel1: s.channelA,
+          channel2: s.channelB,
+          t: s.t,
+          z: s.z,
+          roiIndex: s.scope && s.rois[selected] ? selected : undefined,
+          nuclearChannel: s.nuclear,
+          ...(effPx ? { pixelSizeUm: effPx } : {}),
+          ...(d.mode === modes[0]
+            ? {
+                referenceLane: s.reference + 1,
+                excludedLanes: s.excluded.map((i) => i + 1),
+                ...(hasLaneEdits ? { laneAdjustments: s.laneAdjustments } : {}),
+              }
+            : {}),
+          ...(d.mode === modes[1]
+            ? {
+                autoGate: s.autoGate,
+                minSnr: s.snr,
+                signalChannel: s.signal,
+                ringWidthPx: s.ringWidth,
+                segmentation: s.segmentation,
+              }
+            : {}),
+          ...(d.mode === modes[2]
+            ? {
+                gateFeature: s.gateFeature,
+                gatePreset: s.gatePreset,
+                gateCut,
+                markerChannel: s.signal,
+                gatedRipley: s.gatedRipley,
+                ringWidthPx: s.ringWidth,
+              }
+            : {}),
+          ...(d.mode === modes[3] ? { tierOd: s.tiers } : {}),
+          ...(d.mode === modes[4]
+            ? {
+                minAreaPx: s.minArea,
+                maxAreaPx: s.maxArea,
+                minCircularity: s.minCirc,
+                woundView: s.woundView,
+              }
+            : {}),
+          layout: s.layout,
+          dtHours: s.dtHours,
+          scoring: s.scoring,
+          ...((d.mode === modes[2] && s.segmentation !== 'manual') || autoPlate
+            ? { thresholdMethod: autoPlate ? 'otsu' : s.segmentation }
+            : { threshold: s.threshold }),
+          rim: s.rim,
+          stain: s.stain,
+          norm: s.norm,
+          lane: laneIdx,
+          target: targetIdx,
+          detector: Number.isFinite(s.detector) ? s.detector : null,
+          psfPx: sameColocChannels ? wasmSnap?.colocalization?.costes_psf_block_size_px : undefined,
+          costesRandomizations: 40,
+        },
+        parityBadge: 'APPROXIMATE',
+      },
+    ],
+  })
 }

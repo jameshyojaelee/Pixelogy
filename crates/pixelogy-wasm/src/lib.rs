@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod roi_interop;
 pub mod v2_3d;
 pub mod v2_cellbio;
 pub mod v2_classifier;
