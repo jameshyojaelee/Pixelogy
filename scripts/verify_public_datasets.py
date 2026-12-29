@@ -3,7 +3,7 @@
 Pixelogy Large-Scale Public Bio-Imaging Benchmark & Verification Suite (>= 1,000 Real Files).
 
 Downloads ONLY license-cleared Public Domain / CC0 1.0 / CC-BY-4.0 datasets into a
-local cache directory (default: /tmp/pixelogy-public-benchmark — never inside the git repo),
+local cache directory (default: /tmp/pixelogy-public-benchmark, never inside the git repo),
 runs parallel `pixelogy-hpc` (`sniff`, mode-matched `quantify`, `audit`) across every file,
 evaluates nuclear-count accuracy against Broad BBBC039 (200 GT masks) and BBBC038 (670 GT
 mask sets), optionally runs a stratified 20+ file Playwright Web Studio drop test, and writes:
@@ -45,13 +45,13 @@ DEFAULT_CLI = Path.home() / ".cargo" / "bin" / "pixelogy-hpc"
 
 COLLECTIONS_META: dict[str, dict[str, str]] = {
     "bbbc038_train": {
-        "name": "Broad BBBC038v1 (2018 Data Science Bowl Nuclei — Stage 1 Train)",
+        "name": "Broad BBBC038v1 (2018 Data Science Bowl Nuclei, Stage 1 Train)",
         "license": "CC0 1.0",
         "url": "https://data.broadinstitute.org/bbbc/BBBC038/stage1_train.zip",
         "modality": "Fluorescence DAPI + Brightfield H&E / Histology + Tissue (with GT masks)",
     },
     "bbbc038_test": {
-        "name": "Broad BBBC038v1 (2018 Data Science Bowl Nuclei — Stage 1 Test)",
+        "name": "Broad BBBC038v1 (2018 Data Science Bowl Nuclei, Stage 1 Test)",
         "license": "CC0 1.0",
         "url": "https://data.broadinstitute.org/bbbc/BBBC038/stage1_test.zip",
         "modality": "Diverse Multi-Modal Microscopy",
@@ -705,7 +705,7 @@ def run_web_stratified_batch(cache: Path, records: list[dict[str, Any]]) -> dict
     ome_c0 = [r for r in by_col["ome_tiff_2016_06"] if "_C0_TP0" in r["rel"]][:1]
     ome_art = [r for r in by_col["ome_tiff_2016_06"] if "artificial" in r["rel"]][:1]
     chosen.extend(ome_c0 + ome_art)
-    # All OpenSlide .svs (including JPEG & JP2K-33003!) — cap at <= 70 MB for browser memory
+    # All OpenSlide .svs (including JPEG & JP2K-33003), capped at <= 70 MB for browser memory
     chosen.extend([r for r in by_col["openslide_aperio"] if r["bytes"] <= 70 * 1024 * 1024][:2])
     # 6 diverse NIH ImageJ samples (blot, 5D mitosis, hela, fluorescent cells, colony, blobs)
     nih_wants = ["gel.gif", "mitosis.tif", "hela-cells.tif", "FluorescentCells.jpg", "Cell_Colony.jpg", "blobs.gif", "embryos.jpg"]
@@ -905,13 +905,13 @@ def main() -> int:
         "bbbc039_200_hoechst_16bit": compute_gt_accuracy(by_collection.get("bbbc039", []), "BBBC039 (200 16-bit Hoechst TIFFs)"),
         "bbbc038_train_fluorescence": compute_gt_accuracy(
             [r for r in by_collection.get("bbbc038_train", []) if r["mode"] == "segment"],
-            "BBBC038 Train — Fluorescence Subset",
+            "BBBC038 Train: Fluorescence Subset",
         ),
         "bbbc038_train_histology": compute_gt_accuracy(
             [r for r in by_collection.get("bbbc038_train", []) if r["mode"] == "histology"],
-            "BBBC038 Train — Brightfield Histology Subset",
+            "BBBC038 Train: Brightfield Histology Subset",
         ),
-        "bbbc038_train_all": compute_gt_accuracy(by_collection.get("bbbc038_train", []), "BBBC038 Train — Combined (670)"),
+        "bbbc038_train_all": compute_gt_accuracy(by_collection.get("bbbc038_train", []), "BBBC038 Train: Combined (670)"),
     }
 
     # Collect ALL failures cleanly (honest reporting!)
@@ -997,7 +997,7 @@ def main() -> int:
             print(f"GT [{k}]: n={v['n']} r={v['pearson_r']} R2={v['r_squared']} MAE={v['mae_nuclei']} medRelErr={v['median_rel_error_pct']}% <=15%:{v['pct_within_15pct']}% <=25%:{v['pct_within_25pct']}%")
     if isinstance(web_batch, dict) and not web_batch.get("skipped"):
         print(f"Web Studio Batch        : {web_batch.get('passed')}/{web_batch.get('tested')} PASS ({web_batch.get('pass_rate_pct')}%)")
-    print(f"Failures ({len(failures)} total) — saved verdict to {args.verdict}")
+    print(f"Failures ({len(failures)} total); saved verdict to {args.verdict}")
     return 0
 
 

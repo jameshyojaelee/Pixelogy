@@ -7,6 +7,7 @@ on:
     paths:
       - 'apps/web/**'
       - 'assets/**'
+      - 'config/**'
       - 'packages/pixelogy-data/**'
       - 'packages/pixelogy-gpu/**'
       - 'packages/pixelogy-core/**'

@@ -57,7 +57,7 @@ The manuscript scanner looks for panels that were reused, rotated, flipped, or c
 
 ## Files and exports
 
-Pixelogy opens TIFF, OME-TIFF, OME-Zarr, `.czi`, `.nd2`, `.lif`, `.scn`, `.lsm`, `.svs`, `.ndpi`, `.mrxs`, `.qptiff`, `.gel`, `.oir`, `.vsi`, `.oib`, DICOM, NIfTI, and AVI. The `.nd2`, `.lif`, `.scn`, `.lsm`, `.ndpi`, `.mrxs`, `.oir`, `.vsi`, and `.oib` readers have only been tested on synthetic files so far, so compare your first few images with the vendor software.
+Pixelogy opens TIFF, OME-TIFF, OME-Zarr, `.czi`, `.nd2`, `.lif`, `.scn`, `.lsm`, `.svs`, `.ndpi`, `.mrxs`, `.qptiff`, `.gel`, LI-COR (`.tif`/`.zip`), `.oir`, `.vsi`, `.oib`, DICOM, NIfTI, and AVI. The `.czi`, `.nd2`, and `.lif` readers have been verified on 13 published Zenodo microscopy records (21 real instrument files via Issue #7). The `.qptiff`, `.gel`, LI-COR, OME-Zarr, AVI, `.scn`, `.lsm`, `.ndpi`, `.mrxs`, `.oir`, `.vsi`, and `.oib` readers have only been tested on synthetic files until validated on real vendor captures, so compare your first few images with the vendor software.
 
 It reads and writes Fiji `.roi`/`.zip` and QuPath `.geojson` regions, and has a Fiji keyboard preset. Each analysis is saved as a recipe you can rerun or export as a Python (`scikit-image`) or ImageJ `.ijm` script. Blots can be exported as uncropped source-data files for journal submission.
 
@@ -92,7 +92,7 @@ Image analysis runs locally. If you connect a cloud assistant, it receives the r
 
 ```bash
 npm install && npm run build          # Build pixelogy-wasm (+SIMD128), packages, and Studio web dist
-npm run typecheck && npm test         # Strict TS check + 309 Vitest tests
+npm run typecheck && npm test         # Strict TS check + Vitest test suite
 ```
 
 See the [changelog](docs/CHANGELOG.md) for recent changes.

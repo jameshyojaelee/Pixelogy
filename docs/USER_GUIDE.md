@@ -1,6 +1,6 @@
 # Pixelogy User Guide
 
-Pixelogy is a compact (`27.3 MiB` macOS `.app` bundle), MIT-licensed, pure-Rust bio-imaging workbench. The same core math runs across **Desktop**, **WebGPU Browser**, **Slurm HPC (`pixelogy-hpc`)**, and a **45-tool MCP server** without Java, Conda, or license dongles.
+Pixelogy is a compact (`27.3 MiB` macOS `.app` bundle), MIT-licensed, pure-Rust bio-imaging workbench. The same core math runs across **Desktop**, **WebGPU Browser**, **Slurm HPC (`pixelogy-hpc`)**, and a **51-tool MCP server** without Java, Conda, or license dongles.
 
 > **macOS First-Launch Note (Unsigned / Ad-Hoc Build):** Release macOS `.app` builds are ad-hoc signed rather than Apple Developer notarized. After copying `Pixelogy.app` to `/Applications`, clear the macOS quarantine attribute once in Terminal before opening: `xattr -cr /Applications/Pixelogy.app`.
 
@@ -12,13 +12,13 @@ Pixelogy is a compact (`27.3 MiB` macOS `.app` bundle), MIT-licensed, pure-Rust 
 
 1. **One Rust Core Across Desktop, Browser & HPC:** Native macOS/Windows/Linux desktop app (`27.3 MiB` macOS bundle; ad-hoc signed, see `xattr -cr /Applications/Pixelogy.app` above), browser WebGPU Studio, and static Linux Slurm HPC binary running identical math across **8 Studio modes and 35+ wet-lab assays**, with no JVM heap limits, Conda dependency conflicts, or license dongles.
 2. **Display-vs-Quantification Separation & Local Integrity Checks:** Display contrast and gamma never modify raw pixel measurements. Export *Nature/Cell/PLOS* uncropped Source Data packs (with PLOS `"X"` marks and splice dividers) and run the **local Manuscript Integrity Scanner** across folders of figure panels to catch rotated, flipped, or cropped duplicates and blot splices (`5/5` fault-injection recall, `0/10` lossless TIFF false positives; pass `--no-splice` for lossy JPEG/GIF) without uploading unpublished figures.
-3. **Reproducible Recipes & Personal AI (MCP):** Every analysis records a deterministic `.pixelogy.recipe.json`, connects to **Claude**, **ChatGPT / Codex**, **Gemini**, or local **Ollama** via **45 MCP tools** behind a **3-tier Privacy Shield**, and exports standalone **Python (`scikit-image`) and ImageJ `.ijm`** scripts.
+3. **Reproducible Recipes & Personal AI (MCP):** Every analysis records a deterministic `.pixelogy.recipe.json`, connects to **Claude**, **ChatGPT / Codex**, **Gemini**, or local **Ollama** via **51 MCP tools** behind a **3-tier Privacy Shield**, and exports standalone **Python (`scikit-image`) and ImageJ `.ijm`** scripts.
 4. **Optional Bridges to Open Science Infra Apps:** Authenticated localhost bridges connect [`pStash`](https://github.com/jameshyojaelee/pStash) (expected digest bands -> gel ladder) -> **Pixelogy** -> [`SigCurve`](https://github.com/jameshyojaelee/SigCurve) (replicate-first SuperPlots and $K_d$/IC50 curves), [`FlowCyto`](https://github.com/jameshyojaelee/FlowCyto) (single-cell spatial `.fcs` gating), and [`FigSmith`](https://github.com/jameshyojaelee/FigSmith) (calibrated figure panels).
 
 ## Switching from Existing Tools
 
 - **Fast start:** Try any image in the browser or install the `27.3 MiB` macOS desktop app (no Java, Python, or license server required).
-- **Native formats & ROIs:** Built-in readers for TIFF, OME-TIFF, OME-Zarr, `.czi`, `.nd2`, `.lif`, `.scn`, `.lsm`, `.svs`, `.qptiff`, `.gel`, LI-COR, DICOM, NIfTI, and AVI, plus browser `.mp4`/`.webm` frame sampling and **bidirectional Fiji `.roi`/`.zip` and QuPath `.geojson`**.
+- **Native formats & ROIs:** Built-in readers for TIFF, OME-TIFF, OME-Zarr, `.czi`, `.nd2`, `.lif`, `.scn`, `.lsm`, `.svs`, `.ndpi`, `.mrxs`, `.qptiff`, `.gel`, LI-COR, `.oir`, `.vsi`, `.oib`, DICOM, NIfTI, and AVI, plus browser `.mp4`/`.webm` frame sampling and **bidirectional Fiji `.roi`/`.zip` and QuPath `.geojson`**.
 - **Collaborator compatibility:** Built-in **Fiji Classic Keymap** preset (`Cmd/Ctrl + /`) plus standalone **Python (`scikit-image`) and Fiji `.ijm` export** so collaborators can keep their existing workflows.
 - **Adopt incrementally:** Start with one task such as Western blot quantification, journal Source Data packs, or local duplication screening, then use additional Studio modes as needed.
 
@@ -32,8 +32,8 @@ Pixelogy organizes 35+ wet-lab assays into **8 clean Studio Modes** with automat
 | :-: | :--- | :--- |
 | **1** | **Blot & Gel** | Western Blot (curved lanes, TPN, MW/Standard Curve), DNA/RNA Gel (`pStash`), EMSA ($K_d$), 2D-PAGE/DIGE, Cytokine/Proteome Array, TLC ($R_f$) |
 | **2** | **Fluorescence & 3D** | Multi-ch Z-Stack & 3D MIP, Coloc2, Richardson–Lucy 2D/3D Deconvolution, 3D Objects & Morphometry, FRAP, RNAscope/smFISH/DNA-FISH *(RUO)*, FLIM Phasor/Decay, SMLM DBSCAN & FRC |
-| **3** | **Spatial IF & AI** | Multiplex IF Hierarchical Gate Tree (`FlowCyto` live sync), Spatial Neighborhoods & Ripley's $K/L$, Interactive Brush-to-Train Random Forest Pixel Classifier, Bring-Your-Own Local ONNX (14 commercial-safe Tier A & Tier B templates: `InstanSeg 2D`, `Spotiflow 2D`, `StarDist 2D`, `CAREamics 2D`, `PanSeg 2D`, `nnU-Net v2 2D`, `Meta SAM 2`, `CellSeg3D`) |
-| **4** | **Histology & Pathology *(RUO)*** | H-DAB/H&E + Custom Stain Eyedropper, Whole-Slide Pyramid Viewer, IHC Scoring (Ki-67, HER2 0–3+, ER/PR Allred, PD-L1 TPS/CPS), 5 Brightfield Stains, Cavalieri & Optical Fractionator Stereology |
+| **3** | **Spatial IF & AI** | Multiplex IF Hierarchical Gate Tree (`FlowCyto` live sync), Spatial Neighborhoods, Ripley's $K/L$ & Tumor-Margin Signed Distance Bands, Cell Phenotyping with Spatial-Gap Holdout, Interactive Brush-to-Train Random Forest Pixel Classifier, Bring-Your-Own Local ONNX (14 commercial-safe Tier A & Tier B templates: `InstanSeg 2D`, `Spotiflow 2D`, `StarDist 2D`, `CAREamics 2D`, `PanSeg 2D`, `nnU-Net v2 2D`, `Meta SAM 2`, `CellSeg3D`) |
+| **4** | **Histology & Pathology *(RUO)*** | H-DAB/H&E + Custom Stain Eyedropper, Whole-Slide Pyramid Viewer (`.svs`, `.ndpi`, `.mrxs`), IHC Scoring (Ki-67, HER2 0–3+, ER/PR Allred, PD-L1 TPS/CPS), 5 Brightfield Stains, Cavalieri & Optical Fractionator Stereology, Tissue Patch Embeddings & Morphology Search, Slide Attention-MIL, Serial-Section Registration, Smart Tissue Wand |
 | **5** | **Microbiology & Plates** | Clonogenic Colony & Wound Scratch, Kirby–Bauer Disk Diffusion, Viral Plaque/FFU, Blue–White (X-Gal) & GFP Screening, 96-Well ELISPOT/FluoroSpot, Hemocytometer & Trypan Blue, Transwell Invasion, Organoid Viability |
 | **6** | **Live, Kinetics & Behavior** | $\Delta F/F_0$ & FRET, Miniscope Spatial Footprints, LAP Live-Cell Tracking, Cardiomyocyte/Cilia Beat Kinetics, Overhead Arena Behavior Tracking, CASA Motility |
 | **7** | **Morphology, EM & Bioeng** | Frangi 2D/3D Vesselness, Neurite Skeleton/Sholl & Dendritic Spines, Comet Assay, Cell-Cycle & Micronucleus, 96/384-Well HCS QC, TEM/SEM Suite (Mitochondria, Myelin g-ratio, Vesicles, FFT d-spacing), Plant Root/Leaf, Microfluidic Droplets & Contact Angle |
@@ -41,7 +41,8 @@ Pixelogy organizes 35+ wet-lab assays into **8 clean Studio Modes** with automat
 
 ### Native Formats & Browser Video
 Drop files directly into Desktop or Web Studio without a JVM or GPL/LGPL codecs:
-- **Microscopy & Blots:** `.tif`/BigTIFF, OME-TIFF, OME-Zarr v0.4/v0.5, ImageJ TIFF/`.roi`/`.zip`, Zeiss `.czi` & `.lsm`, Nikon `.nd2`, Leica `.lif`, Bio-Rad `.scn`, Olympus `.oir`/`.vsi`/`.oib`, Aperio `.svs` (JPEG & JPEG2000), Akoya `.qptiff`, Cytiva `.gel`, LI-COR `.tif`/`.zip`, PNG/JPEG/GIF.
+- **Microscopy & Blots:** `.tif`/BigTIFF, OME-TIFF, OME-Zarr v0.4/v0.5, ImageJ TIFF/`.roi`/`.zip`, Zeiss `.czi` & `.lsm`, Nikon `.nd2`, Leica `.lif`, Bio-Rad `.scn`, Olympus `.oir`/`.vsi`/`.oib`, Aperio `.svs` (JPEG & JPEG2000), Hamamatsu `.ndpi`, 3DHISTECH `.mrxs`, Akoya `.qptiff`, Cytiva `.gel`, LI-COR `.tif`/`.zip`, PNG/JPEG/GIF.
+  - *Validation status:* The `.czi`, `.nd2`, and `.lif` readers have been verified on 13 published Zenodo microscopy records (21 real instrument files via Issue #7). The `.qptiff`, `.gel`, LI-COR, OME-Zarr, AVI, `.scn`, `.lsm`, `.ndpi`, `.mrxs`, `.oir`, `.vsi`, and `.oib` readers have only been tested on synthetic files until validated on real vendor captures, so compare initial outputs against vendor software.
   - *PNG transparency is display only.* Transparent pixels stay transparent in the viewer and in saved figure previews. Measurements, the pixel readout and the histogram still use the stored value of every pixel, including hidden ones.
 - **Medical & Video:** DICOM `.dcm`, NIfTI `.nii`/`.nii.gz`, RIFF `.avi` (`MJPG`/`BI_RGB`/`Y800`), plus browser-decoded `.mp4`/`.webm` frame sampling.
 
@@ -100,14 +101,14 @@ Drop multi-channel OME-TIFF, OME-Zarr, ImageJ Hyperstack, `.czi`, `.lsm`, `.nd2`
 pixelogy models list --json
 pixelogy models inspect instanseg-2d-brightfield-nuclei-onnx --json
 pixelogy-hpc models list-runtimes --json
-pixelogy-hpc v2 onnx-run ./nuclei.tif --model ./my-instanseg.onnx --manifest ./my-instanseg.manifest.json --json
+pixelogy-hpc v2 onnx-run --input ./nuclei.tif --model ./my-instanseg.onnx --manifest ./my-instanseg.manifest.json --mode instanseg2d --json
 ```
 
 ---
 
 ## 5. Modes 4–7: Pathology (RUO), Microbiology, Live/Behavior & EM/Bioeng
 
-- **Mode 4 (Histology & Pathology, RUO):** Open Aperio `.svs` (JPEG/JPEG2000) or brightfield slides with Beer–Lambert Ruifrok–Johnston deconvolution (H&E, H-DAB, Custom Eyedropper), **IHC Scoring** (Ki-67 %, HER2 0–3+ membrane completeness, ER/PR Allred, PD-L1 TPS/CPS), 5 brightfield stains (**Masson's Trichrome, Picrosirius Red, Oil Red O, Alizarin Red, SA-$\beta$-gal**), and **Unbiased Stereology** (Cavalieri & Optical Fractionator with Gundersen CE).
+- **Mode 4 (Histology & Pathology, RUO):** Open Aperio `.svs` (JPEG/JPEG2000), Hamamatsu `.ndpi`, 3DHISTECH `.mrxs`, or brightfield slides with Beer–Lambert Ruifrok–Johnston deconvolution (H&E, H-DAB, Custom Eyedropper), **IHC Scoring** (Ki-67 %, HER2 0–3+ membrane completeness, ER/PR Allred, PD-L1 TPS/CPS), 5 brightfield stains (**Masson's Trichrome, Picrosirius Red, Oil Red O, Alizarin Red, SA-$\beta$-gal**), **Unbiased Stereology** (Cavalieri & Optical Fractionator with Gundersen CE), **Tissue Patch Embeddings & Morphology Search** ("Find Similar Tissue"), **Slide Attention-MIL**, **Tumor-Margin Signed Distance Bands**, **Cell Phenotyping** with spatial-gap holdout, **Serial-Section Registration**, and the **Smart Tissue Wand** (`W`).
 - **Mode 5 (Microbiology & Plates):** Run **Clonogenic Colony** (PE%/SF), **Scratch-Wound** closure kinetics, **Kirby–Bauer** disk diffusion (halo mm), **Viral Plaque / FFU** (PFU/mL), **Blue–White (X-Gal) & GFP** colony screening, **96-Well ELISPOT / FluoroSpot**, **Hemocytometer & Trypan Blue** viability, **Transwell Invasion** (pore rejection), and **Organoid Core–Shell** radial viability.
 - **Mode 6 (Live, Kinetics & Behavior):** Measure $\Delta F/F_0$ & FRET, **Miniscope** spatial footprints, **LAP Live-Cell Tracking**, **Cardiomyocyte / Cilia Beat Frequency** & contraction kinetics, **Overhead Arena Behavior Tracking** (polygon zone editor, dwell time, speed, freezing %, occupancy heatmaps), and **CASA Motility** (VCL, VSL, VAP, LIN, % progressive).
 - **Mode 7 (Morphology, EM & Bioengineering):** Compute **Frangi 2D/3D Vesselness**, neurite skeleton/Sholl & **Dendritic Spine Typing**, **Comet Assay** (% Tail DNA, Olive Tail Moment), DNA cell-cycle & micronucleus, 96/384-well HCS QC, **TEM/SEM Suite** (mitochondria, myelin g-ratio, vesicles/nanoparticles, 2D FFT radial $d$-spacing), **Plant Root/Leaf** morphometrics, and **Microfluidic Droplet CV% / Sessile-Drop Contact Angle**.
@@ -149,7 +150,7 @@ pixelogy plugin run radial-intensity-profile --fixture confocal_4ch_3d_v1 --json
 
 ## 7. Connecting Personal AI Subscriptions & 3-Tier Air-Gapped Privacy
 
-Use your existing **Claude**, **Codex / ChatGPT**, **Gemini**, or local **Ollama** subscription with Pixelogy's **45 MCP tools** with zero extra API fees:
+Use your existing **Claude**, **Codex / ChatGPT**, **Gemini**, or local **Ollama** subscription with Pixelogy's **51 MCP tools** (30 core tools plus 21 V2 tools, including the 6 `v0.2.3` pathology AI tools: `pixelogy_tumor_margin_bands`, `pixelogy_find_similar_tissue`, `pixelogy_slide_embeddings_mil`, `pixelogy_phenotype_cells`, `pixelogy_register_serial_slides`, and `pixelogy_smart_tissue_wand`) with zero extra API fees:
 
 ```bash
 # 1. Optional: add project-local AI rules (AGENTS.md, CLAUDE.md, SKILL.md, .mcp.json)
@@ -163,9 +164,9 @@ pixelogy doctor --json
 ```
 
 ### 3-Tier Privacy Shield
-- **Open Local (`--privacy open`):** Downsampled calibrated PNG previews permitted to your chosen MCP host. Desktop checks for new GitHub releases once daily by default (disableable in Preferences).
-- **Metrics-Only / Summary-Only (`--privacy metrics_only`, MCP default):** Recommended for cloud subscriptions on unpublished or clinical images. Blocks all pixel previews (`PRIVACY_PIXEL_REDACTED`) and scrubs PHI metadata (`PatientName`, `Operator`, `AcquisitionDate`, local paths).
-- **Air-Gapped (`--privacy airgapped`):** Built for regulated R&D and offline workstations. Blocks all non-loopback network traffic, cloud CLIs, update checks, and external URL handoffs; supports local vision via loopback Ollama / LM Studio / vLLM and logs metadata-only calls (no pixels, no PHI) to `0600` `~/.pixelogy/mcp-audit.jsonl`.
+- **Open Local (`--privacy open`, `open_local_default`):** Downsampled calibrated PNG previews permitted to your chosen MCP host. Optional update checks query `https://openscienceinfra.com/api/updates/pixelogy` (sending version, OS, and CPU arch; disableable in Preferences and disabled in Air-Gapped mode).
+- **Metrics-Only / Summary-Only (`--privacy metrics_only`, `metrics_only_redaction`, default across Desktop, MCP, and cloud agent installs):** Enabled by default across Desktop, MCP, and cloud agent installs for unpublished or sensitive images. Blocks all pixel previews (`PRIVACY_PIXEL_REDACTED`) and scrubs PHI metadata (`PatientName`, `Operator`, `AcquisitionDate`, local paths).
+- **Air-Gapped (`--privacy airgapped`, `airgapped_local_only`, default for Ollama and selectable anytime):** Built for regulated R&D and offline workstations. Blocks all non-loopback network traffic, cloud CLIs, update checks, and external URL handoffs; supports local vision via loopback Ollama / LM Studio / vLLM and logs metadata-only calls (no pixels, no PHI) to `0600` `~/.pixelogy/mcp-audit.jsonl`.
 
 ### Human-in-the-Loop AI Proposals
 Every AI-proposed lane, mask, or ROI enters via `push_proposed_overlay` as dashed **`Proposed`** geometry (`status: "proposed"`). Click **Accept**, **Edit/Nudge**, or **Reject**. AI agents can never unlock shared contrast groups or waive integrity blockers without explicit researcher sign-off.
@@ -177,10 +178,14 @@ Every AI-proposed lane, mask, or ROI enters via `push_proposed_overlay` as dashe
 Every Studio or AI workflow runs identically on a laptop or Slurm cluster, and exports standalone zero-lock-in **Python** or **Fiji (`.ijm`)** scripts:
 
 ```bash
-# Run any of the 18 pure-Rust V2 engines headlessly (17 mirrored in @pixelogy/cli WASM)
+# Run any of the 22 pure-Rust V2 engines headlessly (17 mirrored in @pixelogy/cli v2 WASM)
 pixelogy-hpc v2 deconv ./confocal.ome.tif --iterations 10 --json
 pixelogy-hpc v2 objects3d ./confocal.ome.tif --json
 pixelogy-hpc v2 pathology --assay ihc --input ./ihc.png --params '{"mode":"ki67"}' --json
+pixelogy-hpc v2 similar-tissue ./ihc.png --positive '[[300,360]]' --json
+pixelogy-hpc v2 tumor-margin-bands ./ihc.png --polygon '[[100,100],[200,100],[200,200],[100,200]]' --edges '[-25,0,25,50]' --cells '[{"x_px":150,"y_px":150,"phenotype":"CD8+"}]' --json
+pixelogy-hpc v2 register-slides --fixed ./he.tif --moving ./ihc.tif --json
+pixelogy-hpc v2 smart-wand ./ihc.png --seeds '[[320,410]]' --json
 pixelogy-hpc v2 preclinical ./bone.nii.gz --assay micro-ct --json
 
 # Eject standalone scripts & run Slurm array shards
