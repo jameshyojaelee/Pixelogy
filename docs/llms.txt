@@ -77,12 +77,12 @@
 - **Automated Gates:** `cargo-deny` `0` GPL/LGPL/NC, `0 px` overflow across all 8 modes at `1280×720` & `1440×900` Dark & Light, `< 35 MB` unsigned / ad-hoc signed macOS app (`26.85 MiB`; first launch: `xattr -cr /Applications/Pixelogy.app`).
 
 ## Docs Index
-- [README.md](README.md): Concise overview, 8-mode workflow coverage table, verified benchmarks, and quick start.
-- [docs/USER_GUIDE.md](docs/USER_GUIDE.md): Complete workflows across all 8 Studio Modes, Integrity Scanner, Plugins, ONNX, MCP, and Privacy Shield.
-- [docs/PUBLIC_DATASET_VERIFICATION.md](docs/PUBLIC_DATASET_VERIFICATION.md): 1,088 V1 + 82 V2 public dataset verification report, citations, and DOIs.
-- [docs/BYO_ONNX_EXPORT_GUIDE.md](docs/BYO_ONNX_EXPORT_GUIDE.md): Export recipes for commercial-safe Tier A and Tier B ONNX models.
-- [CHANGELOG.md](CHANGELOG.md): Release history across `v0.2.0` and `v0.1.0`.
-- [NOTICE](NOTICE): Third-party software, font, ICC profile, and dataset attributions.
+- [README.md](../README.md): Concise overview, 8-mode workflow coverage table, verified benchmarks, and quick start.
+- [USER_GUIDE.md](USER_GUIDE.md): Complete workflows across all 8 Studio Modes, Integrity Scanner, Plugins, ONNX, MCP, and Privacy Shield.
+- [PUBLIC_DATASET_VERIFICATION.md](PUBLIC_DATASET_VERIFICATION.md): 1,088 V1 + 82 V2 public dataset verification report, citations, and DOIs.
+- [BYO_ONNX_EXPORT_GUIDE.md](BYO_ONNX_EXPORT_GUIDE.md): Export recipes for commercial-safe Tier A and Tier B ONNX models.
+- [CHANGELOG.md](CHANGELOG.md): Release history across `v0.2.3` through `v0.1.0`.
+- [NOTICE](../NOTICE): Third-party software, font, ICC profile, and dataset attributions.
 
 ## Legal & Trademark Notice
 All third-party product names are trademarks of their respective owners. Pixelogy is an independent open-source (MIT) project for research use only and is not affiliated with or endorsed by any commercial vendor.

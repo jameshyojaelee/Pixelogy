@@ -95,7 +95,7 @@ npm install && npm run build          # Build pixelogy-wasm (+SIMD128), packages
 npm run typecheck && npm test         # Strict TS check + 309 Vitest tests
 ```
 
-See the [changelog](CHANGELOG.md) for recent changes.
+See the [changelog](docs/CHANGELOG.md) for recent changes.
 
 ## Citation
 
