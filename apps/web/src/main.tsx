@@ -195,7 +195,7 @@ function App() {
           hidden
           type="file"
           ref={u.input}
-          accept=".tif,.tiff,.ome.tiff,.ome.tif,.czi,.gel,.qptiff,.svs,.nd2,.lif,.scn,.lsm,.oir,.vsi,.dcm,.nii,.nii.gz,.avi,.mp4,.webm,.mov,.ogv,.png,.jpg,.jpeg,.gif,.roi"
+          accept=".tif,.tiff,.ome.tiff,.ome.tif,.czi,.gel,.qptiff,.svs,.ndpi,.mrxs,.nd2,.lif,.scn,.lsm,.oib,.oir,.vsi,.dcm,.nii,.nii.gz,.avi,.mp4,.webm,.mov,.ogv,.png,.jpg,.jpeg,.gif,.roi,.zip,.geojson"
           onChange={(e) => {
             const file = e.target.files?.[0]
             if (file) void u.load(file)

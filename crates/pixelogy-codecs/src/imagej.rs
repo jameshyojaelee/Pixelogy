@@ -9,10 +9,18 @@ use crate::types::{
     PixelType,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 
 const MAX_ROI_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+/// Most ROIs accepted from one `RoiSet.zip`.
+pub const MAX_ROI_ZIP_ROIS: usize = 65_536;
+
+/// ImageJ reads a 16-bit ROI field below -5000 as unsigned, so a field can hold this range.
+const IJ_SHORT_MIN: i32 = -5_000;
+const IJ_SHORT_MAX: i32 = 60_535;
+/// Largest magnitude for which every whole pixel is exact in `f32`.
+const MAX_EXACT_F32: f32 = 16_777_216.0;
 
 pub const ROI_OPTION_SPLINE_FIT: u16 = 1;
 pub const ROI_OPTION_DOUBLE_HEADED: u16 = 2;
@@ -63,14 +71,15 @@ impl RoiType {
 
 /// Bidirectional ImageJ/Fiji `"Iout"` binary ROI representation with 0.0 px pixel-corner parity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ImageJRoi {
     pub name: String,
     pub roi_type: RoiType,
     pub version: i16,
-    pub top: i16,
-    pub left: i16,
-    pub bottom: i16,
-    pub right: i16,
+    pub top: i32,
+    pub left: i32,
+    pub bottom: i32,
+    pub right: i32,
     /// Pixel-corner `[0..W, 0..H]` coordinates (absolute X, Y).
     /// For `Line`, contains `[(x1, y1), (x2, y2)]`.
     pub coordinates: Vec<(f32, f32)>,
@@ -124,6 +133,61 @@ fn be_i16(bytes: &[u8], off: usize) -> Result<i16, CodecError> {
     Ok(i16::from_be_bytes([b[0], b[1]]))
 }
 
+/// Read a 16-bit coordinate the way ImageJ `RoiDecoder.getShort` does.
+fn be_ij_short(bytes: &[u8], off: usize) -> Result<i32, CodecError> {
+    let raw = be_i16(bytes, off)?;
+    Ok(if i32::from(raw) < IJ_SHORT_MIN {
+        i32::from(raw as u16)
+    } else {
+        i32::from(raw)
+    })
+}
+
+/// Integer field stored next to authoritative `f32` coordinates. It saturates only
+/// when the `f32` values carry the real position.
+fn ij_short_field(v: i32) -> i16 {
+    v.clamp(IJ_SHORT_MIN, IJ_SHORT_MAX) as i16
+}
+
+fn fits_i16_field(v: i32) -> bool {
+    (IJ_SHORT_MIN..=i32::from(i16::MAX)).contains(&v)
+}
+
+/// Integer `(top, left, bottom, right)` box enclosing `points`.
+fn enclosing_bounds(points: &[(f32, f32)]) -> (i32, i32, i32, i32) {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(x, y) in points {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    (
+        min_y.floor() as i32,
+        min_x.floor() as i32,
+        max_y.ceil() as i32,
+        max_x.ceil() as i32,
+    )
+}
+
+fn rect_corners((x, y, w, h): (f32, f32, f32, f32)) -> [(f32, f32); 2] {
+    [(x, y), (x + w, y + h)]
+}
+
+fn check_encodable(values: impl IntoIterator<Item = f32>) -> Result<(), CodecError> {
+    for v in values {
+        if !v.is_finite() || v.abs() > MAX_EXACT_F32 {
+            return Err(CodecError::MalformedHeader(format!(
+                "ROI coordinate {v} cannot be stored exactly in an ImageJ .roi file"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn be_u16(bytes: &[u8], off: usize) -> Result<u16, CodecError> {
     let end = off.checked_add(2).ok_or(CodecError::OutOfBounds)?;
     let b = bytes.get(off..end).ok_or(CodecError::OutOfBounds)?;
@@ -164,11 +228,15 @@ pub fn decode_roi(bytes: &[u8]) -> Result<ImageJRoi, CodecError> {
     let raw_type = bytes[6];
     let roi_type = RoiType::from_u8(raw_type)?;
 
-    let top = be_i16(bytes, 8)?;
-    let left = be_i16(bytes, 10)?;
-    let bottom = be_i16(bytes, 12)?;
-    let right = be_i16(bytes, 14)?;
-    let n_coords = usize::from(be_u16(bytes, 16)?);
+    let mut top = be_ij_short(bytes, 8)?;
+    let mut left = be_ij_short(bytes, 10)?;
+    let mut bottom = be_ij_short(bytes, 12)?;
+    let mut right = be_ij_short(bytes, 14)?;
+    let mut n_coords = usize::from(be_u16(bytes, 16)?);
+    if n_coords == 0 && roi_type == RoiType::Point {
+        // ImageJ stores counts above 65,535 points in the 32-bit SIZE field.
+        n_coords = usize::try_from(be_i32(bytes, 18)?).unwrap_or(0);
+    }
     let f0 = be_f32(bytes, 18)?;
     let f1 = be_f32(bytes, 22)?;
     let f2 = be_f32(bytes, 26)?;
@@ -242,12 +310,25 @@ pub fn decode_roi(bytes: &[u8]) -> Result<ImageJRoi, CodecError> {
             }
         } else {
             for i in 0..n_coords {
-                let dx = be_i16(bytes, base_x_off + i * 2)?;
-                let dy = be_i16(bytes, base_y_off + i * 2)?;
-                let x = f32::from(left) + f32::from(dx);
-                let y = f32::from(top) + f32::from(dy);
-                coordinates.push((x, y));
+                let dx = be_ij_short(bytes, base_x_off + i * 2)?;
+                let dy = be_ij_short(bytes, base_y_off + i * 2)?;
+                coordinates.push(((left + dx) as f32, (top + dy) as f32));
             }
+        }
+    }
+
+    // 16-bit bounds cannot describe positions past 60,535 px. The f32 payload can.
+    let float_bounds = match bounds_f32 {
+        Some(b) => Some(enclosing_bounds(&rect_corners(b))),
+        None if !coordinates.is_empty() => Some(enclosing_bounds(&coordinates)),
+        None => None,
+    };
+    if let Some((t, l, b, r)) = float_bounds {
+        if [t, l, b, r]
+            .iter()
+            .any(|v| !(IJ_SHORT_MIN..=IJ_SHORT_MAX).contains(v))
+        {
+            (top, left, bottom, right) = (t, l, b, r);
         }
     }
 
@@ -323,81 +404,108 @@ pub fn encode_roi(roi: &ImageJRoi) -> Result<Vec<u8>, CodecError> {
         options |= ROI_OPTION_DRAW_OFFSET;
     }
 
-    let use_subpixel = (options & ROI_OPTION_SUB_PIXEL_RESOLUTION) != 0;
+    check_encodable(roi.coordinates.iter().flat_map(|&(x, y)| [x, y]))?;
+    check_encodable(roi.shape_roi_path.iter().flatten().copied())?;
+    if let Some((x, y, w, h)) = roi.bounds_f32 {
+        check_encodable([x, y, w, h, x + w, y + h])?;
+    }
+    check_encodable([roi.top, roi.left, roi.bottom, roi.right].map(|v| v as f32))?;
 
     // Derive integer bounding box from coordinates if needed while preserving explicit bounds
-    let (top, left, bottom, right) = if roi.top == 0
-        && roi.left == 0
-        && roi.bottom == 0
-        && roi.right == 0
-        && !roi.coordinates.is_empty()
-    {
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for &(x, y) in &roi.coordinates {
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x);
-            max_y = max_y.max(y);
-        }
-        (
-            min_y.floor() as i16,
-            min_x.floor() as i16,
-            max_y.ceil() as i16,
-            max_x.ceil() as i16,
-        )
-    } else if let Some((xd, yd, wd, hd)) = roi.bounds_f32 {
-        if roi.top == 0 && roi.left == 0 && roi.bottom == 0 && roi.right == 0 {
-            (
-                yd.floor() as i16,
-                xd.floor() as i16,
-                (yd + hd).ceil() as i16,
-                (xd + wd).ceil() as i16,
-            )
-        } else {
-            (roi.top, roi.left, roi.bottom, roi.right)
-        }
+    let explicit = (roi.top, roi.left, roi.bottom, roi.right);
+    let (top, left, bottom, right) = if explicit != (0, 0, 0, 0) {
+        explicit
+    } else if !roi.coordinates.is_empty() {
+        enclosing_bounds(&roi.coordinates)
+    } else if let Some(b) = roi.bounds_f32 {
+        enclosing_bounds(&rect_corners(b))
     } else {
-        (roi.top, roi.left, roi.bottom, roi.right)
+        explicit
     };
+    let bounds_fit = [top, left, bottom, right].into_iter().all(fits_i16_field);
+
+    // ImageJ writes closed outlines with more vertices than the u16 count allows as a ShapeRoi.
+    let mut roi_type = roi.roi_type;
+    let mut long_outline = Vec::new();
+    if roi.coordinates.len() > usize::from(u16::MAX)
+        && matches!(
+            roi_type,
+            RoiType::Polygon | RoiType::Freehand | RoiType::Traced
+        )
+    {
+        roi_type = RoiType::Rect;
+        long_outline.reserve(roi.coordinates.len() * 3 + 1);
+        for (i, &(x, y)) in roi.coordinates.iter().enumerate() {
+            long_outline.extend_from_slice(&[if i == 0 { 0.0 } else { 1.0 }, x, y]);
+        }
+        long_outline.push(4.0);
+        options &= !(ROI_OPTION_SUB_PIXEL_RESOLUTION | ROI_OPTION_DRAW_OFFSET);
+    }
 
     let mut payload = Vec::new();
     let mut n_coords = 0u16;
     let mut shape_roi_size = 0i32;
     let mut f_vals = [0.0f32; 4];
 
-    if roi.roi_type == RoiType::Rect && roi.shape_roi_path.as_ref().is_some_and(|p| !p.is_empty()) {
-        let path = roi.shape_roi_path.as_ref().unwrap();
+    let path = if long_outline.is_empty() {
+        roi.shape_roi_path.as_deref().unwrap_or(&[])
+    } else {
+        &long_outline
+    };
+    if roi_type == RoiType::Rect && !path.is_empty() {
         shape_roi_size = i32::try_from(path.len()).map_err(|_| CodecError::OutOfBounds)?;
         for &v in path {
             payload.extend_from_slice(&v.to_be_bytes());
         }
-    } else if roi.roi_type == RoiType::Line {
+    } else if roi_type == RoiType::Line {
         if roi.coordinates.len() >= 2 {
             f_vals[0] = roi.coordinates[0].0;
             f_vals[1] = roi.coordinates[0].1;
             f_vals[2] = roi.coordinates[1].0;
             f_vals[3] = roi.coordinates[1].1;
         }
-    } else if matches!(roi.roi_type, RoiType::Rect | RoiType::Oval) {
+    } else if matches!(roi_type, RoiType::Rect | RoiType::Oval) {
         if let Some((xd, yd, wd, hd)) = roi.bounds_f32 {
             f_vals = [xd, yd, wd, hd];
+        } else if !bounds_fit {
+            f_vals = [left, top, right - left, bottom - top].map(|v| v as f32);
+            options |= ROI_OPTION_SUB_PIXEL_RESOLUTION;
         }
     } else if !roi.coordinates.is_empty() {
-        n_coords = u16::try_from(roi.coordinates.len()).map_err(|_| CodecError::OutOfBounds)?;
+        match u16::try_from(roi.coordinates.len()) {
+            Ok(n) => n_coords = n,
+            Err(_) if roi_type == RoiType::Point => {
+                let n =
+                    i32::try_from(roi.coordinates.len()).map_err(|_| CodecError::OutOfBounds)?;
+                f_vals[0] = f32::from_bits(n as u32); // SIZE shares the X1 field
+            }
+            Err(_) => {
+                return Err(CodecError::MalformedHeader(
+                    "Open ImageJ paths can hold at most 65,535 points".to_string(),
+                ))
+            }
+        }
+        // Whole-pixel offsets are lossless only when non-negative and within i16.
+        let integer_safe = |v: f32, origin: i32| {
+            v.fract() == 0.0 && (0..=i32::from(i16::MAX)).contains(&(v as i32 - origin))
+        };
+        if !bounds_fit
+            || !roi
+                .coordinates
+                .iter()
+                .all(|&(x, y)| integer_safe(x, left) && integer_safe(y, top))
+        {
+            options |= ROI_OPTION_SUB_PIXEL_RESOLUTION;
+        }
         for &(x, _) in &roi.coordinates {
-            let dx = (x.round() as i32 - i32::from(left))
-                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            let dx = ij_short_field(x.round() as i32 - left);
             payload.extend_from_slice(&dx.to_be_bytes());
         }
         for &(_, y) in &roi.coordinates {
-            let dy = (y.round() as i32 - i32::from(top))
-                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            let dy = ij_short_field(y.round() as i32 - top);
             payload.extend_from_slice(&dy.to_be_bytes());
         }
-        if use_subpixel {
+        if (options & ROI_OPTION_SUB_PIXEL_RESOLUTION) != 0 {
             for &(x, _) in &roi.coordinates {
                 payload.extend_from_slice(&x.to_be_bytes());
             }
@@ -421,12 +529,12 @@ pub fn encode_roi(roi: &ImageJRoi) -> Result<Vec<u8>, CodecError> {
     // Primary 64-byte header
     out.extend_from_slice(b"Iout");
     out.extend_from_slice(&roi.version.max(228).to_be_bytes());
-    out.push(roi.roi_type as u8);
+    out.push(roi_type as u8);
     out.push(0u8);
-    out.extend_from_slice(&top.to_be_bytes());
-    out.extend_from_slice(&left.to_be_bytes());
-    out.extend_from_slice(&bottom.to_be_bytes());
-    out.extend_from_slice(&right.to_be_bytes());
+    out.extend_from_slice(&ij_short_field(top).to_be_bytes());
+    out.extend_from_slice(&ij_short_field(left).to_be_bytes());
+    out.extend_from_slice(&ij_short_field(bottom).to_be_bytes());
+    out.extend_from_slice(&ij_short_field(right).to_be_bytes());
     out.extend_from_slice(&n_coords.to_be_bytes());
     for f in f_vals {
         out.extend_from_slice(&f.to_be_bytes());
@@ -435,7 +543,14 @@ pub fn encode_roi(roi: &ImageJRoi) -> Result<Vec<u8>, CodecError> {
     out.extend_from_slice(&shape_roi_size.to_be_bytes());
     out.extend_from_slice(&roi.stroke_color.to_be_bytes());
     out.extend_from_slice(&roi.fill_color.to_be_bytes());
-    out.extend_from_slice(&roi.subtype.to_be_bytes());
+    // Text, image, ellipse and rotated-rectangle subtypes need extra payloads that this
+    // struct does not hold. Fiji would misread them, so only the arrow subtype is kept.
+    let subtype = if roi_type == RoiType::Line {
+        roi.subtype
+    } else {
+        0
+    };
+    out.extend_from_slice(&subtype.to_be_bytes());
     out.extend_from_slice(&options.to_be_bytes());
     out.push(0u8); // arrow_style
     out.push(0u8); // arrow_head_size
@@ -469,6 +584,9 @@ pub fn encode_roi(roi: &ImageJRoi) -> Result<Vec<u8>, CodecError> {
 pub fn decode_roi_zip(bytes: &[u8]) -> Result<Vec<ImageJRoi>, CodecError> {
     let mut archive =
         zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| CodecError::Zip(e.to_string()))?;
+    if archive.len() > MAX_ROI_ZIP_ROIS {
+        return Err(CodecError::OutOfBounds);
+    }
     let mut rois = Vec::new();
     let mut total_read = 0usize;
     for i in 0..archive.len() {
@@ -479,7 +597,9 @@ pub fn decode_roi_zip(bytes: &[u8]) -> Result<Vec<ImageJRoi>, CodecError> {
             .name()
             .map_err(|e| CodecError::Zip(e.to_string()))?
             .into_owned();
-        if !entry_name.to_ascii_lowercase().ends_with(".roi") {
+        let base = entry_name.rsplit('/').next().unwrap_or(&entry_name);
+        // macOS adds `._name.roi` resource forks that are not ROIs.
+        if !base.to_ascii_lowercase().ends_with(".roi") || base.starts_with("._") {
             continue;
         }
         let remaining = MAX_ROI_ENTRY_BYTES.min(MAX_DECODED_IMAGE_BYTES.saturating_sub(total_read));
@@ -494,17 +614,31 @@ pub fn decode_roi_zip(bytes: &[u8]) -> Result<Vec<ImageJRoi>, CodecError> {
         total_read += buf.len();
         let mut roi = decode_roi(&buf)?;
         if roi.name.is_empty() {
-            let stem = entry_name
-                .rsplit('/')
-                .next()
-                .unwrap_or(&entry_name)
-                .trim_end_matches(".roi")
-                .trim_end_matches(".ROI");
+            let stem = base.trim_end_matches(".roi").trim_end_matches(".ROI");
             roi.name = stem.to_string();
         }
         rois.push(roi);
     }
     Ok(rois)
+}
+
+/// ROI name as a flat, portable archive entry name without the `.roi` suffix.
+fn zip_entry_stem(name: &str) -> Option<String> {
+    let stem = match name.len().checked_sub(4).and_then(|i| name.get(i..)) {
+        Some(ext) if ext.eq_ignore_ascii_case(".roi") => &name[..name.len() - 4],
+        _ => name,
+    };
+    let safe: String = stem
+        .chars()
+        .take(120)
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            c if c.is_control() => '-',
+            c => c,
+        })
+        .collect();
+    let safe = safe.trim().trim_start_matches('.');
+    (!safe.is_empty()).then(|| safe.to_string())
 }
 
 /// Encode a slice of `ImageJRoi` objects into an ImageJ/Fiji `.zip` ROI set archive.
@@ -514,17 +648,19 @@ pub fn encode_roi_zip(rois: &[ImageJRoi]) -> Result<Vec<u8>, CodecError> {
         let mut writer = zip::ZipWriter::new(&mut cursor);
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
+        let mut used = BTreeSet::new();
         for (idx, roi) in rois.iter().enumerate() {
-            let base = if roi.name.is_empty() {
-                format!("roi_{idx:04}")
-            } else {
-                roi.name.clone()
-            };
-            let filename = if base.to_ascii_lowercase().ends_with(".roi") {
-                base
-            } else {
-                format!("{base}.roi")
-            };
+            let stem = zip_entry_stem(&roi.name).unwrap_or_else(|| format!("roi_{idx:04}"));
+            // Entry names must be unique. The ROI keeps its own name inside the file.
+            let mut unique = stem.clone();
+            if used.contains(&unique) {
+                unique = format!("{stem}-{:04}", idx + 1);
+                while used.contains(&unique) {
+                    unique.push('_');
+                }
+            }
+            let filename = format!("{unique}.roi");
+            used.insert(unique);
             writer
                 .start_file(filename, options)
                 .map_err(|e| CodecError::Zip(e.to_string()))?;
@@ -1020,8 +1156,8 @@ pub fn decode_imagej_tiff(bytes: &[u8], name: &str) -> Result<DecodedImage, Code
 /// Wrap a standalone ImageJ `.roi` binary file as a `DecodedImage` container with `embedded_rois`.
 pub fn decode_roi_as_image(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> {
     let roi = decode_roi(bytes)?;
-    let width = (i32::from(roi.right) - i32::from(roi.left)).max(0) as u32;
-    let height = (i32::from(roi.bottom) - i32::from(roi.top)).max(0) as u32;
+    let width = (roi.right - roi.left).max(0) as u32;
+    let height = (roi.bottom - roi.top).max(0) as u32;
     let mut metadata = BTreeMap::new();
     metadata.insert("roi_count".to_string(), "1".to_string());
     Ok(DecodedImage {

@@ -50,6 +50,49 @@ export type DetectedFormat =
 
 export type SourcePixelType = 'u8' | 'u12' | 'u16' | 'i16' | 'f16' | 'f32' | 'f64' | string;
 
+export type ImageJRoiType =
+  | 'Polygon'
+  | 'Rect'
+  | 'Oval'
+  | 'Line'
+  | 'FreeLine'
+  | 'PolyLine'
+  | 'NoRoi'
+  | 'Freehand'
+  | 'Traced'
+  | 'Angle'
+  | 'Point';
+
+/** One ImageJ/Fiji ROI. Coordinates are absolute source pixels. */
+export interface ImageJRoi {
+  name: string;
+  roi_type: ImageJRoiType;
+  version: number;
+  top: number;
+  left: number;
+  bottom: number;
+  right: number;
+  /** Vertices, points, or the two ends of a `Line`. */
+  coordinates: [number, number][];
+  /** Exact `[x, y, width, height]` of a `Rect` or `Oval`, when it differs from the integer box. */
+  bounds_f32: [number, number, number, number] | null;
+  subpixel_resolution: boolean;
+  draw_offset: boolean;
+  stroke_width: number;
+  /** `0xAARRGGBB`, or 0 when unset. */
+  stroke_color: number;
+  fill_color: number;
+  subtype: number;
+  options: number;
+  /** One-based stack positions. 0 means unset. */
+  position: number;
+  c_position: number;
+  z_position: number;
+  t_position: number;
+  /** `java.awt.geom.PathIterator` segments of a composite selection. */
+  shape_roi_path: number[] | null;
+}
+
 export interface SniffResult {
   format: DetectedFormat;
   tier: string;
@@ -1068,6 +1111,10 @@ interface WasmSkeletonHandle {
 interface PixelogyWasmModule {
   default: (moduleOrPath?: unknown) => Promise<unknown>;
   sniff_format_json(bytes: Uint8Array, filename_hint?: string): string;
+  decode_imagej_roi_wasm(bytes: Uint8Array): string;
+  decode_imagej_roi_zip_wasm(bytes: Uint8Array): string;
+  encode_imagej_roi_wasm(roi_json: string): Uint8Array;
+  encode_imagej_roi_zip_wasm(rois_json: string): Uint8Array;
   decode_bytes_wasm(bytes: Uint8Array, filename_hint?: string): WasmDecodedImageHandle;
   decode_bytes_for_display_wasm(bytes: Uint8Array, filename_hint?: string): WasmDecodedImageHandle;
   list_fixtures_json(): string;
@@ -1423,6 +1470,30 @@ export async function sniffFormatWasm(
 ): Promise<SniffResult> {
   const mod = await ensureWasm();
   return JSON.parse(mod.sniff_format_json(bytes, filenameHint)) as SniffResult;
+}
+
+/** Decode one ImageJ/Fiji `.roi` file. */
+export async function decodeImageJRoiWasm(bytes: Uint8Array): Promise<ImageJRoi> {
+  const mod = await ensureWasm();
+  return JSON.parse(mod.decode_imagej_roi_wasm(bytes)) as ImageJRoi;
+}
+
+/** Decode every `.roi` entry of an ImageJ/Fiji `RoiSet.zip`. */
+export async function decodeImageJRoiZipWasm(bytes: Uint8Array): Promise<ImageJRoi[]> {
+  const mod = await ensureWasm();
+  return JSON.parse(mod.decode_imagej_roi_zip_wasm(bytes)) as ImageJRoi[];
+}
+
+/** Encode one ROI as `.roi` bytes. Omitted fields use the ImageJ defaults. */
+export async function encodeImageJRoiWasm(roi: Partial<ImageJRoi>): Promise<Uint8Array> {
+  const mod = await ensureWasm();
+  return mod.encode_imagej_roi_wasm(JSON.stringify(roi));
+}
+
+/** Encode ROIs as an ImageJ/Fiji `RoiSet.zip`. Repeated names get unique entry names. */
+export async function encodeImageJRoiZipWasm(rois: Partial<ImageJRoi>[]): Promise<Uint8Array> {
+  const mod = await ensureWasm();
+  return mod.encode_imagej_roi_zip_wasm(JSON.stringify(rois));
 }
 
 export async function decodeBytesWasm(
