@@ -86,6 +86,12 @@ import {
 import { AssaySubPicker, RuoBanner } from './V2AssayChrome'
 import { LocalOnnxModelsPanel, PixelClassifierPanel } from './PixelClassifierPanel'
 import {
+  CellPhenotyperPanel,
+  SerialAlignmentPanel,
+  SimilarTissuePanel,
+  TumorMarginBandsPanel,
+} from './PathologyAiSuite'
+import {
   CytokineArrayPanel,
   DeconvPanel,
   DigePanel,
@@ -795,6 +801,18 @@ function Analysis({ v, q }: { v: Session; q: Results }) {
         return <SmlmPanel v={v} />
       case 'classifier':
         return <PixelClassifierPanel v={v} />
+      case 'similar_tissue':
+      case 'patho_similar':
+        return <SimilarTissuePanel v={v} />
+      case 'phenotyper':
+      case 'patho_phenotype':
+        return <CellPhenotyperPanel v={v} />
+      case 'margin_bands':
+      case 'patho_margins':
+        return <TumorMarginBandsPanel v={v} />
+      case 'serial_align':
+      case 'patho_align':
+        return <SerialAlignmentPanel v={v} />
       case 'onnx':
         return <LocalOnnxModelsPanel v={v} />
       case 'ihc':

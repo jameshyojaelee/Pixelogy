@@ -9,7 +9,9 @@ pub mod licor;
 pub mod lif;
 pub mod lsm;
 pub mod medical;
+pub mod mrxs;
 pub mod nd2;
+pub mod ndpi;
 pub mod olympus;
 pub mod ome;
 pub mod pyramid;
@@ -78,6 +80,8 @@ fn decode_bytes_impl(
         DetectedFormat::LicorZip => licor::decode_licor_zip(bytes, name),
         DetectedFormat::AkoyaQpTiff => qptiff::decode_qptiff(bytes, name),
         DetectedFormat::AperioSvs => svs::decode_svs(bytes, name),
+        DetectedFormat::HamamatsuNdpi => ndpi::decode_ndpi(bytes, name),
+        DetectedFormat::MiraxMrxs => mrxs::decode_mrxs_bytes(bytes, name),
         DetectedFormat::ZeissCzi => czi::decode_czi(bytes, name),
         DetectedFormat::ZeissLsm => lsm::decode_lsm(bytes, name),
         DetectedFormat::NikonNd2 => nd2::decode_nd2(bytes, name),
@@ -118,6 +122,7 @@ pub fn decode_path(path: &std::path::Path) -> Result<DecodedImage, CodecError> {
             DetectedFormat::OmeZarrV04 | DetectedFormat::OmeZarrV05 => {
                 zarr::decode_ome_zarr_path(path)
             }
+            DetectedFormat::MiraxMrxs => mrxs::decode_mrxs_path(path),
             _ => Err(CodecError::InvalidMagic),
         };
     }
@@ -133,6 +138,9 @@ pub fn decode_path(path: &std::path::Path) -> Result<DecodedImage, CodecError> {
 
     if sniff.format == DetectedFormat::OmeTiff {
         return ome::decode_ome_tiff_path(path);
+    }
+    if sniff.format == DetectedFormat::MiraxMrxs {
+        return mrxs::decode_mrxs_path(path);
     }
 
     let bytes = std::fs::read(path)?;

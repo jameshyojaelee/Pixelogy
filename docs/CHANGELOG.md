@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pix
 
 ---
 
+## [0.2.3] - 2026-12-29
+
+### Whole-Slide Pathology AI, Multi-Modality Embeddings, Registration & WSI Codecs
+- **Pure-Rust WSI Codecs (`crates/pixelogy-codecs`):** Added clean-room Hamamatsu `.ndpi` (BigTIFF/JPEG multi-resolution pyramid with macro/map lens filtering) and 3DHISTECH MIRAX `.mrxs` (`Slidedat.ini` + `Index.dat` + `DataXXXX.dat` with strict directory confinement) decoders with zero LGPL OpenSlide linkage.
+- **Tumor-Margin Signed Distance Bands (`crates/pixelogy-engine/src/spatial.rs`):** Added exact $O(W \times H)$ Felzenszwalb-Huttenlocher signed Euclidean distance transforms, polygon rasterization, and band area / phenotype density tables (`cells/mm^2` when calibrated; explicit `null` physical-unit refusal when uncalibrated).
+- **Tissue Patch Embeddings, Morphology Search & Slide Attention-MIL (`crates/pixelogy-engine/src/embeddings.rs`):** Added brightfield optical-density and multiplex-IF multi-scale patch descriptors, 1-click "Find Similar Tissue" cosine search, 3-channel PCA RGB maps, deterministic k-means clustering, and pure-Rust gated Attention-MIL with automatic slide-level cross-validation.
+- **Cell Phenotyping with Leakage-Resistant Validation (`crates/pixelogy-engine/src/phenotyper.rs`):** Added core + microenvironment ring feature extraction and multi-class cell phenotyping with contiguous spatial-gap buffer holdout (`spatial_block_gap`) and leave-slide-out holdout validation.
+- **Multi-Stain Serial-Section Registration (`crates/pixelogy-engine/src/registration.rs`):** Added stain-invariant Sobel FFT rigid alignment + Jacobian-guarded local non-rigid warp across H&E, IHC, and multiplex IF serial sections, with plane warping and QuPath `.geojson` ROI transfer.
+- **Edge-Aware Smart Tissue Wand (`crates/pixelogy-engine/src/wand.rs`):** Upgraded the Studio Magic Wand (`W`) with multi-channel seeded region growing, Sobel edge-barrier snapping, interior hole filling, Moore contour tracing, and Ramer-Douglas-Peucker simplification.
+- **Opt-In Permissive ONNX URL Installer & MCP/CLI Parity:** Added a Desktop opt-in HTTPS ONNX installer (hard-blocked in Air-Gapped mode; allowlisted hosts + mandatory pinned SHA-256 + SPDX permissive check), 4 new `pixelogy-hpc v2` subcommands (`similar-tissue`, `tumor-margin-bands`, `register-slides`, `smart-wand`), and 6 new closed-schema MCP tools (**51 MCP tools** total).
+
+---
+
 ## [0.2.2] - 2026-12-26
 
 ### Copilot Streaming, Performance & Citation

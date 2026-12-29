@@ -136,6 +136,8 @@ export const PIXELOGY_PICK_EXTENSIONS = [
   'vsi',
   'oib',
   'svs',
+  'ndpi',
+  'mrxs',
   'qptiff',
   'gel',
   'dcm',
@@ -322,6 +324,14 @@ export interface DesktopReleasePayload {
 
 export const invokeCheckLatestRelease = () =>
   isOsiMobileHost() ? Promise.resolve(null) : invoke<DesktopReleasePayload>('check_latest_release')
+
+export const invokeInstallOnnxModelFromUrl = (url: string, manifest: Record<string, unknown>) =>
+  isOsiMobileHost()
+    ? Promise.resolve(null)
+    : invoke<Record<string, unknown>>('install_onnx_model_from_url', { url, manifest })
+
+export const invokeListInstalledOnnxModels = () =>
+  isOsiMobileHost() ? Promise.resolve(null) : invoke<Array<Record<string, unknown>>>('list_installed_onnx_models')
 
 // Shared desktop + mobile studio plugin commands (`plugin:pixelogy|*` under OSI host)
 export const invokeOpenImagePath = (path: string) =>

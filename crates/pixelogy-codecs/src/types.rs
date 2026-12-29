@@ -17,6 +17,8 @@ pub enum DetectedFormat {
     LicorZip,
     AkoyaQpTiff,
     AperioSvs,
+    HamamatsuNdpi,
+    MiraxMrxs,
     ZeissCzi,
     ZeissLsm,
     Png,
@@ -62,6 +64,8 @@ impl DetectedFormat {
             Self::NikonNd2
             | Self::LeicaLif
             | Self::BioRadScn
+            | Self::HamamatsuNdpi
+            | Self::MiraxMrxs
             | Self::OlympusVsi
             | Self::OlympusOib
             | Self::OlympusOir => "tier2_native",

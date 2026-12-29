@@ -33,7 +33,11 @@ import {
   Upload,
 } from 'lucide-react'
 import type { Session } from '../studio'
-import { isTauriDesktop } from '../lib/desktop-bridge'
+import {
+  invokeInstallOnnxModelFromUrl,
+  invokeListInstalledOnnxModels,
+  isTauriDesktop,
+} from '../lib/desktop-bridge'
 import { copy, download } from '../lib/model'
 import { Slider } from './Range'
 import { Toggle } from './Shell'
@@ -518,6 +522,7 @@ export function LocalOnnxModelsPanel({ v }: { v: Session }) {
   const [runtimeProbeState, setRuntimeProbeState] = useState<'probing' | 'ready' | 'error'>('probing')
   const [installed, setInstalled] = useState<InstalledOnnxModelInfo[]>([])
   const [openRecipes, setOpenRecipes] = useState<Record<string, boolean>>({})
+  const [downloadUrls, setDownloadUrls] = useState<Record<string, string>>({})
   const [verifyMsg, setVerifyMsg] = useState<Record<string, string>>({})
   const [computedDigests, setComputedDigests] = useState<Record<string, { fileName: string; sha256: string }>>({})
   const [confirmedManifestSha, setConfirmedManifestSha] = useState<Record<string, string>>({})
@@ -1129,6 +1134,70 @@ export function LocalOnnxModelsPanel({ v }: { v: Session }) {
                   setExpectedInputs((prev) => ({ ...prev, [entry.id]: e.target.value }))
                 }
               />
+            )}
+            {desktop && !isInstalled && (
+              <div className="row" style={{ flexWrap: 'wrap' }}>
+                <input
+                  type="url"
+                  className="grow"
+                  aria-label={`Permissive HTTPS model URL for ${entry.name}`}
+                  placeholder="https://huggingface.co/.../model.onnx (opt-in)"
+                  disabled={v.u.privacy === 'Air-gapped' || busyId !== null}
+                  value={downloadUrls[entry.id] ?? ''}
+                  onChange={(e) =>
+                    setDownloadUrls((prev) => ({ ...prev, [entry.id]: e.target.value }))
+                  }
+                />
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={
+                    v.u.privacy === 'Air-gapped' ||
+                    busyId !== null ||
+                    !(downloadUrls[entry.id] ?? '').trim() ||
+                    !(pinnedSha || /^[0-9a-f]{64}$/i.test((expectedInputs[entry.id] ?? '').trim()))
+                  }
+                  onClick={() => {
+                    const url = (downloadUrls[entry.id] ?? '').trim()
+                    const sha = (pinnedSha ?? (expectedInputs[entry.id] ?? '').trim()).toLowerCase()
+                    setBusyId(entry.id)
+                    void invokeInstallOnnxModelFromUrl(url, {
+                      id: entry.id,
+                      name: entry.name,
+                      version: entry.version,
+                      license: entry.license,
+                      spdx_id: entry.spdxId,
+                      commercial_safe: entry.commercialSafe,
+                      expected_sha256: sha,
+                      size_mb: entry.sizeMb,
+                      tasks: entry.tasks,
+                      training_datasets: entry.trainingDatasets,
+                      citation: entry.citation,
+                      source_url: entry.sourceUrl,
+                      notes: entry.notes,
+                    })
+                      .then(async () => {
+                        setVerifyMsg((prev) => ({
+                          ...prev,
+                          [entry.id]: `Downloaded & verified (${sha.slice(0, 12)}...)`,
+                        }))
+                        v.u.notify(`Installed ${entry.name} locally`)
+                        const refreshed = await invokeListInstalledOnnxModels()
+                        if (Array.isArray(refreshed)) {
+                          setInstalled(refreshed as unknown as InstalledOnnxModelInfo[])
+                        }
+                      })
+                      .catch((err) => {
+                        const msg = err instanceof Error ? err.message : String(err)
+                        setVerifyMsg((prev) => ({ ...prev, [entry.id]: msg }))
+                        v.u.notify(msg)
+                      })
+                      .finally(() => setBusyId(null))
+                  }}
+                >
+                  <Download size={12} /> Install URL
+                </button>
+              </div>
             )}
             {verifyMsg[entry.id] && <small className="mono">{verifyMsg[entry.id]}</small>}
             {pinnedSha === null && computed && confirmedSha !== computed.sha256 && (

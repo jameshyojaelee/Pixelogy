@@ -51,8 +51,8 @@ pub mod commands {
     use crate::error::DesktopError;
     use crate::models::{
         default_models_dir, default_runtimes_dir, install_onnx_model_from_file_in,
-        list_installed_onnx_models_in, list_onnx_runtimes_in, remove_onnx_model_in,
-        run_onnx_segmentation_in, InstalledOnnxModel, OnnxRuntimeDescriptor,
+        install_onnx_model_from_url_in, list_installed_onnx_models_in, list_onnx_runtimes_in,
+        remove_onnx_model_in, run_onnx_segmentation_in, InstalledOnnxModel, OnnxRuntimeDescriptor,
         OnnxSegmentationRequest, OnnxSegmentationResponse,
     };
     use crate::state::{AssetStore, LoadedAssetResponse};
@@ -414,6 +414,21 @@ pub mod commands {
     }
 
     #[tauri::command]
+    pub async fn install_onnx_model_from_url(
+        privacy: State<'_, PrivacyState>,
+        url: String,
+        manifest: OnnxModelManifest,
+    ) -> Result<InstalledOnnxModel, DesktopError> {
+        let server_tier = privacy.get()?;
+        let models_dir = default_models_dir()?;
+        tauri::async_runtime::spawn_blocking(move || {
+            install_onnx_model_from_url_in(&models_dir, &url, &manifest, server_tier)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
     pub async fn remove_onnx_model(model_id: String) -> Result<bool, DesktopError> {
         let models_dir = default_models_dir()?;
         tauri::async_runtime::spawn_blocking(move || remove_onnx_model_in(&models_dir, &model_id))
@@ -668,6 +683,7 @@ pub fn run() {
             commands::list_installed_onnx_models,
             commands::list_onnx_runtimes,
             commands::install_onnx_model_from_file,
+            commands::install_onnx_model_from_url,
             commands::remove_onnx_model,
             commands::run_onnx_segmentation,
             commands::open_guide_window,

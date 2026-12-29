@@ -28,6 +28,8 @@ export type DetectedFormat =
   | 'licor_zip'
   | 'akoya_qp_tiff'
   | 'aperio_svs'
+  | 'hamamatsu_ndpi'
+  | 'mirax_mrxs'
   | 'zeiss_czi'
   | 'zeiss_lsm'
   | 'png'
@@ -1351,6 +1353,11 @@ export async function initPixelogyWasm(
   wasmModuleOrUrl?: URL | string | BufferSource | WebAssembly.Module,
 ): Promise<void> {
   await ensureWasm(wasmModuleOrUrl);
+}
+
+/** Return the initialized raw `pixelogy-wasm` module namespace for sibling bridges. */
+export async function getPixelogyWasmModule(): Promise<Record<string, unknown>> {
+  return (await ensureWasm()) as unknown as Record<string, unknown>;
 }
 
 async function loadFileUrlBytesInNode(url: URL): Promise<Uint8Array> {

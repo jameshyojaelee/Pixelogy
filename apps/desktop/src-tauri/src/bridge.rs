@@ -2392,6 +2392,8 @@ fn has_supported_image_extension(path: &Path) -> bool {
             | "tiff"
             | "btf"
             | "svs"
+            | "ndpi"
+            | "mrxs"
             | "qptiff"
             | "czi"
             | "gel"

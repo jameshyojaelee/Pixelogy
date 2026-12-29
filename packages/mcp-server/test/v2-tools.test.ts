@@ -50,10 +50,10 @@ function makeTexturedPanel(w: number, h: number, seed: number): number[] {
 }
 
 describe('@pixelogy/mcp-server V2 tools: schemas, live WASM execution, RUO notices & 3-tier Privacy Shield', () => {
-  it('registers all 15 V2 MCP tools with strict read-only local annotations and preserves all 30 V1 tools (45 total)', () => {
+  it('registers all 21 V2 MCP tools with strict read-only local annotations and preserves all 30 V1 tools (51 total)', () => {
     const server = new PixelogyMcpServer({ pixelogyHomeDir: makeTempHome() });
     const tools = server.listTools();
-    expect(tools.length).toBe(45);
+    expect(tools.length).toBe(51);
 
     const byName = new Map(tools.map((t) => [t.name, t]));
     for (const v2Name of V2_MCP_TOOL_NAMES) {

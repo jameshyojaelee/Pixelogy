@@ -8,4 +8,5 @@ export * from './v2-integrity-bridge.js';
 export * from './v2-micro-path-bridge.js';
 export * from './v2-molbio-bridge.js';
 export * from './v2-onnx-bridge.js';
+export * from './v2-pathology-ai-bridge.js';
 export * from './v2-preclinical-biophys-bridge.js';

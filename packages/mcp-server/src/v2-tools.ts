@@ -138,6 +138,7 @@ import {
 } from './privacy.js';
 import { assertWorkspacePathAllowed } from './security.js';
 import type { RegisteredTool, ToolHandlerRuntime } from './tools.js';
+import { createPathologyAiMcpTools } from './v2-pathology-ai-tools.js';
 import type { JsonSchemaObject } from './types.js';
 
 export const V2_RUO_NOTICE = 'Research Use Only — Not for Clinical Diagnosis (RUO)' as const;
@@ -158,6 +159,12 @@ export const V2_MCP_TOOL_NAMES = [
   'pixelogy_biophysics_analyze',
   'pixelogy_models_list',
   'pixelogy_models_inspect',
+  'pixelogy_tumor_margin_bands',
+  'pixelogy_find_similar_tissue',
+  'pixelogy_slide_embeddings_mil',
+  'pixelogy_phenotype_cells',
+  'pixelogy_register_serial_slides',
+  'pixelogy_smart_tissue_wand',
 ] as const;
 
 export type V2McpToolName = (typeof V2_MCP_TOOL_NAMES)[number];
@@ -3949,6 +3956,7 @@ export function createV2Tools(): RegisteredTool[] {
         };
       },
     },
+    ...createPathologyAiMcpTools(),
   ];
 
   // Attach explicit structured `metrologyQc` metadata across all V2 analysis tools (Loop 6 Feature Upgrade)

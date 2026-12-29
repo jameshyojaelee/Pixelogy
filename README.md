@@ -18,7 +18,7 @@
   <p>
     <img src="https://img.shields.io/badge/license-MIT-1d4ed8.svg" alt="MIT License" />
     <img src="https://img.shields.io/badge/macOS%20App-27.3%20MiB%20(%3C%2035%20MB)-1d4ed8.svg" alt="macOS app 27.3 MiB" />
-    <img src="https://img.shields.io/badge/MCP-45%20Tools%20%C2%B7%206%20Hosts-b45309.svg" alt="MCP 45 Tools · 6 AI Hosts" />
+    <img src="https://img.shields.io/badge/MCP-51%20Tools%20%C2%B7%206%20Hosts-b45309.svg" alt="MCP 51 Tools · 6 AI Hosts" />
   </p>
   <p>
     <sub><a href="https://jameshyojaelee.github.io/Pixelogy/guide/">Guide book</a> · <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest">All releases</a> · <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/SHA256SUMS.txt">Checksums</a></sub>
@@ -31,8 +31,8 @@
 | :--- | :--- |
 | Blots and gels | Western blots with total protein normalization, DNA/RNA gels, EMSA, 2D gels, TLC plates |
 | Fluorescence and 3D | Z-stacks, colocalization, deconvolution, 3D segmentation, FRAP, FISH spots, FLIM |
-| Spatial imaging | Multiplex IF gating, neighborhood analysis, trainable pixel classifier, your own ONNX models |
-| Histology | H-DAB and custom stains, whole slides, Ki-67, HER2, ER/PR, PD-L1, fibrosis stains, stereology |
+| Spatial imaging | Multiplex IF gating, neighborhood and tumor-margin distance bands, cell phenotyping with spatial-gap holdout, trainable pixel classifier, your own ONNX models |
+| Histology | H-DAB and custom stains, whole slides, Ki-67, HER2, ER/PR, PD-L1, fibrosis stains, stereology, patch embeddings, morphology search, slide Attention-MIL, serial-section alignment, smart tissue wand |
 | Plates and microbiology | Colonies, scratch wounds, plaques, disk diffusion, ELISPOT, hemocytometer counts, organoids |
 | Live imaging and behavior | Calcium and FRET traces, cell tracking, beat kinetics, arena tracking, sperm motility |
 | Morphology and EM | Neurites and spines, comet assay, micronuclei, mitochondria, myelin g-ratio, roots, droplets |
@@ -57,7 +57,7 @@ The manuscript scanner looks for panels that were reused, rotated, flipped, or c
 
 ## Files and exports
 
-Pixelogy opens TIFF, OME-TIFF, OME-Zarr, `.czi`, `.nd2`, `.lif`, `.scn`, `.lsm`, `.svs`, `.qptiff`, `.gel`, `.oir`, `.vsi`, `.oib`, DICOM, NIfTI, and AVI. The `.nd2`, `.lif`, `.scn`, `.lsm`, `.oir`, `.vsi`, and `.oib` readers have only been tested on synthetic files so far, so compare your first few images with the vendor software.
+Pixelogy opens TIFF, OME-TIFF, OME-Zarr, `.czi`, `.nd2`, `.lif`, `.scn`, `.lsm`, `.svs`, `.ndpi`, `.mrxs`, `.qptiff`, `.gel`, `.oir`, `.vsi`, `.oib`, DICOM, NIfTI, and AVI. The `.nd2`, `.lif`, `.scn`, `.lsm`, `.ndpi`, `.mrxs`, `.oir`, `.vsi`, and `.oib` readers have only been tested on synthetic files so far, so compare your first few images with the vendor software.
 
 It reads and writes Fiji `.roi`/`.zip` and QuPath `.geojson` regions, and has a Fiji keyboard preset. Each analysis is saved as a recipe you can rerun or export as a Python (`scikit-image`) or ImageJ `.ijm` script. Blots can be exported as uncropped source-data files for journal submission.
 
@@ -92,10 +92,10 @@ Image analysis runs locally. If you connect a cloud assistant, it receives the r
 
 ```bash
 npm install && npm run build          # Build pixelogy-wasm (+SIMD128), packages, and Studio web dist
-npm run typecheck && npm test         # Strict TS check + 307 Vitest tests
+npm run typecheck && npm test         # Strict TS check + 309 Vitest tests
 ```
 
-See the [changelog](CHANGELOG.md) for recent changes.
+See the [changelog](docs/CHANGELOG.md) for recent changes.
 
 ## Citation
 

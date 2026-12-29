@@ -8,6 +8,7 @@ pub mod v2_integrity;
 pub mod v2_micro_path;
 pub mod v2_molbio;
 pub mod v2_onnx;
+pub mod v2_pathology_ai;
 pub mod v2_preclinical_biophys;
 
 use js_sys::{Float32Array, Int16Array, Uint16Array, Uint32Array, Uint8Array};

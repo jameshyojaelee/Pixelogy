@@ -29,6 +29,10 @@ use pixelogy_engine::em::{
     analyze_vesicles_nanoparticles, EmMitoParams, FftDSpacingParams, MyelinGRatioParams,
     VesicleNanoparticleParams,
 };
+use pixelogy_engine::embeddings::{
+    cluster_patch_embeddings, compute_embedding_pca_rgb, extract_patch_embeddings,
+    find_similar_tissue,
+};
 use pixelogy_engine::fixtures::list_fixtures;
 use pixelogy_engine::manuscript_scanner::{
     scan_manuscript_panels, ManuscriptPanelInput, ManuscriptScanParams, ManuscriptScanReport,
@@ -78,7 +82,12 @@ use pixelogy_engine::preclinical::{
     MicroCtBoneParams, TumorVolume3dParams, RUO_NOTICE as PRECLINICAL_RUO_NOTICE,
 };
 use pixelogy_engine::provenance::{hash_bytes_sha256, RawProvenance};
+use pixelogy_engine::registration::{register_serial_slides, RegistrationConfig};
+use pixelogy_engine::spatial::{
+    compute_tumor_margin_distance_bands, rasterize_polygon_mask, LabeledCellPoint,
+};
 use pixelogy_engine::vesselness::{frangi_vesselness_2d, frangi_vesselness_3d, FrangiParams};
+use pixelogy_engine::wand::{run_smart_tissue_wand, SmartWandConfig};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -555,6 +564,69 @@ pub enum V2AssayCommand {
         /// Optional target width (micro-SAM upsampling).
         #[arg(long)]
         target_width: Option<usize>,
+    },
+    /// Extract multi-scale tissue patch embeddings & run 1-click morphology search ("Find Similar Tissue").
+    SimilarTissue {
+        /// Input image path or fixture ID.
+        input: String,
+        /// JSON array of positive example coordinates `[[x, y], ...]`.
+        #[arg(long)]
+        positive: String,
+        /// Optional JSON array of negative example coordinates `[[x, y], ...]`.
+        #[arg(long)]
+        negative: Option<String>,
+        /// Patch size in pixels (default 16).
+        #[arg(long, default_value_t = 16)]
+        patch_size: usize,
+        /// Number of k-means tissue clusters (default 3).
+        #[arg(long, default_value_t = 3)]
+        clusters: usize,
+        /// Treat 3-channel input as brightfield H&E/IHC (default true).
+        #[arg(long, default_value_t = true)]
+        brightfield: bool,
+    },
+    /// Compute signed tumor-margin distance bands (`cells/mm^2` when calibrated; null physical units when uncalibrated).
+    TumorMarginBands {
+        /// Input image path or fixture ID.
+        input: String,
+        /// JSON polygon vertices `[[x, y], ...]` defining the compartment border.
+        #[arg(long)]
+        polygon: String,
+        /// JSON array of strictly increasing band edges (um if calibrated, px if uncalibrated).
+        #[arg(long)]
+        edges: String,
+        /// JSON array of labeled cells `[{ "x_px": ..., "y_px": ..., "phenotype": "..." }]`.
+        #[arg(long)]
+        cells: String,
+    },
+    /// Register a moving serial section onto a fixed reference slide (H&E <-> IHC <-> Multiplex IF).
+    RegisterSlides {
+        /// Reference (fixed) slide image path or fixture ID.
+        #[arg(long)]
+        fixed: String,
+        /// Moving serial slide image path or fixture ID.
+        #[arg(long)]
+        moving: String,
+        /// Maximum rotation search angle in degrees (default 15).
+        #[arg(long, default_value_t = 15.0)]
+        max_rotation_deg: f64,
+        /// Disable local non-rigid warp refinement (rigid only).
+        #[arg(long, default_value_t = false)]
+        rigid_only: bool,
+    },
+    /// Run the edge-aware smart tissue wand from 1+ seed coordinates `[[x, y], ...]`.
+    SmartWand {
+        /// Input image path or fixture ID.
+        input: String,
+        /// JSON array of seed points `[[x, y], ...]`.
+        #[arg(long)]
+        seeds: String,
+        /// Local tolerance multiplier (default 2.4).
+        #[arg(long, default_value_t = 2.4)]
+        tolerance: f64,
+        /// Sobel edge barrier weight (default 0.65).
+        #[arg(long, default_value_t = 0.65)]
+        edge_weight: f64,
     },
 }
 
@@ -2791,6 +2863,163 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                 provenance: prov_opt,
                 ruo_notice: None,
                 result: val,
+            })
+        }
+        V2AssayCommand::SimilarTissue {
+            input,
+            positive,
+            negative,
+            patch_size,
+            clusters,
+            brightfield,
+        } => {
+            let (img, _, prov, _) = load_input_image(&input)?;
+            let chs = extract_channel_planes_at(&img, 0, 0);
+            let (w, h, owned): (usize, usize, Vec<Vec<f64>>) = if chs.is_empty() {
+                let (w0, h0, g0) = extract_plane0_f32(&img)?;
+                (w0, h0, vec![g0.into_iter().map(f64::from).collect()])
+            } else {
+                let (_, w0, h0, _) = chs[0];
+                let list = chs
+                    .into_iter()
+                    .filter(|(_, cw, ch, _)| *cw == w0 && *ch == h0)
+                    .map(|(_, _, _, d)| d)
+                    .collect();
+                (w0, h0, list)
+            };
+            let refs: Vec<&[f64]> = owned.iter().map(Vec::as_slice).collect();
+            let grid = extract_patch_embeddings(&refs, w, h, patch_size, brightfield, None)?;
+            let pos: Vec<(f64, f64)> = parse_json_arg(Some(&positive))?
+                .ok_or_else(|| CliError::UsageOrSchema("Invalid --positive JSON".to_string()))?;
+            let neg: Vec<(f64, f64)> = parse_json_arg(negative.as_deref())?.unwrap_or_default();
+            let sim = find_similar_tissue(&grid, &pos, &neg, 24)?;
+            let pca = compute_embedding_pca_rgb(&grid, 42)?;
+            let cl = if grid.tissue_patch_count >= clusters.max(2) {
+                Some(cluster_patch_embeddings(&grid, clusters.max(2), 42)?)
+            } else {
+                None
+            };
+            Ok(V2CommandOutput {
+                assay: "similar-tissue".to_string(),
+                sub_assay: Some(grid.modality.clone()),
+                inputs: vec![input],
+                provenance: Some(prov),
+                ruo_notice: Some(PATHOLOGY_RUO_NOTICE.to_string()),
+                result: serde_json::json!({
+                    "grid_cols": grid.grid_cols,
+                    "grid_rows": grid.grid_rows,
+                    "patch_size": grid.patch_size,
+                    "tissue_patch_count": grid.tissue_patch_count,
+                    "mean_tissue_similarity": sim.mean_tissue_similarity,
+                    "high_similarity_fraction": sim.high_similarity_fraction,
+                    "top_matches": sim.top_matches,
+                    "pca_explained_variance_ratio": pca.explained_variance_ratio,
+                    "clusters": cl.map(|c| serde_json::json!({
+                        "k": c.k,
+                        "mean_intra_cosine": c.mean_intra_cosine,
+                        "summaries": c.summaries,
+                    })),
+                }),
+            })
+        }
+        V2AssayCommand::TumorMarginBands {
+            input,
+            polygon,
+            edges,
+            cells,
+        } => {
+            let (img, _, prov, _) = load_input_image(&input)?;
+            let poly: Vec<(f64, f64)> = parse_json_arg(Some(&polygon))?
+                .ok_or_else(|| CliError::UsageOrSchema("Invalid --polygon JSON".to_string()))?;
+            let edge_vals: Vec<f64> = parse_json_arg(Some(&edges))?
+                .ok_or_else(|| CliError::UsageOrSchema("Invalid --edges JSON".to_string()))?;
+            let cell_pts: Vec<LabeledCellPoint> = parse_json_arg(Some(&cells))?
+                .ok_or_else(|| CliError::UsageOrSchema("Invalid --cells JSON".to_string()))?;
+            let w = img.size_x as usize;
+            let h = img.size_y as usize;
+            let mask = rasterize_polygon_mask(&poly, w, h)?;
+            let um = img.calibration.size_x.filter(|v| v.is_finite() && *v > 0.0);
+            let report =
+                compute_tumor_margin_distance_bands(&mask, None, w, h, um, &edge_vals, &cell_pts)?;
+            Ok(V2CommandOutput {
+                assay: "tumor-margin-bands".to_string(),
+                sub_assay: Some(report.calibration_status.clone()),
+                inputs: vec![input],
+                provenance: Some(prov),
+                ruo_notice: Some(PATHOLOGY_RUO_NOTICE.to_string()),
+                result: serde_json::to_value(report)?,
+            })
+        }
+        V2AssayCommand::RegisterSlides {
+            fixed,
+            moving,
+            max_rotation_deg,
+            rigid_only,
+        } => {
+            let (fimg, _, fprov, _) = load_input_image(&fixed)?;
+            let (mimg, _, _, _) = load_input_image(&moving)?;
+            let (fw, fh, fg) = extract_plane0_f32(&fimg)?;
+            let (mw, mh, mg) = extract_plane0_f32(&mimg)?;
+            let f64_f: Vec<f64> = fg.into_iter().map(f64::from).collect();
+            let f64_m: Vec<f64> = mg.into_iter().map(f64::from).collect();
+            let cfg = RegistrationConfig {
+                max_rotation_deg,
+                enable_nonrigid: !rigid_only,
+                ..RegistrationConfig::default()
+            };
+            let tr = register_serial_slides(&[&f64_f], fw, fh, &[&f64_m], mw, mh, &cfg)?;
+            Ok(V2CommandOutput {
+                assay: "register-slides".to_string(),
+                sub_assay: Some(
+                    if rigid_only {
+                        "rigid"
+                    } else {
+                        "rigid_plus_nonrigid"
+                    }
+                    .to_string(),
+                ),
+                inputs: vec![fixed, moving],
+                provenance: Some(fprov),
+                ruo_notice: None,
+                result: serde_json::to_value(tr)?,
+            })
+        }
+        V2AssayCommand::SmartWand {
+            input,
+            seeds,
+            tolerance,
+            edge_weight,
+        } => {
+            let (img, _, prov, _) = load_input_image(&input)?;
+            let chs = extract_channel_planes_at(&img, 0, 0);
+            let (w, h, owned): (usize, usize, Vec<Vec<f64>>) = if chs.is_empty() {
+                let (w0, h0, g0) = extract_plane0_f32(&img)?;
+                (w0, h0, vec![g0.into_iter().map(f64::from).collect()])
+            } else {
+                let (_, w0, h0, _) = chs[0];
+                let list = chs
+                    .into_iter()
+                    .filter(|(_, cw, ch, _)| *cw == w0 && *ch == h0)
+                    .map(|(_, _, _, d)| d)
+                    .collect();
+                (w0, h0, list)
+            };
+            let refs: Vec<&[f64]> = owned.iter().map(Vec::as_slice).collect();
+            let seed_pts: Vec<(f64, f64)> = parse_json_arg(Some(&seeds))?
+                .ok_or_else(|| CliError::UsageOrSchema("Invalid --seeds JSON".to_string()))?;
+            let cfg = SmartWandConfig {
+                tolerance,
+                edge_weight,
+                ..SmartWandConfig::default()
+            };
+            let res = run_smart_tissue_wand(&refs, w, h, &seed_pts, &cfg)?;
+            Ok(V2CommandOutput {
+                assay: "smart-wand".to_string(),
+                sub_assay: None,
+                inputs: vec![input],
+                provenance: Some(prov),
+                ruo_notice: None,
+                result: serde_json::to_value(res)?,
             })
         }
     }

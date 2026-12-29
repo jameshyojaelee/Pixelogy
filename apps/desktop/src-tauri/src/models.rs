@@ -837,6 +837,120 @@ pub fn install_onnx_model_from_file_in(
     })
 }
 
+const ALLOWED_MODEL_DOWNLOAD_PREFIXES: &[&str] = &[
+    "https://github.com/jameshyojaelee/Pixelogy/releases/download/",
+    "https://huggingface.co/",
+    "https://cdn-lfs.hf.co/",
+    "https://cdn-lfs-us-1.hf.co/",
+];
+
+/// Strictly validate an opt-in ONNX model download URL (HTTPS only, allowlisted hosts,
+/// no whitespace/control chars/credentials).
+pub fn validate_permissive_model_download_url(raw_url: &str) -> Result<String, DesktopError> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
+    {
+        return Err(DesktopError::BadRequest(
+            "Model download URL must be a valid HTTPS URL with no control characters or spaces"
+                .to_string(),
+        ));
+    }
+    if trimmed.contains('@') {
+        return Err(DesktopError::BadRequest(
+            "Model download URL must not embed userinfo credentials".to_string(),
+        ));
+    }
+    let allowed = ALLOWED_MODEL_DOWNLOAD_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix));
+    if !allowed {
+        return Err(DesktopError::BadRequest(
+            "Model download URL must point to an allowlisted HTTPS mirror (Pixelogy GitHub Releases or Hugging Face)"
+                .to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Opt-in 1-click download and verified installation of a permissive ONNX model from an
+/// allowlisted HTTPS mirror. Strictly blocked in `AirgappedLocalOnly` mode and requires both
+/// a valid permissive SPDX manifest and a pinned expected SHA-256 digest before persisting.
+pub fn install_onnx_model_from_url_in(
+    models_dir: &Path,
+    raw_url: &str,
+    manifest: &OnnxModelManifest,
+    privacy_tier: crate::bridge::PrivacyTier,
+) -> Result<InstalledOnnxModel, DesktopError> {
+    if privacy_tier == crate::bridge::PrivacyTier::AirgappedLocalOnly {
+        return Err(DesktopError::PrivacyBlocked {
+            code: "PRIVACY_AIRGAPPED_BLOCKED".to_string(),
+            message:
+                "Air-Gapped mode blocks remote ONNX model downloads. Import a local .onnx file instead."
+                    .to_string(),
+        });
+    }
+    let safe_url = validate_permissive_model_download_url(raw_url)?;
+    let safe_id = sanitize_and_validate_model_id(&manifest.id)?;
+    validate_byo_manifest_extra_policy(manifest)?;
+    let expected = manifest
+        .expected_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            DesktopError::BadRequest(
+                "Remote ONNX model installation requires a pinned 64-hex expected_sha256 digest"
+                    .to_string(),
+            )
+        })?;
+    let _ = expected;
+
+    create_dir_0700(models_dir)?;
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce)
+        .map_err(|e| DesktopError::ToolError(format!("CSPRNG error: {e}")))?;
+    let tmp_path = models_dir.join(format!(".dl-{safe_id}-{}.tmp", bytes_to_hex(&nonce)));
+
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--max-time",
+        "180",
+        "--max-filesize",
+        &MAX_ONNX_MODEL_BYTES.to_string(),
+        "-o",
+    ])
+    .arg(&tmp_path)
+    .arg(&safe_url);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let output = cmd.output().map_err(|e| {
+        DesktopError::ToolError(format!("Failed to launch curl for model download: {e}"))
+    })?;
+    if !output.status.success() {
+        let _ = fs::remove_file(&tmp_path);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(DesktopError::ToolError(format!(
+            "Model download failed: {}",
+            stderr.trim()
+        )));
+    }
+
+    let result = install_onnx_model_from_file_in(models_dir, &tmp_path, manifest);
+    let _ = fs::remove_file(&tmp_path);
+    result
+}
+
 /// Remove an installed ONNX model and its sidecar manifest from `models_dir`.
 pub fn remove_onnx_model_in(models_dir: &Path, model_id: &str) -> Result<bool, DesktopError> {
     let safe_id = sanitize_and_validate_model_id(model_id)?;
@@ -1480,6 +1594,72 @@ mod tests {
             assert_eq!(r_sym[1].sha256_verified, Some(false));
             assert!(r_sym[1].notes.contains("symlinked"));
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remote_model_installer_enforces_https_allowlist_sha_pin_and_airgap() {
+        let base =
+            std::env::temp_dir().join(format!("pixelogy_remote_model_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        assert!(validate_permissive_model_download_url(
+            "https://github.com/jameshyojaelee/Pixelogy/releases/download/v0.2.2/instanseg.onnx"
+        )
+        .is_ok());
+        assert!(validate_permissive_model_download_url(
+            "https://huggingface.co/instanseg/instanseg-brightfield/resolve/main/model.onnx"
+        )
+        .is_ok());
+        // Reject HTTP, untrusted hosts, embedded credentials, and spaces
+        assert!(
+            validate_permissive_model_download_url("http://huggingface.co/model.onnx").is_err()
+        );
+        assert!(
+            validate_permissive_model_download_url("https://evil.example.com/model.onnx").is_err()
+        );
+        assert!(
+            validate_permissive_model_download_url("https://user@huggingface.co/model.onnx")
+                .is_err()
+        );
+
+        let manifest = OnnxModelManifest {
+            id: "instanseg-brightfield-test".to_string(),
+            name: "InstanSeg 2D Brightfield".to_string(),
+            version: "1.0.0".to_string(),
+            license: "Apache-2.0".to_string(),
+            spdx_id: "Apache-2.0".to_string(),
+            commercial_safe: true,
+            expected_sha256: Some("a".repeat(64)),
+            size_mb: 15.0,
+            tasks: vec!["instanseg_2d".to_string()],
+            training_datasets: vec!["public_cc0".to_string()],
+            citation: "InstanSeg".to_string(),
+            source_url: "https://huggingface.co/instanseg".to_string(),
+            notes: None,
+        };
+
+        // Air-gapped mode MUST hard-block remote downloads
+        let blocked = install_onnx_model_from_url_in(
+            &base,
+            "https://huggingface.co/instanseg/model.onnx",
+            &manifest,
+            crate::bridge::PrivacyTier::AirgappedLocalOnly,
+        );
+        assert!(matches!(blocked, Err(DesktopError::PrivacyBlocked { .. })));
+
+        // Missing SHA-256 pin MUST refuse even in open local mode
+        let mut unpinned = manifest.clone();
+        unpinned.expected_sha256 = None;
+        let err_unpinned = install_onnx_model_from_url_in(
+            &base,
+            "https://huggingface.co/instanseg/model.onnx",
+            &unpinned,
+            crate::bridge::PrivacyTier::OpenLocalDefault,
+        );
+        assert!(matches!(err_unpinned, Err(DesktopError::BadRequest(_))));
 
         let _ = fs::remove_dir_all(&base);
     }
