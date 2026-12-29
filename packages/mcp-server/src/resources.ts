@@ -12,6 +12,7 @@ import {
   redactFilePath,
   sanitizePrivacyPolicyForOutput,
   scrubImageMetadataAllowlist,
+  scrubJsonValue,
 } from './privacy.js';
 import type {
   McpResourceDescriptor,
@@ -94,7 +95,7 @@ export function readBioimgResource(
   const { state, policy, ctx, audit } = deps;
 
   if (uri === 'bioimg://workspace/active') {
-    const ws = state.buildWorkspaceSnapshot(policy);
+    const ws = scrubJsonValue(state.buildWorkspaceSnapshot(policy), policy.scrubPhiMetadata);
     audit.record({
       tool: 'resources/read:workspace/active',
       args: { uri },
@@ -106,39 +107,60 @@ export function readBioimgResource(
   }
 
   if (uri === 'bioimg://privacy/policy') {
-    const safePolicy = sanitizePrivacyPolicyForOutput(policy);
+    const safePolicy = scrubJsonValue(
+      sanitizePrivacyPolicyForOutput(policy),
+      policy.scrubPhiMetadata,
+    );
+    audit.record({
+      tool: 'resources/read:privacy/policy',
+      args: { uri },
+      privacyTier: policy.tier,
+      pixelBlockEmitted: false,
+      outcome: 'ok',
+    });
     return [{ uri, mimeType: 'application/json', text: JSON.stringify(safePolicy, null, 2) }];
   }
 
   if (uri === 'bioimg://fixtures/catalog') {
-    return [{ uri, mimeType: 'application/json', text: JSON.stringify(FIXTURE_CATALOG, null, 2) }];
+    const safeCatalog = scrubJsonValue(FIXTURE_CATALOG, policy.scrubPhiMetadata);
+    audit.record({
+      tool: 'resources/read:fixtures/catalog',
+      args: { uri },
+      privacyTier: policy.tier,
+      pixelBlockEmitted: false,
+      outcome: 'ok',
+    });
+    return [{ uri, mimeType: 'application/json', text: JSON.stringify(safeCatalog, null, 2) }];
   }
 
   // bioimg://image/{imageId}/metadata
   const metaMatch = /^bioimg:\/\/image\/([^/]+)\/metadata$/.exec(uri);
   if (metaMatch?.[1]) {
     const asset = state.getAsset(decodeURIComponent(metaMatch[1]));
-    const payload = {
-      assetId: asset.assetId,
-      uri: redactFilePath(asset.uri, policy.scrubPhiMetadata),
-      format: asset.format,
-      modality: asset.modality,
-      sha256: asset.sha256,
-      dimensions: {
-        T: asset.timepointsT,
-        C: asset.channels.length,
-        Z: asset.depthZ,
-        Y: asset.height,
-        X: asset.width,
+    const payload = scrubJsonValue(
+      {
+        assetId: asset.assetId,
+        uri: redactFilePath(asset.uri, policy.scrubPhiMetadata),
+        format: asset.format,
+        modality: asset.modality,
+        sha256: asset.sha256,
+        dimensions: {
+          T: asset.timepointsT,
+          C: asset.channels.length,
+          Z: asset.depthZ,
+          Y: asset.height,
+          X: asset.width,
+        },
+        bitDepth: asset.bitDepth,
+        detectorCeiling: asset.detectorCeiling,
+        um_per_px: asset.pixelSizeUm,
+        pixelSizeUm: asset.pixelSizeUm,
+        calibrationSource: asset.calibrationSource,
+        channels: asset.channels,
+        metadata: scrubImageMetadataAllowlist(asset.metadata, policy.scrubPhiMetadata),
       },
-      bitDepth: asset.bitDepth,
-      detectorCeiling: asset.detectorCeiling,
-      um_per_px: asset.pixelSizeUm,
-      pixelSizeUm: asset.pixelSizeUm,
-      calibrationSource: asset.calibrationSource,
-      channels: asset.channels,
-      metadata: scrubImageMetadataAllowlist(asset.metadata, policy.scrubPhiMetadata),
-    };
+      policy.scrubPhiMetadata,
+    );
     audit.record({
       tool: 'resources/read:image/metadata',
       args: { uri },
@@ -155,7 +177,7 @@ export function readBioimgResource(
   if (histMatch?.[1] && histMatch[2]) {
     const asset = state.getAsset(decodeURIComponent(histMatch[1]));
     const ch = Number.parseInt(histMatch[2], 10);
-    const hist = computeChannelHistogram(asset, ch);
+    const hist = scrubJsonValue(computeChannelHistogram(asset, ch), policy.scrubPhiMetadata);
     audit.record({
       tool: 'resources/read:image/histogram',
       args: { uri },
@@ -220,7 +242,15 @@ export function readBioimgResource(
     if (!recipe) {
       throw new Error(`Recipe "${rcpMatch[1]}" not found.`);
     }
-    return [{ uri, mimeType: 'application/json', text: JSON.stringify(recipe, null, 2) }];
+    const safeRecipe = scrubJsonValue(recipe, policy.scrubPhiMetadata);
+    audit.record({
+      tool: 'resources/read:recipe',
+      args: { uri },
+      privacyTier: policy.tier,
+      pixelBlockEmitted: false,
+      outcome: 'ok',
+    });
+    return [{ uri, mimeType: 'application/json', text: JSON.stringify(safeRecipe, null, 2) }];
   }
 
   // bioimg://audit/{runId}/report
@@ -230,7 +260,15 @@ export function readBioimgResource(
     if (!report) {
       throw new Error(`Audit run "${auditMatch[1]}" not found.`);
     }
-    return [{ uri, mimeType: 'application/json', text: JSON.stringify(report, null, 2) }];
+    const safeReport = scrubJsonValue(report, policy.scrubPhiMetadata);
+    audit.record({
+      tool: 'resources/read:audit/report',
+      args: { uri },
+      privacyTier: policy.tier,
+      pixelBlockEmitted: false,
+      outcome: 'ok',
+    });
+    return [{ uri, mimeType: 'application/json', text: JSON.stringify(safeReport, null, 2) }];
   }
 
   // bioimg://table/{tableId}/summary
@@ -240,7 +278,15 @@ export function readBioimgResource(
     if (!tbl) {
       throw new Error(`Table "${tblMatch[1]}" not found.`);
     }
-    return [{ uri, mimeType: 'application/json', text: JSON.stringify(tbl, null, 2) }];
+    const safeTbl = scrubJsonValue(tbl, policy.scrubPhiMetadata);
+    audit.record({
+      tool: 'resources/read:table/summary',
+      args: { uri },
+      privacyTier: policy.tier,
+      pixelBlockEmitted: false,
+      outcome: 'ok',
+    });
+    return [{ uri, mimeType: 'application/json', text: JSON.stringify(safeTbl, null, 2) }];
   }
 
   throw new Error(`Unknown bioimg:// resource URI "${uri}".`);

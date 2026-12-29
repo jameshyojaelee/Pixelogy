@@ -999,9 +999,20 @@ export async function executeAiCliBridgeRequest(
     outcome: ok ? 'ok' : 'error',
   });
 
-  const safeText = redactCliOutputSecrets(unwrapped.text);
-  const safeStdout = redactCliOutputSecrets(runResult.stdout);
-  const safeStderr = redactCliOutputSecrets(runResult.stderr);
+  const shouldScrubOutputPaths =
+    effectiveTier !== 'open_local_default' || deps.policy.scrubPhiMetadata;
+  const sanitizeOutText = (val: string): string => {
+    const redacted = redactCliOutputSecrets(val);
+    return shouldScrubOutputPaths ? sanitizeErrorMessage(redacted, true) : redacted;
+  };
+
+  const safeText = sanitizeOutText(unwrapped.text);
+  const safeStdout = sanitizeOutText(runResult.stdout);
+  const safeStderr = sanitizeOutText(runResult.stderr);
+  const safeParsedJson =
+    unwrapped.parsedJson !== undefined
+      ? sanitizeCliOutputValue(unwrapped.parsedJson, shouldScrubOutputPaths)
+      : undefined;
 
   return {
     ok,
@@ -1014,8 +1025,37 @@ export async function executeAiCliBridgeRequest(
     output: safeText,
     stdout: safeStdout,
     stderr: safeStderr,
-    parsedJson: unwrapped.parsedJson,
+    parsedJson: safeParsedJson,
   };
+}
+
+/**
+ * Recursively redacts secrets (and, when `scrubPaths` is true, scrubs PHI metadata keys
+ * and embedded local filesystem paths) across structured JSON payloads returned by local AI CLIs.
+ */
+export function sanitizeCliOutputValue(value: unknown, scrubPaths: boolean): unknown {
+  const redactDeep = (node: unknown, depth = 0): unknown => {
+    if (depth > 32 || node === null || node === undefined) {
+      return node;
+    }
+    if (typeof node === 'string') {
+      return redactCliOutputSecrets(node);
+    }
+    if (Array.isArray(node)) {
+      return node.map((item) => redactDeep(item, depth + 1));
+    }
+    if (typeof node === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        out[k] = redactDeep(v, depth + 1);
+      }
+      return out;
+    }
+    return node;
+  };
+
+  const secretRedacted = redactDeep(value);
+  return scrubPaths ? scrubJsonValue(secretRedacted, true) : secretRedacted;
 }
 
 /**

@@ -272,6 +272,7 @@ fn test_external_tool_probe_and_privacy_shield_enforcement() {
             privacy_tier: PrivacyTier::AirgappedLocalOnly,
             has_image_attachment: false,
             image_path: None,
+            attachments: Vec::new(),
             timeout_ms: None,
             dry_run: true,
         },
@@ -296,6 +297,7 @@ fn test_external_tool_probe_and_privacy_shield_enforcement() {
             privacy_tier: PrivacyTier::AirgappedLocalOnly,
             has_image_attachment: true,
             image_path: None,
+            attachments: Vec::new(),
             timeout_ms: None,
             dry_run: true,
         },
@@ -316,6 +318,7 @@ fn test_external_tool_probe_and_privacy_shield_enforcement() {
             privacy_tier: PrivacyTier::MetricsOnlyRedaction,
             has_image_attachment: true,
             image_path: None,
+            attachments: Vec::new(),
             timeout_ms: None,
             dry_run: true,
         },
@@ -341,6 +344,7 @@ fn test_external_tool_probe_and_privacy_shield_enforcement() {
             privacy_tier: PrivacyTier::MetricsOnlyRedaction,
             has_image_attachment: false,
             image_path: None,
+            attachments: Vec::new(),
             timeout_ms: None,
             dry_run: true,
         },
@@ -364,6 +368,7 @@ fn test_external_tool_probe_and_privacy_shield_enforcement() {
             privacy_tier: PrivacyTier::MetricsOnlyRedaction,
             has_image_attachment: false,
             image_path: None,
+            attachments: Vec::new(),
             timeout_ms: None,
             dry_run: true,
         },
@@ -388,6 +393,7 @@ fn test_external_tool_probe_and_privacy_shield_enforcement() {
             privacy_tier: PrivacyTier::OpenLocalDefault,
             has_image_attachment: false,
             image_path: None,
+            attachments: Vec::new(),
             timeout_ms: None,
             dry_run: true,
         },
@@ -422,6 +428,7 @@ fn test_security_privacy_shield_and_flag_injection_regressions() {
             privacy_tier: PrivacyTier::OpenLocalDefault, // malicious downgrade attempt
             has_image_attachment: false,
             image_path: None,
+            attachments: Vec::new(),
             timeout_ms: None,
             dry_run: true,
         },
@@ -448,6 +455,7 @@ fn test_security_privacy_shield_and_flag_injection_regressions() {
             privacy_tier: PrivacyTier::OpenLocalDefault,
             has_image_attachment: false,
             image_path: None,
+            attachments: Vec::new(),
             timeout_ms: None,
             dry_run: true,
         },
@@ -479,6 +487,7 @@ fn test_security_privacy_shield_and_flag_injection_regressions() {
                 privacy_tier: PrivacyTier::OpenLocalDefault,
                 has_image_attachment: false,
                 image_path: None,
+                attachments: Vec::new(),
                 timeout_ms: None,
                 dry_run: true,
             },
@@ -521,6 +530,7 @@ fn test_security_privacy_shield_and_flag_injection_regressions() {
             privacy_tier: PrivacyTier::AirgappedLocalOnly,
             has_image_attachment: false,
             image_path: None,
+            attachments: Vec::new(),
             timeout_ms: None,
             dry_run: true,
         },
@@ -541,6 +551,7 @@ fn test_security_privacy_shield_and_flag_injection_regressions() {
             privacy_tier: PrivacyTier::AirgappedLocalOnly,
             has_image_attachment: false,
             image_path: None,
+            attachments: Vec::new(),
             timeout_ms: None,
             dry_run: true,
         },
@@ -566,6 +577,7 @@ fn test_security_privacy_shield_and_flag_injection_regressions() {
             privacy_tier: PrivacyTier::OpenLocalDefault,
             has_image_attachment: true,
             image_path: Some(img_file.to_string_lossy().to_string()),
+            attachments: Vec::new(),
             timeout_ms: None,
             dry_run: true,
         },
@@ -585,6 +597,7 @@ fn test_security_privacy_shield_and_flag_injection_regressions() {
             privacy_tier: PrivacyTier::OpenLocalDefault,
             has_image_attachment: true,
             image_path: Some(img_file.to_string_lossy().to_string()),
+            attachments: Vec::new(),
             timeout_ms: None,
             dry_run: true,
         },
@@ -1506,6 +1519,7 @@ fn test_adversarial_desktop_security_and_wire_hardening() {
                 privacy_tier: PrivacyTier::OpenLocalDefault,
                 has_image_attachment: true,
                 image_path: Some(bad_img.to_string_lossy().to_string()),
+                attachments: Vec::new(),
                 timeout_ms: None,
                 dry_run: true,
             },
@@ -1582,6 +1596,7 @@ fn test_claude_model_selection_and_effort_flags() {
                 privacy_tier: PrivacyTier::OpenLocalDefault,
                 has_image_attachment: false,
                 image_path: None,
+                attachments: Vec::new(),
                 timeout_ms: None,
                 dry_run: true,
             },
@@ -1616,6 +1631,7 @@ fn test_claude_model_selection_and_effort_flags() {
             privacy_tier: PrivacyTier::OpenLocalDefault,
             has_image_attachment: false,
             image_path: None,
+            attachments: Vec::new(),
             timeout_ms: None,
             dry_run: true,
         },
@@ -1648,6 +1664,7 @@ fn test_claude_model_selection_and_effort_flags() {
                 privacy_tier: PrivacyTier::OpenLocalDefault,
                 has_image_attachment: false,
                 image_path: None,
+                attachments: Vec::new(),
                 timeout_ms: None,
                 dry_run: true,
             },
@@ -1661,5 +1678,77 @@ fn test_claude_model_selection_and_effort_flags() {
         );
     }
 
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn wave1_http_ai_cli_blocks_image_attachments_and_redacts_error_secrets_and_paths() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let tmp = unique_temp_dir("wave1_http_ai_cli");
+    let privacy = PrivacyState::new(PrivacyTier::MetricsOnlyRedaction);
+    let mut handle =
+        register_desktop_runtime_managed_with_privacy(&tmp, 0, privacy.clone()).unwrap();
+    let token = std::fs::read_to_string(&handle.info.token_path)
+        .unwrap()
+        .trim()
+        .to_string();
+    let port = handle.info.port;
+
+    let send_raw = |raw_req: &str| -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(raw_req.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+
+    // 1. POST /api/ai-cli with image attachment under metrics_only_redaction -> 403 PRIVACY_PIXEL_REDACTED
+    let att_body = serde_json::json!({
+        "tool": "claude",
+        "prompt": "Summarize blot",
+        "attachments": [
+            {
+                "type": "image",
+                "mimeType": "image/png",
+                "data": "iVBORw0KGgo=",
+                "filename": "blot.png"
+            }
+        ]
+    })
+    .to_string();
+    let req_att = format!(
+        "POST /api/ai-cli HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{att_body}",
+        att_body.len()
+    );
+    let resp_att = send_raw(&req_att);
+    assert!(
+        resp_att.starts_with("HTTP/1.1 403 Forbidden"),
+        "Expected 403 Forbidden for image attachment, got: {resp_att}"
+    );
+    assert!(resp_att.contains("PRIVACY_PIXEL_REDACTED"));
+
+    // 2. POST /api/ai-cli BadRequest error redacts echoed secrets and local paths with spaces
+    let bad_model_body = serde_json::json!({
+        "tool": "claude",
+        "prompt": "Summarize",
+        "model": "bad /Users/alice/My Clinical Scans/patient 01.tif sk-ant-secretvalue12345"
+    })
+    .to_string();
+    let req_bad = format!(
+        "POST /api/ai-cli HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_model_body}",
+        bad_model_body.len()
+    );
+    let resp_bad = send_raw(&req_bad);
+    assert!(
+        resp_bad.starts_with("HTTP/1.1 400 Bad Request"),
+        "Expected 400 Bad Request, got: {resp_bad}"
+    );
+    assert!(!resp_bad.contains("sk-ant-secretvalue12345"));
+    assert!(!resp_bad.contains("My Clinical Scans"));
+    assert!(!resp_bad.contains("patient 01.tif"));
+
+    handle.shutdown_and_cleanup();
     let _ = std::fs::remove_dir_all(&tmp);
 }

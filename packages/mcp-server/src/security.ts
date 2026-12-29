@@ -28,6 +28,9 @@ const ALLOWED_STATIC_LOOPBACK_PORTS = new Set<number>([
   BIOSUITE_PORTS.flowcyto, // 47831
   BIOSUITE_PORTS.sigcurve, // 47841
   BIOSUITE_PORTS.pixelogy, // 47851
+]);
+
+const VITE_DEV_LOOPBACK_PORTS = new Set<number>([
   5173, // Vite dev server
   4173, // Vite preview server
 ]);
@@ -62,6 +65,7 @@ export function isAllowedHostHeader(hostHeader: string | undefined, boundPort: n
 export function isAllowedOriginHeader(
   originHeader: string | undefined,
   boundPort?: number,
+  options?: { allowDevOrigins?: boolean; env?: NodeJS.ProcessEnv },
 ): boolean {
   if (originHeader === undefined) {
     // Native CLI / curl / desktop clients legitimately omit Origin
@@ -82,7 +86,16 @@ export function isAllowedOriginHeader(
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
     return false;
   }
-  return ALLOWED_STATIC_LOOPBACK_PORTS.has(port) || (boundPort !== undefined && port === boundPort);
+  if (ALLOWED_STATIC_LOOPBACK_PORTS.has(port) || (boundPort !== undefined && port === boundPort)) {
+    return true;
+  }
+  const env = options?.env ?? process.env;
+  const allowDevOrigins =
+    options?.allowDevOrigins ??
+    (env.PIXELOGY_DEV_CORS === '1' ||
+      env.PIXELOGY_DEV_CORS === 'true' ||
+      env.NODE_ENV === 'development');
+  return allowDevOrigins && VITE_DEV_LOOPBACK_PORTS.has(port);
 }
 
 export function verifyBearerToken(authHeader: string | undefined, expectedToken: string): boolean {
@@ -110,6 +123,7 @@ export function ensureMcpToken(
 ): { token: string; tokenPath: string } {
   const homeDir = resolvePixelogyHomeDir(pixelogyHomeDir);
   const tokenPath = path.join(homeDir, 'mcp-token');
+  assertNoSymlinkComponentsMcp(tokenPath);
   fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
   enforceOwnerOnlyDirMode(homeDir);
 
@@ -391,10 +405,52 @@ export function enforceOwnerOnlyMode(filePath: string): void {
   }
 }
 
+function isPathEqualOrInside(candidate: string, baseDir: string): boolean {
+  const rel = path.relative(baseDir, candidate);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function isForbiddenWorkspaceRoot(candidate: string, homeVariants: string[], tmpVariants: string[]): boolean {
+  const parsed = path.parse(candidate);
+  if (candidate === parsed.root) {
+    return true;
+  }
+  if (homeVariants.includes(candidate)) {
+    return true;
+  }
+  const forbiddenExact = new Set<string>([
+    '/tmp',
+    '/private/tmp',
+    '/var',
+    '/private/var',
+    '/usr',
+    '/bin',
+    '/sbin',
+    '/System',
+    ...tmpVariants,
+  ]);
+  if (forbiddenExact.has(candidate)) {
+    return true;
+  }
+  for (const sysPrefix of ['/etc', '/private/etc']) {
+    if (isPathEqualOrInside(candidate, sysPrefix)) {
+      return true;
+    }
+  }
+  for (const h of homeVariants) {
+    for (const secretSub of ['.ssh', '.aws', '.gnupg']) {
+      if (isPathEqualOrInside(candidate, path.join(h, secretSub))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Enforces mandatory `workspaceRoot` filesystem containment using `fs.realpathSync` so neither
  * `..` traversal nor symlinks can escape the configured workspace root (P0-PX-7).
- * Unbounded filesystem access (missing `workspaceRoot`, `/`, or `$HOME`) is rejected.
+ * Unbounded filesystem access (missing `workspaceRoot`, `/`, `$HOME`, `/tmp`, `/etc`, or credential dirs) is rejected.
  */
 export function assertWorkspacePathAllowed(filePath: string, workspaceRoot?: string): string {
   if (!workspaceRoot || workspaceRoot.trim().length === 0) {
@@ -407,10 +463,18 @@ export function assertWorkspacePathAllowed(filePath: string, workspaceRoot?: str
     ? fs.realpathSync(normalizedRoot)
     : normalizedRoot;
   const homeDir = path.resolve(os.homedir());
-  const parsedRoot = path.parse(realRoot);
-  if (realRoot === parsedRoot.root || realRoot === homeDir) {
+  const realHomeDir = fs.existsSync(homeDir) ? fs.realpathSync(homeDir) : homeDir;
+  const homeVariants = Array.from(new Set([homeDir, realHomeDir]));
+  const resolvedTmp = path.resolve(os.tmpdir());
+  const realTmp = fs.existsSync(resolvedTmp) ? fs.realpathSync(resolvedTmp) : resolvedTmp;
+  const tmpVariants = Array.from(new Set([resolvedTmp, realTmp]));
+
+  if (
+    isForbiddenWorkspaceRoot(normalizedRoot, homeVariants, tmpVariants) ||
+    isForbiddenWorkspaceRoot(realRoot, homeVariants, tmpVariants)
+  ) {
     throw new Error(
-      `WORKSPACE_BOUNDARY_VIOLATION: Refusing overly broad workspaceRoot "${workspaceRoot}". Specify a dedicated workspace or ~/OSI-Vault directory.`,
+      `WORKSPACE_BOUNDARY_VIOLATION: Refusing overly broad or sensitive workspaceRoot "${workspaceRoot}". Specify a dedicated workspace or ~/OSI-Vault directory.`,
     );
   }
   const resolved = path.resolve(filePath);

@@ -1118,7 +1118,7 @@ export async function runCli(argv: string[], options?: CliRunOptions): Promise<C
           host: rawHost as AgentHostTarget,
           scope: scopeRaw,
           dryRun: getBoolFlag(flags, '--dry-run'),
-          privacyTier: privacyResolved.tier,
+          ...(privacyResolved.explicit ? { privacyTier: privacyResolved.tier } : {}),
           explicitPrivacy: privacyResolved.explicit,
           workspaceRoot: getStringFlag(flags, '--workspace-root'),
           allowFollowSymlinks: getBoolFlag(flags, '--follow-symlinks'),

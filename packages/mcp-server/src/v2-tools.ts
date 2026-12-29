@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -395,7 +396,22 @@ function decodedImageToRgbF32(decoded: DecodedImageResult): {
 
 const MAX_WASM_FILE_BYTES = 512 * 1024 * 1024; // 512 MiB cap before reading into Node/WASM memory
 
-let activeInvocationMetrologyQc: MetrologyQc | undefined;
+interface InvocationMetrologyQcStore {
+  qc?: MetrologyQc;
+}
+
+const invocationMetrologyQcStorage = new AsyncLocalStorage<InvocationMetrologyQcStore>();
+
+function setActiveInvocationMetrologyQc(qc: MetrologyQc | undefined): void {
+  const store = invocationMetrologyQcStorage.getStore();
+  if (store) {
+    store.qc = qc;
+  }
+}
+
+function getActiveInvocationMetrologyQc(): MetrologyQc | undefined {
+  return invocationMetrologyQcStorage.getStore()?.qc;
+}
 
 function computeDecodedMetrologyQc(decoded: DecodedImageResult): MetrologyQc {
   const md = (decoded.summary.metadata ?? {}) as Record<string, unknown>;
@@ -550,7 +566,7 @@ async function decodeLocalFileWasm(
       `WSI_DOWNSAMPLE_REFUSED: Slide "${path.basename(resolved)}" decoded from a ${factor.toFixed(1)}x downsampled SVS pyramid level (effective_um_per_px=${effUm}). Refusing quantitative V2 analysis on downsampled WSI overview; quantify Level 0 tiles or pass allowDownsampledWsi: true.`,
     );
   }
-  activeInvocationMetrologyQc = computeDecodedMetrologyQc(decoded);
+  setActiveInvocationMetrologyQc(computeDecodedMetrologyQc(decoded));
   return decoded;
 }
 
@@ -573,7 +589,7 @@ async function resolveMultiPlane2d(
   if (typeof args.assetId === 'string') {
     const asset = state.getAsset(args.assetId);
     assertWsiNotHeavilyDownsampled(asset, 'V2 multi-channel analysis', allowDownsampledWsi);
-    activeInvocationMetrologyQc = computeAssetMetrologyQc(asset);
+    setActiveInvocationMetrologyQc(computeAssetMetrologyQc(asset));
     if (typeof args.filePath !== 'string') {
       const planes = asset.planes.map((_, idx) => assetPlaneToFloat64(asset, idx));
       return { width: asset.width, height: asset.height, planes, sha256: asset.sha256 };
@@ -676,7 +692,7 @@ async function resolveSinglePlane2d(
   if (typeof args.assetId === 'string') {
     const asset = state.getAsset(args.assetId);
     assertWsiNotHeavilyDownsampled(asset, 'V2 2D plane analysis', allowDownsampledWsi);
-    activeInvocationMetrologyQc = computeAssetMetrologyQc(asset);
+    setActiveInvocationMetrologyQc(computeAssetMetrologyQc(asset));
     if (args[arrayKey] === undefined && typeof args.filePath !== 'string') {
       const ch = typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 0;
       return {
@@ -691,7 +707,7 @@ async function resolveSinglePlane2d(
     const width = asPositiveInt(args.width, 'width');
     const height = asPositiveInt(args.height, 'height');
     const pixels = Float64Array.from(asNumberArray(args[arrayKey], arrayKey));
-    activeInvocationMetrologyQc = computeRawBufferMetrologyQc(pixels, width, height);
+    setActiveInvocationMetrologyQc(computeRawBufferMetrologyQc(pixels, width, height));
     return { width, height, pixels };
   }
   if (typeof args.filePath === 'string') {
@@ -729,7 +745,7 @@ async function resolveVolume3d(
   if (typeof args.assetId === 'string') {
     const asset = state.getAsset(args.assetId);
     assertWsiNotHeavilyDownsampled(asset, 'V2 3D volume analysis', allowDownsampledWsi);
-    activeInvocationMetrologyQc = computeAssetMetrologyQc(asset);
+    setActiveInvocationMetrologyQc(computeAssetMetrologyQc(asset));
     if (args[arrayKey] === undefined && typeof args.filePath !== 'string') {
       const ch = typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 0;
       const cal =
@@ -751,7 +767,7 @@ async function resolveVolume3d(
     const height = asPositiveInt(args.height, 'height');
     const depth = typeof args.depth === 'number' ? Math.floor(args.depth) : 1;
     const volume = Float64Array.from(asNumberArray(args[arrayKey], arrayKey));
-    activeInvocationMetrologyQc = computeRawBufferMetrologyQc(volume, width, height);
+    setActiveInvocationMetrologyQc(computeRawBufferMetrologyQc(volume, width, height));
     return { width, height, depth: Math.max(1, depth), volume };
   }
   if (typeof args.filePath === 'string') {
@@ -803,7 +819,7 @@ async function resolveRgbPlanes(
   if (typeof args.assetId === 'string') {
     const asset = state.getAsset(args.assetId);
     assertWsiNotHeavilyDownsampled(asset, 'V2 RGB pathology/stain analysis', allowDownsampledWsi);
-    activeInvocationMetrologyQc = computeAssetMetrologyQc(asset);
+    setActiveInvocationMetrologyQc(computeAssetMetrologyQc(asset));
     if (
       !(args.r !== undefined && args.g !== undefined && args.b !== undefined) &&
       typeof args.filePath !== 'string'
@@ -832,7 +848,7 @@ async function resolveRgbPlanes(
     const r = Float32Array.from(asNumberArray(args.r, 'r'));
     const g = Float32Array.from(asNumberArray(args.g, 'g'));
     const b = Float32Array.from(asNumberArray(args.b, 'b'));
-    activeInvocationMetrologyQc = computeRawBufferMetrologyQc(r, width, height);
+    setActiveInvocationMetrologyQc(computeRawBufferMetrologyQc(r, width, height));
     return { width, height, r, g, b };
   }
   if (typeof args.filePath === 'string') {
@@ -1426,11 +1442,13 @@ export function createV2Tools(): RegisteredTool[] {
             asOptionalNumberArray(args.intensity),
           );
           const objects = isCalibrated ? rawObjects : (nullifyPhysicalUmFields(rawObjects) as unknown[]);
-          activeInvocationMetrologyQc = computeRawBufferMetrologyQc(
-            labels,
-            width,
-            height * depth,
-            isCalibrated ? wasmVoxelSize[0] : null,
+          setActiveInvocationMetrologyQc(
+            computeRawBufferMetrologyQc(
+              labels,
+              width,
+              height * depth,
+              isCalibrated ? wasmVoxelSize[0] : null,
+            ),
           );
           return {
             pixelBlockEmitted: false,
@@ -1665,7 +1683,7 @@ export function createV2Tools(): RegisteredTool[] {
         if (typeof args.assetId === 'string') {
           const checked = runtime.state.getAsset(args.assetId);
           assertWsiNotHeavilyDownsampled(checked, 'pixelogy_classify_pixels', allowDownsampledWsi);
-          activeInvocationMetrologyQc = computeAssetMetrologyQc(checked);
+          setActiveInvocationMetrologyQc(computeAssetMetrologyQc(checked));
         }
 
         if (Array.isArray(args.channels) && args.channels.length > 0) {
@@ -1674,8 +1692,8 @@ export function createV2Tools(): RegisteredTool[] {
           channels = args.channels.map((ch, idx) =>
             Float64Array.from(asNumberArray(ch, `channels[${idx}]`)),
           );
-          if (!activeInvocationMetrologyQc) {
-            activeInvocationMetrologyQc = computeRawBufferMetrologyQc(channels[0]!, width, height);
+          if (!getActiveInvocationMetrologyQc()) {
+            setActiveInvocationMetrologyQc(computeRawBufferMetrologyQc(channels[0]!, width, height));
           }
         } else if (typeof args.filePath === 'string') {
           const decoded = await decodeLocalFileWasm(args.filePath, runtime.ctx.workspaceRoot, {
@@ -1691,7 +1709,7 @@ export function createV2Tools(): RegisteredTool[] {
             typeof args.assetId === 'string' ? args.assetId : undefined,
           );
           assertWsiNotHeavilyDownsampled(asset, 'pixelogy_classify_pixels', allowDownsampledWsi);
-          activeInvocationMetrologyQc = computeAssetMetrologyQc(asset);
+          setActiveInvocationMetrologyQc(computeAssetMetrologyQc(asset));
           width = asset.width;
           height = asset.height;
           channels = asset.planes.map((_, idx) => assetPlaneToFloat64(asset, idx));
@@ -3968,34 +3986,36 @@ export function createV2Tools(): RegisteredTool[] {
     return {
       ...tool,
       handler: async (args, runtime) => {
-        activeInvocationMetrologyQc = undefined;
-        if (typeof args.assetId === 'string') {
-          const preChecked = runtime.state.getAsset(args.assetId);
-          activeInvocationMetrologyQc = computeAssetMetrologyQc(preChecked);
-        }
-        const outcome = await tool.handler(args, runtime);
-        if (
-          !outcome.isError &&
-          !isModelCatalogTool &&
-          outcome.structuredContent &&
-          !Object.hasOwn(outcome.structuredContent, 'metrologyQc')
-        ) {
-          const fallbackQc: MetrologyQc =
-            activeInvocationMetrologyQc ?? {
-              calibrationStatus: 'uncalibrated',
-              umPerPx: null,
-              calibrationSource: 'uncalibrated',
-              downsampleFactor: 1,
-              bitDepth: 32,
-              saturatedChannelMaxPct: 0,
-              flatTopClipped: false,
+        const invocationSlot: InvocationMetrologyQcStore = {};
+        return invocationMetrologyQcStorage.run(invocationSlot, async () => {
+          if (typeof args.assetId === 'string') {
+            const preChecked = runtime.state.getAsset(args.assetId);
+            invocationSlot.qc = computeAssetMetrologyQc(preChecked);
+          }
+          const outcome = await tool.handler(args, runtime);
+          if (
+            !outcome.isError &&
+            !isModelCatalogTool &&
+            outcome.structuredContent &&
+            !Object.hasOwn(outcome.structuredContent, 'metrologyQc')
+          ) {
+            const fallbackQc: MetrologyQc =
+              invocationSlot.qc ?? {
+                calibrationStatus: 'uncalibrated',
+                umPerPx: null,
+                calibrationSource: 'uncalibrated',
+                downsampleFactor: 1,
+                bitDepth: 32,
+                saturatedChannelMaxPct: 0,
+                flatTopClipped: false,
+              };
+            outcome.structuredContent = {
+              ...outcome.structuredContent,
+              metrologyQc: fallbackQc,
             };
-          outcome.structuredContent = {
-            ...outcome.structuredContent,
-            metrologyQc: fallbackQc,
-          };
-        }
-        return outcome;
+          }
+          return outcome;
+        });
       },
     };
   });

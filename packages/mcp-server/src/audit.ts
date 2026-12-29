@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { McpAuditEntrySchema, type McpAuditEntry, type PrivacyTier } from '@pixelogy/data';
 import { hashArgumentsCanonical, resolvePixelogyHomeDir } from './privacy.js';
-import { enforceOwnerOnlyDirMode, enforceOwnerOnlyMode } from './security.js';
+import {
+  assertNoSymlinkComponentsMcp,
+  enforceOwnerOnlyDirMode,
+  enforceOwnerOnlyMode,
+} from './security.js';
+
+export const MAX_AUDIT_LOG_BYTES = 16 * 1024 * 1024; // 16 MiB bounded read/write cap
 
 export interface AuditWriteInput {
   tool: string;
@@ -16,15 +22,18 @@ export interface AuditWriteInput {
 export class McpAuditLogger {
   readonly filePath: string;
   private readonly homeDir: string;
+  private readonly maxBytes: number;
 
-  constructor(pixelogyHomeDir?: string) {
+  constructor(pixelogyHomeDir?: string, options?: { maxBytes?: number }) {
     this.homeDir = resolvePixelogyHomeDir(pixelogyHomeDir);
     this.filePath = path.join(this.homeDir, 'mcp-audit.jsonl');
+    this.maxBytes = options?.maxBytes ?? MAX_AUDIT_LOG_BYTES;
   }
 
   /**
    * Appends a strictly metadata-only audit entry (never logging raw pixels or PHI).
-   * Enforces 0700 directory and 0600 file permissions on POSIX systems even if paths pre-existed.
+   * Enforces 0700 directory and 0600 file permissions, O_NOFOLLOW regular-file checks,
+   * and bounded size caps on POSIX systems even if paths pre-existed.
    */
   record(input: AuditWriteInput): McpAuditEntry {
     const entry: McpAuditEntry = McpAuditEntrySchema.parse({
@@ -40,6 +49,7 @@ export class McpAuditLogger {
       outcome: input.outcome,
     });
 
+    assertNoSymlinkComponentsMcp(this.filePath);
     fs.mkdirSync(this.homeDir, { recursive: true, mode: 0o700 });
     enforceOwnerOnlyDirMode(this.homeDir);
 
@@ -57,20 +67,98 @@ export class McpAuditLogger {
     }
 
     const line = `${JSON.stringify(entry)}\n`;
-    fs.appendFileSync(this.filePath, line, { encoding: 'utf8', mode: 0o600 });
+    const openFlags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_APPEND |
+      (fs.constants.O_NOFOLLOW ?? 0);
+    const fd = fs.openSync(this.filePath, openFlags, 0o600);
+    try {
+      const fst = fs.fstatSync(fd);
+      if (!fst.isFile()) {
+        throw new Error(
+          `Security violation: audit log path "${this.filePath}" is not a regular file.`,
+        );
+      }
+      if (fst.size + Buffer.byteLength(line, 'utf8') > this.maxBytes) {
+        throw new Error(
+          `AUDIT_LOG_SIZE_LIMIT: audit log "${this.filePath}" exceeds maximum size of ${this.maxBytes} bytes.`,
+        );
+      }
+      if (process.platform !== 'win32') {
+        try {
+          fs.fchmodSync(fd, 0o600);
+        } catch {
+          // Ignore on filesystems that don't support POSIX fchmod
+        }
+      }
+      fs.writeSync(fd, line, undefined, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
     enforceOwnerOnlyMode(this.filePath);
     return entry;
   }
 
   /**
-   * Reads all valid audit entries, safely skipping truncated/corrupted JSONL lines.
+   * Reads all valid audit entries using O_NOFOLLOW + regular-file + max-size cap,
+   * safely skipping truncated/corrupted JSONL lines.
    */
   readAll(): McpAuditEntry[] {
-    if (!fs.existsSync(this.filePath)) {
-      return [];
+    assertNoSymlinkComponentsMcp(this.filePath);
+    let lstat: fs.Stats;
+    try {
+      lstat = fs.lstatSync(this.filePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return [];
+      }
+      throw err;
     }
-    const lines = fs
-      .readFileSync(this.filePath, 'utf8')
+    if (lstat.isSymbolicLink() || !lstat.isFile()) {
+      throw new Error(
+        `Security violation: audit log path "${this.filePath}" must be a regular file (symlinks are rejected).`,
+      );
+    }
+
+    const openFlags =
+      fs.constants.O_RDONLY |
+      (fs.constants.O_NOFOLLOW ?? 0) |
+      (fs.constants.O_NONBLOCK ?? 0);
+    const fd = fs.openSync(this.filePath, openFlags);
+    let rawText = '';
+    try {
+      const fst = fs.fstatSync(fd);
+      if (!fst.isFile()) {
+        throw new Error(
+          `Security violation: audit log path "${this.filePath}" is not a regular file.`,
+        );
+      }
+      if (fst.size > this.maxBytes) {
+        throw new Error(
+          `AUDIT_LOG_SIZE_LIMIT: audit log "${this.filePath}" exceeds maximum readable size of ${this.maxBytes} bytes.`,
+        );
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+      while (true) {
+        const bytesRead = fs.readSync(fd, chunkBuf, 0, chunkBuf.length, null);
+        if (bytesRead <= 0) break;
+        total += bytesRead;
+        if (total > this.maxBytes) {
+          throw new Error(
+            `AUDIT_LOG_SIZE_LIMIT: audit log "${this.filePath}" exceeds maximum readable size of ${this.maxBytes} bytes.`,
+          );
+        }
+        chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+      }
+      rawText = Buffer.concat(chunks, total).toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    const lines = rawText
       .split(/\r?\n/)
       .filter((line) => line.trim().length > 0);
     const out: McpAuditEntry[] = [];

@@ -23,6 +23,107 @@ interface ParsedTableHeader {
   normalizedPath: string;
 }
 
+const TOML_BARE_KEY_RE = /^[A-Za-z0-9_-]+$/;
+
+function validateAndFormatTomlKey(key: string, label: string): string {
+  if (
+    typeof key !== 'string' ||
+    key.length === 0 ||
+    key === '__proto__' ||
+    key === 'constructor' ||
+    key === 'prototype'
+  ) {
+    throw new Error(`Invalid TOML ${label} key "${String(key)}".`);
+  }
+  for (let i = 0; i < key.length; i += 1) {
+    const code = key.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      throw new Error(`Invalid control character in TOML ${label} key.`);
+    }
+  }
+  return TOML_BARE_KEY_RE.test(key) ? key : escapeTomlString(key);
+}
+
+/**
+ * Splits top-level comma-separated entries inside a TOML inline table `{ ... }` while
+ * respecting nested strings, arrays, and inline tables, removing any keys in `removeKeys`.
+ * Returns `null` if no entries remain (caller should drop the line completely), or the
+ * rewritten inline table string `{ ... }` if other keys remain.
+ */
+function stripKeysFromInlineTable(inlineRaw: string, removeKeys: Set<string>): string | null {
+  const commentIdx = findUnquotedComment(inlineRaw);
+  const withoutComment = (commentIdx >= 0 ? inlineRaw.slice(0, commentIdx) : inlineRaw).trim();
+  if (!withoutComment.startsWith('{') || !withoutComment.endsWith('}')) {
+    return inlineRaw;
+  }
+  const inner = withoutComment.slice(1, -1);
+  const entries: string[] = [];
+  let start = 0;
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\') escaped = true;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '"') inDouble = true;
+    else if (ch === "'") inSingle = true;
+    else if (ch === '{') braceDepth += 1;
+    else if (ch === '}') braceDepth -= 1;
+    else if (ch === '[') bracketDepth += 1;
+    else if (ch === ']') bracketDepth -= 1;
+    else if (ch === ',' && braceDepth === 0 && bracketDepth === 0) {
+      entries.push(inner.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const last = inner.slice(start).trim();
+  if (last.length > 0) {
+    entries.push(last);
+  }
+
+  const kept: string[] = [];
+  let modified = false;
+  for (const item of entries) {
+    if (!item) continue;
+    const eqIdx = findUnquotedEquals(item);
+    if (eqIdx <= 0) {
+      kept.push(item);
+      continue;
+    }
+    const lhs = item.slice(0, eqIdx).trim();
+    const segs = parseDottedKeySegments(lhs);
+    if (segs && (removeKeys.has(segs.join('.')) || removeKeys.has(segs[0]!))) {
+      modified = true;
+      continue;
+    }
+    kept.push(item);
+  }
+
+  if (!modified) {
+    return inlineRaw;
+  }
+  if (kept.length === 0) {
+    return null;
+  }
+  const trailingComment = commentIdx >= 0 ? `  ${inlineRaw.slice(commentIdx).trim()}` : '';
+  return `{ ${kept.join(', ')} }${trailingComment}`;
+}
+
 function escapeTomlString(value: string): string {
   let out = '"';
   for (let i = 0; i < value.length; i += 1) {
@@ -296,6 +397,7 @@ function updateSectionLines(
   updates: Array<[string, string]>,
   removeKeys: Set<string> = new Set(),
   removeKeyPrefixes: Set<string> = new Set(),
+  stripInlineEnvKeys: Set<string> = new Set(),
 ): string[] {
   const result: string[] = [sectionLines[0]!];
   const remaining = new Map<string, string>(updates);
@@ -338,10 +440,31 @@ function updateSectionLines(
       continue;
     }
 
+    if (assigned.key === 'env' && stripInlineEnvKeys.size > 0) {
+      const fullValuePart =
+        spanEnd === i
+          ? assigned.valuePart
+          : [assigned.valuePart, ...sectionLines.slice(i + 1, spanEnd + 1)].join(' ');
+      const stripped = stripKeysFromInlineTable(fullValuePart, stripInlineEnvKeys);
+      if (stripped === null) {
+        i = spanEnd + 1;
+        continue;
+      }
+      if (stripped !== fullValuePart) {
+        result.push(`env = ${stripped}`);
+        i = spanEnd + 1;
+        continue;
+      }
+    }
+
     if (remaining.has(assigned.key)) {
       const commentIdx = spanEnd === i ? findUnquotedComment(line) : -1;
       const inlineComment = commentIdx >= 0 ? `  ${line.slice(commentIdx).trim()}` : '';
-      result.push(`${assigned.key} = ${remaining.get(assigned.key)!}${inlineComment}`);
+      const formattedKey = assigned.key
+        .split('.')
+        .map((seg) => validateAndFormatTomlKey(seg, 'assignment'))
+        .join('.');
+      result.push(`${formattedKey} = ${remaining.get(assigned.key)!}${inlineComment}`);
       remaining.delete(assigned.key);
       i = spanEnd + 1;
       continue;
@@ -358,7 +481,10 @@ function updateSectionLines(
     while (insertAt > 1 && result[insertAt - 1]!.trim() === '') {
       insertAt -= 1;
     }
-    const newLines = Array.from(remaining.entries()).map(([k, v]) => `${k} = ${v}`);
+    const newLines = Array.from(remaining.entries()).map(([k, v]) => {
+      const formattedKey = validateAndFormatTomlKey(k, 'assignment');
+      return `${formattedKey} = ${v}`;
+    });
     result.splice(insertAt, 0, ...newLines);
   }
   return result;
@@ -369,25 +495,33 @@ export function mergeCodexTomlMcpServer(
   serverKey: string,
   entry: CodexMcpServerEntry,
 ): string {
+  const formattedServerKey = validateAndFormatTomlKey(serverKey, 'server');
   const eol = existingToml.includes('\r\n') ? '\r\n' : '\n';
-  const mainHeader = `mcp_servers.${serverKey}`;
-  const envHeader = `mcp_servers.${serverKey}.env`;
+  const mainNormalizedPath = `mcp_servers.${serverKey}`;
+  const envNormalizedPath = `mcp_servers.${serverKey}.env`;
+  const mainHeaderFormatted = `mcp_servers.${formattedServerKey}`;
+  const envHeaderFormatted = `mcp_servers.${formattedServerKey}.env`;
 
   const mainUpdates: Array<[string, string]> = [
     ['command', escapeTomlString(entry.command)],
     ['args', formatTomlStringArray(entry.args)],
   ];
-  const envEntries = Object.entries(entry.env ?? {}).map(
-    ([k, v]): [string, string] => [k, escapeTomlString(v)],
-  );
+  const envEntries = Object.entries(entry.env ?? {}).map(([k, v]): [string, string] => {
+    validateAndFormatTomlKey(k, 'env');
+    return [k, escapeTomlString(v)];
+  });
 
   if (existingToml.trim().length === 0) {
     const blocks: string[] = [
-      `[${mainHeader}]`,
+      `[${mainHeaderFormatted}]`,
       ...mainUpdates.map(([k, v]) => `${k} = ${v}`),
     ];
     if (envEntries.length > 0) {
-      blocks.push('', `[${envHeader}]`, ...envEntries.map(([k, v]) => `${k} = ${v}`));
+      blocks.push(
+        '',
+        `[${envHeaderFormatted}]`,
+        ...envEntries.map(([k, v]) => `${validateAndFormatTomlKey(k, 'env')} = ${v}`),
+      );
     }
     return `${blocks.join(eol)}${eol}`;
   }
@@ -442,11 +576,13 @@ export function mergeCodexTomlMcpServer(
   const removeEnvKeys = new Set(entry.removeEnvKeys ?? []);
   const removeFromMainExact = new Set<string>();
   const removeFromMainPrefixes = new Set<string>();
+  const stripInlineEnvKeys = new Set<string>();
   if (envEntries.length > 0) {
     removeFromMainPrefixes.add('env');
   } else if (removeEnvKeys.size > 0) {
     for (const k of removeEnvKeys) {
       removeFromMainExact.add(`env.${k}`);
+      stripInlineEnvKeys.add(k);
     }
   }
 
@@ -461,7 +597,7 @@ export function mergeCodexTomlMcpServer(
           synthetic,
           [],
           new Set(),
-          new Set([mainHeader]),
+          new Set([mainNormalizedPath]),
         );
         block.lines = cleaned.slice(1);
       }
@@ -474,15 +610,16 @@ export function mergeCodexTomlMcpServer(
         new Set(),
         new Set([serverKey]),
       );
-    } else if (block.header?.kind === 'table' && block.header.normalizedPath === mainHeader) {
+    } else if (block.header?.kind === 'table' && block.header.normalizedPath === mainNormalizedPath) {
       block.lines = updateSectionLines(
         block.lines,
         mainUpdates,
         removeFromMainExact,
         removeFromMainPrefixes,
+        stripInlineEnvKeys,
       );
       mainFound = true;
-    } else if (block.header?.kind === 'table' && block.header.normalizedPath === envHeader) {
+    } else if (block.header?.kind === 'table' && block.header.normalizedPath === envNormalizedPath) {
       if (envEntries.length > 0 || removeEnvKeys.size > 0) {
         block.lines = updateSectionLines(block.lines, envEntries, removeEnvKeys);
       }
@@ -495,10 +632,10 @@ export function mergeCodexTomlMcpServer(
     const needsLeadingBlank =
       lastBlock && lastBlock.lines.length > 0 && lastBlock.lines.at(-1)!.trim() !== '';
     blocks.push({
-      header: { kind: 'table', normalizedPath: mainHeader },
+      header: { kind: 'table', normalizedPath: mainNormalizedPath },
       lines: [
         ...(needsLeadingBlank ? [''] : []),
-        `[${mainHeader}]`,
+        `[${mainHeaderFormatted}]`,
         ...mainUpdates.map(([k, v]) => `${k} = ${v}`),
       ],
     });
@@ -506,11 +643,15 @@ export function mergeCodexTomlMcpServer(
 
   if (envEntries.length > 0 && !envFound) {
     const mainIdx = blocks.findIndex(
-      (b) => b.header?.kind === 'table' && b.header.normalizedPath === mainHeader,
+      (b) => b.header?.kind === 'table' && b.header.normalizedPath === mainNormalizedPath,
     );
     const envBlock: TomlBlock = {
-      header: { kind: 'table', normalizedPath: envHeader },
-      lines: ['', `[${envHeader}]`, ...envEntries.map(([k, v]) => `${k} = ${v}`)],
+      header: { kind: 'table', normalizedPath: envNormalizedPath },
+      lines: [
+        '',
+        `[${envHeaderFormatted}]`,
+        ...envEntries.map(([k, v]) => `${validateAndFormatTomlKey(k, 'env')} = ${v}`),
+      ],
     };
     if (mainIdx >= 0) {
       blocks.splice(mainIdx + 1, 0, envBlock);

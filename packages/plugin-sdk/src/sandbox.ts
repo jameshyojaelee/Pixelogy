@@ -141,7 +141,15 @@ function assertPluginSourceSafe(normalizedSource: string): void {
     // Line comment
     if (ch === '/' && normalizedSource[i + 1] === '/') {
       i += 2;
-      while (i < len && normalizedSource[i] !== '\n') i += 1;
+      while (
+        i < len &&
+        normalizedSource[i] !== '\n' &&
+        normalizedSource[i] !== '\r' &&
+        normalizedSource[i] !== '\u2028' &&
+        normalizedSource[i] !== '\u2029'
+      ) {
+        i += 1;
+      }
       continue;
     }
 
@@ -172,7 +180,7 @@ function assertPluginSourceSafe(normalizedSource: string): void {
           closed = true;
           break;
         }
-        if (c === '\n' || c === '\r') {
+        if (c === '\n' || c === '\r' || c === '\u2028' || c === '\u2029') {
           throw new PluginSandboxError('Plugin syntax validation failed: unterminated string literal');
         }
         i += 1;
@@ -246,7 +254,7 @@ function assertPluginSourceSafe(normalizedSource: string): void {
           closed = true;
           break;
         }
-        if (c === '\n' || c === '\r') {
+        if (c === '\n' || c === '\r' || c === '\u2028' || c === '\u2029') {
           break;
         }
         i += 1;
@@ -255,6 +263,20 @@ function assertPluginSourceSafe(normalizedSource: string): void {
         throw new PluginSandboxError('Plugin syntax validation failed: unterminated regex literal');
       }
       prevTokenType = 'value';
+      continue;
+    }
+
+    // Postfix and prefix `++` / `--`:
+    // Postfix `++`/`--` (following a value expression) ends a value expression so a following `/`
+    // is division, NOT a regex literal (closes regex-desync bypass of `import(...)` detection).
+    if (
+      (ch === '+' && normalizedSource[i + 1] === '+') ||
+      (ch === '-' && normalizedSource[i + 1] === '-')
+    ) {
+      i += 2;
+      if (prevTokenType !== 'value') {
+        prevTokenType = 'operator';
+      }
       continue;
     }
 
@@ -601,12 +623,9 @@ export interface PluginSourceBundle {
 interface WorkerRequestPayload {
   source: string;
   metaJson: string;
-  paramsJson: string;
-  bytes: Uint8Array;
   timeoutMs: number;
   maxOutputBytes: number;
   maxMemoryMb: number;
-  hasExplicitManifest: boolean;
 }
 
 interface WorkerManifestPhaseResponse {
@@ -653,17 +672,13 @@ function run() {
   const {
     source,
     metaJson,
-    paramsJson,
-    bytes,
     timeoutMs,
     maxOutputBytes,
     maxMemoryMb,
-    hasExplicitManifest,
   } = workerData;
 
   const sandbox = Object.create(null);
   sandbox.__pixelogy_init_meta = metaJson;
-  sandbox.__pixelogy_init_bytes = bytes;
   sandbox.__pixelogy_init_max_external_bytes = Math.floor(maxMemoryMb * 1024 * 1024);
   sandbox.__pixelogy_init_max_output_bytes = maxOutputBytes;
 
@@ -673,8 +688,10 @@ function run() {
     microtaskMode: 'afterEvaluate',
   });
 
+  // Anonymous IIFE returns runtime hooks directly to the worker host without declaring
+  // any global or lexical __pixelogy_runtime binding visible to untrusted plugin code.
   const bootstrapCode = \`
-    const __pixelogy_runtime = (() => {
+    (() => {
       // Capture intrinsic helpers BEFORE any untrusted user code executes
       const safeJsonParse = JSON.parse;
       const safeJsonStringify = JSON.stringify;
@@ -918,12 +935,6 @@ function run() {
       };
 
       const meta = safeJsonParse(__pixelogy_init_meta);
-      const src = __pixelogy_init_bytes;
-      const buf = new OrigArrayBuffer(src.byteLength);
-      const dst = new OrigUint8Array(buf);
-      for (let i = 0; i < src.byteLength; i++) {
-        dst[i] = src[i];
-      }
 
       const checksumBytes = (u8) => {
         let h1 = 0x811c9dc5;
@@ -940,8 +951,6 @@ function run() {
         return pair;
       };
 
-      const preChecksum = checksumBytes(dst);
-
       const CtorMap = safeObjectAssign(safeObjectCreate(null), {
         uint8: OrigTypedArrayCtors.Uint8Array,
         uint16: OrigTypedArrayCtors.Uint16Array,
@@ -955,7 +964,6 @@ function run() {
       if (!DataCtor) {
         throw new safeTypeError('Unsupported plane dtype: ' + safeString(meta.dtype));
       }
-      const data = new DataCtor(buf);
       const width = meta.width;
       const height = meta.height;
 
@@ -963,24 +971,34 @@ function run() {
         ? safeObjectFreeze(safeObjectAssign(safeObjectCreate(null), meta.metadata))
         : undefined;
 
-      const rawPlane = safeObjectFreeze({
-        width,
-        height,
-        dtype: meta.dtype,
-        bitDepth: meta.bitDepth,
-        ...(meta.pixelSizeUm !== undefined ? { pixelSizeUm: meta.pixelSizeUm } : {}),
-        ...(meta.channelName !== undefined ? { channelName: meta.channelName } : {}),
-        ...(meta.channelIndex !== undefined ? { channelIndex: meta.channelIndex } : {}),
-        ...(meta.zIndex !== undefined ? { zIndex: meta.zIndex } : {}),
-        ...(meta.tIndex !== undefined ? { tIndex: meta.tIndex } : {}),
-        ...(frozenMeta !== undefined ? { metadata: frozenMeta } : {}),
-        data,
-        get(x, y) {
-          if (x < 0 || y < 0 || x >= width || y >= height) return Number.NaN;
-          const v = data[y * width + x];
-          return v === undefined ? Number.NaN : v;
-        },
-      });
+      const buildRawPlaneFromBytes = (src) => {
+        const buf = new OrigArrayBuffer(src.byteLength);
+        const dst = new OrigUint8Array(buf);
+        for (let i = 0; i < src.byteLength; i++) {
+          dst[i] = src[i];
+        }
+        const preChecksum = checksumBytes(dst);
+        const data = new DataCtor(buf);
+        const rawPlane = safeObjectFreeze({
+          width,
+          height,
+          dtype: meta.dtype,
+          bitDepth: meta.bitDepth,
+          ...(meta.pixelSizeUm !== undefined ? { pixelSizeUm: meta.pixelSizeUm } : {}),
+          ...(meta.channelName !== undefined ? { channelName: meta.channelName } : {}),
+          ...(meta.channelIndex !== undefined ? { channelIndex: meta.channelIndex } : {}),
+          ...(meta.zIndex !== undefined ? { zIndex: meta.zIndex } : {}),
+          ...(meta.tIndex !== undefined ? { tIndex: meta.tIndex } : {}),
+          ...(frozenMeta !== undefined ? { metadata: frozenMeta } : {}),
+          data,
+          get(x, y) {
+            if (x < 0 || y < 0 || x >= width || y >= height) return Number.NaN;
+            const v = data[y * width + x];
+            return v === undefined ? Number.NaN : v;
+          },
+        });
+        return { rawPlane, dst, preChecksum };
+      };
 
       // Wrap ArrayBuffer & all TypedArray constructors/methods to enforce cumulative external memory budget.
       // Always pass already-coerced primitive numeric values to prevent stateful valueOf() TOCTOU bypasses.
@@ -1380,11 +1398,12 @@ function run() {
             return formatCaughtError(err);
           }
         },
-        execute(validatedParamsJson) {
+        execute(srcBytes, validatedParamsJson) {
           try {
             if (typeof loadedExecuteFn !== 'function') {
               return serializeErrorEnvelope('TypeError', 'Plugin execute function is not loaded');
             }
+            const { rawPlane, dst, preChecksum } = buildRawPlaneFromBytes(srcBytes);
             const rawParams = safeJsonParse(validatedParamsJson);
             const effectiveParams = applyDefaults(loadedManifest, rawParams);
             const output = loadedExecuteFn(rawPlane, effectiveParams);
@@ -1419,11 +1438,10 @@ function run() {
     })();
   \`;
 
-  vm.runInContext(bootstrapCode, context, { timeout: timeoutMs });
+  const runtimeHooks = vm.runInContext(bootstrapCode, context, { timeout: timeoutMs });
 
   // Remove all host-side bootstrap bridges before any untrusted code executes
   delete sandbox.__pixelogy_init_meta;
-  delete sandbox.__pixelogy_init_bytes;
   delete sandbox.__pixelogy_init_max_external_bytes;
   delete sandbox.__pixelogy_init_max_output_bytes;
 
@@ -1471,11 +1489,11 @@ function run() {
   // Freeze the null-prototype sandbox object itself
   Object.freeze(sandbox);
 
-  // Syntax-validate user source independently so unbalanced tokens cannot break out of the IIFE
+  // Syntax-validate user source independently so unbalanced tokens cannot break out of the wrapper
   new vm.Script('"use strict";\\n' + source + '\\n', { filename: 'user-plugin-syntax.js' });
 
-  const loadScriptSource = \`
-    __pixelogy_runtime.load(function(definePixelogyPlugin, module, exports) {
+  const loadFnSource = \`
+    (function(definePixelogyPlugin, module, exports) {
       "use strict";
       \${source}
       if (module.exports && (typeof module.exports === 'function' || typeof module.exports.execute === 'function')) {
@@ -1488,11 +1506,25 @@ function run() {
         return { manifest: typeof manifest !== 'undefined' ? manifest : undefined, execute };
       }
       return undefined;
-    });
+    })
   \`;
 
-  const loadScript = new vm.Script(loadScriptSource, { filename: 'user-plugin-load.js' });
-  const loadJson = loadScript.runInContext(context, { timeout: timeoutMs });
+  const userLoaderFn = new vm.Script(loadFnSource, { filename: 'user-plugin-load.js' })
+    .runInContext(context, { timeout: timeoutMs });
+
+  // Separate minimal driver context invokes runtime hooks with V8 timeout enforcement
+  // without exposing any runtime handle inside the untrusted plugin VM context.
+  const driverContext = vm.createContext({ invoke: null });
+  const runTimed = (fn) => {
+    driverContext.invoke = fn;
+    try {
+      return vm.runInContext('invoke()', driverContext, { timeout: timeoutMs });
+    } finally {
+      driverContext.invoke = null;
+    }
+  };
+
+  const loadJson = runTimed(() => runtimeHooks.load(userLoaderFn));
   if (typeof loadJson !== 'string') {
     throw new TypeError('Sandboxed plugin loader returned a non-serializable result');
   }
@@ -1506,13 +1538,9 @@ function run() {
     return;
   }
 
-  const runExecutePhase = (execParamsJson) => {
+  const runExecutePhase = (execBytes, execParamsJson) => {
     try {
-      const execScript = new vm.Script(
-        '__pixelogy_runtime.execute(' + JSON.stringify(execParamsJson) + ');',
-        { filename: 'user-plugin-execute.js' },
-      );
-      const payloadJson = execScript.runInContext(context, { timeout: timeoutMs });
+      const payloadJson = runTimed(() => runtimeHooks.execute(execBytes, execParamsJson));
       if (typeof payloadJson !== 'string') {
         throw new TypeError('Sandboxed plugin returned a non-serializable result');
       }
@@ -1547,16 +1575,11 @@ function run() {
     }
   };
 
-  if (hasExplicitManifest) {
-    runExecutePhase(paramsJson);
-    return;
-  }
-
-  // Two-phase validation: send extracted manifest to host for SPDX / permissions / inputContract / params
-  // validation BEFORE execute() is ever invoked!
+  // Two-phase execution: raw pixels NEVER exist in worker memory during phase-1 load.
+  // Wait for host to validate manifest/SPDX/read-only/inputContract/params and transfer pixels in phase 2.
   parentPort.once('message', (msg) => {
-    if (msg && msg.phase === 'execute' && typeof msg.paramsJson === 'string') {
-      runExecutePhase(msg.paramsJson);
+    if (msg && msg.phase === 'execute' && typeof msg.paramsJson === 'string' && msg.bytes) {
+      runExecutePhase(msg.bytes, msg.paramsJson);
     }
   });
   parentPort.postMessage({
@@ -1684,24 +1707,14 @@ export async function runPluginSourceInSandbox(
 
   const preHash = computeRawPlaneSha256(plane);
 
-  // Deep-copy host raw pixel bytes into an isolated buffer before sending to the worker
-  const hostByteView = new Uint8Array(
-    plane.data.buffer,
-    plane.data.byteOffset,
-    plane.data.byteLength,
-  );
-  const isolatedCopy = new Uint8Array(hostByteView.byteLength);
-  isolatedCopy.set(hostByteView);
-
+  // Phase 1 workerData intentionally omits raw pixels; pixels are copied and transferred
+  // ONLY in phase-2 'execute' AFTER manifest/SPDX/read-only/inputContract/params validation succeeds.
   const workerPayload: WorkerRequestPayload = {
     source: normalizedSource,
     metaJson: serializePlaneMeta(plane),
-    paramsJson: JSON.stringify(initialParams),
-    bytes: isolatedCopy,
     timeoutMs,
     maxOutputBytes,
     maxMemoryMb,
-    hasExplicitManifest: explicitManifest !== undefined,
   };
 
   const startMs = performance.now();
@@ -1716,7 +1729,6 @@ export async function runPluginSourceInSandbox(
       env: {},
       execArgv: [],
       workerData: workerPayload,
-      transferList: [isolatedCopy.buffer],
       resourceLimits: {
         maxOldGenerationSizeMb: maxMemoryMb,
         maxYoungGenerationSizeMb: Math.min(32, Math.max(8, Math.floor(maxMemoryMb / 4))),
@@ -1749,18 +1761,37 @@ export async function runPluginSourceInSandbox(
       if (settled) return;
 
       if (msg.ok && msg.phase === 'manifest') {
-        // Pre-validate embedded manifest (SPDX, permissions, inputContract, params) BEFORE execute() runs!
+        // Pre-validate embedded manifest (SPDX, permissions, inputContract, params) BEFORE transferring raw pixels!
         try {
-          const parsedManifest = JSON.parse(msg.manifestJson) as unknown;
-          const manifest = assertValidPluginManifest(parsedManifest);
-          validatePlaneAgainstContract(manifest, plane);
-          const resolvedParams = validatePluginParameters(manifest, options.params ?? {});
-          validatedEmbeddedManifest = manifest;
-          validatedEmbeddedParams = resolvedParams;
-          worker.postMessage({
-            phase: 'execute',
-            paramsJson: JSON.stringify(resolvedParams),
-          });
+          let resolvedParams: Record<string, unknown>;
+          if (explicitManifest !== undefined) {
+            resolvedParams = initialParams;
+          } else {
+            const parsedManifest = JSON.parse(msg.manifestJson) as unknown;
+            const manifest = assertValidPluginManifest(parsedManifest);
+            validatePlaneAgainstContract(manifest, plane);
+            resolvedParams = validatePluginParameters(manifest, options.params ?? {});
+            validatedEmbeddedManifest = manifest;
+            validatedEmbeddedParams = resolvedParams;
+          }
+
+          // Deep-copy host raw pixel bytes into an isolated buffer ONLY after validation succeeded
+          const hostByteView = new Uint8Array(
+            plane.data.buffer,
+            plane.data.byteOffset,
+            plane.data.byteLength,
+          );
+          const isolatedCopy = new Uint8Array(hostByteView.byteLength);
+          isolatedCopy.set(hostByteView);
+
+          worker.postMessage(
+            {
+              phase: 'execute',
+              paramsJson: JSON.stringify(resolvedParams),
+              bytes: isolatedCopy,
+            },
+            [isolatedCopy.buffer],
+          );
         } catch (err) {
           settleAfterTerminate(() => {
             reject(err);
@@ -1859,18 +1890,22 @@ export async function runPluginSourceInSandbox(
   });
 }
 
-function buildBrowserWorkerScript(
+export function buildBrowserWorkerScript(
   normalizedSource: string,
   metaJson: string,
   maxOutputBytes: number,
+  maxMemoryMb: number,
   hasExplicitManifest: boolean,
 ): string {
   // CSP-safe structural pre-check (no host-thread `new Function` / `'unsafe-eval'`)
   assertPluginSourceSafe(normalizedSource);
+  const maxExternalBytes = Math.floor(maxMemoryMb * 1024 * 1024);
 
+  // Pass the user plugin loader as an anonymous function expression ARGUMENT to the runtime IIFE
+  // so `__sendToHost` and all internal sandbox state are NEVER in user code's lexical scope chain.
   return `
 'use strict';
-(function() {
+(function(invokeUserPlugin) {
   const __sendToHost = self.postMessage.bind(self);
   const blockedGlobals = [
     'fetch',
@@ -1926,13 +1961,23 @@ function buildBrowserWorkerScript(
   const safeJsonParse = JSON.parse;
   const safeJsonStringify = JSON.stringify;
   const safeMathImul = Math.imul;
+  const safeMathFloor = Math.floor;
+  const safeMathMax = Math.max;
+  const safeMathMin = Math.min;
   const safeObjectKeys = Object.keys;
   const safeObjectAssign = Object.assign;
   const safeObjectCreate = Object.create;
   const safeObjectFreeze = Object.freeze;
+  const safeObjectDefineProperty = Object.defineProperty;
+  const safeObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  const safeObjectGetPrototypeOf = Object.getPrototypeOf;
   const safeArrayIsArray = Array.isArray;
+  const safeReflectConstruct = Reflect.construct;
   const safeReflectApply = Reflect.apply;
+  const safeReflectGet = Reflect.get;
+  const safeNumber = Number;
   const safeIsFinite = Number.isFinite;
+  const safeSymbolIterator = Symbol.iterator;
   const safeSet = Set;
   const safeSetHas = Set.prototype.has;
   const safeSetAdd = Set.prototype.add;
@@ -1944,15 +1989,411 @@ function buildBrowserWorkerScript(
   const safeTypeError = TypeError;
   const safeString = String;
   const parsedMeta = safeJsonParse(${JSON.stringify(metaJson)});
+
+  const OrigArrayBuffer = ArrayBuffer;
+  const OrigUint8Array = Uint8Array;
+  const OrigTypedArrayCtors = {
+    Int8Array,
+    Uint8Array,
+    Uint8ClampedArray,
+    Int16Array,
+    Uint16Array,
+    Int32Array,
+    Uint32Array,
+    Float32Array,
+    Float64Array,
+    BigInt64Array,
+    BigUint64Array,
+  };
+  const OrigProtoToCtor = new Map();
+  for (const k of safeObjectKeys(OrigTypedArrayCtors)) {
+    const c = OrigTypedArrayCtors[k];
+    if (typeof c === 'function') {
+      OrigProtoToCtor.set(c.prototype, c);
+    }
+  }
+  const safeMapGet = Map.prototype.get;
+
+  const abByteLenGetter = safeObjectGetOwnPropertyDescriptor(OrigArrayBuffer.prototype, 'byteLength').get;
+  const TypedArrayProto = safeObjectGetPrototypeOf(OrigUint8Array.prototype);
+  const taLengthGetter = safeObjectGetOwnPropertyDescriptor(TypedArrayProto, 'length').get;
+  const taByteLengthGetter = safeObjectGetOwnPropertyDescriptor(TypedArrayProto, 'byteLength').get;
+  const taBpeGetter = safeObjectGetOwnPropertyDescriptor(TypedArrayProto, 'BYTES_PER_ELEMENT');
+
+  const getNativeTypedArrayLength = (obj) => {
+    try {
+      return safeReflectApply(taLengthGetter, obj, []);
+    } catch {
+      return -1;
+    }
+  };
+
+  const maxExternalBytes = ${maxExternalBytes};
+  let allocatedExternalBytes = 0;
+
+  const chargeExternalBytes = (byteLength) => {
+    if (typeof byteLength !== 'number' || !safeIsFinite(byteLength) || byteLength < 0) {
+      return;
+    }
+    const nextTotal = allocatedExternalBytes + byteLength;
+    if (nextTotal > maxExternalBytes) {
+      throw new safeRangeError(
+        'Sandbox external ArrayBuffer memory limit exceeded (' +
+          nextTotal +
+          ' > ' +
+          maxExternalBytes +
+          ' bytes)',
+      );
+    }
+    allocatedExternalBytes = nextTotal;
+  };
+
+  const collectIterableBounded = (iterable, bpe) => {
+    const iterFn = iterable[safeSymbolIterator];
+    const iter = safeReflectApply(iterFn, iterable, []);
+    if (!iter || typeof iter.next !== 'function') {
+      throw new safeTypeError('Object is not iterable');
+    }
+    const collected = [];
+    const remainingBytes = safeMathMax(0, maxExternalBytes - allocatedExternalBytes);
+    const maxAllowedElements = safeMathFloor(remainingBytes / bpe);
+    while (true) {
+      const step = safeReflectApply(iter.next, iter, []);
+      if (!step || step.done) break;
+      if (collected.length + 1 > maxAllowedElements) {
+        throw new safeRangeError(
+          'Sandbox external TypedArray iterable allocation exceeds memory limit (' +
+            maxExternalBytes +
+            ' bytes)',
+        );
+      }
+      safeReflectApply(safeArrayPush, collected, [step.value]);
+    }
+    chargeExternalBytes(collected.length * bpe);
+    return collected;
+  };
+
+  const snapshotArrayLikeBounded = (srcObj, bpe) => {
+    const rawLen = safeNumber(srcObj.length);
+    const len = !safeIsFinite(rawLen) || rawLen <= 0 ? 0 : safeMathFloor(rawLen);
+    chargeExternalBytes(len * bpe);
+    const collected = [];
+    for (let i = 0; i < len; i++) {
+      safeReflectApply(safeArrayPush, collected, [srcObj[i]]);
+    }
+    return collected;
+  };
+
   const CtorMap = safeObjectAssign(safeObjectCreate(null), {
-    uint8: Uint8Array,
-    uint16: Uint16Array,
-    uint32: Uint32Array,
-    int16: Int16Array,
-    int32: Int32Array,
-    float32: Float32Array,
-    float64: Float64Array,
+    uint8: OrigTypedArrayCtors.Uint8Array,
+    uint16: OrigTypedArrayCtors.Uint16Array,
+    uint32: OrigTypedArrayCtors.Uint32Array,
+    int16: OrigTypedArrayCtors.Int16Array,
+    int32: OrigTypedArrayCtors.Int32Array,
+    float32: OrigTypedArrayCtors.Float32Array,
+    float64: OrigTypedArrayCtors.Float64Array,
   });
+
+  // Wrap ArrayBuffer & TypedArray constructors/methods to enforce cumulative maxMemoryMb cap in Web Workers
+  const WrappedArrayBuffer = new Proxy(OrigArrayBuffer, {
+    construct(target, argArray, newTarget) {
+      const reqBytes = argArray.length > 0 ? safeNumber(argArray[0]) : 0;
+      const coercedBytes = !safeIsFinite(reqBytes) || reqBytes < 0 ? 0 : safeMathFloor(reqBytes);
+      if (coercedBytes > 0) {
+        chargeExternalBytes(coercedBytes);
+      }
+      const rawOpts = argArray[1];
+      let sanitizedArgs;
+      if (rawOpts !== undefined && rawOpts !== null && typeof rawOpts === 'object' && rawOpts.maxByteLength !== undefined) {
+        const maxReq = safeNumber(rawOpts.maxByteLength);
+        if (!safeIsFinite(maxReq) || maxReq < 0 || maxReq > maxExternalBytes) {
+          throw new safeRangeError('Sandbox ArrayBuffer maxByteLength exceeds external memory limit');
+        }
+        const sanitizedOpts = safeObjectCreate(null);
+        sanitizedOpts.maxByteLength = safeMathFloor(maxReq);
+        sanitizedArgs = [coercedBytes, sanitizedOpts];
+      } else {
+        sanitizedArgs = [coercedBytes];
+      }
+      const actualTarget = newTarget === WrappedArrayBuffer ? target : newTarget;
+      return safeReflectConstruct(target, sanitizedArgs, actualTarget);
+    },
+  });
+
+  const origAbSlice = OrigArrayBuffer.prototype.slice;
+  safeObjectDefineProperty(OrigArrayBuffer.prototype, 'slice', {
+    value: function slice(begin, end) {
+      const len = safeReflectApply(abByteLenGetter, this, []);
+      const b = begin === undefined ? 0 : safeNumber(begin);
+      const e = end === undefined ? len : safeNumber(end);
+      const start = !safeIsFinite(b) ? 0 : (b < 0 ? safeMathMax(len + safeMathFloor(b), 0) : safeMathMin(safeMathFloor(b), len));
+      const stop = !safeIsFinite(e) ? len : (e < 0 ? safeMathMax(len + safeMathFloor(e), 0) : safeMathMin(safeMathFloor(e), len));
+      const sliceLen = safeMathMax(0, stop - start);
+      chargeExternalBytes(sliceLen);
+      return safeReflectApply(origAbSlice, this, [start, stop]);
+    },
+    writable: false,
+    configurable: false,
+  });
+
+  if (typeof OrigArrayBuffer.prototype.resize === 'function') {
+    const origAbResize = OrigArrayBuffer.prototype.resize;
+    safeObjectDefineProperty(OrigArrayBuffer.prototype, 'resize', {
+      value: function resize(newByteLength) {
+        const prev = safeReflectApply(abByteLenGetter, this, []);
+        const next = safeNumber(newByteLength);
+        const coercedNext = !safeIsFinite(next) || next < 0 ? 0 : safeMathFloor(next);
+        if (coercedNext > prev) {
+          chargeExternalBytes(coercedNext - prev);
+        }
+        return safeReflectApply(origAbResize, this, [coercedNext]);
+      },
+      writable: false,
+      configurable: false,
+    });
+  }
+
+  for (const transferMethod of ['transfer', 'transferToFixedLength']) {
+    if (typeof OrigArrayBuffer.prototype[transferMethod] === 'function') {
+      const origTransfer = OrigArrayBuffer.prototype[transferMethod];
+      safeObjectDefineProperty(OrigArrayBuffer.prototype, transferMethod, {
+        value: function(newByteLength) {
+          const prev = safeReflectApply(abByteLenGetter, this, []);
+          if (newByteLength === undefined) {
+            return safeReflectApply(origTransfer, this, []);
+          }
+          const next = safeNumber(newByteLength);
+          const coercedNext = !safeIsFinite(next) || next < 0 ? 0 : safeMathFloor(next);
+          if (coercedNext > prev) {
+            chargeExternalBytes(coercedNext - prev);
+          }
+          return safeReflectApply(origTransfer, this, [coercedNext]);
+        },
+        writable: false,
+        configurable: false,
+      });
+    }
+  }
+
+  safeObjectDefineProperty(OrigArrayBuffer.prototype, 'constructor', {
+    value: WrappedArrayBuffer,
+    writable: false,
+    configurable: false,
+  });
+  safeObjectDefineProperty(globalThis, 'ArrayBuffer', {
+    value: WrappedArrayBuffer,
+    writable: false,
+    configurable: false,
+  });
+
+  const getBpeForTypedArray = (inst) => {
+    const proto = safeObjectGetPrototypeOf(inst);
+    const origCtor = safeReflectApply(safeMapGet, OrigProtoToCtor, [proto]);
+    if (origCtor) return origCtor.BYTES_PER_ELEMENT;
+    return taBpeGetter && typeof taBpeGetter.value === 'number' ? taBpeGetter.value : 1;
+  };
+
+  if (TypedArrayProto && typeof TypedArrayProto.slice === 'function') {
+    const origTaSlice = TypedArrayProto.slice;
+    safeObjectDefineProperty(TypedArrayProto, 'slice', {
+      value: function slice(start, end) {
+        const len = safeReflectApply(taLengthGetter, this, []);
+        const bpe = getBpeForTypedArray(this);
+        const rawS = start === undefined ? 0 : safeNumber(start);
+        const rawE = end === undefined ? len : safeNumber(end);
+        const s = !safeIsFinite(rawS) ? 0 : (rawS < 0 ? safeMathMax(len + safeMathFloor(rawS), 0) : safeMathMin(safeMathFloor(rawS), len));
+        const e = !safeIsFinite(rawE) ? len : (rawE < 0 ? safeMathMax(len + safeMathFloor(rawE), 0) : safeMathMin(safeMathFloor(rawE), len));
+        chargeExternalBytes(safeMathMax(0, e - s) * bpe);
+        return safeReflectApply(origTaSlice, this, [s, e]);
+      },
+      writable: false,
+      configurable: false,
+    });
+  }
+
+  if (TypedArrayProto && typeof TypedArrayProto.toReversed === 'function') {
+    const origToReversed = TypedArrayProto.toReversed;
+    safeObjectDefineProperty(TypedArrayProto, 'toReversed', {
+      value: function toReversed() {
+        const bytes = safeReflectApply(taByteLengthGetter, this, []);
+        chargeExternalBytes(bytes);
+        return safeReflectApply(origToReversed, this, []);
+      },
+      writable: false,
+      configurable: false,
+    });
+  }
+
+  if (TypedArrayProto && typeof TypedArrayProto.toSorted === 'function') {
+    const origToSorted = TypedArrayProto.toSorted;
+    safeObjectDefineProperty(TypedArrayProto, 'toSorted', {
+      value: function toSorted(compareFn) {
+        const bytes = safeReflectApply(taByteLengthGetter, this, []);
+        chargeExternalBytes(bytes);
+        return safeReflectApply(origToSorted, this, compareFn === undefined ? [] : [compareFn]);
+      },
+      writable: false,
+      configurable: false,
+    });
+  }
+
+  if (TypedArrayProto && typeof TypedArrayProto.with === 'function') {
+    const origWith = TypedArrayProto.with;
+    safeObjectDefineProperty(TypedArrayProto, 'with', {
+      value: function withValue(index, value) {
+        const bytes = safeReflectApply(taByteLengthGetter, this, []);
+        const coercedIdx = safeNumber(index);
+        chargeExternalBytes(bytes);
+        return safeReflectApply(origWith, this, [coercedIdx, value]);
+      },
+      writable: false,
+      configurable: false,
+    });
+  }
+
+  if (TypedArrayProto && typeof TypedArrayProto.map === 'function') {
+    const origMap = TypedArrayProto.map;
+    safeObjectDefineProperty(TypedArrayProto, 'map', {
+      value: function map(callbackFn, thisArg) {
+        const bytes = safeReflectApply(taByteLengthGetter, this, []);
+        chargeExternalBytes(bytes);
+        return safeReflectApply(origMap, this, arguments.length > 1 ? [callbackFn, thisArg] : [callbackFn]);
+      },
+      writable: false,
+      configurable: false,
+    });
+  }
+
+  if (TypedArrayProto && typeof TypedArrayProto.filter === 'function') {
+    safeObjectDefineProperty(TypedArrayProto, 'filter', {
+      value: function filter(predicate, thisArg) {
+        if (typeof predicate !== 'function') {
+          throw new safeTypeError('TypedArray.prototype.filter predicate must be a function');
+        }
+        const len = safeReflectApply(taLengthGetter, this, []);
+        const bpe = getBpeForTypedArray(this);
+        const proto = safeObjectGetPrototypeOf(this);
+        const origCtor = safeReflectApply(safeMapGet, OrigProtoToCtor, [proto]) || OrigUint8Array;
+        const remainingBytes = safeMathMax(0, maxExternalBytes - allocatedExternalBytes);
+        const maxAllowedElements = safeMathFloor(remainingBytes / bpe);
+        const kept = [];
+        for (let i = 0; i < len; i++) {
+          const v = this[i];
+          if (safeReflectApply(predicate, thisArg, [v, i, this])) {
+            if (kept.length + 1 > maxAllowedElements) {
+              throw new safeRangeError(
+                'Sandbox external TypedArray filter allocation exceeds memory limit (' +
+                  maxExternalBytes +
+                  ' bytes)',
+              );
+            }
+            safeReflectApply(safeArrayPush, kept, [v]);
+          }
+        }
+        chargeExternalBytes(kept.length * bpe);
+        return new origCtor(kept);
+      },
+      writable: false,
+      configurable: false,
+    });
+  }
+
+  for (const ctorName of safeObjectKeys(OrigTypedArrayCtors)) {
+    const OrigCtor = OrigTypedArrayCtors[ctorName];
+    if (typeof OrigCtor !== 'function') continue;
+    const bpe = OrigCtor.BYTES_PER_ELEMENT;
+    const origFrom = OrigCtor.from;
+    const origOf = OrigCtor.of;
+
+    const WrappedCtor = new Proxy(OrigCtor, {
+      construct(target, argArray, newTarget) {
+        const actualTarget = newTarget === WrappedCtor ? target : newTarget;
+        if (argArray.length === 0) {
+          return safeReflectConstruct(target, [], actualTarget);
+        }
+        const first = argArray[0];
+        if (first instanceof OrigArrayBuffer) {
+          const viewArgs = [first];
+          if (argArray.length > 1 && argArray[1] !== undefined) {
+            safeReflectApply(safeArrayPush, viewArgs, [safeNumber(argArray[1])]);
+            if (argArray.length > 2 && argArray[2] !== undefined) {
+              safeReflectApply(safeArrayPush, viewArgs, [safeNumber(argArray[2])]);
+            }
+          }
+          return safeReflectConstruct(target, viewArgs, actualTarget);
+        }
+        const nativeTaLen = getNativeTypedArrayLength(first);
+        if (nativeTaLen >= 0) {
+          chargeExternalBytes(nativeTaLen * bpe);
+          return safeReflectConstruct(target, [first], actualTarget);
+        }
+        if (typeof first !== 'object' || first === null) {
+          const reqLen = safeNumber(first);
+          const coercedLen = !safeIsFinite(reqLen) || reqLen <= 0 ? 0 : safeMathFloor(reqLen);
+          if (coercedLen > 0) {
+            chargeExternalBytes(coercedLen * bpe);
+          }
+          return safeReflectConstruct(target, [coercedLen], actualTarget);
+        }
+        if (typeof first[safeSymbolIterator] === 'function') {
+          const collected = collectIterableBounded(first, bpe);
+          return safeReflectConstruct(target, [collected], actualTarget);
+        }
+        if (first.length !== undefined) {
+          const collected = snapshotArrayLikeBounded(first, bpe);
+          return safeReflectConstruct(target, [collected], actualTarget);
+        }
+        return safeReflectConstruct(target, [0], actualTarget);
+      },
+      get(target, prop, receiver) {
+        if (prop === 'from') {
+          return function from(source, mapFn, thisArg) {
+            if (source === null || source === undefined) {
+              return safeReflectApply(origFrom, target, [source]);
+            }
+            if (typeof source === 'object' && typeof source[safeSymbolIterator] === 'function') {
+              const collected = collectIterableBounded(source, bpe);
+              const callArgs = mapFn !== undefined ? [collected, mapFn, thisArg] : [collected];
+              return safeReflectApply(origFrom, target, callArgs);
+            }
+            if (typeof source === 'string') {
+              chargeExternalBytes(source.length * bpe);
+              const callArgs = mapFn !== undefined ? [source, mapFn, thisArg] : [source];
+              return safeReflectApply(origFrom, target, callArgs);
+            }
+            if (source.length !== undefined) {
+              const collected = snapshotArrayLikeBounded(source, bpe);
+              const callArgs = mapFn !== undefined ? [collected, mapFn, thisArg] : [collected];
+              return safeReflectApply(origFrom, target, callArgs);
+            }
+            return safeReflectApply(origFrom, target, [[]]);
+          };
+        }
+        if (prop === 'of') {
+          return function of() {
+            const items = [];
+            chargeExternalBytes(arguments.length * bpe);
+            for (let i = 0; i < arguments.length; i++) {
+              safeReflectApply(safeArrayPush, items, [arguments[i]]);
+            }
+            return safeReflectApply(origOf, target, items);
+          };
+        }
+        return safeReflectGet(target, prop, receiver);
+      },
+    });
+
+    safeObjectDefineProperty(OrigCtor.prototype, 'constructor', {
+      value: WrappedCtor,
+      writable: false,
+      configurable: false,
+    });
+    safeObjectDefineProperty(globalThis, ctorName, {
+      value: WrappedCtor,
+      writable: false,
+      configurable: false,
+    });
+  }
 
   const utf8ByteLength = (str) => {
     let bytes = 0;
@@ -2091,37 +2532,7 @@ function buildBrowserWorkerScript(
     const exportsObj = safeObjectCreate(null);
     const moduleObj = { exports: exportsObj };
 
-    const returned = (function(
-      definePixelogyPlugin,
-      module,
-      exports,
-      fetch,
-      XMLHttpRequest,
-      WebSocket,
-      WebTransport,
-      EventSource,
-      importScripts,
-      indexedDB,
-      caches,
-      BroadcastChannel,
-      SharedWorker,
-      Worker,
-      navigator,
-      postMessage
-    ) {
-      "use strict";
-      ${normalizedSource}
-      if (module.exports && (typeof module.exports === 'function' || typeof module.exports.execute === 'function')) {
-        return module.exports;
-      }
-      if (typeof exports.execute === 'function') {
-        return { manifest: exports.manifest, execute: exports.execute };
-      }
-      if (typeof execute === 'function') {
-        return { manifest: typeof manifest !== 'undefined' ? manifest : undefined, execute };
-      }
-      return undefined;
-    })(definePixelogyPlugin, moduleObj, exportsObj);
+    const returned = invokeUserPlugin(definePixelogyPlugin, moduleObj, exportsObj);
 
     const candidate = returned || moduleObj.exports || registered;
     const executeFn = typeof candidate === 'function'
@@ -2138,7 +2549,7 @@ function buildBrowserWorkerScript(
         : undefined;
 
     if (typeof executeFn !== 'function') {
-      throw new TypeError('Plugin source must export an execute(plane, params) function');
+      throw new safeTypeError('Plugin source must export an execute(plane, params) function');
     }
     loadedExecuteFn = executeFn;
     loadedManifest = pluginManifest;
@@ -2146,7 +2557,7 @@ function buildBrowserWorkerScript(
 
   const runExecute = (buf, rawParamsJson) => {
     const rawParams = safeJsonParse(rawParamsJson);
-    const u8 = new Uint8Array(buf);
+    const u8 = new OrigUint8Array(buf);
     const preChecksum = checksumBytes(u8);
 
     const Ctor = CtorMap[parsedMeta.dtype];
@@ -2187,7 +2598,7 @@ function buildBrowserWorkerScript(
 
     const output = loadedExecuteFn(rawPlane, safeObjectFreeze(effectiveParams));
     if (output && (typeof output === 'object' || typeof output === 'function') && typeof output.then === 'function') {
-      throw new TypeError('Sandboxed plugin execute() must be synchronous');
+      throw new safeTypeError('Sandboxed plugin execute() must be synchronous');
     }
 
     const postChecksum = checksumBytes(u8);
@@ -2231,7 +2642,37 @@ function buildBrowserWorkerScript(
       });
     }
   };
-})();
+})(function(
+  definePixelogyPlugin,
+  module,
+  exports,
+  fetch,
+  XMLHttpRequest,
+  WebSocket,
+  WebTransport,
+  EventSource,
+  importScripts,
+  indexedDB,
+  caches,
+  BroadcastChannel,
+  SharedWorker,
+  Worker,
+  navigator,
+  postMessage
+) {
+  "use strict";
+  ${normalizedSource}
+  if (module.exports && (typeof module.exports === 'function' || typeof module.exports.execute === 'function')) {
+    return module.exports;
+  }
+  if (typeof exports.execute === 'function') {
+    return { manifest: exports.manifest, execute: exports.execute };
+  }
+  if (typeof execute === 'function') {
+    return { manifest: typeof manifest !== 'undefined' ? manifest : undefined, execute };
+  }
+  return undefined;
+});
 `;
 }
 
@@ -2267,7 +2708,7 @@ export async function runPluginSourceInBrowserWorker(
 
   RawPlaneViewSchema.parse(plane);
 
-  const { timeoutMs, maxOutputBytes } = validateSandboxLimits(options);
+  const { timeoutMs, maxOutputBytes, maxMemoryMb } = validateSandboxLimits(options);
 
   let explicitManifest: PixelogyPluginManifest | undefined;
   let initialParams: Record<string, unknown> = options.params ?? {};
@@ -2295,6 +2736,7 @@ export async function runPluginSourceInBrowserWorker(
     normalizedSource,
     serializePlaneMeta(plane),
     maxOutputBytes,
+    maxMemoryMb,
     explicitManifest !== undefined,
   );
 

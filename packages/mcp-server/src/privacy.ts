@@ -184,6 +184,164 @@ const EMBEDDED_POSIX_PATH_RE =
   /(?:file:\/\/\/[^\s'",;)}\]]+|~\/[^\s'",;)}\]]+|(?<!redacted:\/\/[0-9a-f]{12})\/(?:Users|home|Volumes|mnt|data|srv|var|tmp|private|opt|etc|root|scratch|work|projects|gpfs|lustre|nfs|storage|hospital|clinical)\/[^\s'",;)}\]]+|(?<![A-Za-z0-9_.:/-])\/[A-Za-z0-9._-]+\/[^\s'",;)}\]]+)/g;
 const EMBEDDED_WIN_PATH_RE = /(?:[A-Za-z]:\\|\\\\[^\s\\]+\\)[^\s'",;)}\]]+/g;
 
+const KNOWN_PATH_EXT_RE =
+  /\.(?:tif|tiff|btf|svs|nd2|czi|ndpi|mrxs|qptiff|gel|png|jpe?g|gif|webp|bmp|dcm|nii|gz|zarr|h5|hdf5|ome|onnx|jsonl?|csv|tsv|txt|pdf|svg|fcs|pzfx|md|toml|ya?ml|xml|log|py|js|ts|rs|sh|zip|tar|bin|dat|raw|env|key|pem)[:.!?]?$/i;
+
+// Quoted paths with spaces (e.g. "/Users/alice/My Scans/patient 01.tif" or 'C:\Users\Alice Smith\blot.tif')
+const QUOTED_PATH_RE =
+  /(["'])((?:file:\/\/\/|~\/|[A-Za-z]:\\|\\\\[^"'\\\r\n]+\\|\/(?:Users|home|Volumes|mnt|data|srv|var|tmp|private|opt|etc|root|scratch|work|projects|gpfs|lustre|nfs|storage|hospital|clinical)\/|\/[A-Za-z0-9._-]+\/)[^"'\r\n]+)\1/g;
+
+function scrubUnquotedPathsWithSpaces(message: string): string {
+  const len = message.length;
+  let out = '';
+  let i = 0;
+
+  const isHardDelim = (ch: string): boolean =>
+    ch === '\n' ||
+    ch === '\r' ||
+    ch === '\t' ||
+    ch === "'" ||
+    ch === '"' ||
+    ch === ',' ||
+    ch === ';' ||
+    ch === ')' ||
+    ch === '}' ||
+    ch === ']' ||
+    ch === '<' ||
+    ch === '>';
+
+  const isPrevDelim = (idx: number): boolean => {
+    if (idx === 0) return true;
+    const prev = message[idx - 1]!;
+    return (
+      /\s/.test(prev) ||
+      isHardDelim(prev) ||
+      prev === '(' ||
+      prev === '[' ||
+      prev === '{' ||
+      prev === '=' ||
+      prev === ':'
+    );
+  };
+
+  const advanceWithSpaces = (start: number, initEnd: number, sep: '/' | '\\'): number => {
+    let end = initEnd;
+    while (end < len && !isHardDelim(message[end]!) && message[end] !== ' ') {
+      end += 1;
+    }
+    while (end < len && message[end] === ' ') {
+      const current = message.slice(start, end);
+      if (KNOWN_PATH_EXT_RE.test(current)) {
+        break;
+      }
+      const lookLimit = Math.min(len, end + 128);
+      let scan = end + 1;
+      let nextEnd = -1;
+      let words = 0;
+      while (scan < lookLimit && !isHardDelim(message[scan]!)) {
+        const c = message[scan]!;
+        if (c === ' ') {
+          const lastSpace = message.lastIndexOf(' ', scan - 1);
+          const word = message.slice(Math.max(end + 1, lastSpace + 1), scan);
+          if (KNOWN_PATH_EXT_RE.test(word)) {
+            nextEnd = scan;
+            break;
+          }
+          words += 1;
+          if (words >= 4) break;
+          scan += 1;
+          continue;
+        }
+        if (c === sep) {
+          let segEnd = scan + 1;
+          while (segEnd < len && !isHardDelim(message[segEnd]!) && message[segEnd] !== ' ') {
+            segEnd += 1;
+          }
+          nextEnd = segEnd;
+          break;
+        }
+        scan += 1;
+      }
+      if (nextEnd === -1 && scan > end + 1) {
+        const lastSpace = message.lastIndexOf(' ', scan - 1);
+        const word = message.slice(Math.max(end + 1, lastSpace + 1), scan);
+        if (KNOWN_PATH_EXT_RE.test(word)) {
+          nextEnd = scan;
+        }
+      }
+      if (nextEnd > end) {
+        end = nextEnd;
+      } else {
+        break;
+      }
+    }
+    while (end > start + 1 && (message[end - 1] === ':' || message[end - 1] === '.')) {
+      if (message[end - 1] === '.' && KNOWN_PATH_EXT_RE.test(message.slice(start, end))) {
+        break;
+      }
+      end -= 1;
+    }
+    return end;
+  };
+
+  while (i < len) {
+    if (isPrevDelim(i)) {
+      // Already redacted URI -> copy verbatim
+      if (message.startsWith('redacted://', i)) {
+        let end = i + 11;
+        while (end < len && !isHardDelim(message[end]!) && message[end] !== ' ') end += 1;
+        out += message.slice(i, end);
+        i = end;
+        continue;
+      }
+      // file:///...
+      if (message.slice(i, i + 8).toLowerCase() === 'file:///') {
+        const end = advanceWithSpaces(i, i + 8, '/');
+        out += redactFilePath(message.slice(i, end), true);
+        i = end;
+        continue;
+      }
+      // ~/...
+      if (message[i] === '~' && message[i + 1] === '/') {
+        const end = advanceWithSpaces(i, i + 2, '/');
+        out += redactFilePath(message.slice(i, end), true);
+        i = end;
+        continue;
+      }
+      // Windows drive C:\... or UNC \\server\share\...
+      if (
+        (i + 2 < len &&
+          /[A-Za-z]/.test(message[i]!) &&
+          message[i + 1] === ':' &&
+          message[i + 2] === '\\') ||
+        (i + 2 < len && message[i] === '\\' && message[i + 1] === '\\')
+      ) {
+        const end = advanceWithSpaces(i, i + 2, '\\');
+        out += redactFilePath(message.slice(i, end), true);
+        i = end;
+        continue;
+      }
+      // POSIX absolute multi-segment path (/seg1/seg2...)
+      if (message[i] === '/' && (i === 0 || message[i - 1] !== '/')) {
+        const end = advanceWithSpaces(i, i + 1, '/');
+        const candidate = message.slice(i, end);
+        if (
+          !candidate.startsWith('//') &&
+          candidate.length > 3 &&
+          candidate.indexOf('/', 1) !== -1
+        ) {
+          out += redactFilePath(candidate, true);
+          i = end;
+          continue;
+        }
+      }
+    }
+    out += message[i]!;
+    i += 1;
+  }
+  return out;
+}
+
 export function resolvePixelogyHomeDir(override?: string, env: NodeJS.ProcessEnv = process.env): string {
   if (override && override.trim().length > 0) {
     return path.resolve(override);
@@ -372,18 +530,28 @@ export function loadEffectivePrivacyPolicy(options?: {
   const desktopRuntimeTier = readDesktopRuntimePrivacyFloor(homeDir);
 
   // OSI v2 default: Summary-Only (`metrics_only_redaction`) when no explicit policy/override is supplied.
-  // Any persisted policy file, desktop-runtime.json floor, or env var still acts as a monotonic upward floor.
-  let effectiveTier: PrivacyTier;
-  if (hasPersistedPolicy || desktopRuntimeTier !== undefined || envTier !== undefined) {
-    const baseTier: PrivacyTier = maxStrictnessTier(
-      persisted.tier ?? 'open_local_default',
-      desktopRuntimeTier,
-    );
-    const withEnv = maxStrictnessTier(baseTier, envTier);
-    effectiveTier = maxStrictnessTier(withEnv, options?.overrideTier);
+  // `desktop-runtime.json` acts strictly as a monotonic upward floor and can NEVER downgrade the default
+  // MCP server from `metrics_only_redaction` to `open_local_default`. `open_local_default` is only
+  // permitted when explicitly requested via `privacy-policy.json`, env var, or `overrideTier`.
+  let baseTier: PrivacyTier;
+  if (hasPersistedPolicy || envTier !== undefined || options?.overrideTier !== undefined) {
+    let explicit: PrivacyTier | undefined;
+    if (hasPersistedPolicy && persisted.tier) {
+      explicit = persisted.tier;
+    }
+    if (envTier !== undefined) {
+      explicit = explicit ? maxStrictnessTier(explicit, envTier) : envTier;
+    }
+    if (options?.overrideTier !== undefined) {
+      explicit = explicit
+        ? maxStrictnessTier(explicit, options.overrideTier)
+        : options.overrideTier;
+    }
+    baseTier = explicit ?? 'metrics_only_redaction';
   } else {
-    effectiveTier = options?.overrideTier ?? 'metrics_only_redaction';
+    baseTier = 'metrics_only_redaction';
   }
+  const effectiveTier: PrivacyTier = maxStrictnessTier(baseTier, desktopRuntimeTier);
 
   const localVision =
     options?.localVisionEndpoint ??
@@ -529,7 +697,17 @@ export function sanitizeErrorMessage(message: string, scrub: boolean): string {
   if (!scrub) {
     return message;
   }
-  return message
+  const quotedScrubbed = message.replace(
+    QUOTED_PATH_RE,
+    (_m, quote: string, inner: string) => {
+      if (inner.startsWith('redacted://')) {
+        return `${quote}${inner}${quote}`;
+      }
+      return `${quote}${redactFilePath(inner, true)}${quote}`;
+    },
+  );
+  const spaceAware = scrubUnquotedPathsWithSpaces(quotedScrubbed);
+  return spaceAware
     .replace(EMBEDDED_POSIX_PATH_RE, (m) => redactFilePath(m, true))
     .replace(EMBEDDED_WIN_PATH_RE, (m) => redactFilePath(m, true));
 }

@@ -78,6 +78,31 @@ struct SourceFileIdentity {
     ino: u64,
 }
 
+/// Pre-check that an image path is a regular file (or a real directory for OME-Zarr/MRXS stores),
+/// rejecting symlinks, FIFOs, sockets, and device nodes before calling `decode_path` or `sniff_path`.
+pub fn validate_safe_image_input_path(path: &Path) -> Result<(), DesktopError> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            DesktopError::NotFound(format!("Image path not found: {}", path.display()))
+        } else {
+            DesktopError::Io(err)
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(DesktopError::BadRequest(format!(
+            "Refusing symlinked image path: {}",
+            path.display()
+        )));
+    }
+    if !(meta.is_file() || meta.is_dir()) {
+        return Err(DesktopError::BadRequest(format!(
+            "Image path is not a regular file or directory: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn capture_regular_file_identity(path: &Path) -> Option<SourceFileIdentity> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -279,6 +304,7 @@ impl AssetStore {
     /// provenance, cache in RAM with LRU byte budgeting, and return JSON metadata +
     /// platform-correct `bioimg` binary URL templates.
     pub fn load_path(&self, path: &Path) -> Result<LoadedAssetResponse, DesktopError> {
+        validate_safe_image_input_path(path)?;
         let image = pixelogy_codecs::decode_path(path)?;
         let provenance = hash_decoded_image(&image);
         let source_path_str = path.to_string_lossy().to_string();

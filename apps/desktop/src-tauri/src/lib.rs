@@ -62,14 +62,16 @@ pub mod commands {
     use pixelogy_engine::fixtures::FixtureDescriptor;
     use pixelogy_engine::onnx::OnnxModelManifest;
     use serde::Serialize;
+    use std::io::Read;
     use std::path::PathBuf;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     use tauri::State;
 
     pub const OPENSCIENCEINFRA_UPDATES_URL: &str =
         "https://openscienceinfra.com/api/updates/pixelogy";
     pub const GITHUB_LATEST_RELEASE_URL: &str =
         "https://api.github.com/repos/jameshyojaelee/Pixelogy/releases/latest";
+    pub const MAX_RELEASE_METADATA_BYTES: usize = 262_144;
 
     #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
     pub struct DesktopReleasePayload {
@@ -149,6 +151,39 @@ pub mod commands {
         })
     }
 
+    pub(crate) fn build_release_curl_args(user_agent: &str, endpoint: &str) -> Vec<String> {
+        vec![
+            "-fsSL".to_string(),
+            "--proto".to_string(),
+            "=https".to_string(),
+            "--proto-redir".to_string(),
+            "=https".to_string(),
+            "--max-redirs".to_string(),
+            "3".to_string(),
+            "--max-filesize".to_string(),
+            MAX_RELEASE_METADATA_BYTES.to_string(),
+            "--max-time".to_string(),
+            "5".to_string(),
+            "-H".to_string(),
+            "Accept: application/vnd.github+json".to_string(),
+            "-H".to_string(),
+            format!("User-Agent: {user_agent}"),
+            endpoint.to_string(),
+        ]
+    }
+
+    pub(crate) fn read_bounded_release_bytes<R: Read>(reader: R) -> Option<Vec<u8>> {
+        let mut buf = Vec::new();
+        reader
+            .take((MAX_RELEASE_METADATA_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut buf)
+            .ok()?;
+        if buf.len() > MAX_RELEASE_METADATA_BYTES {
+            return None;
+        }
+        Some(buf)
+    }
+
     #[tauri::command]
     pub async fn check_latest_release(
         privacy: State<'_, PrivacyState>,
@@ -163,26 +198,29 @@ pub mod commands {
 
             let fetch_release = |endpoint: &str| -> Option<DesktopReleasePayload> {
                 let mut cmd = Command::new("curl");
-                cmd.args([
-                    "-fsSL",
-                    "--max-time",
-                    "5",
-                    "-H",
-                    "Accept: application/vnd.github+json",
-                    "-H",
-                    &format!("User-Agent: {user_agent}"),
-                    endpoint,
-                ]);
+                cmd.args(build_release_curl_args(&user_agent, endpoint))
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
                 #[cfg(target_os = "windows")]
                 {
                     use std::os::windows::process::CommandExt;
                     cmd.creation_flags(0x0800_0000);
                 }
-                let output = cmd.output().ok()?;
-                if !output.status.success() {
+                let mut child = cmd.spawn().ok()?;
+                let stdout_pipe = child.stdout.take()?;
+                let bytes = match read_bounded_release_bytes(stdout_pipe) {
+                    Some(b) => b,
+                    None => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                };
+                let status = child.wait().ok()?;
+                if !status.success() {
                     return None;
                 }
-                parse_release_payload_bytes(&output.stdout)
+                parse_release_payload_bytes(&bytes)
             };
 
             fetch_release(&osi_url)
@@ -230,6 +268,7 @@ pub mod commands {
     pub async fn sniff_image_path(path: String) -> Result<SniffResult, DesktopError> {
         let path_buf = PathBuf::from(path);
         tauri::async_runtime::spawn_blocking(move || {
+            crate::state::validate_safe_image_input_path(&path_buf)?;
             pixelogy_codecs::sniff_path(&path_buf).map_err(DesktopError::from)
         })
         .await
@@ -714,8 +753,9 @@ pub fn run() {
 #[cfg(test)]
 mod guide_window_tests {
     use super::commands::{
-        build_osi_update_check_url, enforce_update_check_privacy, parse_release_payload_bytes,
-        sanitize_guide_chapter, DesktopReleasePayload,
+        build_osi_update_check_url, build_release_curl_args, enforce_update_check_privacy,
+        parse_release_payload_bytes, read_bounded_release_bytes, sanitize_guide_chapter,
+        DesktopReleasePayload, MAX_RELEASE_METADATA_BYTES,
     };
     use crate::bridge::PrivacyTier;
 
@@ -767,5 +807,26 @@ mod guide_window_tests {
             parse_release_payload_bytes(br#"{"tag_name":"v0.3.0","draft":true}"#),
             None
         );
+
+        // D4B-03: curl enforces HTTPS-only redirects, max-redirs 3, and 256 KiB filesize cap
+        let args = build_release_curl_args(
+            "Pixelogy/0.2.3",
+            "https://openscienceinfra.com/api/updates/pixelogy",
+        );
+        assert!(args.windows(2).any(|w| w == ["--proto", "=https"]));
+        assert!(args.windows(2).any(|w| w == ["--proto-redir", "=https"]));
+        assert!(args.windows(2).any(|w| w == ["--max-redirs", "3"]));
+        assert!(args.windows(2).any(|w| w == ["--max-filesize", "262144"]));
+
+        // D4B-03: bounded reader accepts <= 256 KiB and rejects > 256 KiB
+        let ok_buf = vec![b'a'; MAX_RELEASE_METADATA_BYTES];
+        assert_eq!(
+            read_bounded_release_bytes(std::io::Cursor::new(ok_buf))
+                .unwrap()
+                .len(),
+            MAX_RELEASE_METADATA_BYTES
+        );
+        let too_big = vec![b'a'; MAX_RELEASE_METADATA_BYTES + 1];
+        assert!(read_bounded_release_bytes(std::io::Cursor::new(too_big)).is_none());
     }
 }

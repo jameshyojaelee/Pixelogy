@@ -62,9 +62,11 @@ impl PrivacyTier {
     }
 
     /// Parse a privacy tier from environment variables (`PIXELOGY_PRIVACY_TIER`,
-    /// `PIXELOGY_PRIVACY_MODE`, `BIOIMG_PRIVACY_MODE`), taking the strictest value and
-    /// failing CLOSED to `MetricsOnlyRedaction` if any non-empty unrecognized value is supplied.
+    /// `PIXELOGY_PRIVACY_MODE`, `BIOIMG_PRIVACY_MODE`), taking the strictest value.
+    /// Defaults to `MetricsOnlyRedaction` when no privacy env var is set, and fails
+    /// CLOSED to `MetricsOnlyRedaction` if any non-empty unrecognized value is supplied.
     pub fn from_env_fail_closed() -> Self {
+        let mut found_any = false;
         let mut strictest = Self::OpenLocalDefault;
         for var in [
             "PIXELOGY_PRIVACY_TIER",
@@ -78,6 +80,7 @@ impl PrivacyTier {
             if norm.is_empty() {
                 continue;
             }
+            found_any = true;
             let parsed = match norm.as_str() {
                 "open_local_default" | "open_local" | "open" => Self::OpenLocalDefault,
                 "metrics_only_redaction" | "metrics_only" | "metrics" => Self::MetricsOnlyRedaction,
@@ -88,24 +91,79 @@ impl PrivacyTier {
             };
             strictest = Self::strictest(strictest, parsed);
         }
-        strictest
+        if found_any {
+            strictest
+        } else {
+            Self::MetricsOnlyRedaction
+        }
     }
+}
+
+fn open_regular_file_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        const NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "arm", target_arch = "aarch64"))
+        ))]
+        const NOFOLLOW_NONBLOCK: i32 = 0x20000 | 0x0800;
+        #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+        const NOFOLLOW_NONBLOCK: i32 = 0x10000 | 0x0800;
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "linux"
+        )))]
+        const NOFOLLOW_NONBLOCK: i32 = 0;
+        opts.custom_flags(NOFOLLOW_NONBLOCK);
+    }
+    opts.open(path)
 }
 
 fn load_persisted_privacy_tier(runtime_dir: &Path) -> Option<PrivacyTier> {
     let policy_path = runtime_dir.join("privacy-policy.json");
-    let meta = fs::symlink_metadata(&policy_path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Some(PrivacyTier::MetricsOnlyRedaction);
-    }
-    let Ok(raw) = fs::read_to_string(&policy_path) else {
-        return Some(PrivacyTier::MetricsOnlyRedaction);
+    let meta = match fs::symlink_metadata(&policy_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return None,
+        Err(_) => return Some(PrivacyTier::AirgappedLocalOnly),
     };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 65_536 {
+        return Some(PrivacyTier::AirgappedLocalOnly);
+    }
+    let Ok(file) = open_regular_file_nofollow(&policy_path) else {
+        return Some(PrivacyTier::AirgappedLocalOnly);
+    };
+    let Ok(fd_meta) = file.metadata() else {
+        return Some(PrivacyTier::AirgappedLocalOnly);
+    };
+    if !fd_meta.is_file() || fd_meta.len() > 65_536 {
+        return Some(PrivacyTier::AirgappedLocalOnly);
+    }
+    let mut raw = String::new();
+    if file.take(65_537).read_to_string(&mut raw).is_err() || raw.len() > 65_536 {
+        return Some(PrivacyTier::AirgappedLocalOnly);
+    }
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return Some(PrivacyTier::MetricsOnlyRedaction);
+        return Some(PrivacyTier::AirgappedLocalOnly);
     };
     let Some(tier_str) = val.get("tier").and_then(|v| v.as_str()) else {
-        return Some(PrivacyTier::MetricsOnlyRedaction);
+        return Some(PrivacyTier::AirgappedLocalOnly);
     };
     let norm = tier_str.trim().to_ascii_lowercase().replace('-', "_");
     match norm.as_str() {
@@ -116,7 +174,7 @@ fn load_persisted_privacy_tier(runtime_dir: &Path) -> Option<PrivacyTier> {
         "airgapped_local_only" | "airgapped_local" | "airgapped" | "airgap" => {
             Some(PrivacyTier::AirgappedLocalOnly)
         }
-        _ => Some(PrivacyTier::MetricsOnlyRedaction),
+        _ => Some(PrivacyTier::AirgappedLocalOnly),
     }
 }
 
@@ -400,6 +458,18 @@ fn default_request_privacy_tier() -> PrivacyTier {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonalAiCliAttachment {
+    #[serde(rename = "type", alias = "attachment_type")]
+    pub attachment_type: String,
+    #[serde(default, alias = "mimeType")]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub data: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersonalAiCliRequest {
     /// Allowed tools: `"claude"`, `"codex"`, `"gemini"`, `"ollama"`.
     #[serde(alias = "cli")]
@@ -424,6 +494,9 @@ pub struct PersonalAiCliRequest {
     /// Optional local image path attached to the prompt (supported for local `ollama` vision).
     #[serde(default, alias = "imagePath")]
     pub image_path: Option<String>,
+    /// Optional structured attachments (image attachments are blocked under metrics_only / airgapped).
+    #[serde(default)]
+    pub attachments: Vec<PersonalAiCliAttachment>,
     /// Optional timeout override in milliseconds (clamped `5_000..=120_000`).
     #[serde(default, alias = "timeoutMs")]
     pub timeout_ms: Option<u64>,
@@ -543,11 +616,53 @@ fn generate_random_hex(byte_len: usize) -> Result<String, DesktopError> {
     Ok(pixelogy_engine::provenance::bytes_to_hex(&raw))
 }
 
+pub(crate) fn reject_symlink_dir_chain(dir: &Path) -> Result<(), DesktopError> {
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        cur.push(comp);
+        if matches!(comp, Component::RootDir | Component::Prefix(_)) {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc")) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(DesktopError::BadRequest(format!(
+                        "Refusing symlinked parent directory component at {}",
+                        cur.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(DesktopError::BadRequest(format!(
+                        "Parent path component is not a directory: {}",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
 fn write_atomic_0600(path: &Path, content: &[u8]) -> Result<(), DesktopError> {
     let parent = path
         .parent()
         .ok_or_else(|| DesktopError::BadRequest("Path missing parent directory".to_string()))?;
+    reject_symlink_dir_chain(parent)?;
     create_dir_0700(parent)?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(DesktopError::BadRequest(format!(
+                "Refusing to overwrite symlink or non-regular file at {}",
+                path.display()
+            )));
+        }
+    }
 
     let nonce = generate_random_hex(12)?;
     let tmp = parent.join(format!(
@@ -569,6 +684,16 @@ fn write_atomic_0600(path: &Path, content: &[u8]) -> Result<(), DesktopError> {
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(err);
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(&tmp);
+            return Err(DesktopError::BadRequest(format!(
+                "Refusing to overwrite symlink at {}",
+                path.display()
+            )));
+        }
     }
 
     if let Err(err) = fs::rename(&tmp, path) {
@@ -1417,12 +1542,44 @@ fn handle_bridge_connection(
                 .and_then(|v| v.get("imagePreviewBase64"))
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| !s.trim().is_empty());
+            let sanitize_err = |msg: &str| -> String {
+                let redacted = redact_cli_output_secrets(msg);
+                if live_tier != PrivacyTier::OpenLocalDefault {
+                    scrub_local_paths(&redacted)
+                } else {
+                    redacted
+                }
+            };
 
             match serde_json::from_slice::<PersonalAiCliRequest>(&body) {
                 Ok(req) => {
+                    let effective = PrivacyTier::strictest(live_tier, req.privacy_tier);
+                    let tool_lower = req.tool.trim().to_ascii_lowercase();
+                    let has_image_att = attachments_contain_pixels(&req.attachments);
+                    if has_image_att
+                        && matches!(
+                            effective,
+                            PrivacyTier::MetricsOnlyRedaction | PrivacyTier::AirgappedLocalOnly
+                        )
+                    {
+                        append_audit_event(
+                            audit_dir,
+                            &tool_lower,
+                            effective,
+                            "blocked_pixel_redacted",
+                        );
+                        let body_json = serde_json::json!({
+                            "error": format!(
+                                "Privacy policy ({effective:?}) blocks image/pixel attachments on POST /api/ai-cli."
+                            ),
+                            "code": "PRIVACY_PIXEL_REDACTED",
+                        })
+                        .to_string();
+                        let resp = format_http_json_response("403 Forbidden", &body_json, origin);
+                        let _ = stream.write_all(resp.as_bytes());
+                        return;
+                    }
                     if has_preview_b64 {
-                        let effective = PrivacyTier::strictest(live_tier, req.privacy_tier);
-                        let tool_lower = req.tool.trim().to_ascii_lowercase();
                         if effective == PrivacyTier::MetricsOnlyRedaction {
                             append_audit_event(
                                 audit_dir,
@@ -1457,6 +1614,23 @@ fn handle_bridge_connection(
                             let _ = stream.write_all(resp.as_bytes());
                             return;
                         }
+                        if effective == PrivacyTier::AirgappedLocalOnly {
+                            append_audit_event(
+                                audit_dir,
+                                &tool_lower,
+                                effective,
+                                "blocked_pixel_redacted",
+                            );
+                            let body_json = serde_json::json!({
+                                "error": "Air-gapped local-only policy blocks imagePreviewBase64 payloads on POST /api/ai-cli.",
+                                "code": "PRIVACY_PIXEL_REDACTED",
+                            })
+                            .to_string();
+                            let resp =
+                                format_http_json_response("403 Forbidden", &body_json, origin);
+                            let _ = stream.write_all(resp.as_bytes());
+                            return;
+                        }
                         let body_json = serde_json::json!({
                             "error": "imagePreviewBase64 is not supported on POST /api/ai-cli; pass a local image_path with local ollama or use MCP render_preview_png.",
                             "code": "UNSUPPORTED_IMAGE_PREVIEW_BASE64",
@@ -1475,7 +1649,7 @@ fn handle_bridge_connection(
                         }
                         Err(DesktopError::PrivacyBlocked { code, message }) => {
                             let body_json = serde_json::json!({
-                                "error": message,
+                                "error": sanitize_err(&message),
                                 "code": code,
                             })
                             .to_string();
@@ -1484,14 +1658,15 @@ fn handle_bridge_connection(
                             let _ = stream.write_all(resp.as_bytes());
                         }
                         Err(DesktopError::BadRequest(msg)) => {
-                            let body_json = serde_json::json!({ "error": msg }).to_string();
+                            let body_json =
+                                serde_json::json!({ "error": sanitize_err(&msg) }).to_string();
                             let resp =
                                 format_http_json_response("400 Bad Request", &body_json, origin);
                             let _ = stream.write_all(resp.as_bytes());
                         }
                         Err(err) => {
                             let body_json = serde_json::json!({
-                                "error": err.to_string()
+                                "error": sanitize_err(&err.to_string())
                             })
                             .to_string();
                             let resp =
@@ -1502,7 +1677,7 @@ fn handle_bridge_connection(
                 }
                 Err(e) => {
                     let body_json = serde_json::json!({
-                        "error": format!("Invalid JSON body: {e}")
+                        "error": sanitize_err(&format!("Invalid JSON body: {e}"))
                     })
                     .to_string();
                     let resp = format_http_json_response("400 Bad Request", &body_json, origin);
@@ -2134,8 +2309,176 @@ fn append_audit_event(audit_dir: &Path, tool: &str, privacy_tier: PrivacyTier, s
     }
 }
 
+fn is_known_file_extension(token: &str) -> bool {
+    let trimmed = token.trim_end_matches(['.', ':', '!', '?']);
+    let Some(dot) = trimmed.rfind('.') else {
+        return false;
+    };
+    if dot == 0 || dot + 1 >= trimmed.len() {
+        return false;
+    }
+    let ext = &trimmed[dot + 1..];
+    if ext.len() > 8 || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "tif"
+            | "tiff"
+            | "btf"
+            | "svs"
+            | "nd2"
+            | "czi"
+            | "ndpi"
+            | "mrxs"
+            | "qptiff"
+            | "gel"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "dcm"
+            | "nii"
+            | "gz"
+            | "zarr"
+            | "h5"
+            | "hdf5"
+            | "ome"
+            | "onnx"
+            | "json"
+            | "jsonl"
+            | "csv"
+            | "tsv"
+            | "txt"
+            | "pdf"
+            | "svg"
+            | "fcs"
+            | "pzfx"
+            | "md"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "xml"
+            | "log"
+            | "py"
+            | "js"
+            | "ts"
+            | "rs"
+            | "sh"
+            | "zip"
+            | "tar"
+            | "bin"
+            | "dat"
+            | "raw"
+            | "env"
+            | "key"
+            | "pem"
+    )
+}
+
+/// Extend an embedded path across internal spaces (e.g. `/Users/alice/My Clinical Scans/patient 01.tif`
+/// or `C:\Users\Dr Alice\My Docs\blot 1.tif`) without gobbling trailing prose.
+fn advance_path_end(
+    text: &str,
+    start: usize,
+    init_end: usize,
+    sep: u8,
+    enclosing_quote: Option<u8>,
+) -> usize {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let is_hard_delim = |b: u8| {
+        matches!(
+            b,
+            b'\n' | b'\r' | b'\t' | b'\'' | b'"' | b',' | b';' | b')' | b'}' | b']' | b'<' | b'>'
+        )
+    };
+
+    if let Some(q) = enclosing_quote {
+        let mut end = init_end;
+        while end < len && bytes[end] != q && bytes[end] != b'\n' && bytes[end] != b'\r' {
+            end += 1;
+        }
+        return end;
+    }
+
+    let mut end = init_end;
+    while end < len && !is_hard_delim(bytes[end]) && bytes[end] != b' ' {
+        end += 1;
+    }
+
+    // Repeatedly extend across single spaces if the current candidate does not yet end in a
+    // known file extension and a bounded lookahead finds another path separator or file extension.
+    loop {
+        if end >= len || bytes[end] != b' ' {
+            break;
+        }
+        let current = &text[start..end];
+        if is_known_file_extension(current) {
+            break;
+        }
+        // Look ahead up to 128 bytes (or hard delimiter) for another separator or known extension.
+        let look_limit = len.min(end + 128);
+        let mut scan = end + 1;
+        let mut next_end: Option<usize> = None;
+        let mut words = 0usize;
+        while scan < look_limit && !is_hard_delim(bytes[scan]) {
+            if bytes[scan] == b' ' {
+                let word_start = text[..scan].rfind(' ').map(|p| p + 1).unwrap_or(end + 1);
+                let word = &text[word_start..scan];
+                if is_known_file_extension(word) {
+                    next_end = Some(scan);
+                    break;
+                }
+                words += 1;
+                if words >= 4 {
+                    break;
+                }
+                scan += 1;
+                continue;
+            }
+            if bytes[scan] == sep {
+                // Found another path separator after space(s): extend through this separator and its segment.
+                let mut seg_end = scan + 1;
+                while seg_end < len && !is_hard_delim(bytes[seg_end]) && bytes[seg_end] != b' ' {
+                    seg_end += 1;
+                }
+                next_end = Some(seg_end);
+                break;
+            }
+            scan += 1;
+        }
+        if next_end.is_none() && scan > end + 1 {
+            let word_start = text[..scan].rfind(' ').map(|p| p + 1).unwrap_or(end + 1);
+            let word = &text[word_start..scan];
+            if is_known_file_extension(word) {
+                next_end = Some(scan);
+            }
+        }
+        match next_end {
+            Some(advanced) if advanced > end => {
+                end = advanced;
+            }
+            _ => break,
+        }
+    }
+
+    // Strip trailing sentence punctuation like `.` or `:` that follows a complete path token.
+    while end > start + 1 && matches!(bytes[end - 1], b':' | b'.') {
+        let candidate = &text[start..end];
+        if bytes[end - 1] == b'.' && is_known_file_extension(candidate) {
+            break;
+        }
+        end -= 1;
+    }
+    end
+}
+
 /// Scrub embedded local filesystem paths (POSIX multi-segment paths, `~/...`, `file://...`,
-/// Windows drive and UNC paths) before sending prompts to cloud CLIs under `MetricsOnlyRedaction`.
+/// Windows drive and UNC paths, including paths containing spaces) before sending prompts or
+/// returning outputs under `MetricsOnlyRedaction` / `AirgappedLocalOnly`.
 pub fn scrub_local_paths(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
@@ -2154,6 +2497,11 @@ pub fn scrub_local_paths(text: &str) -> String {
         let prev_ok = i == 0
             || is_path_delim(bytes[i - 1])
             || matches!(bytes[i - 1], b'(' | b'[' | b'{' | b'=' | b':');
+        let enclosing_quote = if i > 0 && matches!(bytes[i - 1], b'"' | b'\'') {
+            Some(bytes[i - 1])
+        } else {
+            None
+        };
 
         // 1. file:// URI
         if prev_ok
@@ -2162,10 +2510,7 @@ pub fn scrub_local_paths(text: &str) -> String {
                 .get(..7)
                 .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
         {
-            let mut end = i + 7;
-            while end < len && !is_path_delim(bytes[end]) {
-                end += 1;
-            }
+            let end = advance_path_end(text, i, i + 7, b'/', enclosing_quote);
             out.push_str("[REDACTED_PATH]");
             i = end;
             continue;
@@ -2173,10 +2518,7 @@ pub fn scrub_local_paths(text: &str) -> String {
 
         // 2. ~/... home-relative path
         if prev_ok && i + 2 < len && bytes[i] == b'~' && bytes[i + 1] == b'/' {
-            let mut end = i + 2;
-            while end < len && !is_path_delim(bytes[end]) {
-                end += 1;
-            }
+            let end = advance_path_end(text, i, i + 2, b'/', enclosing_quote);
             out.push_str("[REDACTED_PATH]");
             i = end;
             continue;
@@ -2190,10 +2532,7 @@ pub fn scrub_local_paths(text: &str) -> String {
                 && bytes[i + 2] == b'\\')
                 || (i + 3 < len && bytes[i] == b'\\' && bytes[i + 1] == b'\\'))
         {
-            let mut end = i + 2;
-            while end < len && !is_path_delim(bytes[end]) {
-                end += 1;
-            }
+            let end = advance_path_end(text, i, i + 2, b'\\', enclosing_quote);
             out.push_str("[REDACTED_PATH]");
             i = end;
             continue;
@@ -2201,22 +2540,17 @@ pub fn scrub_local_paths(text: &str) -> String {
 
         // 4. POSIX absolute multi-segment path (/seg1/seg2...)
         if prev_ok && bytes[i] == b'/' && (i == 0 || bytes[i - 1] != b'/') {
-            let mut end = i + 1;
-            let mut slash_count = 0usize;
-            while end < len && !is_path_delim(bytes[end]) {
-                if bytes[end] == b'/' {
-                    slash_count += 1;
-                }
-                end += 1;
-            }
+            let end = advance_path_end(text, i, i + 1, b'/', enclosing_quote);
+            let candidate = &text[i..end];
+            let slash_count = candidate.as_bytes()[1..]
+                .iter()
+                .filter(|&&b| b == b'/')
+                .count();
             // Require at least 2 segments (e.g. /hospital/patient.tif or /Users/alice/blot.tif)
-            if slash_count >= 1 && end > i + 3 {
-                let candidate = &text[i..end];
-                if !candidate.starts_with("//") {
-                    out.push_str("[REDACTED_PATH]");
-                    i = end;
-                    continue;
-                }
+            if slash_count >= 1 && end > i + 3 && !candidate.starts_with("//") {
+                out.push_str("[REDACTED_PATH]");
+                i = end;
+                continue;
             }
         }
 
@@ -2226,6 +2560,203 @@ pub fn scrub_local_paths(text: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+fn is_secret_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=')
+}
+
+/// Redact echoed API keys, Bearer tokens, and secret key=value assignments from captured
+/// subprocess stdout, stderr, and error responses (parity with TS `redactCliOutputSecrets`).
+pub fn redact_cli_output_secrets(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    let is_word_boundary_before = |idx: usize| {
+        idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_')
+    };
+
+    while i < len {
+        let rest = &text[i..];
+
+        // 1. `Bearer <token>`
+        if is_word_boundary_before(i)
+            && rest.len() > 7
+            && rest
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("bearer"))
+            && bytes[i + 6].is_ascii_whitespace()
+        {
+            let mut ws_end = i + 6;
+            while ws_end < len && bytes[ws_end].is_ascii_whitespace() {
+                ws_end += 1;
+            }
+            let mut tok_end = ws_end;
+            while tok_end < len && is_secret_token_char(bytes[tok_end]) {
+                tok_end += 1;
+            }
+            if tok_end - ws_end >= 6 {
+                out.push_str(&text[i..i + 6]);
+                out.push_str(" [REDACTED]");
+                i = tok_end;
+                continue;
+            }
+        }
+
+        // 2. Header/env key assignments: `x-api-key`, `x-goog-api-key`, `*_api_key`, `api_key`, `apikey`, `access_token`
+        if is_word_boundary_before(i) {
+            let mut matched_key: Option<usize> = None;
+            for key in [
+                "x-goog-api-key",
+                "x-api-key",
+                "anthropic_api_key",
+                "openrouter_api_key",
+                "openai_api_key",
+                "gemini_api_key",
+                "google_api_key",
+                "access_token",
+                "api_key",
+                "apikey",
+            ] {
+                if rest.len() > key.len()
+                    && rest
+                        .get(..key.len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(key))
+                {
+                    let after_key = i + key.len();
+                    if after_key < len
+                        && !(bytes[after_key].is_ascii_alphanumeric() || bytes[after_key] == b'_')
+                    {
+                        matched_key = Some(key.len());
+                        break;
+                    }
+                }
+            }
+            if let Some(klen) = matched_key {
+                let mut sep = i + klen;
+                while sep < len && (bytes[sep] == b' ' || bytes[sep] == b'\t') {
+                    sep += 1;
+                }
+                if sep < len && (bytes[sep] == b':' || bytes[sep] == b'=') {
+                    let sep_char = bytes[sep] as char;
+                    let mut val_start = sep + 1;
+                    while val_start < len && (bytes[val_start] == b' ' || bytes[val_start] == b'\t')
+                    {
+                        val_start += 1;
+                    }
+                    let mut val_end = val_start;
+                    if val_start < len && (bytes[val_start] == b'"' || bytes[val_start] == b'\'') {
+                        let q = bytes[val_start];
+                        val_end = val_start + 1;
+                        while val_end < len
+                            && bytes[val_end] != q
+                            && bytes[val_end] != b'\n'
+                            && bytes[val_end] != b'\r'
+                        {
+                            val_end += 1;
+                        }
+                        if val_end < len && bytes[val_end] == q {
+                            val_end += 1;
+                        }
+                    } else {
+                        while val_end < len
+                            && !bytes[val_end].is_ascii_whitespace()
+                            && !matches!(bytes[val_end], b'"' | b'\'' | b',' | b';')
+                        {
+                            val_end += 1;
+                        }
+                    }
+                    if val_end > val_start {
+                        out.push_str(&text[i..i + klen]);
+                        out.push(sep_char);
+                        if sep_char == ':' {
+                            out.push(' ');
+                        }
+                        out.push_str("[REDACTED]");
+                        i = val_end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 3. Known high-entropy token prefixes (`sk-ant-`, `sk-proj-`, `sk-`, `AIza`, `ghp_`, `github_pat_`, `ntn_`, `secret_`, `xox[baprs]-`)
+        if is_word_boundary_before(i) {
+            let prefix_min_tail: Option<(usize, usize)> = if rest.starts_with("sk-ant-") {
+                Some((7, 8))
+            } else if rest.starts_with("sk-proj-") {
+                Some((8, 8))
+            } else if rest.starts_with("sk-") {
+                Some((3, 16))
+            } else if rest.starts_with("AIza") {
+                Some((4, 20))
+            } else if rest.starts_with("github_pat_") {
+                Some((11, 10))
+            } else if rest.starts_with("ghp_") || rest.starts_with("ntn_") {
+                Some((4, 10))
+            } else if rest.starts_with("secret_") {
+                Some((7, 10))
+            } else if rest.len() >= 5
+                && rest.starts_with("xox")
+                && matches!(bytes[i + 3], b'b' | b'a' | b'p' | b'r' | b's')
+                && bytes[i + 4] == b'-'
+            {
+                Some((5, 10))
+            } else {
+                None
+            };
+
+            if let Some((plen, min_tail)) = prefix_min_tail {
+                let mut end = i + plen;
+                while end < len
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || bytes[end] == b'_'
+                        || bytes[end] == b'-')
+                {
+                    end += 1;
+                }
+                if end - (i + plen) >= min_tail {
+                    out.push_str("[REDACTED]");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub fn attachments_contain_pixels(attachments: &[PersonalAiCliAttachment]) -> bool {
+    attachments.iter().any(|att| {
+        let kind = att.attachment_type.trim().to_ascii_lowercase();
+        if kind == "image" || kind.starts_with("image/") {
+            return true;
+        }
+        if att
+            .mime_type
+            .as_deref()
+            .is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("image/"))
+        {
+            return true;
+        }
+        if att
+            .data
+            .as_deref()
+            .is_some_and(prompt_contains_embedded_pixels)
+        {
+            return true;
+        }
+        false
+    })
 }
 
 struct EphemeralSandboxDir {
@@ -2757,10 +3288,11 @@ fn read_streaming_cli_stdout<R: Read + Send + 'static>(
         let mut final_result: Option<String> = None;
 
         let sanitize = |s: &str| -> String {
+            let redacted = redact_cli_output_secrets(s);
             if scrub_paths {
-                scrub_local_paths(s)
+                scrub_local_paths(&redacted)
             } else {
-                s.to_string()
+                redacted
             }
         };
         let emit = |ev: PersonalAiStreamEvent| {
@@ -3091,8 +3623,20 @@ pub fn run_personal_ai_cli_with_policy_streaming(
 
     // Enforce monotonic strictest privacy tier (client can NEVER downgrade server policy)
     let effective_tier = PrivacyTier::strictest(server_tier, req.privacy_tier);
+    let has_attachment_pixels = attachments_contain_pixels(&req.attachments);
 
     match effective_tier {
+        PrivacyTier::AirgappedLocalOnly if has_attachment_pixels => {
+            if let Some(dir) = audit_dir {
+                append_audit_event(dir, &tool, effective_tier, "blocked_pixel_redacted");
+            }
+            return Err(DesktopError::PrivacyBlocked {
+                code: "PRIVACY_PIXEL_REDACTED".to_string(),
+                message: format!(
+                    "Air-gapped local-only policy blocks image/pixel attachments on '{tool}'."
+                ),
+            });
+        }
         PrivacyTier::AirgappedLocalOnly if !is_local_tool => {
             if let Some(dir) = audit_dir {
                 append_audit_event(dir, &tool, effective_tier, "blocked_airgapped");
@@ -3107,6 +3651,7 @@ pub fn run_personal_ai_cli_with_policy_streaming(
         PrivacyTier::MetricsOnlyRedaction
             if req.has_image_attachment
                 || req.image_path.is_some()
+                || has_attachment_pixels
                 || prompt_contains_embedded_pixels(&req.prompt)
                 || system_prompt.is_some_and(prompt_contains_embedded_pixels) =>
         {
@@ -3357,21 +3902,38 @@ pub fn run_personal_ai_cli_with_policy_streaming(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("pixelogy-cli-stream");
-    let (exit_code, raw_stdout, stderr) = run_command_streaming(
+    let should_scrub_output_paths = effective_tier != PrivacyTier::OpenLocalDefault;
+    let (exit_code, raw_stdout, raw_stderr) = run_command_streaming(
         &mut cmd,
         Some(stdin_prompt.as_bytes()),
         timeout,
         MAX_CLI_OUTPUT_BYTES,
         tool == "claude",
-        should_scrub_paths,
+        should_scrub_output_paths,
         req_id_str,
         on_event,
     )?;
 
-    let stdout = if tool == "claude" {
+    let unwrapped_stdout = if tool == "claude" {
         unwrap_claude_json_stdout(&raw_stdout)
     } else {
         raw_stdout
+    };
+    let stdout = {
+        let redacted = redact_cli_output_secrets(&unwrapped_stdout);
+        if should_scrub_output_paths {
+            scrub_local_paths(&redacted)
+        } else {
+            redacted
+        }
+    };
+    let stderr = {
+        let redacted = redact_cli_output_secrets(&raw_stderr);
+        if should_scrub_output_paths {
+            scrub_local_paths(&redacted)
+        } else {
+            redacted
+        }
     };
 
     let status_label = if exit_code == Some(0) {
@@ -3448,5 +4010,102 @@ mod stream_tests {
             .as_deref()
             .unwrap_or("")
             .contains("patient_blot.tif")));
+    }
+
+    #[test]
+    fn wave1_privacy_defaults_secret_redaction_space_paths_and_attachments_gate() {
+        // D4B-01: load_persisted_privacy_tier fails closed to AirgappedLocalOnly on corrupt/symlinked files
+        let dir = std::env::temp_dir().join(format!(
+            "pixelogy-w1-bridge-test-{}-{}",
+            std::process::id(),
+            generate_random_hex(6).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(load_persisted_privacy_tier(&dir), None);
+
+        let policy_path = dir.join("privacy-policy.json");
+        fs::write(&policy_path, "{ not valid json").unwrap();
+        assert_eq!(
+            load_persisted_privacy_tier(&dir),
+            Some(PrivacyTier::AirgappedLocalOnly)
+        );
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&policy_path).unwrap();
+            let decoy = dir.join("decoy.json");
+            fs::write(&decoy, r#"{"tier":"open_local_default"}"#).unwrap();
+            std::os::unix::fs::symlink(&decoy, &policy_path).unwrap();
+            assert_eq!(
+                load_persisted_privacy_tier(&dir),
+                Some(PrivacyTier::AirgappedLocalOnly)
+            );
+            fs::remove_file(&policy_path).unwrap();
+
+            // D4B-07: write_atomic_0600 rejects symlinked parent directories
+            let real_sub = dir.join("real_sub");
+            fs::create_dir_all(&real_sub).unwrap();
+            let sym_sub = dir.join("sym_sub");
+            std::os::unix::fs::symlink(&real_sub, &sym_sub).unwrap();
+            assert!(write_atomic_0600(&sym_sub.join("out.json"), b"{}").is_err());
+        }
+
+        // D4B-06: secret redaction covers Bearer, API keys, and token prefixes
+        let raw_secret = "Header Bearer abcdef123456 x-api-key: secret99 sk-ant-1234567890abcdef OPENAI_API_KEY=sk-proj-1234567890abcdef ghp_1234567890abcdef";
+        let redacted = redact_cli_output_secrets(raw_secret);
+        assert!(!redacted.contains("abcdef123456"));
+        assert!(!redacted.contains("secret99"));
+        assert!(!redacted.contains("sk-ant-"));
+        assert!(!redacted.contains("sk-proj-"));
+        assert!(!redacted.contains("ghp_"));
+
+        // D4B-10: space-containing embedded paths are scrubbed while trailing prose is preserved
+        let spaced = "Loaded /Users/alice/My Clinical Scans/patient 01.tif cleanly.";
+        let scrubbed = scrub_local_paths(spaced);
+        assert_eq!(scrubbed, "Loaded [REDACTED_PATH] cleanly.");
+        assert!(!scrubbed.contains("My Clinical Scans"));
+        assert!(!scrubbed.contains("patient 01.tif"));
+
+        let win_spaced = r"Opened C:\Users\Dr Alice\My Scans\blot 2.tif ok";
+        let win_scrubbed = scrub_local_paths(win_spaced);
+        assert_eq!(win_scrubbed, "Opened [REDACTED_PATH] ok");
+
+        // D4B-06: image attachments rejected with PRIVACY_PIXEL_REDACTED under metrics_only and airgapped
+        let img_req = PersonalAiCliRequest {
+            tool: "claude".to_string(),
+            prompt: "Summarize".to_string(),
+            system_prompt: None,
+            model: None,
+            effort: None,
+            privacy_tier: PrivacyTier::OpenLocalDefault,
+            has_image_attachment: false,
+            image_path: None,
+            attachments: vec![PersonalAiCliAttachment {
+                attachment_type: "image".to_string(),
+                mime_type: Some("image/png".to_string()),
+                data: Some("iVBORw0KGgo=".to_string()),
+                filename: Some("blot.png".to_string()),
+            }],
+            timeout_ms: None,
+            dry_run: true,
+        };
+        let err_metrics = run_personal_ai_cli_with_policy(
+            &img_req,
+            PrivacyTier::MetricsOnlyRedaction,
+            Some(&dir),
+        );
+        assert!(matches!(
+            err_metrics,
+            Err(DesktopError::PrivacyBlocked { ref code, .. }) if code == "PRIVACY_PIXEL_REDACTED"
+        ));
+
+        let err_airgap =
+            run_personal_ai_cli_with_policy(&img_req, PrivacyTier::AirgappedLocalOnly, Some(&dir));
+        assert!(matches!(
+            err_airgap,
+            Err(DesktopError::PrivacyBlocked { ref code, .. }) if code == "PRIVACY_PIXEL_REDACTED"
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
