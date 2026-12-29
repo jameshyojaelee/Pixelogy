@@ -1156,7 +1156,7 @@ impl ScaleBarLayout {
 ///
 /// Guarantees:
 /// - **Refuses (`PreflightError`)** whenever `sb.physical_size_um_per_px` or FOV pixel width
-///   (`source_crop_px.width` or attached raster width) is absent — NEVER fabricates an 18% bar!
+///   (resolved raster width, or `source_crop_px.width` for a vector-only layout) is absent.
 /// - **Never silently clamps `bar_w` independently of `display_length`**: if the requested physical
 ///   length falls outside printable bounds `[0.5 mm, 0.90 * panel_width_mm]`, selects a clean
 ///   `1 / 2 / 5 × 10^k` calibrated length whose exact 1:1 physical width fits in bounds and
@@ -1172,11 +1172,11 @@ pub(crate) fn compute_scale_bar_layout(
         ScaleBarUnit::Um => sb.physical_length,
         ScaleBarUnit::Mm => sb.physical_length * 1e3,
     };
-    let fov_width_px = panel
-        .source_crop_px
-        .map(|c| c.width)
-        .filter(|&w| w.is_finite() && w > 0.0)
-        .or_else(|| raster_width_px.filter(|&w| w > 0).map(|w| w as f64));
+    // The exported crop may have been rounded to whole pixels or clipped at the image edge.
+    let fov_width_px = raster_width_px
+        .map(f64::from)
+        .or_else(|| panel.source_crop_px.map(|crop| crop.width))
+        .filter(|&w| w.is_finite() && w > 0.0);
 
     let um_per_px = sb
         .physical_size_um_per_px

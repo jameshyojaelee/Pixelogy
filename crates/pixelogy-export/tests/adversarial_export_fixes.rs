@@ -631,7 +631,8 @@ fn loop11_p0_scale_bar_refuses_uncalibrated_and_never_clamps_without_updating_la
         show_label: true,
         font_pt: 7.0,
     });
-    let svg = export_svg(&scene, &assets, &ExportOptions::default()).unwrap();
+    // Use a vector-only layout so the 1000 px crop supplies the field of view.
+    let svg = export_svg(&scene, &ExportAssets::new(), &ExportOptions::default()).unwrap();
     assert!(
         svg.contains(r#"width="0.800""#),
         "expected exact 0.800 mm bar for 100 um on 10,000 um / 80 mm panel, got:\n{svg}"
