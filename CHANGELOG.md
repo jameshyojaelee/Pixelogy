@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pix
 
 ---
 
-## [Unreleased]
+## [0.2.3] - 2026-12-29
 
 ### Whole-Slide Pathology AI, Multi-Modality Embeddings, Registration & WSI Codecs
 - **Pure-Rust WSI Codecs (`crates/pixelogy-codecs`):** Added clean-room Hamamatsu `.ndpi` (BigTIFF/JPEG multi-resolution pyramid with macro/map lens filtering) and 3DHISTECH MIRAX `.mrxs` (`Slidedat.ini` + `Index.dat` + `DataXXXX.dat` with strict directory confinement) decoders with zero LGPL OpenSlide linkage.
