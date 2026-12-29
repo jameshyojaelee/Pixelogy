@@ -1143,11 +1143,65 @@ fn local_thickness_3d_sphere_fit(
         step_dist[k] = det_sqrt(sx * sx + sy * sy + sz * sz);
     }
 
-    // Exact distance-ridge extraction:
-    // Any sphere B(p, r_p) is strictly contained in B(p', r_{p'}) whenever a 26-neighbor p'
-    // inside `target_mask` satisfies r(p') >= r(p) + ||p' - p||_phys. Because ||p' - p||_phys > 0,
-    // dominance is strictly acyclic and pruning is exact (zero loss of maximal covering spheres).
-    let mut ridge: Vec<(usize, f64)> = Vec::new();
+    // Compute bilateral symmetric peak drop along each axis so odd-width structures do NOT
+    // suffer a +1 voxel bias (`2*(k+1) - 1 = 2k+1`), while open volume borders (where one side
+    // has 0 drop) keep their mirror-symmetric thickness and curved cylinders/spheres preserve
+    // sub-1% analytical accuracy.
+    let mut r_phys_center = vec![0.0_f64; n];
+    for z in 0..depth {
+        let zb = z * slice_stride;
+        for y in 0..height {
+            let yb = zb + y * width;
+            for x in 0..width {
+                let idx = yb + x;
+                if !target_mask[idx] {
+                    continue;
+                }
+                let d0 = edt[idx];
+                if d0 <= 0.0 {
+                    continue;
+                }
+                let bilat_x = if x > 0 && x + 1 < width {
+                    (d0 - edt[idx - 1]).min(d0 - edt[idx + 1]).max(0.0)
+                } else {
+                    0.0
+                };
+                let bilat_y = if y > 0 && y + 1 < height {
+                    (d0 - edt[idx - width]).min(d0 - edt[idx + width]).max(0.0)
+                } else {
+                    0.0
+                };
+                let bilat_z = if z > 0 && z + 1 < depth {
+                    (d0 - edt[idx - slice_stride])
+                        .min(d0 - edt[idx + slice_stride])
+                        .max(0.0)
+                } else {
+                    0.0
+                };
+                // Subtract 0.5 voxel along any axis where opposite boundaries sit at exact
+                // integer lattice distance `d0 - d_axis` (removes the +1 voxel bias on odd-width
+                // slabs/struts without introducing negative bias on curved cylinders/spheres).
+                let mut odd_half_corr = 0.0_f64;
+                if (bilat_x - dx).abs() <= 1e-6 * dx {
+                    odd_half_corr = odd_half_corr.max(0.5 * dx);
+                }
+                if (bilat_y - dy).abs() <= 1e-6 * dy {
+                    odd_half_corr = odd_half_corr.max(0.5 * dy);
+                }
+                if (bilat_z - dz).abs() <= 1e-6 * dz {
+                    odd_half_corr = odd_half_corr.max(0.5 * dz);
+                }
+                r_phys_center[idx] = (d0 - odd_half_corr).max(0.5 * dx.min(dy).min(dz));
+            }
+        }
+    }
+
+    // Extract maximal inscribed spheres `(cx, cy, cz, r_phys, r_cover)` centered at BOTH:
+    // (1) voxel centers (exact for odd-width slabs/rods: W=1,3,5,7 -> 2*r_phys = 1,3,5,7 voxels,
+    //     stamped over the discrete open EDT ball `||q - c|| < r_cover = edt[idx]`), and
+    // (2) half-voxel face plateau midpoints between twin equal-EDT ridge voxels facing opposite
+    //     boundaries (exact for even-width slabs: W=2,4,6,8 -> 2*r_phys = 2,4,6,8 voxels).
+    let mut spheres: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
     let mut max_r = vec![0.0_f64; n];
 
     for z in 0..depth {
@@ -1159,9 +1213,10 @@ fn local_thickness_3d_sphere_fit(
                 if !target_mask[idx] {
                     continue;
                 }
-                let r_p = edt[idx];
+                let d0 = edt[idx];
+                let r_p = r_phys_center[idx];
                 max_r[idx] = r_p;
-                if r_p <= 0.0 {
+                if d0 <= 0.0 {
                     continue;
                 }
                 let mut dominated = false;
@@ -1173,53 +1228,83 @@ fn local_thickness_3d_sphere_fit(
                         continue;
                     }
                     let nidx = (nz as usize) * slice_stride + (ny as usize) * width + (nx as usize);
-                    if target_mask[nidx] && edt[nidx] + 1e-11 >= r_p + step_dist[k] {
+                    if target_mask[nidx] && edt[nidx] + 1e-11 >= d0 + step_dist[k] {
                         dominated = true;
                         break;
                     }
                 }
                 if !dominated {
-                    ridge.push((idx, r_p));
+                    spheres.push((x as f64, y as f64, z as f64, r_p, d0));
+                }
+
+                // Check face-adjacent twin plateau along +X, +Y, +Z for even-width ridges
+                if x + 1 < width && target_mask[idx + 1] && (edt[idx + 1] - d0).abs() <= 1e-9 {
+                    let left_lower = x == 0 || edt[idx - 1] < d0 - 1e-9;
+                    let right_lower = x + 2 >= width || edt[idx + 2] < d0 - 1e-9;
+                    if left_lower && right_lower {
+                        spheres.push((x as f64 + 0.5, y as f64, z as f64, d0, d0 + 0.5 * dx));
+                    }
+                }
+                if y + 1 < height
+                    && target_mask[idx + width]
+                    && (edt[idx + width] - d0).abs() <= 1e-9
+                {
+                    let left_lower = y == 0 || edt[idx - width] < d0 - 1e-9;
+                    let right_lower = y + 2 >= height || edt[idx + 2 * width] < d0 - 1e-9;
+                    if left_lower && right_lower {
+                        spheres.push((x as f64, y as f64 + 0.5, z as f64, d0, d0 + 0.5 * dy));
+                    }
+                }
+                if z + 1 < depth
+                    && target_mask[idx + slice_stride]
+                    && (edt[idx + slice_stride] - d0).abs() <= 1e-9
+                {
+                    let left_lower = z == 0 || edt[idx - slice_stride] < d0 - 1e-9;
+                    let right_lower = z + 2 >= depth || edt[idx + 2 * slice_stride] < d0 - 1e-9;
+                    if left_lower && right_lower {
+                        spheres.push((x as f64, y as f64, z as f64 + 0.5, d0, d0 + 0.5 * dz));
+                    }
                 }
             }
         }
     }
 
-    // Sort ridge centers descending by radius (canonical deterministic tie-break by index)
-    ridge.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // Sort sphere centers descending by physical radius (canonical deterministic tie-break)
+    spheres.sort_by(|a, b| {
+        b.3.total_cmp(&a.3)
+            .then_with(|| a.2.total_cmp(&b.2))
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.0.total_cmp(&b.0))
+    });
 
-    // Stamp open maximal inscribed spheres B(p, r_p) = { q in target : ||q - p||_phys < r_p }
+    // Stamp open maximal inscribed spheres B(c, r_cover) assigning physical radius `r_phys`
     let inv_dx = 1.0 / dx;
     let inv_dy = 1.0 / dy;
     let inv_dz = 1.0 / dz;
-    for &(p_idx, r_p) in &ridge {
-        let r2 = r_p * r_p;
+    for &(cx, cy, cz, r_phys, r_cover) in &spheres {
+        let r2 = r_cover * r_cover;
         let r2_strict = r2 - 1e-11 * r2.max(1.0);
-        let pz = p_idx / slice_stride;
-        let rem = p_idx % slice_stride;
-        let py = rem / width;
-        let px = rem % width;
 
-        let rx = det_floor((r_p - 1e-12).max(0.0) * inv_dx) as isize;
-        let ry = det_floor((r_p - 1e-12).max(0.0) * inv_dy) as isize;
-        let rz = det_floor((r_p - 1e-12).max(0.0) * inv_dz) as isize;
+        let rx = (r_cover - 1e-12).max(0.0) * inv_dx;
+        let ry = (r_cover - 1e-12).max(0.0) * inv_dy;
+        let rz = (r_cover - 1e-12).max(0.0) * inv_dz;
 
-        let z0 = (pz as isize - rz).max(0) as usize;
-        let z1 = (pz as isize + rz).min(di - 1) as usize;
-        let y0 = (py as isize - ry).max(0) as usize;
-        let y1 = (py as isize + ry).min(hi - 1) as usize;
-        let x0 = (px as isize - rx).max(0) as usize;
-        let x1 = (px as isize + rx).min(wi - 1) as usize;
+        let z0 = (det_floor(cz - rz) as isize).max(0) as usize;
+        let z1 = (det_floor(cz + rz) as isize).min(di - 1) as usize;
+        let y0 = (det_floor(cy - ry) as isize).max(0) as usize;
+        let y1 = (det_floor(cy + ry) as isize).min(hi - 1) as usize;
+        let x0 = (det_floor(cx - rx) as isize).max(0) as usize;
+        let x1 = (det_floor(cx + rx) as isize).min(wi - 1) as usize;
 
         for qz in z0..=z1 {
-            let dz_p = ((qz as isize - pz as isize) as f64) * dz;
+            let dz_p = ((qz as f64) - cz) * dz;
             let dz2 = dz_p * dz_p;
             if dz2 >= r2_strict {
                 continue;
             }
             let zb = qz * slice_stride;
             for qy in y0..=y1 {
-                let dy_p = ((qy as isize - py as isize) as f64) * dy;
+                let dy_p = ((qy as f64) - cy) * dy;
                 let dyz2 = dz2 + dy_p * dy_p;
                 if dyz2 >= r2_strict {
                     continue;
@@ -1227,12 +1312,12 @@ fn local_thickness_3d_sphere_fit(
                 let yb = zb + qy * width;
                 for qx in x0..=x1 {
                     let qidx = yb + qx;
-                    if !target_mask[qidx] || max_r[qidx] >= r_p {
+                    if !target_mask[qidx] || max_r[qidx] >= r_phys {
                         continue;
                     }
-                    let dx_p = ((qx as isize - px as isize) as f64) * dx;
+                    let dx_p = ((qx as f64) - cx) * dx;
                     if dyz2 + dx_p * dx_p < r2_strict {
-                        max_r[qidx] = r_p;
+                        max_r[qidx] = r_phys;
                     }
                 }
             }
@@ -1396,14 +1481,15 @@ pub fn analyze_micro_ct_bone(
         voi_resolved.copy_from_slice(voi);
     }
 
+    // Strictly exclude non-finite (NaN/Inf) voxels from TV, BV, and marrow tissue sums.
     let mut tv_voxel_count: u64 = 0;
     let mut voi_finite_vals: Vec<f64> = Vec::new();
     let mut sum_hu_voi = NeumaierSum::new();
     for i in 0..n {
         if voi_resolved[i] {
-            tv_voxel_count += 1;
             let v = volume_hu[i];
             if v.is_finite() {
+                tv_voxel_count += 1;
                 voi_finite_vals.push(v);
                 sum_hu_voi.add(v);
             }
@@ -1531,7 +1617,7 @@ pub fn analyze_micro_ct_bone(
                 v > threshold_used_hu
             };
         bone_full[i] = is_bone;
-        if !voi_resolved[i] {
+        if !voi_resolved[i] || !is_fin {
             continue;
         }
         if is_bone {
@@ -2070,7 +2156,12 @@ pub fn analyze_3d_tumor_volume(
             }
         }
         if !slice_boundary_2d.is_empty() {
-            let slice_diam = exact_diameter_2d(&slice_boundary_2d);
+            let mut slice_diam = exact_diameter_2d(&slice_boundary_2d);
+            // A 1-voxel axial lesion has physical extent at least max(dx, dy), never 0 mm.
+            let min_axial_vox = dx.max(dy);
+            if slice_diam < min_axial_vox {
+                slice_diam = min_axial_vox;
+            }
             if slice_diam > recist_axial_longest_diameter_mm {
                 recist_axial_longest_diameter_mm = slice_diam;
                 recist_axial_slice_z = z;
@@ -2138,8 +2229,30 @@ pub fn analyze_3d_tumor_volume(
     };
     let equiv_diameter_mm = det_cbrt((6.0 * volume_mm3) / PI);
 
-    let (recist_3d_longest_diameter_mm, recist_3d_endpoints_mm) =
+    let (mut recist_3d_longest_diameter_mm, mut recist_3d_endpoints_mm) =
         exact_diameter_3d(&boundary_pts_3d, centroid_mm);
+    // Ensure a 1-voxel (or sub-voxel-span) lesion reports its physical voxel extent (e.g. 1 mm), never 0 mm.
+    let min_3d_vox = dx.max(dy).max(dz);
+    if recist_3d_longest_diameter_mm < min_3d_vox {
+        recist_3d_longest_diameter_mm = min_3d_vox;
+        let p0 = boundary_pts_3d[0];
+        if dx >= dy && dx >= dz {
+            recist_3d_endpoints_mm = [
+                [p0[0] - 0.5 * dx, p0[1], p0[2]],
+                [p0[0] + 0.5 * dx, p0[1], p0[2]],
+            ];
+        } else if dy >= dx && dy >= dz {
+            recist_3d_endpoints_mm = [
+                [p0[0], p0[1] - 0.5 * dy, p0[2]],
+                [p0[0], p0[1] + 0.5 * dy, p0[2]],
+            ];
+        } else {
+            recist_3d_endpoints_mm = [
+                [p0[0], p0[1], p0[2] - 0.5 * dz],
+                [p0[0], p0[1], p0[2] + 0.5 * dz],
+            ];
+        }
+    }
 
     // Centered 3D covariance for inertia-equivalent principal diameters
     let mut cxx = NeumaierSum::new();
@@ -2260,4 +2373,85 @@ pub fn analyze_3d_tumor_volume(
     };
     report.report_sha256 = hash_tumor_report(&report);
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_odd_width_trabecular_thickness_no_bias() {
+        // 5-voxel thick bone slab (y in 8..13) on a 21x21x21 volume with 10 um isotropic voxels:
+        // true physical thickness = 50.0 um (not 60.0 um with +1 voxel bias).
+        let (w, h, d) = (21usize, 21usize, 21usize);
+        let mut vol = vec![0.0_f64; w * h * d];
+        for z in 0..d {
+            for y in 8..13 {
+                for x in 0..w {
+                    vol[(z * h + y) * w + x] = 1000.0;
+                }
+            }
+        }
+        let params = MicroCtBoneParams {
+            voxel_size_um: [10.0, 10.0, 10.0],
+            manual_hu_threshold: Some(500.0),
+            ..MicroCtBoneParams::default()
+        };
+        let rep = analyze_micro_ct_bone(&vol, None, w, h, d, &params).unwrap();
+        assert!(
+            (rep.tb_th_um - 50.0).abs() <= 1.5,
+            "5-voxel slab at 10 um/vox must have Tb.Th ~50 um (no +1 voxel bias), got {}",
+            rep.tb_th_um
+        );
+    }
+
+    #[test]
+    fn test_recist_single_voxel_1mm_lesion() {
+        let (w, h, d) = (5usize, 5usize, 5usize);
+        let vol = vec![100.0_f64; w * h * d];
+        let mut mask = vec![false; w * h * d];
+        mask[(2 * h + 2) * w + 2] = true; // single 1 mm voxel lesion
+        let params = TumorVolume3dParams {
+            voxel_size_mm: [1.0, 1.0, 1.0],
+            ..TumorVolume3dParams::default()
+        };
+        let rep = analyze_3d_tumor_volume(&vol, &mask, w, h, d, &params).unwrap();
+        assert!(
+            (rep.recist_3d_longest_diameter_mm - 1.0).abs() < 1e-6,
+            "single 1 mm voxel lesion must have 3D RECIST diameter 1.0 mm, got {}",
+            rep.recist_3d_longest_diameter_mm
+        );
+        assert!(
+            (rep.recist_axial_longest_diameter_mm - 1.0).abs() < 1e-6,
+            "single 1 mm voxel lesion must have axial 2D RECIST diameter 1.0 mm, got {}",
+            rep.recist_axial_longest_diameter_mm
+        );
+    }
+
+    #[test]
+    fn test_micro_ct_excludes_nan_voxels() {
+        // 4x4x4 = 64 voxels: 16 bone (1000), 16 marrow (0), 32 NaN -> BV/TV must be 50%, TV=32
+        let (w, h, d) = (4usize, 4usize, 4usize);
+        let mut vol = vec![f64::NAN; w * h * d];
+        for v in vol.iter_mut().take(16) {
+            *v = 1000.0;
+        }
+        for v in vol.iter_mut().take(32).skip(16) {
+            *v = 0.0;
+        }
+        let params = MicroCtBoneParams {
+            voxel_size_um: [10.0, 10.0, 10.0],
+            manual_hu_threshold: Some(500.0),
+            ..MicroCtBoneParams::default()
+        };
+        let rep = analyze_micro_ct_bone(&vol, None, w, h, d, &params).unwrap();
+        assert_eq!(rep.bv_voxel_count, 16);
+        assert_eq!(rep.tv_voxel_count, 32);
+        assert_eq!(rep.marrow_voxel_count, 16);
+        assert!(
+            (rep.bv_tv_pct - 50.0).abs() < 1e-6,
+            "NaN voxels must be excluded from BV/TV (expected 50%), got {}",
+            rep.bv_tv_pct
+        );
+    }
 }

@@ -269,6 +269,8 @@ struct ArenaBehaviorReportJson {
     px_per_cm: f64,
     duration_s: f64,
     detected_frames: usize,
+    #[serde(default)]
+    insufficient_detection: bool,
     total_distance_px: f64,
     total_distance_cm: f64,
     mean_speed_cm_s: f64,
@@ -310,6 +312,7 @@ impl WasmArenaBehaviorResult {
             px_per_cm: self.inner.px_per_cm,
             duration_s: self.inner.duration_s,
             detected_frames: self.inner.detected_frames,
+            insufficient_detection: self.inner.insufficient_detection,
             total_distance_px: self.inner.total_distance_px,
             total_distance_cm: self.inner.total_distance_cm,
             mean_speed_cm_s: self.inner.mean_speed_cm_s,

@@ -46,6 +46,57 @@ pub struct PatchEmbeddingGrid {
     pub patches: Vec<PatchEmbeddingRecord>,
 }
 
+impl PatchEmbeddingGrid {
+    /// Validate structural invariants of a (possibly deserialized) patch embedding grid.
+    pub fn validate(&self) -> EngineResult<()> {
+        if self.patch_size == 0 {
+            return Err(EngineError::InvalidInput(
+                "PatchEmbeddingGrid: patch_size must be >= 1".to_string(),
+            ));
+        }
+        if self.image_width == 0 || self.image_height == 0 || self.channels == 0 {
+            return Err(EngineError::InvalidInput(
+                "PatchEmbeddingGrid: image dimensions and channel count must be >= 1".to_string(),
+            ));
+        }
+        if self.grid_cols == 0 || self.grid_rows == 0 || self.embedding_dim == 0 {
+            return Err(EngineError::InvalidInput(
+                "PatchEmbeddingGrid: grid_cols, grid_rows, and embedding_dim must be >= 1"
+                    .to_string(),
+            ));
+        }
+        let expected_patches = self.grid_cols.checked_mul(self.grid_rows).ok_or_else(|| {
+            EngineError::InvalidInput("PatchEmbeddingGrid: grid dimensions overflow".to_string())
+        })?;
+        if self.patches.len() != expected_patches {
+            return Err(EngineError::DimensionMismatch {
+                expected: expected_patches.to_string(),
+                actual: self.patches.len().to_string(),
+            });
+        }
+        for (idx, p) in self.patches.iter().enumerate() {
+            if p.patch_index != idx {
+                return Err(EngineError::InvalidInput(format!(
+                    "PatchEmbeddingGrid: patch at position {idx} has mismatched patch_index {}",
+                    p.patch_index
+                )));
+            }
+            if p.embedding.len() != self.embedding_dim {
+                return Err(EngineError::DimensionMismatch {
+                    expected: self.embedding_dim.to_string(),
+                    actual: p.embedding.len().to_string(),
+                });
+            }
+            if p.embedding.iter().any(|v| !v.is_finite()) {
+                return Err(EngineError::InvalidInput(format!(
+                    "PatchEmbeddingGrid: patch {idx} contains non-finite embedding values"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PatchSimilarityMatch {
     pub patch_index: usize,
@@ -135,6 +186,10 @@ pub struct TrainedAttentionMil {
     pub input_dim: usize,
     pub hidden_dim: usize,
     pub num_classes: usize,
+    /// Optional external class label mapping (length `num_classes`, sorted ascending).
+    /// When empty (legacy JSON), internal indices `0..num_classes` map to themselves.
+    #[serde(default)]
+    pub class_labels: Vec<usize>,
     /// `hidden_dim * input_dim` row-major projection matrix `V`.
     pub v_weights: Vec<f64>,
     pub v_bias: Vec<f64>,
@@ -143,6 +198,92 @@ pub struct TrainedAttentionMil {
     /// `num_classes * input_dim` row-major classifier weights `U`.
     pub cls_weights: Vec<f64>,
     pub cls_bias: Vec<f64>,
+}
+
+impl TrainedAttentionMil {
+    /// Validate dimensions and finiteness of a (possibly deserialized) Attention-MIL model.
+    pub fn validate(&self) -> EngineResult<()> {
+        if self.input_dim == 0 || self.hidden_dim == 0 || self.num_classes < 2 {
+            return Err(EngineError::InvalidInput(
+                "TrainedAttentionMil: input_dim >= 1, hidden_dim >= 1, and num_classes >= 2 are required".to_string(),
+            ));
+        }
+        let expected_v = self.hidden_dim.checked_mul(self.input_dim).ok_or_else(|| {
+            EngineError::InvalidInput("TrainedAttentionMil: v_weights size overflow".to_string())
+        })?;
+        if self.v_weights.len() != expected_v {
+            return Err(EngineError::DimensionMismatch {
+                expected: expected_v.to_string(),
+                actual: self.v_weights.len().to_string(),
+            });
+        }
+        if self.v_bias.len() != self.hidden_dim {
+            return Err(EngineError::DimensionMismatch {
+                expected: self.hidden_dim.to_string(),
+                actual: self.v_bias.len().to_string(),
+            });
+        }
+        if self.attn_weights.len() != self.hidden_dim {
+            return Err(EngineError::DimensionMismatch {
+                expected: self.hidden_dim.to_string(),
+                actual: self.attn_weights.len().to_string(),
+            });
+        }
+        let expected_cls = self
+            .num_classes
+            .checked_mul(self.input_dim)
+            .ok_or_else(|| {
+                EngineError::InvalidInput(
+                    "TrainedAttentionMil: cls_weights size overflow".to_string(),
+                )
+            })?;
+        if self.cls_weights.len() != expected_cls {
+            return Err(EngineError::DimensionMismatch {
+                expected: expected_cls.to_string(),
+                actual: self.cls_weights.len().to_string(),
+            });
+        }
+        if self.cls_bias.len() != self.num_classes {
+            return Err(EngineError::DimensionMismatch {
+                expected: self.num_classes.to_string(),
+                actual: self.cls_bias.len().to_string(),
+            });
+        }
+        if !self.class_labels.is_empty() {
+            if self.class_labels.len() != self.num_classes {
+                return Err(EngineError::DimensionMismatch {
+                    expected: self.num_classes.to_string(),
+                    actual: self.class_labels.len().to_string(),
+                });
+            }
+            let unique: std::collections::BTreeSet<usize> =
+                self.class_labels.iter().copied().collect();
+            if unique.len() != self.class_labels.len() {
+                return Err(EngineError::InvalidInput(
+                    "TrainedAttentionMil: duplicate entries in class_labels".to_string(),
+                ));
+            }
+        }
+        if self.v_weights.iter().any(|v| !v.is_finite())
+            || self.v_bias.iter().any(|v| !v.is_finite())
+            || self.attn_weights.iter().any(|v| !v.is_finite())
+            || self.cls_weights.iter().any(|v| !v.is_finite())
+            || self.cls_bias.iter().any(|v| !v.is_finite())
+        {
+            return Err(EngineError::InvalidInput(
+                "TrainedAttentionMil: model weights and biases must be finite".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn external_label_for(&self, internal_idx: usize) -> usize {
+        if self.class_labels.len() == self.num_classes {
+            self.class_labels[internal_idx]
+        } else {
+            internal_idx
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -159,6 +300,8 @@ pub struct MilTrainingReport {
     pub model: TrainedAttentionMil,
     pub num_slides: usize,
     pub num_classes: usize,
+    #[serde(default)]
+    pub class_labels: Vec<usize>,
     pub train_accuracy: f64,
     pub cv_accuracy: Option<f64>,
     pub cv_balanced_accuracy: Option<f64>,
@@ -243,8 +386,9 @@ pub fn extract_patch_embeddings(
     }
 
     let c_count = channel_planes.len();
-    // Robust per-channel normalization to [0, 1]
+    // Robust per-channel normalization to [0, 1] and actual raw maximum per channel
     let mut ch_scales = Vec::with_capacity(c_count);
+    let mut ch_raw_max = Vec::with_capacity(c_count);
     for plane in channel_planes {
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
@@ -258,10 +402,15 @@ pub fn extract_patch_embeddings(
                 }
             }
         }
-        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        if !lo.is_finite() || !hi.is_finite() {
             ch_scales.push((0.0, 1.0));
+            ch_raw_max.push(0.0);
+        } else if hi <= lo {
+            ch_scales.push((0.0, 1.0));
+            ch_raw_max.push(hi);
         } else {
             ch_scales.push((lo, hi - lo));
+            ch_raw_max.push(hi);
         }
     }
 
@@ -373,15 +522,16 @@ pub fn extract_patch_embeddings(
             let mut mean_sat = 0.0_f64;
             let mut mean_od = 0.0_f64;
             if include_he_od {
-                // Use a shared brightfield white ceiling across RGB (preserving true H&E stain hue
-                // rather than per-channel min/max stretching which would wash uniform pink stroma to white).
-                let shared_white = (ch_scales[0].0 + ch_scales[0].1)
-                    .max(ch_scales[1].0 + ch_scales[1].1)
-                    .max(ch_scales[2].0 + ch_scales[2].1);
+                // Use a shared brightfield white ceiling derived from actual raw RGB maxima
+                // (never from degenerate constant-channel fallback spans) so uniform stained fields
+                // retain their true optical density instead of collapsing to white.
+                let shared_white = ch_raw_max[0].max(ch_raw_max[1]).max(ch_raw_max[2]);
                 let white_ceil = if shared_white <= 1.0 {
                     1.0
                 } else if shared_white <= 255.0 {
                     255.0
+                } else if shared_white <= 65535.0 {
+                    65535.0
                 } else {
                     shared_white
                 };
@@ -482,11 +632,7 @@ pub fn find_similar_tissue(
             "find_similar_tissue: at least 1 positive example point is required".to_string(),
         ));
     }
-    if grid.patches.is_empty() || grid.embedding_dim == 0 {
-        return Err(EngineError::InvalidInput(
-            "find_similar_tissue: empty embedding grid".to_string(),
-        ));
-    }
+    grid.validate()?;
 
     let locate = |x: f64, y: f64| -> Option<usize> {
         if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
@@ -556,11 +702,8 @@ pub fn find_similar_tissue(
         }
     }
 
-    let span = if max_s > min_s && max_s.is_finite() && min_s.is_finite() {
-        max_s - min_s
-    } else {
-        1.0
-    };
+    let has_score_span = max_s.is_finite() && min_s.is_finite() && (max_s - min_s) > 1e-12;
+    let span = if has_score_span { max_s - min_s } else { 1.0 };
 
     let mut heatmap = vec![0.0_f32; grid.patches.len()];
     let mut sim_sum = NeumaierSum::new();
@@ -568,7 +711,12 @@ pub fn find_similar_tissue(
     for p in &grid.patches {
         let s = f64::from(cosine_scores[p.patch_index]);
         if p.is_tissue {
-            let norm = ((s - min_s) / span).clamp(0.0, 1.0);
+            let norm = if has_score_span {
+                ((s - min_s) / span).clamp(0.0, 1.0)
+            } else {
+                // Constant-score field: preserve absolute positive cosine similarity instead of zeroing.
+                s.clamp(0.0, 1.0)
+            };
             heatmap[p.patch_index] = norm as f32;
             sim_sum.add(s);
             if s >= 0.85 {
@@ -615,6 +763,7 @@ pub fn compute_embedding_pca_rgb(
     grid: &PatchEmbeddingGrid,
     seed: u64,
 ) -> EngineResult<EmbeddingPcaMap> {
+    grid.validate()?;
     let dim = grid.embedding_dim;
     let tissue_idx: Vec<usize> = grid
         .patches
@@ -776,6 +925,7 @@ pub fn cluster_patch_embeddings(
     k: usize,
     seed: u64,
 ) -> EngineResult<TissueClusterResult> {
+    grid.validate()?;
     let k = k.clamp(2, MAX_CLUSTERS);
     let tissue_idx: Vec<usize> = grid
         .patches
@@ -900,11 +1050,12 @@ pub fn cluster_patch_embeddings(
 }
 
 fn fit_mil_internal(
-    bags: &[SlideEmbeddingBag],
+    bags: &[(&SlideEmbeddingBag, usize)],
     input_dim: usize,
-    num_classes: usize,
+    class_labels: &[usize],
     config: &AttentionMilConfig,
 ) -> (TrainedAttentionMil, f64) {
+    let num_classes = class_labels.len();
     let hdim = config.hidden_dim.clamp(4, 128);
     let epochs = config.epochs.clamp(5, MAX_MIL_EPOCHS);
     let lr = config.learning_rate.clamp(1e-4, 1.0);
@@ -935,7 +1086,7 @@ fn fit_mil_internal(
         let mut epoch_loss = NeumaierSum::new();
 
         for &bi in &order {
-            let bag = &bags[bi];
+            let (bag, target_idx) = bags[bi];
             let m = bag.patch_embeddings.len();
             if m == 0 {
                 continue;
@@ -1013,7 +1164,7 @@ fn fit_mil_internal(
                 *p /= p_sum.max(1e-12);
             }
 
-            let target = bag.label.min(num_classes - 1);
+            let target = target_idx.min(num_classes - 1);
             epoch_loss.add(-det_ln(probs[target].max(1e-12)));
 
             // Backprop dL/dlogits
@@ -1082,6 +1233,7 @@ fn fit_mil_internal(
             input_dim,
             hidden_dim: hdim,
             num_classes,
+            class_labels: class_labels.to_vec(),
             v_weights,
             v_bias,
             attn_weights,
@@ -1099,6 +1251,7 @@ pub fn predict_attention_mil(
     bag: &SlideEmbeddingBag,
     top_k_patches: usize,
 ) -> EngineResult<MilSlidePrediction> {
+    model.validate()?;
     let m = bag.patch_embeddings.len();
     if m == 0 {
         return Err(EngineError::InvalidInput(
@@ -1116,6 +1269,11 @@ pub fn predict_attention_mil(
                 expected: dim.to_string(),
                 actual: x.len().to_string(),
             });
+        }
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err(EngineError::InvalidInput(format!(
+                "predict_attention_mil: patch {k} contains non-finite values"
+            )));
         }
         let mut s = 0.0_f64;
         for j in 0..hdim {
@@ -1195,7 +1353,7 @@ pub fn predict_attention_mil(
 
     Ok(MilSlidePrediction {
         slide_id: bag.slide_id.clone(),
-        predicted_class: best_c,
+        predicted_class: model.external_label_for(best_c),
         probabilities: probs,
         patch_attention: attn.into_iter().map(|a| a as f32).collect(),
         top_patch_indices,
@@ -1203,8 +1361,8 @@ pub fn predict_attention_mil(
 }
 
 /// Train a pure-Rust Slide-Level Attention-MIL classifier from slide-level labels alone,
-/// automatically running leave-one-slide-out / k-fold slide-level cross-validation when
-/// at least 4 slides spanning >= 2 classes are provided.
+/// automatically running leave-one-slide-out / k-fold slide-level cross-validation grouped
+/// strictly by unique `slide_id` when at least 4 unique slides spanning >= 2 classes are provided.
 pub fn train_attention_mil(
     bags: &[SlideEmbeddingBag],
     config: &AttentionMilConfig,
@@ -1223,8 +1381,11 @@ pub fn train_attention_mil(
             "train_attention_mil: slide bags contain no patch embeddings".to_string(),
         ));
     }
-    let mut max_label = 0usize;
+
     let mut distinct_labels = std::collections::BTreeSet::new();
+    let mut slide_label_map: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    let mut unique_slides: Vec<&str> = Vec::new();
     for bag in bags {
         if bag.patch_embeddings.is_empty() {
             return Err(EngineError::InvalidInput(format!(
@@ -1239,20 +1400,45 @@ pub fn train_attention_mil(
                     actual: p.len().to_string(),
                 });
             }
+            if p.iter().any(|v| !v.is_finite()) {
+                return Err(EngineError::InvalidInput(format!(
+                    "train_attention_mil: slide '{}' contains non-finite patch embeddings",
+                    bag.slide_id
+                )));
+            }
+        }
+        if let Some(&prev_label) = slide_label_map.get(bag.slide_id.as_str()) {
+            if prev_label != bag.label {
+                return Err(EngineError::InvalidInput(format!(
+                    "train_attention_mil: conflicting labels ({prev_label} vs {}) for slide_id '{}'",
+                    bag.label, bag.slide_id
+                )));
+            }
+        } else {
+            slide_label_map.insert(bag.slide_id.as_str(), bag.label);
+            unique_slides.push(bag.slide_id.as_str());
         }
         distinct_labels.insert(bag.label);
-        if bag.label > max_label {
-            max_label = bag.label;
-        }
     }
     if distinct_labels.len() < 2 {
         return Err(EngineError::InvalidInput(
             "train_attention_mil: slides must span at least 2 distinct classes".to_string(),
         ));
     }
-    let num_classes = max_label + 1;
 
-    let (model, final_loss) = fit_mil_internal(bags, input_dim, num_classes, config);
+    // Map potentially sparse external labels (e.g. 0, 65535) to contiguous internal class indices.
+    let class_labels: Vec<usize> = distinct_labels.into_iter().collect();
+    let num_classes = class_labels.len();
+    let label_to_idx: std::collections::BTreeMap<usize, usize> = class_labels
+        .iter()
+        .enumerate()
+        .map(|(i, &lbl)| (lbl, i))
+        .collect();
+
+    let indexed_bags: Vec<(&SlideEmbeddingBag, usize)> =
+        bags.iter().map(|b| (b, label_to_idx[&b.label])).collect();
+
+    let (model, final_loss) = fit_mil_internal(&indexed_bags, input_dim, &class_labels, config);
 
     let mut train_correct = 0usize;
     for bag in bags {
@@ -1263,31 +1449,47 @@ pub fn train_attention_mil(
     }
     let train_accuracy = (train_correct as f64) / (bags.len() as f64);
 
-    // Slide-level cross-validation (leave-one-slide-out up to 20 slides, or 5-fold above)
+    // Slide-grouped cross-validation: assign folds strictly by unique slide_id so duplicate
+    // bags/regions from the same slide never leak across train and validation.
+    let mut slide_to_group: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for (s_idx, &sid) in unique_slides.iter().enumerate() {
+        slide_to_group.insert(sid, s_idx);
+    }
+
     let mut cv_confusion = vec![vec![0usize; num_classes]; num_classes];
-    let (cv_accuracy, cv_balanced_accuracy) = if bags.len() >= 4 {
-        let folds = if bags.len() <= 20 { bags.len() } else { 5 };
+    let n_unique_slides = unique_slides.len();
+    let (cv_accuracy, cv_balanced_accuracy) = if n_unique_slides >= 4 {
+        let folds = if n_unique_slides <= 20 {
+            n_unique_slides
+        } else {
+            5
+        };
         let mut total_eval = 0usize;
         let mut total_hit = 0usize;
         for f in 0..folds {
             let mut train_sub = Vec::new();
             let mut val_sub = Vec::new();
-            for (i, b) in bags.iter().enumerate() {
-                if i % folds == f {
-                    val_sub.push(b);
+            let mut train_classes = std::collections::BTreeSet::new();
+            for &(b, cls_idx) in &indexed_bags {
+                let s_group = slide_to_group[b.slide_id.as_str()];
+                if s_group % folds == f {
+                    val_sub.push((b, cls_idx));
                 } else {
-                    train_sub.push(b.clone());
+                    train_classes.insert(cls_idx);
+                    train_sub.push((b, cls_idx));
                 }
             }
-            if train_sub.len() < 2 || val_sub.is_empty() {
+            if train_sub.len() < 2 || train_classes.len() < 2 || val_sub.is_empty() {
                 continue;
             }
-            let (fold_model, _) = fit_mil_internal(&train_sub, input_dim, num_classes, config);
-            for vb in val_sub {
+            let (fold_model, _) = fit_mil_internal(&train_sub, input_dim, &class_labels, config);
+            for (vb, true_idx) in val_sub {
                 let pred = predict_attention_mil(&fold_model, vb, 3)?;
-                cv_confusion[vb.label][pred.predicted_class] += 1;
+                let pred_idx = label_to_idx[&pred.predicted_class];
+                cv_confusion[true_idx][pred_idx] += 1;
                 total_eval += 1;
-                if pred.predicted_class == vb.label {
+                if pred_idx == true_idx {
                     total_hit += 1;
                 }
             }
@@ -1318,8 +1520,9 @@ pub fn train_attention_mil(
 
     Ok(MilTrainingReport {
         model,
-        num_slides: bags.len(),
+        num_slides: n_unique_slides,
         num_classes,
+        class_labels,
         train_accuracy,
         cv_accuracy,
         cv_balanced_accuracy,
@@ -1414,5 +1617,116 @@ mod tests {
         let pred = predict_attention_mil(&report.model, &bags[1], 1).unwrap();
         assert_eq!(pred.predicted_class, 1);
         assert_eq!(pred.top_patch_indices[0], 3);
+    }
+
+    #[test]
+    fn test_mil_slide_grouped_cv_and_conflict_rejection() {
+        let mut bags = Vec::new();
+        for s in 0..4usize {
+            let is_pos = s % 2 == 1;
+            let mut patches = vec![vec![0.0_f32; 8]; 4];
+            if is_pos {
+                patches[0][0] = 3.0;
+            } else {
+                patches[0][1] = 3.0;
+            }
+            // Two bags sharing the exact same slide_id with the same label
+            bags.push(SlideEmbeddingBag {
+                slide_id: format!("slide_{s}"),
+                label: usize::from(is_pos),
+                patch_embeddings: patches.clone(),
+            });
+            bags.push(SlideEmbeddingBag {
+                slide_id: format!("slide_{s}"),
+                label: usize::from(is_pos),
+                patch_embeddings: patches,
+            });
+        }
+        let cfg = AttentionMilConfig::default();
+        let rep = train_attention_mil(&bags, &cfg).unwrap();
+        assert_eq!(rep.num_slides, 4);
+
+        // Conflicting labels on the same slide_id must be rejected
+        let mut bad = bags;
+        bad[1].label = 1;
+        assert!(train_attention_mil(&bad, &cfg).is_err());
+    }
+
+    #[test]
+    fn test_mil_sparse_class_labels_no_quadratic_alloc() {
+        let mut bags = Vec::new();
+        for s in 0..6usize {
+            let is_high = s % 2 == 1;
+            let mut patches = vec![vec![0.0_f32; 8]; 4];
+            if is_high {
+                patches[1][0] = 4.0;
+            } else {
+                patches[1][1] = 4.0;
+            }
+            bags.push(SlideEmbeddingBag {
+                slide_id: format!("sparse_{s}"),
+                label: if is_high { 65535 } else { 0 },
+                patch_embeddings: patches,
+            });
+        }
+        let rep = train_attention_mil(&bags, &AttentionMilConfig::default()).unwrap();
+        assert_eq!(rep.class_labels, vec![0, 65535]);
+        assert_eq!(rep.model.num_classes, 2);
+        assert_eq!(rep.model.cls_weights.len(), 2 * 8);
+        let pred = predict_attention_mil(&rep.model, &bags[1], 1).unwrap();
+        assert_eq!(pred.predicted_class, 65535);
+    }
+
+    #[test]
+    fn test_uniform_stained_field_and_constant_cosine_heatmap() {
+        // Uniform stained brightfield field (dark purple H&E RGB=(80, 40, 120), no white glass)
+        let (w, h) = (32usize, 32usize);
+        let r = vec![80.0_f64; w * h];
+        let g = vec![40.0_f64; w * h];
+        let b = vec![120.0_f64; w * h];
+        let grid = extract_patch_embeddings(&[&r, &g, &b], w, h, 16, true, None).unwrap();
+        assert!(
+            grid.tissue_patch_count == 4,
+            "uniform stained brightfield field must not collapse to white glass, got {} tissue patches",
+            grid.tissue_patch_count
+        );
+        // Constant-score similarity against identical patch must produce heatmap value 1.0, not 0.0
+        let sim = find_similar_tissue(&grid, &[(4.0, 4.0)], &[], 2).unwrap();
+        for &v in &sim.heatmap {
+            assert!(
+                (v - 1.0).abs() < 1e-4,
+                "constant cosine similarity heatmap must preserve score ~1.0, got {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_embedding_and_mil_validate_rejects_malformed() {
+        let bad_grid = PatchEmbeddingGrid {
+            image_width: 32,
+            image_height: 32,
+            channels: 3,
+            patch_size: 0,
+            grid_cols: 2,
+            grid_rows: 2,
+            embedding_dim: 4,
+            tissue_patch_count: 0,
+            modality: "brightfield".into(),
+            patches: Vec::new(),
+        };
+        assert!(bad_grid.validate().is_err());
+
+        let bad_mil = TrainedAttentionMil {
+            input_dim: 4,
+            hidden_dim: 2,
+            num_classes: 2,
+            class_labels: vec![0, 1],
+            v_weights: vec![f64::NAN; 8],
+            v_bias: vec![0.0; 2],
+            attn_weights: vec![0.0; 2],
+            cls_weights: vec![0.0; 8],
+            cls_bias: vec![0.0; 2],
+        };
+        assert!(bad_mil.validate().is_err());
     }
 }

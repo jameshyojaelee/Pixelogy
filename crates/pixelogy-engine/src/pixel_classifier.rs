@@ -32,6 +32,13 @@ const HIST_MAX_BINS: usize = 256;
 const EXACT_SPLIT_THRESHOLD: usize = 128;
 const FEATURE_CLAMP_LIMIT: f64 = 1.0e18;
 
+/// Default peak-memory budget for multi-scale feature extraction (`extract_features*`).
+#[cfg(target_arch = "wasm32")]
+pub const MAX_FEATURE_STACK_BYTES: usize = 512 * 1024 * 1024;
+/// Default peak-memory budget for multi-scale feature extraction (`extract_features*`).
+#[cfg(not(target_arch = "wasm32"))]
+pub const MAX_FEATURE_STACK_BYTES: usize = 1024 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Configuration & Descriptor Types
 // ---------------------------------------------------------------------------
@@ -1024,6 +1031,90 @@ pub fn extract_features(
     extract_features_with_norms(channels, width, height, config, &norms)
 }
 
+/// Compute checked peak byte allocation required by `extract_features_with_norms` for
+/// output `f32` feature planes plus `f64` scratch planes.
+pub fn estimate_feature_stack_peak_bytes(
+    num_channels: usize,
+    width: usize,
+    height: usize,
+    config: &FeatureConfig,
+) -> EngineResult<usize> {
+    if width == 0 || height == 0 {
+        return Err(EngineError::InvalidInput(format!(
+            "image dimensions must be positive, got {width}x{height}"
+        )));
+    }
+    let n = width
+        .checked_mul(height)
+        .ok_or_else(|| EngineError::InvalidInput(format!("dimension overflow {width}x{height}")))?;
+    let descriptors = describe_features(num_channels, config)?;
+    let has_sigmas = !config.sigmas.is_empty();
+    let need_blur = config.include_gaussian || config.include_local_std;
+    let need_tx0 =
+        need_blur || config.include_gradient || config.include_log || config.include_hessian;
+    let need_tx1 = config.include_gradient || config.include_hessian;
+    let need_tx2 = config.include_log || config.include_hessian;
+    let need_sq = config.include_local_std;
+
+    let mut scratch_planes = 1usize; // norm
+    if has_sigmas {
+        scratch_planes += usize::from(need_sq)
+            + usize::from(need_tx0)
+            + usize::from(need_tx1)
+            + usize::from(need_tx2)
+            + usize::from(need_blur)
+            + 2 * usize::from(config.include_gradient)
+            + 2 * usize::from(config.include_log || config.include_hessian)
+            + usize::from(config.include_hessian)
+            + 2 * usize::from(need_sq);
+    }
+
+    let plane_bytes = descriptors
+        .len()
+        .checked_mul(n)
+        .and_then(|v| v.checked_mul(std::mem::size_of::<f32>()))
+        .ok_or_else(|| {
+            EngineError::InvalidInput(format!(
+                "feature stack allocation overflows address space for {width}x{height} ({} planes)",
+                descriptors.len()
+            ))
+        })?;
+    let scratch_bytes = scratch_planes
+        .checked_mul(n)
+        .and_then(|v| v.checked_mul(std::mem::size_of::<f64>()))
+        .ok_or_else(|| {
+            EngineError::InvalidInput(format!(
+                "feature scratch allocation overflows address space for {width}x{height}"
+            ))
+        })?;
+    plane_bytes.checked_add(scratch_bytes).ok_or_else(|| {
+        EngineError::InvalidInput(format!(
+            "peak feature extraction memory overflows address space for {width}x{height}"
+        ))
+    })
+}
+
+/// Preflight memory budget check before allocating multi-scale feature planes.
+pub fn check_feature_stack_budget(
+    num_channels: usize,
+    width: usize,
+    height: usize,
+    config: &FeatureConfig,
+    max_bytes: usize,
+) -> EngineResult<usize> {
+    let peak_bytes = estimate_feature_stack_peak_bytes(num_channels, width, height, config)?;
+    if peak_bytes > max_bytes {
+        let descriptors = describe_features(num_channels, config)?;
+        return Err(EngineError::InvalidInput(format!(
+            "feature extraction for {width}x{height}x{num_channels} ({} planes) requires ~{} MiB peak memory, exceeding the {} MiB safety budget; tile or downsample the image before pixel classification",
+            descriptors.len(),
+            peak_bytes.div_ceil(1024 * 1024),
+            max_bytes / (1024 * 1024),
+        )));
+    }
+    Ok(peak_bytes)
+}
+
 /// Extract multi-scale features using caller-supplied (e.g. model-stored) channel normalizations.
 pub fn extract_features_with_norms(
     channels: &[&[f64]],
@@ -1040,6 +1131,13 @@ pub fn extract_features_with_norms(
             actual: norms.len().to_string(),
         });
     }
+    check_feature_stack_budget(
+        channels.len(),
+        width,
+        height,
+        config,
+        MAX_FEATURE_STACK_BYTES,
+    )?;
 
     let descriptors = describe_features(channels.len(), config)?;
     let mut planes: Vec<Vec<f32>> = Vec::with_capacity(descriptors.len());
@@ -2287,5 +2385,18 @@ mod unit_tests {
             assert!((log_p[i] - tr[i]).abs() < 1e-4);
             assert!(((l1[i] * l2[i]) - det[i]).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn test_pixel_classifier_preflight_budget_rejects_oversized() {
+        let cfg = FeatureConfig::default();
+        // 4096 x 4096 x 3 channels x 26 features x 4 bytes > 1 GiB peak budget
+        let err = check_feature_stack_budget(3, 4096, 4096, &cfg, MAX_FEATURE_STACK_BYTES);
+        assert!(
+            err.is_err(),
+            "oversized image feature stack must fail preflight budget check cleanly"
+        );
+        // Tiny 16 x 16 image passes preflight cleanly
+        assert!(check_feature_stack_budget(1, 16, 16, &cfg, MAX_FEATURE_STACK_BYTES).is_ok());
     }
 }

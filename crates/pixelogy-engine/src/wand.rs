@@ -54,6 +54,9 @@ pub struct SmartWandResult {
     pub polygon: Vec<(f64, f64)>,
     /// Compact run-length encoded mask (`[start_idx, run_len, ...]`) or full mask available via helper.
     pub mask_rle: Vec<usize>,
+    /// `true` when selection growth or hole filling was capped by `SmartWandConfig::max_pixels`.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Run edge-aware smart tissue wand selection from 1+ seed coordinates `(x_px, y_px)` across
@@ -190,16 +193,21 @@ pub fn run_smart_tissue_wand(
 
     let tol = config.tolerance.clamp(0.4, 12.0);
     let edge_w = config.edge_weight.clamp(0.0, 5.0);
-    let max_pix = config.max_pixels.clamp(16, npix);
+    let max_pix = config.max_pixels.min(npix).max(1);
 
     let mut mask = vec![false; npix];
     let mut visited = vec![false; npix];
     let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
     let mut grown = 0usize;
+    let mut truncated = false;
 
     for &(sx, sy) in &seed_coords {
         let idx = sy * width + sx;
         if !visited[idx] {
+            if grown >= max_pix {
+                truncated = true;
+                break;
+            }
             visited[idx] = true;
             mask[idx] = true;
             grown += 1;
@@ -207,10 +215,7 @@ pub fn run_smart_tissue_wand(
         }
     }
 
-    while let Some((x, y)) = queue.pop_front() {
-        if grown >= max_pix {
-            break;
-        }
+    'grow: while let Some((x, y)) = queue.pop_front() {
         let cur_idx = y * width + x;
         for (dx, dy) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
             let nx = (x as isize) + dx;
@@ -240,18 +245,23 @@ pub fn run_smart_tissue_wand(
             let step_d = det_sqrt(step_diff2 / (c_count as f64));
             let edge_cost = edge_w * edge_mag[nidx] * 4.0;
             if dist + edge_cost <= tol && step_d <= tol * 1.15 {
+                if grown >= max_pix {
+                    truncated = true;
+                    break 'grow;
+                }
                 mask[nidx] = true;
                 grown += 1;
-                if grown >= max_pix {
-                    break;
-                }
                 queue.push_back((nux, nuy));
             }
         }
     }
 
-    if config.fill_holes && grown > 0 && grown < npix {
-        fill_interior_holes(&mut mask, width, height);
+    if config.fill_holes
+        && grown > 0
+        && grown < npix
+        && fill_interior_holes(&mut mask, width, height, &mut grown, max_pix)
+    {
+        truncated = true;
     }
 
     // Bounding box + area + RLE
@@ -313,10 +323,17 @@ pub fn run_smart_tissue_wand(
         bbox_h,
         polygon,
         mask_rle,
+        truncated,
     })
 }
 
-fn fill_interior_holes(mask: &mut [bool], width: usize, height: usize) {
+fn fill_interior_holes(
+    mask: &mut [bool],
+    width: usize,
+    height: usize,
+    grown: &mut usize,
+    max_pixels: usize,
+) -> bool {
     let npix = width * height;
     let mut exterior = vec![false; npix];
     let mut q = VecDeque::new();
@@ -352,11 +369,18 @@ fn fill_interior_holes(mask: &mut [bool], width: usize, height: usize) {
             }
         }
     }
+    let mut truncated = false;
     for i in 0..npix {
-        if !exterior[i] {
+        if !exterior[i] && !mask[i] {
+            if *grown >= max_pixels {
+                truncated = true;
+                break;
+            }
             mask[i] = true;
+            *grown += 1;
         }
     }
+    truncated
 }
 
 /// Moore-neighbor outer boundary tracer on a binary mask.
@@ -506,5 +530,58 @@ mod tests {
         );
         assert!(res.polygon.len() >= 8);
         assert!(res.bbox_x >= 16 && res.bbox_w <= 32);
+    }
+
+    #[test]
+    fn test_smart_wand_3x3_no_panic_and_max_pixels_truncation() {
+        // 3x3 valid image (n = 9 < 16) must not panic on clamp(16, n)
+        let img3x3 = vec![100.0_f64; 9];
+        let res =
+            run_smart_tissue_wand(&[&img3x3], 3, 3, &[(1.0, 1.0)], &SmartWandConfig::default())
+                .unwrap();
+        assert_eq!(res.area_px, 9);
+        assert!(!res.truncated);
+
+        // Enforce max_pixels cap during BFS growth with explicit truncation flag
+        let (w, h) = (16usize, 16usize);
+        let uniform = vec![200.0_f64; w * h];
+        let cfg = SmartWandConfig {
+            max_pixels: 25,
+            fill_holes: true,
+            ..SmartWandConfig::default()
+        };
+        let capped = run_smart_tissue_wand(&[&uniform], w, h, &[(8.0, 8.0)], &cfg).unwrap();
+        assert_eq!(capped.area_px, 25);
+        assert!(capped.truncated, "truncated flag must be true when capped");
+
+        // Enforce max_pixels cap during interior hole filling as well
+        let (rw, rh) = (32usize, 32usize);
+        let mut ring = vec![0.0_f64; rw * rh];
+        for y in 4..28 {
+            for x in 4..28 {
+                if !(10..22).contains(&x) || !(10..22).contains(&y) {
+                    ring[y * rw + x] = 200.0;
+                }
+            }
+        }
+        // Ring itself has 24*24 - 12*12 = 432 px; hole has 144 px (total 576 px).
+        // Capping at 460 lets BFS finish the ring (~432 px) and truncates during hole filling.
+        let cfg_hole = SmartWandConfig {
+            max_pixels: 460,
+            edge_weight: 0.0,
+            fill_holes: true,
+            ..SmartWandConfig::default()
+        };
+        let capped_hole =
+            run_smart_tissue_wand(&[&ring], rw, rh, &[(5.0, 5.0)], &cfg_hole).unwrap();
+        assert!(
+            capped_hole.area_px <= 460,
+            "hole filling must respect max_pixels=460, got {}",
+            capped_hole.area_px
+        );
+        assert!(
+            capped_hole.truncated,
+            "truncated flag must be true when hole filling hits max_pixels"
+        );
     }
 }

@@ -270,8 +270,11 @@ pub fn analyze_dna_cell_cycle(
         }
     }
 
-    // Find global mode across all 0..BINS, then check for a lower-harmonic G1 peak near ~0.5x
-    // (handles G1-arrested / flat populations at the top of the histogram as well as G2-arrested plates).
+    // Find global mode across all 0..BINS, then check whether global_bin already has a valid ~2x
+    // upper G2/M harmonic peak. Only consider reassigning G1 to a lower-harmonic ~0.5x peak (for
+    // genuinely G2-arrested plates) when NO upper 2x peak exists AND the lower peak has plausible
+    // 2x modal ratio + substantial integrated nuclear mass (never hijacked by a minor apoptotic
+    // Sub-G1 peak on height alone).
     let mut global_bin = 0usize;
     let mut global_val = -1.0_f64;
     for (b, &v) in smooth.iter().enumerate() {
@@ -281,11 +284,46 @@ pub fn analyze_dna_cell_cycle(
         }
     }
 
+    let global_intensity = ((global_bin as f64) + 0.5) * bin_w;
+    let count_around = |center: f64| -> usize {
+        let lo_v = 0.80 * center;
+        let hi_v = 1.20 * center;
+        integrated_dapi
+            .iter()
+            .filter(|&&v| v >= lo_v && v <= hi_v)
+            .count()
+    };
+    let global_mass = count_around(global_intensity);
+
+    // Check whether an upper ~2x G2/M harmonic peak already exists above global_bin
+    let mut has_upper_2x_peak = false;
+    if global_intensity > 0.0 {
+        let lo_u = det_floor((1.65 * global_intensity) / bin_w) as usize;
+        let hi_u = (det_floor((2.35 * global_intensity) / bin_w) as usize).min(BINS - 1);
+        if lo_u < BINS && lo_u > global_bin + 1 {
+            let mut upper_best_val = 0.0_f64;
+            let mut upper_best_bin = None;
+            for (b, &v) in smooth.iter().enumerate().take(hi_u + 1).skip(lo_u) {
+                if v > upper_best_val {
+                    upper_best_val = v;
+                    upper_best_bin = Some(b);
+                }
+            }
+            if let Some(ub) = upper_best_bin {
+                let upper_intensity = ((ub as f64) + 0.5) * bin_w;
+                let upper_mass = count_around(upper_intensity);
+                if upper_best_val >= 0.08 * global_val && upper_mass * 20 >= global_mass.max(1) {
+                    has_upper_2x_peak = true;
+                }
+            }
+        }
+    }
+
     let mut g1_bin = global_bin;
-    if global_bin >= 4 && global_val > 0.0 {
-        let lo_h = (det_floor(0.42 * (global_bin as f64)) as usize).max(1);
-        let hi_h = (crate::math::det_ceil(0.60 * (global_bin as f64)) as usize).min(global_bin - 2);
-        let min_lower_val = 0.15 * global_val;
+    if !has_upper_2x_peak && global_bin >= 4 && global_val > 0.0 {
+        let lo_h = (det_floor(0.44 * (global_bin as f64)) as usize).max(1);
+        let hi_h = (crate::math::det_ceil(0.56 * (global_bin as f64)) as usize).min(global_bin - 2);
+        let min_lower_val = 0.30 * global_val;
         let mut best_lower_bin = None;
         let mut best_lower_val = 0.0_f64;
         for b in lo_h..=hi_h {
@@ -293,8 +331,15 @@ pub fn analyze_dna_cell_cycle(
             let left_ok = v >= smooth[b - 1];
             let right_ok = b + 1 >= BINS || v >= smooth[b + 1];
             if left_ok && right_ok && v >= min_lower_val && v > best_lower_val {
-                best_lower_val = v;
-                best_lower_bin = Some(b);
+                let cand_intensity = ((b as f64) + 0.5) * bin_w;
+                let modal_ratio = global_intensity / cand_intensity.max(1e-12);
+                let cand_mass = count_around(cand_intensity);
+                // Require tight ~2x G1/G2 modal ratio AND >= 30% integrated mass relative to global mode
+                // (prevents 25 apoptotic Sub-G1 nuclei at 500 from hijacking 100 G1 nuclei at 1000).
+                if (1.80..=2.22).contains(&modal_ratio) && cand_mass * 10 >= global_mass * 3 {
+                    best_lower_val = v;
+                    best_lower_bin = Some(b);
+                }
             }
         }
         if let Some(lb) = best_lower_bin {
@@ -507,5 +552,35 @@ mod tests {
         let rep = analyze_dna_cell_cycle(&dapi, &areas).unwrap();
         assert!((rep.hist_edges[64] - 1000.0).abs() < 1e-6);
         assert_eq!(rep.total_nuclei, 100);
+    }
+
+    #[test]
+    fn test_dna_cell_cycle_apoptotic_subg1_vs_g1() {
+        // 25 apoptotic nuclei around 500 + 100 G1 nuclei around 1000:
+        // must keep G1 at ~1000 and place the 25 apoptotic nuclei in sub-G1.
+        let mut dapi = Vec::with_capacity(125);
+        for i in 0..25 {
+            dapi.push(480.0 + ((i % 5) as f64) * 10.0);
+        }
+        for i in 0..100 {
+            dapi.push(980.0 + ((i % 5) as f64) * 10.0);
+        }
+        let areas = vec![100.0_f64; dapi.len()];
+        let rep = analyze_dna_cell_cycle(&dapi, &areas).unwrap();
+        assert!(
+            (rep.g1_peak_intensity - 1000.0).abs() < 80.0,
+            "G1 peak should remain near 1000, got {}",
+            rep.g1_peak_intensity
+        );
+        assert_eq!(
+            rep.sub_g1_count, 25,
+            "25 apoptotic nuclei at 500 must be classified as sub-G1, got {}",
+            rep.sub_g1_count
+        );
+        assert_eq!(
+            rep.g1_count, 100,
+            "100 G1 nuclei at 1000 must remain in G1, got {}",
+            rep.g1_count
+        );
     }
 }

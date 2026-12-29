@@ -13,8 +13,8 @@ use pixelogy_engine::phenotyper::{
     train_and_validate_cell_phenotyper, CellFeatureSample, PhenotyperConfig,
 };
 use pixelogy_engine::registration::{
-    register_serial_slides, transfer_polygons, warp_plane_moving_to_fixed, RegistrationConfig,
-    RegistrationTransform, TransferredPolygon,
+    register_serial_slides, transfer_polygons_checked, warp_plane_moving_to_fixed,
+    RegistrationConfig, RegistrationTransform, TransferredPolygon,
 };
 use pixelogy_engine::spatial::{
     compute_tumor_margin_distance_bands, rasterize_polygon_mask, LabeledCellPoint,
@@ -131,6 +131,7 @@ pub fn find_similar_tissue_wasm(
     top_k: usize,
 ) -> Result<String, JsValue> {
     let grid: PatchEmbeddingGrid = serde_json::from_str(grid_json).map_err(to_js_err)?;
+    grid.validate().map_err(to_js_err)?;
     let pos: Vec<(f64, f64)> = serde_json::from_str(positive_points_json).map_err(to_js_err)?;
     let neg: Vec<(f64, f64)> = match negative_points_json {
         Some(s) if !s.trim().is_empty() => serde_json::from_str(&s).map_err(to_js_err)?,
@@ -144,6 +145,7 @@ pub fn find_similar_tissue_wasm(
 #[wasm_bindgen]
 pub fn compute_embedding_pca_rgb_wasm(grid_json: &str, seed: u32) -> Result<String, JsValue> {
     let grid: PatchEmbeddingGrid = serde_json::from_str(grid_json).map_err(to_js_err)?;
+    grid.validate().map_err(to_js_err)?;
     let res = compute_embedding_pca_rgb(&grid, u64::from(seed)).map_err(to_js_err)?;
     serde_json::to_string(&res).map_err(to_js_err)
 }
@@ -156,6 +158,7 @@ pub fn cluster_patch_embeddings_wasm(
     seed: u32,
 ) -> Result<String, JsValue> {
     let grid: PatchEmbeddingGrid = serde_json::from_str(grid_json).map_err(to_js_err)?;
+    grid.validate().map_err(to_js_err)?;
     let res = cluster_patch_embeddings(&grid, k, u64::from(seed)).map_err(to_js_err)?;
     serde_json::to_string(&res).map_err(to_js_err)
 }
@@ -180,6 +183,7 @@ pub fn predict_attention_mil_wasm(
     top_k_patches: usize,
 ) -> Result<String, JsValue> {
     let model: TrainedAttentionMil = serde_json::from_str(model_json).map_err(to_js_err)?;
+    model.validate().map_err(to_js_err)?;
     let bag: SlideEmbeddingBag = serde_json::from_str(bag_json).map_err(to_js_err)?;
     let pred = predict_attention_mil(&model, &bag, top_k_patches).map_err(to_js_err)?;
     serde_json::to_string(&pred).map_err(to_js_err)
@@ -300,6 +304,7 @@ pub fn warp_plane_to_fixed_wasm(
 ) -> Result<Float64Array, JsValue> {
     let transform: RegistrationTransform =
         serde_json::from_str(transform_json).map_err(to_js_err)?;
+    transform.validate().map_err(to_js_err)?;
     let warped = warp_plane_moving_to_fixed(moving_plane, &transform).map_err(to_js_err)?;
     Ok(Float64Array::from(warped.as_slice()))
 }
@@ -313,8 +318,10 @@ pub fn transfer_polygons_wasm(
 ) -> Result<String, JsValue> {
     let transform: RegistrationTransform =
         serde_json::from_str(transform_json).map_err(to_js_err)?;
+    transform.validate().map_err(to_js_err)?;
     let polys: Vec<TransferredPolygon> = serde_json::from_str(polygons_json).map_err(to_js_err)?;
-    let moved = transfer_polygons(&transform, &polys, fixed_to_moving);
+    let moved =
+        transfer_polygons_checked(&transform, &polys, fixed_to_moving, 1.0).map_err(to_js_err)?;
     serde_json::to_string(&moved).map_err(to_js_err)
 }
 
