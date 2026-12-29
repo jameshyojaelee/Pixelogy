@@ -261,7 +261,7 @@ pub enum IhcAssayMode {
     PdL1,
 }
 
-/// Research HER2 membrane score (`0`, `1+`, `2+`, `3+`).
+/// Research HER2 membrane score (`0`, `1+`, `2+`, `3+`, or `non_evaluable`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Her2Score {
     #[serde(rename = "0")]
@@ -272,6 +272,8 @@ pub enum Her2Score {
     TwoPlus,
     #[serde(rename = "3+")]
     ThreePlus,
+    #[serde(rename = "non_evaluable")]
+    NonEvaluable,
 }
 
 impl Her2Score {
@@ -281,6 +283,7 @@ impl Her2Score {
             Self::OnePlus => "1+",
             Self::TwoPlus => "2+",
             Self::ThreePlus => "3+",
+            Self::NonEvaluable => "non_evaluable",
         }
     }
 }
@@ -434,6 +437,8 @@ pub struct IhcCellRecord {
     pub nuclear_dab_od: f64,
     pub membrane_dab_od: f64,
     pub membrane_completeness: f64,
+    /// Fraction of angular membrane sectors around the nucleus that had observed ring pixels.
+    pub observed_sector_fraction: f64,
     pub tier: u8,
     pub is_positive: bool,
 }
@@ -442,41 +447,44 @@ pub struct IhcCellRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Her2Summary {
     pub ruo_notice: String,
+    pub evaluable: bool,
     pub score: Her2Score,
     pub score_label: String,
     pub tier_counts: [usize; 4],
-    pub pct_3plus_complete_intense: f64,
-    pub pct_2plus_or_higher_complete: f64,
-    pub pct_1plus_or_higher: f64,
-    pub mean_membrane_completeness_pct: f64,
-    pub mean_membrane_od: f64,
+    pub pct_3plus_complete_intense: Option<f64>,
+    pub pct_2plus_or_higher_complete: Option<f64>,
+    pub pct_1plus_or_higher: Option<f64>,
+    pub mean_membrane_completeness_pct: Option<f64>,
+    pub mean_membrane_od: Option<f64>,
 }
 
 /// ER/PR Allred scoring summary (permanently carrying RUO notice).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AllredSummary {
     pub ruo_notice: String,
-    pub proportion_score: u8,
-    pub intensity_score: u8,
-    pub total_score: u8,
-    pub positive_nuclear_pct: f64,
-    pub positive_research_flag: bool,
+    pub evaluable: bool,
+    pub proportion_score: Option<u8>,
+    pub intensity_score: Option<u8>,
+    pub total_score: Option<u8>,
+    pub positive_nuclear_pct: Option<f64>,
+    pub positive_research_flag: Option<bool>,
 }
 
 /// PD-L1 TPS & CPS scoring summary (permanently carrying RUO notice).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PdL1Summary {
     pub ruo_notice: String,
+    pub evaluable: bool,
     pub total_tumor_cells: usize,
     pub positive_tumor_cells: usize,
     pub total_immune_cells: usize,
     pub positive_immune_cells: usize,
-    /// Tumor Proportion Score: `100 * positive_tumor / total_tumor` in `[0, 100]`.
-    pub tps_pct: f64,
-    /// Combined Positive Score capped at `100.0`: `min(100, 100 * (pos_tumor + pos_immune) / total_tumor)`.
-    pub cps: f64,
-    /// Uncapped CPS ratio for numerical diagnostics.
-    pub cps_uncapped: f64,
+    /// Tumor Proportion Score: `100 * positive_tumor / total_tumor` in `[0, 100]` (`None` when `total_tumor == 0`).
+    pub tps_pct: Option<f64>,
+    /// Combined Positive Score capped at `100.0`: `min(100, 100 * (pos_tumor + pos_immune) / total_tumor)` (`None` when `total_tumor == 0`).
+    pub cps: Option<f64>,
+    /// Uncapped CPS ratio for numerical diagnostics (`None` when `total_tumor == 0`).
+    pub cps_uncapped: Option<f64>,
 }
 
 /// Complete Quantitative IHC Biomarker Scoring Report (permanently carrying RUO notice).
@@ -484,6 +492,8 @@ pub struct PdL1Summary {
 pub struct IhcScoringReport {
     pub ruo_notice: String,
     pub mode: IhcAssayMode,
+    pub evaluable: bool,
+    pub evaluation_status: String,
     pub width: usize,
     pub height: usize,
     pub white_point_rgb: [f64; 3],
@@ -495,14 +505,14 @@ pub struct IhcScoringReport {
     pub tumor_cell_count: usize,
     pub immune_cell_count: usize,
     pub positive_cell_count: usize,
-    pub positive_cell_pct: f64,
+    pub positive_cell_pct: Option<f64>,
     pub tier_counts: [usize; 4],
-    pub h_score: f64,
+    pub h_score: Option<f64>,
     pub ki67_positive_pct: Option<f64>,
     pub her2: Option<Her2Summary>,
     pub allred: Option<AllredSummary>,
     pub pdl1: Option<PdL1Summary>,
-    /// Physical calibration in µm/px (`None` when uncalibrated; physical mm² & density remain `None`).
+    /// Physical calibration in µm/px (`None` when uncalibrated; physical mm² & cells/mm² stay `None`).
     pub um_per_px: Option<f64>,
     pub calibration_source: String,
     pub tissue_area_mm2: Option<f64>,
@@ -619,6 +629,19 @@ pub fn analyze_ihc_scoring(
         return Err(EngineError::InvalidInput(
             "her2_positive_cutoff_pct must be finite in (0, 100]".into(),
         ));
+    }
+    match params.stain_preset {
+        StainPreset::HDab | StainPreset::HAec | StainPreset::Custom(_) => {}
+        StainPreset::HE => {
+            return Err(EngineError::InvalidInput(
+                "incompatible stain_preset 'he' for IHC biomarker scoring: stain 2 is Eosin, not an IHC chromogen (use 'hdab', 'haec', or 'custom')".into(),
+            ));
+        }
+        StainPreset::FastRedFastBlueDab => {
+            return Err(EngineError::InvalidInput(
+                "incompatible stain_preset 'fast_red_fast_blue_dab' for 2-stain Hematoxylin+chromogen IHC scoring (use 'hdab', 'haec', or 'custom')".into(),
+            ));
+        }
     }
 
     let rf = sanitize_rgb_channel(r);
@@ -809,7 +832,7 @@ pub fn analyze_ihc_scoring(
             IhcCellClass::Tumor
         };
 
-        let (mem_od, completeness, tier, is_pos) = if is_membranous {
+        let (mem_od, completeness, observed_sector_fraction, tier, is_pos) = if is_membranous {
             let mut populated = 0usize;
             let mut weak_cnt = 0usize;
             let mut mod_cnt = 0usize;
@@ -839,21 +862,13 @@ pub fn analyze_ihc_scoring(
                     strong_cnt += 1;
                 }
             }
-            let comp_weak = if populated > 0 {
-                (weak_cnt as f64) / (populated as f64)
-            } else {
-                0.0
-            };
-            let comp_mod = if populated > 0 {
-                (mod_cnt as f64) / (populated as f64)
-            } else {
-                0.0
-            };
-            let comp_strong = if populated > 0 {
-                (strong_cnt as f64) / (populated as f64)
-            } else {
-                0.0
-            };
+            // Measure circumferential completeness against all angular sectors around the nucleus
+            // so edge-clipped or sparsely observed membranes cannot be called complete 2+/3+.
+            let total_sectors = n_sectors as f64;
+            let obs_frac = (populated as f64) / total_sectors;
+            let comp_weak = (weak_cnt as f64) / total_sectors;
+            let comp_mod = (mod_cnt as f64) / total_sectors;
+            let comp_strong = (strong_cnt as f64) / total_sectors;
             let mean_sec_od = if populated > 0 {
                 sec_od_sum.total() / (populated as f64)
             } else {
@@ -865,13 +880,16 @@ pub fn analyze_ihc_scoring(
                 0.0
             };
 
-            let cell_tier: u8 = if comp_strong >= params.membrane_complete_fraction
+            let sufficient_coverage = obs_frac >= params.membrane_complete_fraction;
+            let cell_tier: u8 = if sufficient_coverage
+                && comp_strong >= params.membrane_complete_fraction
                 && mean_sec_od >= params.membrane_strong_od
             {
                 3
-            } else if comp_mod >= params.membrane_complete_fraction
-                || (comp_weak >= params.membrane_complete_fraction
-                    && mean_sec_od >= params.membrane_moderate_od)
+            } else if sufficient_coverage
+                && (comp_mod >= params.membrane_complete_fraction
+                    || (comp_weak >= params.membrane_complete_fraction
+                        && mean_sec_od >= params.membrane_moderate_od))
             {
                 2
             } else if comp_weak >= params.membrane_incomplete_fraction
@@ -897,7 +915,7 @@ pub fn analyze_ihc_scoring(
                 },
                 _ => cell_tier >= 1,
             };
-            (mean_sec_od, comp_weak, cell_tier, pos)
+            (mean_sec_od, comp_weak, obs_frac, cell_tier, pos)
         } else {
             let t = classify_od_tier(
                 mean_nuc_dab,
@@ -905,7 +923,7 @@ pub fn analyze_ihc_scoring(
                 params.tier_2_od,
                 params.tier_3_od,
             );
-            (0.0, 0.0, t, t >= 1)
+            (0.0, 0.0, 0.0, t, t >= 1)
         };
 
         tier_counts[tier as usize] += 1;
@@ -937,6 +955,7 @@ pub fn analyze_ihc_scoring(
             nuclear_dab_od: mean_nuc_dab,
             membrane_dab_od: mem_od,
             membrane_completeness: completeness,
+            observed_sector_fraction,
             tier,
             is_positive: is_pos,
         });
@@ -945,144 +964,182 @@ pub fn analyze_ihc_scoring(
     let total_cells = cells.len();
     let positive_cell_count = cells.iter().filter(|c| c.is_positive).count();
     let positive_cell_pct = if total_cells > 0 {
-        100.0 * (positive_cell_count as f64) / (total_cells as f64)
+        Some(100.0 * (positive_cell_count as f64) / (total_cells as f64))
     } else {
-        0.0
+        None
     };
     let h_score = if total_cells > 0 {
-        100.0
-            * ((tier_counts[1] as f64)
-                + 2.0 * (tier_counts[2] as f64)
-                + 3.0 * (tier_counts[3] as f64))
-            / (total_cells as f64)
+        Some(
+            100.0
+                * ((tier_counts[1] as f64)
+                    + 2.0 * (tier_counts[2] as f64)
+                    + 3.0 * (tier_counts[3] as f64))
+                / (total_cells as f64),
+        )
     } else {
-        0.0
+        None
+    };
+
+    let (evaluable, evaluation_status) = match params.mode {
+        IhcAssayMode::PdL1 => {
+            if total_cells == 0 {
+                (false, "non_evaluable_no_cells".to_string())
+            } else if tumor_total == 0 {
+                (false, "non_evaluable_no_tumor_cells".to_string())
+            } else {
+                (true, "evaluable".to_string())
+            }
+        }
+        _ => {
+            if total_cells == 0 {
+                (false, "non_evaluable_no_cells".to_string())
+            } else {
+                (true, "evaluable".to_string())
+            }
+        }
     };
 
     let ki67_positive_pct = match params.mode {
-        IhcAssayMode::Ki67 => Some(positive_cell_pct),
+        IhcAssayMode::Ki67 => positive_cell_pct,
         _ => None,
     };
 
     let her2 = match params.mode {
         IhcAssayMode::Her2 => {
-            let denom = total_cells.max(1) as f64;
-            let pct_3 = if total_cells > 0 {
-                100.0 * (tier_counts[3] as f64) / denom
+            if total_cells == 0 {
+                Some(Her2Summary {
+                    ruo_notice: RUO_NOTICE.to_string(),
+                    evaluable: false,
+                    score: Her2Score::NonEvaluable,
+                    score_label: Her2Score::NonEvaluable.as_str().to_string(),
+                    tier_counts,
+                    pct_3plus_complete_intense: None,
+                    pct_2plus_or_higher_complete: None,
+                    pct_1plus_or_higher: None,
+                    mean_membrane_completeness_pct: None,
+                    mean_membrane_od: None,
+                })
             } else {
-                0.0
-            };
-            let pct_2p = if total_cells > 0 {
-                100.0 * ((tier_counts[2] + tier_counts[3]) as f64) / denom
-            } else {
-                0.0
-            };
-            let pct_1p = if total_cells > 0 {
-                100.0 * ((tier_counts[1] + tier_counts[2] + tier_counts[3]) as f64) / denom
-            } else {
-                0.0
-            };
-            let cutoff = params.her2_positive_cutoff_pct;
-            let score = if total_cells == 0 {
-                Her2Score::Zero
-            } else if pct_3 >= cutoff {
-                Her2Score::ThreePlus
-            } else if pct_2p >= cutoff {
-                Her2Score::TwoPlus
-            } else if pct_1p >= cutoff {
-                Her2Score::OnePlus
-            } else {
-                Her2Score::Zero
-            };
-            Some(Her2Summary {
-                ruo_notice: RUO_NOTICE.to_string(),
-                score,
-                score_label: score.as_str().to_string(),
-                tier_counts,
-                pct_3plus_complete_intense: pct_3,
-                pct_2plus_or_higher_complete: pct_2p,
-                pct_1plus_or_higher: pct_1p,
-                mean_membrane_completeness_pct: if total_cells > 0 {
-                    100.0 * sum_completeness.total() / (total_cells as f64)
+                let denom = total_cells as f64;
+                let pct_3 = 100.0 * (tier_counts[3] as f64) / denom;
+                let pct_2p = 100.0 * ((tier_counts[2] + tier_counts[3]) as f64) / denom;
+                let pct_1p =
+                    100.0 * ((tier_counts[1] + tier_counts[2] + tier_counts[3]) as f64) / denom;
+                let cutoff = params.her2_positive_cutoff_pct;
+                let score = if pct_3 >= cutoff {
+                    Her2Score::ThreePlus
+                } else if pct_2p >= cutoff {
+                    Her2Score::TwoPlus
+                } else if pct_1p >= cutoff {
+                    Her2Score::OnePlus
                 } else {
-                    0.0
-                },
-                mean_membrane_od: if total_cells > 0 {
-                    sum_mem_od.total() / (total_cells as f64)
-                } else {
-                    0.0
-                },
-            })
+                    Her2Score::Zero
+                };
+                Some(Her2Summary {
+                    ruo_notice: RUO_NOTICE.to_string(),
+                    evaluable: true,
+                    score,
+                    score_label: score.as_str().to_string(),
+                    tier_counts,
+                    pct_3plus_complete_intense: Some(pct_3),
+                    pct_2plus_or_higher_complete: Some(pct_2p),
+                    pct_1plus_or_higher: Some(pct_1p),
+                    mean_membrane_completeness_pct: Some(100.0 * sum_completeness.total() / denom),
+                    mean_membrane_od: Some(sum_mem_od.total() / denom),
+                })
+            }
         }
         _ => None,
     };
 
     let allred = match params.mode {
         IhcAssayMode::ErPrAllred => {
-            let (ps, is_s, tot) = compute_allred_scores(positive_cell_pct, tier_counts);
-            Some(AllredSummary {
-                ruo_notice: RUO_NOTICE.to_string(),
-                proportion_score: ps,
-                intensity_score: is_s,
-                total_score: tot,
-                positive_nuclear_pct: positive_cell_pct,
-                positive_research_flag: tot >= 3,
-            })
+            if let Some(pos_pct) = positive_cell_pct {
+                let (ps, is_s, tot) = compute_allred_scores(pos_pct, tier_counts);
+                Some(AllredSummary {
+                    ruo_notice: RUO_NOTICE.to_string(),
+                    evaluable: true,
+                    proportion_score: Some(ps),
+                    intensity_score: Some(is_s),
+                    total_score: Some(tot),
+                    positive_nuclear_pct: Some(pos_pct),
+                    positive_research_flag: Some(tot >= 3),
+                })
+            } else {
+                Some(AllredSummary {
+                    ruo_notice: RUO_NOTICE.to_string(),
+                    evaluable: false,
+                    proportion_score: None,
+                    intensity_score: None,
+                    total_score: None,
+                    positive_nuclear_pct: None,
+                    positive_research_flag: None,
+                })
+            }
         }
         _ => None,
     };
 
     let pdl1 = match params.mode {
         IhcAssayMode::PdL1 => {
-            let tps_pct = if tumor_total > 0 {
-                100.0 * (tumor_pos as f64) / (tumor_total as f64)
+            if tumor_total > 0 {
+                let tps_pct = 100.0 * (tumor_pos as f64) / (tumor_total as f64);
+                let cps_uncapped = 100.0 * ((tumor_pos + immune_pos) as f64) / (tumor_total as f64);
+                let cps = cps_uncapped.min(100.0);
+                Some(PdL1Summary {
+                    ruo_notice: RUO_NOTICE.to_string(),
+                    evaluable: true,
+                    total_tumor_cells: tumor_total,
+                    positive_tumor_cells: tumor_pos,
+                    total_immune_cells: immune_total,
+                    positive_immune_cells: immune_pos,
+                    tps_pct: Some(tps_pct),
+                    cps: Some(cps),
+                    cps_uncapped: Some(cps_uncapped),
+                })
             } else {
-                0.0
-            };
-            let cps_uncapped = if tumor_total > 0 {
-                100.0 * ((tumor_pos + immune_pos) as f64) / (tumor_total as f64)
-            } else {
-                0.0
-            };
-            let cps = cps_uncapped.min(100.0);
-            Some(PdL1Summary {
-                ruo_notice: RUO_NOTICE.to_string(),
-                total_tumor_cells: tumor_total,
-                positive_tumor_cells: tumor_pos,
-                total_immune_cells: immune_total,
-                positive_immune_cells: immune_pos,
-                tps_pct,
-                cps,
-                cps_uncapped,
-            })
+                Some(PdL1Summary {
+                    ruo_notice: RUO_NOTICE.to_string(),
+                    evaluable: false,
+                    total_tumor_cells: tumor_total,
+                    positive_tumor_cells: tumor_pos,
+                    total_immune_cells: immune_total,
+                    positive_immune_cells: immune_pos,
+                    tps_pct: None,
+                    cps: None,
+                    cps_uncapped: None,
+                })
+            }
         }
         _ => None,
     };
 
     let mut dig = DigestBuilder::new();
-    dig.push_str("ihc_scoring_v1");
+    dig.push_str("ihc_scoring_v2");
     dig.push_str(RUO_NOTICE);
     dig.push_u8(params.mode as u8);
+    dig.push_u8(u8::from(evaluable));
+    dig.push_str(&evaluation_status);
     dig.push_usize(width);
     dig.push_usize(height);
     dig.push_usize(tissue_area_px);
     dig.push_usize(total_cells);
     dig.push_usize(positive_cell_count);
-    dig.push_f64(positive_cell_pct);
-    dig.push_f64(h_score);
+    dig.push_f64(positive_cell_pct.unwrap_or(-1.0));
+    dig.push_f64(h_score.unwrap_or(-1.0));
     for &tc in &tier_counts {
         dig.push_usize(tc);
     }
     if let Some(h) = &her2 {
         dig.push_str(&h.score_label);
-        dig.push_f64(h.mean_membrane_completeness_pct);
+        dig.push_f64(h.mean_membrane_completeness_pct.unwrap_or(-1.0));
     }
     if let Some(a) = &allred {
-        dig.push_u8(a.total_score);
+        dig.push_u8(a.total_score.unwrap_or(255));
     }
     if let Some(p) = &pdl1 {
-        dig.push_f64(p.tps_pct);
-        dig.push_f64(p.cps);
+        dig.push_f64(p.tps_pct.unwrap_or(-1.0));
+        dig.push_f64(p.cps.unwrap_or(-1.0));
     }
 
     let valid_um_per_px = params.um_per_px.filter(|v| v.is_finite() && *v > 0.0);
@@ -1103,6 +1160,8 @@ pub fn analyze_ihc_scoring(
     Ok(IhcScoringReport {
         ruo_notice: RUO_NOTICE.to_string(),
         mode: params.mode,
+        evaluable,
+        evaluation_status,
         width,
         height,
         white_point_rgb: wp,
@@ -1225,9 +1284,6 @@ pub fn brightfield_stain_vectors(preset: BrightfieldStainPreset) -> ([[f64; 3]; 
     ([m0, m1, m2], names)
 }
 
-fn default_bf_pixel_um() -> f64 {
-    0.5
-}
 fn default_bf_tau_tissue() -> f64 {
     0.08
 }
@@ -1248,8 +1304,9 @@ pub struct BrightfieldStainParams {
     pub preset: BrightfieldStainPreset,
     #[serde(default)]
     pub area_denominator: StainAreaDenominator,
-    #[serde(default = "default_bf_pixel_um")]
-    pub pixel_size_um: f64,
+    /// Optional physical pixel calibration (`um/px`). `None` leaves physical areas/densities as `None`.
+    #[serde(default, alias = "um_per_px")]
+    pub pixel_size_um: Option<f64>,
     #[serde(default)]
     pub white_point_rgb: Option<[f64; 3]>,
     #[serde(default = "default_bf_tau_tissue")]
@@ -1268,7 +1325,7 @@ impl Default for BrightfieldStainParams {
         Self {
             preset: BrightfieldStainPreset::MassonsTrichrome,
             area_denominator: StainAreaDenominator::Tissue,
-            pixel_size_um: default_bf_pixel_um(),
+            pixel_size_um: None,
             white_point_rgb: None,
             tau_tissue_od: default_bf_tau_tissue(),
             target_od_threshold: default_bf_target_od(),
@@ -1285,8 +1342,8 @@ pub struct StainObjectRecord {
     pub centroid_x: f64,
     pub centroid_y: f64,
     pub area_px: usize,
-    pub area_um2: f64,
-    pub equivalent_diameter_um: f64,
+    pub area_um2: Option<f64>,
+    pub equivalent_diameter_um: Option<f64>,
     pub mean_target_od: f64,
     pub integrated_od: f64,
 }
@@ -1303,12 +1360,13 @@ pub struct BrightfieldStainReport {
     pub reconstruction_rmse: f64,
     pub width: usize,
     pub height: usize,
-    pub pixel_size_um: f64,
+    pub pixel_size_um: Option<f64>,
+    pub calibration_source: String,
     pub white_point_rgb: [f64; 3],
     pub tissue_area_px: usize,
     pub tissue_fraction: f64,
     pub positive_area_px: usize,
-    pub positive_area_um2: f64,
+    pub positive_area_um2: Option<f64>,
     pub positive_area_pct: f64,
     pub positive_pct_of_tissue: f64,
     pub positive_pct_of_image: f64,
@@ -1317,21 +1375,21 @@ pub struct BrightfieldStainReport {
     pub mean_counterstain_od_tissue: f64,
     /// Sum of target-stain optical density across all positive pixels.
     pub integrated_od: f64,
-    /// Integrated OD normalized per `mm^2` of tissue (or total image).
-    pub integrated_od_per_mm2: f64,
+    /// Integrated OD normalized per `mm^2` of tissue (or total image), or `None` when uncalibrated.
+    pub integrated_od_per_mm2: Option<f64>,
     /// Number of segmented positive droplets / nodules / senescent cells.
     pub positive_object_count: usize,
     /// Number of total segmented cells (for SA-beta-gal / counterstained cell assays).
     pub total_object_count: usize,
     /// Percentage of segmented cells positive for the target stain.
     pub positive_object_pct: f64,
-    pub mean_object_area_um2: f64,
+    pub mean_object_area_um2: Option<f64>,
     pub objects: Vec<StainObjectRecord>,
     pub report_sha256: String,
 }
 
 /// Quantify brightfield special stains (**Masson's Trichrome**, **Picrosirius Red**,
-/// **Oil Red O**, **Alizarin Red S**, **SA-$\beta$-gal**) via calibrated Beer–Lambert OD
+/// **Oil Red O**, **Alizarin Red S**, **SA-$\beta$-gal**) via calibrated Beer-Lambert OD
 /// color deconvolution.
 pub fn analyze_brightfield_stain(
     r: &[f32],
@@ -1344,10 +1402,12 @@ pub fn analyze_brightfield_stain(
     let n = validate_dims(width, height, r.len())?;
     validate_dims(width, height, g.len())?;
     validate_dims(width, height, b.len())?;
-    if !params.pixel_size_um.is_finite() || params.pixel_size_um <= 0.0 {
-        return Err(EngineError::InvalidInput(
-            "pixel_size_um must be finite and positive".into(),
-        ));
+    if let Some(px) = params.pixel_size_um {
+        if !px.is_finite() || px <= 0.0 {
+            return Err(EngineError::InvalidInput(
+                "pixel_size_um must be finite and positive when provided".into(),
+            ));
+        }
     }
     if !params.tau_tissue_od.is_finite()
         || params.tau_tissue_od < 0.0
@@ -1484,7 +1544,8 @@ pub fn analyze_brightfield_stain(
         }
     }
 
-    let px_area_um2 = params.pixel_size_um * params.pixel_size_um;
+    let valid_px_um = params.pixel_size_um;
+    let px_area_um2 = valid_px_um.map(|u| u * u);
     let mut objects = Vec::with_capacity(pos_obj_count);
     let mut sum_obj_area_um2 = NeumaierSum::new();
     for oid in 1..=pos_obj_count {
@@ -1492,8 +1553,10 @@ pub fn analyze_brightfield_stain(
             continue;
         }
         let a_px = obj_area[oid];
-        let a_um2 = (a_px as f64) * px_area_um2;
-        sum_obj_area_um2.add(a_um2);
+        let a_um2 = px_area_um2.map(|pa| (a_px as f64) * pa);
+        if let Some(area) = a_um2 {
+            sum_obj_area_um2.add(area);
+        }
         let integ = obj_od[oid].total();
         objects.push(StainObjectRecord {
             object_id: oid as u32,
@@ -1501,7 +1564,7 @@ pub fn analyze_brightfield_stain(
             centroid_y: obj_sy[oid].total() / (a_px as f64),
             area_px: a_px,
             area_um2: a_um2,
-            equivalent_diameter_um: 2.0 * det_sqrt(a_um2 / PI),
+            equivalent_diameter_um: a_um2.map(|area| 2.0 * det_sqrt(area / PI)),
             mean_target_od: integ / (a_px as f64),
             integrated_od: integ,
         });
@@ -1564,14 +1627,26 @@ pub fn analyze_brightfield_stain(
         StainAreaDenominator::Tissue => tissue_area_px,
         StainAreaDenominator::TotalImage => n,
     };
-    let denom_mm2 = (denom_px as f64) * px_area_um2 * 1e-6;
     let integrated_od = sum_target_pos.total();
-    let integrated_od_per_mm2 = if denom_mm2 > 0.0 {
-        integrated_od / denom_mm2
+    let integrated_od_per_mm2 = px_area_um2.and_then(|pa| {
+        let denom_mm2 = (denom_px as f64) * pa * 1e-6;
+        if denom_mm2 > 0.0 {
+            Some(integrated_od / denom_mm2)
+        } else {
+            None
+        }
+    });
+    let positive_area_um2 = px_area_um2.map(|pa| (positive_area_px as f64) * pa);
+    let mean_object_area_um2 = if valid_px_um.is_some() && !objects.is_empty() {
+        Some(sum_obj_area_um2.total() / (objects.len() as f64))
     } else {
-        0.0
+        None
     };
-    let positive_area_um2 = (positive_area_px as f64) * px_area_um2;
+    let calibration_source = if valid_px_um.is_some() {
+        "calibrated".to_string()
+    } else {
+        "uncalibrated".to_string()
+    };
 
     let mut dig = DigestBuilder::new();
     dig.push_str("brightfield_stain_v1");
@@ -1597,7 +1672,8 @@ pub fn analyze_brightfield_stain(
         reconstruction_rmse: dec.reconstruction_rmse,
         width,
         height,
-        pixel_size_um: params.pixel_size_um,
+        pixel_size_um: valid_px_um,
+        calibration_source,
         white_point_rgb: wp,
         tissue_area_px,
         tissue_fraction: (tissue_area_px as f64) / (n as f64),
@@ -1626,11 +1702,7 @@ pub fn analyze_brightfield_stain(
         positive_object_count: objects.len(),
         total_object_count,
         positive_object_pct,
-        mean_object_area_um2: if !objects.is_empty() {
-            sum_obj_area_um2.total() / (objects.len() as f64)
-        } else {
-            0.0
-        },
+        mean_object_area_um2,
         objects,
         report_sha256: dig.finish(),
     })
@@ -1658,17 +1730,8 @@ pub struct CavalieriSectionInput {
     pub point_count: usize,
 }
 
-fn default_cav_spacing_um() -> f64 {
-    50.0
-}
-fn default_cav_ap_um2() -> f64 {
-    100.0
-}
 fn default_cav_shape_factor() -> f64 {
     4.0
-}
-fn default_cav_pixel_um() -> f64 {
-    1.0
 }
 fn default_cav_grid_px() -> f64 {
     10.0
@@ -1678,15 +1741,17 @@ fn default_cav_seed() -> u64 {
 }
 
 /// Parameters for Cavalieri point-counting volume estimation & Gundersen CE (RUO).
+/// Physical geometry (`section_spacing_um`, and `area_per_point_um2` or `pixel_size_um`)
+/// must be explicitly supplied by the caller; no silent defaults are fabricated.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CavalieriParams {
     /// Distance $T$ between consecutive sampled sections in `um` (thickness * section interval).
-    #[serde(default = "default_cav_spacing_um")]
-    pub section_spacing_um: f64,
-    /// Area per grid test point $a_p$ in `um^2` (used by direct point counts; auto-computed from
+    #[serde(default)]
+    pub section_spacing_um: Option<f64>,
+    /// Area per grid test point $a_p$ in `um^2` (required by direct point counts; auto-computed from
     /// `(grid_spacing_px * pixel_size_um)^2` when running on mask stacks).
-    #[serde(default = "default_cav_ap_um2")]
-    pub area_per_point_um2: f64,
+    #[serde(default)]
+    pub area_per_point_um2: Option<f64>,
     /// Dimensionless mean shape factor $b / \sqrt{a}$ for Gundersen (1999) point-counting nugget
     /// (`2 * sqrt(pi) ~= 3.545` for circles, default `4.0`; auto-measured when mask stacks are used).
     #[serde(default = "default_cav_shape_factor")]
@@ -1694,9 +1759,9 @@ pub struct CavalieriParams {
     /// Preferred smoothness class highlighted as `selected_ce` (both `ce_m0` & `ce_m1` are always computed).
     #[serde(default)]
     pub smoothness: GundersenSmoothness,
-    /// Pixel calibration (`um/px`) for 2D mask-stack SURS grid point counting.
-    #[serde(default = "default_cav_pixel_um")]
-    pub pixel_size_um: f64,
+    /// Pixel calibration (`um/px`) required for 2D mask-stack SURS grid point counting.
+    #[serde(default, alias = "um_per_px")]
+    pub pixel_size_um: Option<f64>,
     /// Test-point grid spacing in pixels for 2D mask-stack sampling (default `10.0`).
     #[serde(default = "default_cav_grid_px")]
     pub grid_spacing_px: f64,
@@ -1708,11 +1773,11 @@ pub struct CavalieriParams {
 impl Default for CavalieriParams {
     fn default() -> Self {
         Self {
-            section_spacing_um: default_cav_spacing_um(),
-            area_per_point_um2: default_cav_ap_um2(),
+            section_spacing_um: None,
+            area_per_point_um2: None,
             shape_factor: default_cav_shape_factor(),
             smoothness: GundersenSmoothness::M1,
-            pixel_size_um: default_cav_pixel_um(),
+            pixel_size_um: None,
             grid_spacing_px: default_cav_grid_px(),
             rng_seed: default_cav_seed(),
         }
@@ -1781,10 +1846,21 @@ pub fn analyze_stereology_cavalieri(
     sections: &[CavalieriSectionInput],
     params: &CavalieriParams,
 ) -> EngineResult<CavalieriStereologyReport> {
+    let section_spacing_um = params.section_spacing_um.ok_or_else(|| {
+        EngineError::InvalidInput(
+            "section_spacing_um must be explicitly provided for Cavalieri stereology".into(),
+        )
+    })?;
+    let area_per_point_um2 = params.area_per_point_um2.ok_or_else(|| {
+        EngineError::InvalidInput(
+            "area_per_point_um2 must be explicitly provided for Cavalieri point-count stereology"
+                .into(),
+        )
+    })?;
     analyze_stereology_cavalieri_internal(
         sections,
-        params.section_spacing_um,
-        params.area_per_point_um2,
+        section_spacing_um,
+        area_per_point_um2,
         params.shape_factor,
         params.smoothness,
         None,
@@ -1947,7 +2023,18 @@ pub fn analyze_stereology_cavalieri_masks(
             actual: masks_flat.len().to_string(),
         });
     }
-    if !params.pixel_size_um.is_finite() || params.pixel_size_um <= 0.0 {
+    let section_spacing_um = params.section_spacing_um.ok_or_else(|| {
+        EngineError::InvalidInput(
+            "section_spacing_um must be explicitly provided for Cavalieri mask-stack stereology"
+                .into(),
+        )
+    })?;
+    let pixel_size_um = params.pixel_size_um.ok_or_else(|| {
+        EngineError::InvalidInput(
+            "pixel_size_um must be explicitly provided for Cavalieri mask-stack stereology".into(),
+        )
+    })?;
+    if !pixel_size_um.is_finite() || pixel_size_um <= 0.0 {
         return Err(EngineError::InvalidInput(
             "pixel_size_um must be finite and positive".into(),
         ));
@@ -1962,7 +2049,7 @@ pub fn analyze_stereology_cavalieri_masks(
     let ox = next_f64_unit(&mut rng) * params.grid_spacing_px;
     let oy = next_f64_unit(&mut rng) * params.grid_spacing_px;
     let step = params.grid_spacing_px;
-    let ap_um2 = (step * params.pixel_size_um) * (step * params.pixel_size_um);
+    let ap_um2 = (step * pixel_size_um) * (step * pixel_size_um);
 
     let mut sec_inputs = Vec::with_capacity(section_count);
     let mut shape_sum = NeumaierSum::new();
@@ -2006,7 +2093,7 @@ pub fn analyze_stereology_cavalieri_masks(
 
     analyze_stereology_cavalieri_internal(
         &sec_inputs,
-        params.section_spacing_um,
+        section_spacing_um,
         ap_um2,
         measured_shape,
         params.smoothness,

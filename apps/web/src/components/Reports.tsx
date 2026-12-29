@@ -4,6 +4,7 @@ import { JOURNAL_PRESETS, type JournalPresetId, type Reviewer2AuditReport } from
 import {
   FigureComposer,
   buildUncroppedSourceDataPackage,
+  computeOptimalScaleBar,
   computeStructuralSpliceMarkers,
   transpileRecipeToIjm,
   transpileRecipeToPython,
@@ -276,21 +277,24 @@ export function Composer({ v }: { v: Session }) {
         })),
       })
     } else {
+      const effPx = effectivePixelSize(d, s)
+      let scaleBar = undefined
+      if (effPx != null && Number.isFinite(effPx) && effPx > 0) {
+        try {
+          scaleBar = computeOptimalScaleBar(width, d.width, effPx, {
+            colorHex: '#FFFFFF',
+            fontPt: Math.max(profile.minFontPt, 7),
+            position: 'bottom_right',
+          }).scaleBar
+        } catch {
+          scaleBar = undefined
+        }
+      }
       composer.addPanel({
         panelId: 'main_panel',
         kind: d.mode === modes[4] ? 'quant_plot' : 'micrograph',
         sourceAssetId: d.fixtureId ?? d.name,
-        scaleBar: effectivePixelSize(d, s)
-          ? {
-              physicalLength: 20,
-              unit: 'um',
-              barHeightMm: 0.8,
-              position: 'bottom_right',
-              colorHex: '#FFFFFF',
-              showLabel: true,
-              fontPt: Math.max(profile.minFontPt, 7),
-            }
-          : undefined,
+        scaleBar,
       })
     }
 

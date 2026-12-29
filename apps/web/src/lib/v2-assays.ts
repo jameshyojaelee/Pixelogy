@@ -1,9 +1,15 @@
-import type {
-  ArenaZone,
-  GundersenCountingFrame,
-  StereologyObject,
+import {
+  SigCurveHandoffV1Schema,
+  type ArenaZone,
+  type EmsaResult,
+  type FrapReport,
+  type GundersenCountingFrame,
+  type IvisFluxReport,
+  type IvisRoiGeometry,
+  type SigCurveHandoffV1,
+  type StereologyObject,
 } from '@pixelogy/data'
-import { clamp, extraModes, modes, type AnyMode, type Dataset, type Samples } from './model'
+import { clamp, extraModes, modes, type AnyMode, type Dataset, type Roi, type Samples } from './model'
 
 export const RUO_NOTICE_TEXT =
   'Research Use Only: Not for Clinical Diagnosis (RUO).'
@@ -551,12 +557,22 @@ export function activeZStackF64(
   d: Dataset,
   ch: number,
   maxDim = 128,
-): { volume: Float64Array; width: number; height: number; depth: number; downsampled: boolean } {
+): {
+  volume: Float64Array
+  width: number
+  height: number
+  depth: number
+  scaleX: number
+  scaleY: number
+  downsampled: boolean
+} {
   const depth = d.planes.length
   const scale = Math.min(1, maxDim / Math.max(d.width, d.height))
   const width = Math.max(8, Math.round(d.width * scale))
   const height = Math.max(8, Math.round(d.height * scale))
-  const downsampled = width !== d.width || height !== d.height
+  const scaleX = d.width / width
+  const scaleY = d.height / height
+  const downsampled = scaleX > 1 || scaleY > 1
   const volume = new Float64Array(depth * width * height)
   for (let z = 0; z < depth; z++) {
     const slice = d.planes[z]!
@@ -570,7 +586,7 @@ export function activeZStackF64(
       }
     }
   }
-  return { volume, width, height, depth, downsampled }
+  return { volume, width, height, depth, scaleX, scaleY, downsampled }
 }
 
 /** Flatten time-lapse frames for active Z & channel into Float32Array [t * h * w + y * w + x]. */
@@ -585,6 +601,9 @@ export function activeTimeStackF32(
   frameCount: number
   width: number
   height: number
+  scaleX: number
+  scaleY: number
+  downsampled: boolean
   isDemo: boolean
   demoReason?: 'z_slices' | 'single_frame'
 } {
@@ -594,6 +613,9 @@ export function activeTimeStackF32(
     const scale = Math.min(1, maxDim / Math.max(d.width, d.height))
     const width = Math.max(8, Math.round(d.width * scale))
     const height = Math.max(8, Math.round(d.height * scale))
+    const scaleX = d.width / width
+    const scaleY = d.height / height
+    const downsampled = scaleX > 1 || scaleY > 1
     const frames = new Float32Array(frameCount * width * height)
     for (let t = 0; t < frameCount; t++) {
       const stack = tps[t]!
@@ -608,7 +630,7 @@ export function activeTimeStackF32(
         }
       }
     }
-    return { frames, frameCount, width, height, isDemo: false }
+    return { frames, frameCount, width, height, scaleX, scaleY, downsampled, isDemo: false }
   }
   // Fallback: single-timepoint 3D Z-stack -> repurpose Z slices as time frames (explicitly marked demo)
   if (d.planes.length >= 4) {
@@ -616,6 +638,9 @@ export function activeTimeStackF32(
     const scale = Math.min(1, maxDim / Math.max(d.width, d.height))
     const width = Math.max(8, Math.round(d.width * scale))
     const height = Math.max(8, Math.round(d.height * scale))
+    const scaleX = d.width / width
+    const scaleY = d.height / height
+    const downsampled = scaleX > 1 || scaleY > 1
     const frames = new Float32Array(frameCount * width * height)
     for (let t = 0; t < frameCount; t++) {
       const plane = d.planes[t]![clamp(ch, 0, d.planes[t]!.length - 1)] ?? d.planes[t]![0]!
@@ -628,13 +653,26 @@ export function activeTimeStackF32(
         }
       }
     }
-    return { frames, frameCount, width, height, isDemo: true, demoReason: 'z_slices' }
+    return {
+      frames,
+      frameCount,
+      width,
+      height,
+      scaleX,
+      scaleY,
+      downsampled,
+      isDemo: true,
+      demoReason: 'z_slices',
+    }
   }
   return {
     frames: activePlaneF32(d, z, ch),
     frameCount: 1,
     width: d.width,
     height: d.height,
+    scaleX: 1,
+    scaleY: 1,
+    downsampled: false,
     isDemo: true,
     demoReason: 'single_frame',
   }
@@ -916,4 +954,251 @@ export function buildDemoDendriteMask(): {
   // Filopodia at x=80 (long thin protrusion)
   for (let y = 35; y <= 55; y++) mask[y * width + 80] = 1
   return { mask, width, height }
+}
+
+// ---------------------------------------------------------------------------
+// ROI Geometry Helpers (IVIS & FRAP)
+// ---------------------------------------------------------------------------
+
+/** Convert a Pixelogy Studio ROI into an exact IVIS geometry spec (preserving Oval and Polygon/Freehand shapes). */
+export function roiToIvisGeometry(roi: Roi): IvisRoiGeometry {
+  if (roi.kind === 'Oval') {
+    const rx = Math.max(0.5, roi.w / 2)
+    const ry = Math.max(0.5, roi.h / 2)
+    return {
+      shape: 'ellipse',
+      cx: roi.x + rx,
+      cy: roi.y + ry,
+      rx_px: rx,
+      ry_px: ry,
+    }
+  }
+  if ((roi.kind === 'Polygon' || roi.kind === 'Freehand' || roi.kind === 'Wand') && roi.points && roi.points.length >= 3) {
+    return {
+      shape: 'polygon',
+      vertices: roi.points.map(([x, y]) => [x, y] as [number, number]),
+    }
+  }
+  return {
+    shape: 'rect',
+    x: roi.x,
+    y: roi.y,
+    width: Math.max(1, roi.w),
+    height: Math.max(1, roi.h),
+  }
+}
+
+function pointInPolygon(px: number, py: number, pts: readonly [number, number][]): boolean {
+  let inside = false
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const xi = pts[i]![0]
+    const yi = pts[i]![1]
+    const xj = pts[j]![0]
+    const yj = pts[j]![1]
+    const intersects = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi
+    if (intersects) inside = !inside
+  }
+  return inside
+}
+
+/** Rasterize a user ROI (Rectangle, Oval, Polygon, Freehand, Wand) into a binary Uint8Array mask. */
+export function rasterizeRoiMask(roi: Roi, width: number, height: number): Uint8Array {
+  const mask = new Uint8Array(width * height)
+  const x0 = clamp(Math.floor(roi.x), 0, Math.max(0, width - 1))
+  const y0 = clamp(Math.floor(roi.y), 0, Math.max(0, height - 1))
+  const x1 = clamp(Math.ceil(roi.x + roi.w), 0, width)
+  const y1 = clamp(Math.ceil(roi.y + roi.h), 0, height)
+  if (roi.kind === 'Oval') {
+    const rx = Math.max(0.5, roi.w / 2)
+    const ry = Math.max(0.5, roi.h / 2)
+    const cx = roi.x + rx
+    const cy = roi.y + ry
+    for (let y = y0; y < y1; y++) {
+      const ny = (y + 0.5 - cy) / ry
+      for (let x = x0; x < x1; x++) {
+        const nx = (x + 0.5 - cx) / rx
+        if (nx * nx + ny * ny <= 1) mask[y * width + x] = 1
+      }
+    }
+    return mask
+  }
+  if (roi.points && roi.points.length >= 3) {
+    let minX = width
+    let minY = height
+    let maxX = 0
+    let maxY = 0
+    for (const [px, py] of roi.points) {
+      if (px < minX) minX = px
+      if (py < minY) minY = py
+      if (px > maxX) maxX = px
+      if (py > maxY) maxY = py
+    }
+    const bx0 = clamp(Math.floor(minX), 0, Math.max(0, width - 1))
+    const by0 = clamp(Math.floor(minY), 0, Math.max(0, height - 1))
+    const bx1 = clamp(Math.ceil(maxX), 0, width)
+    const by1 = clamp(Math.ceil(maxY), 0, height)
+    for (let y = by0; y < by1; y++) {
+      for (let x = bx0; x < bx1; x++) {
+        if (pointInPolygon(x + 0.5, y + 0.5, roi.points)) {
+          const inHole = roi.subtractPoints?.some(
+            (hole) => hole.length >= 3 && pointInPolygon(x + 0.5, y + 0.5, hole),
+          )
+          if (!inHole) mask[y * width + x] = 1
+        }
+      }
+    }
+    return mask
+  }
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      mask[y * width + x] = 1
+    }
+  }
+  return mask
+}
+
+// ---------------------------------------------------------------------------
+// Validated SigCurveHandoffV1 Envelope Builders (EMSA, FRAP, IVIS)
+// ---------------------------------------------------------------------------
+
+function finiteOrNull(v: number | null | undefined): number | null {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null
+}
+
+function makeHandoffId(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `pixelogy-${Date.now().toString(36)}`
+}
+
+export function buildEmsaSigCurveHandoff(
+  studyTitle: string,
+  result: EmsaResult,
+): SigCurveHandoffV1 {
+  return SigCurveHandoffV1Schema.parse({
+    protocol: 'sigcurve-handoff-v1',
+    sourceApp: 'Pixelogy',
+    sourceVersion: '0.2.0',
+    handoffId: makeHandoffId(),
+    sentAt: new Date().toISOString(),
+    studyTitle: studyTitle.trim() || 'Pixelogy EMSA Binding Isotherm',
+    tables: [
+      {
+        id: 'emsa_hill_isotherm',
+        title: 'EMSA Hill Binding Isotherm',
+        yTitle: 'Bound Fraction',
+        yUnits: 'fraction',
+        kind: 'xy',
+        rowTitles: result.lanes.map((l, idx) => `Lane ${idx + 1} (${l.concentration_nm} nM)`),
+        columns: [
+          {
+            id: 'dose_nm',
+            name: 'Ligand (nM)',
+            values: result.sigcurve_dose_nm.map(finiteOrNull),
+          },
+          {
+            id: 'bound_fraction',
+            name: 'Bound Fraction',
+            values: result.sigcurve_response.map(finiteOrNull),
+          },
+          {
+            id: 'fitted_fraction',
+            name: 'Hill Fit',
+            values: result.lanes.map((l) => finiteOrNull(l.fitted_fraction)),
+          },
+        ],
+      },
+    ],
+    conditionAssignments: [],
+  })
+}
+
+export function buildFrapSigCurveHandoff(
+  studyTitle: string,
+  report: FrapReport,
+): SigCurveHandoffV1 {
+  return SigCurveHandoffV1Schema.parse({
+    protocol: 'sigcurve-handoff-v1',
+    sourceApp: 'Pixelogy',
+    sourceVersion: '0.2.0',
+    handoffId: makeHandoffId(),
+    sentAt: new Date().toISOString(),
+    studyTitle: studyTitle.trim() || 'Pixelogy FRAP Recovery',
+    tables: [
+      {
+        id: 'frap_recovery_curve',
+        title: 'FRAP Double-Normalized Recovery',
+        yTitle: 'Normalized Recovery',
+        yUnits: 'fraction',
+        kind: 'xy',
+        rowTitles: report.time_s.map((t) => `${t.toFixed(2)} s`),
+        columns: [
+          {
+            id: 'time_s',
+            name: 'Time (s)',
+            values: report.time_s.map(finiteOrNull),
+          },
+          {
+            id: 'full_scale_normalized',
+            name: 'Normalized Recovery',
+            values: report.full_scale_normalized.map(finiteOrNull),
+          },
+          {
+            id: 'fitted_curve',
+            name: 'Fitted Recovery',
+            values: report.fitted_curve.map(finiteOrNull),
+          },
+        ],
+      },
+    ],
+    conditionAssignments: [],
+  })
+}
+
+export function buildIvisSigCurveHandoff(
+  studyTitle: string,
+  report: IvisFluxReport,
+): SigCurveHandoffV1 {
+  const signalRois = report.rois.filter((r) => !r.is_background)
+  const rows = signalRois.length > 0 ? signalRois : report.rois
+  return SigCurveHandoffV1Schema.parse({
+    protocol: 'sigcurve-handoff-v1',
+    sourceApp: 'Pixelogy',
+    sourceVersion: '0.2.0',
+    handoffId: makeHandoffId(),
+    sentAt: new Date().toISOString(),
+    studyTitle: studyTitle.trim() || 'Pixelogy IVIS Photon Flux (RUO)',
+    tables: [
+      {
+        id: 'ivis_photon_flux',
+        title: 'IVIS ROI Photon Flux (RUO)',
+        yTitle: 'Total Flux',
+        yUnits: 'p/s',
+        kind: 'column',
+        rowTitles: rows.map((r) => r.label || r.id),
+        columns: [
+          {
+            id: 'total_flux_p_s',
+            name: 'Total Flux (p/s)',
+            values: rows.map((r) => finiteOrNull(r.total_flux_p_s)),
+          },
+          {
+            id: 'net_total_flux_p_s',
+            name: 'Net Total Flux (p/s)',
+            values: rows.map((r) => finiteOrNull(r.net_total_flux_p_s)),
+          },
+          {
+            id: 'average_radiance',
+            name: 'Avg Radiance (p/s/cm2/sr)',
+            values: rows.map((r) => finiteOrNull(r.average_radiance)),
+          },
+        ],
+      },
+    ],
+    conditionAssignments: rows.map((r) => ({
+      sampleName: r.label || r.id,
+      condition: r.group || (r.is_background ? 'Background' : 'Target'),
+      donor: r.label || r.id,
+    })),
+  })
 }

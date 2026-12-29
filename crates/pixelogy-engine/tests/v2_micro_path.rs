@@ -1012,10 +1012,11 @@ fn ihc_scoring_ki67_her2_allred_pdl1_and_mandatory_ruo() {
     assert_eq!(allred_rep.ruo_notice, RUO_NOTICE);
     let allred = allred_rep.allred.as_ref().unwrap();
     assert_eq!(allred.ruo_notice, RUO_NOTICE);
-    assert_eq!(allred.proportion_score, 5);
-    assert_eq!(allred.intensity_score, 2);
-    assert_eq!(allred.total_score, 7);
-    assert!(allred.positive_research_flag);
+    assert_eq!(allred.proportion_score, Some(5));
+    assert_eq!(allred.intensity_score, Some(2));
+    assert_eq!(allred.total_score, Some(7));
+    assert_eq!(allred.positive_research_flag, Some(true));
+    assert!(allred.evaluable);
 
     // --- Part C: HER2 Membrane Scoring (0, 1+, 2+, 3+ across 4 slides) ---
     let her2_cases = [
@@ -1078,9 +1079,13 @@ fn ihc_scoring_ki67_her2_allred_pdl1_and_mandatory_ruo() {
         let hs = rep.her2.as_ref().unwrap();
         assert_eq!(hs.ruo_notice, RUO_NOTICE);
         assert_eq!(
-            hs.score, expected_score,
+            hs.score,
+            expected_score,
             "HER2 expected {:?}, got {:?} (tiers={:?}, comp={:.1}%)",
-            expected_score, hs.score, hs.tier_counts, hs.mean_membrane_completeness_pct
+            expected_score,
+            hs.score,
+            hs.tier_counts,
+            hs.mean_membrane_completeness_pct.unwrap_or(0.0)
         );
     }
 
@@ -1153,8 +1158,9 @@ fn ihc_scoring_ki67_her2_allred_pdl1_and_mandatory_ruo() {
         assert_eq!(ps.positive_tumor_cells, 4);
         assert_eq!(ps.total_immune_cells, 8);
         assert_eq!(ps.positive_immune_cells, 3);
-        assert!(det_fabs(ps.tps_pct - 40.0) < 1e-6);
-        assert!(det_fabs(ps.cps - 70.0) < 1e-6);
+        assert!(ps.evaluable);
+        assert!(det_fabs(ps.tps_pct.unwrap() - 40.0) < 1e-6);
+        assert!(det_fabs(ps.cps.unwrap() - 70.0) < 1e-6);
     }
 }
 
@@ -1382,8 +1388,8 @@ fn stereology_cavalieri_volume_and_gundersen_ce_exact() {
         })
         .collect();
     let params = CavalieriParams {
-        section_spacing_um: 40.0,
-        area_per_point_um2: 250.0,
+        section_spacing_um: Some(40.0),
+        area_per_point_um2: Some(250.0),
         shape_factor: 4.0,
         smoothness: GundersenSmoothness::M1,
         ..CavalieriParams::default()
@@ -1441,8 +1447,8 @@ fn stereology_cavalieri_volume_and_gundersen_ce_exact() {
         mw,
         mh,
         &CavalieriParams {
-            section_spacing_um: t_um,
-            pixel_size_um: 1.0,
+            section_spacing_um: Some(t_um),
+            pixel_size_um: Some(1.0),
             grid_spacing_px: 5.0,
             rng_seed: 777,
             smoothness: GundersenSmoothness::M1,
@@ -1858,8 +1864,8 @@ fn native_wasm_golden_sha256_parity_fixtures() {
     let cav_rep = analyze_stereology_cavalieri(
         &cav_sections,
         &CavalieriParams {
-            section_spacing_um: 50.0,
-            area_per_point_um2: 100.0,
+            section_spacing_um: Some(50.0),
+            area_per_point_um2: Some(100.0),
             shape_factor: 4.0,
             smoothness: GundersenSmoothness::M1,
             ..CavalieriParams::default()

@@ -8,7 +8,7 @@ import {
 import type { PrivacyTier } from '@pixelogy/data'
 import { analyzeDocumentWasm, openSource, runAuditWithWasm } from './data'
 import { audit, quantify } from './measure'
-import { initial, modes, type AnyMode, type Dataset, type Mode } from './model'
+import { initial, effectivePixelSize, modes, type AnyMode, type Dataset, type Mode } from './model'
 
 export interface BatchFileRow {
   id: string
@@ -82,8 +82,10 @@ function extractPrimaryMetric(
     return { label: 'Colonies', value: String(total), numeric: total }
   }
   if (wasmSnap.spheroid) {
+    const effPx = effectivePixelSize(ds)
     const d = wasmSnap.spheroid.equiv_diameter_um
-    return { label: 'Spheroid Ø', value: `${d.toFixed(1)} µm`, numeric: d }
+    const unit = effPx != null ? 'µm' : 'px'
+    return { label: `Spheroid Ø (${unit})`, value: `${d.toFixed(1)} ${unit}`, numeric: d }
   }
   const cols = Number(measures['Colonies'] ?? 'NaN')
   return {

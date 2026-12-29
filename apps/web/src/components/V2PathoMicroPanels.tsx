@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   runBrightfieldStainWasm,
   runColonyScreeningGfpWasm,
@@ -56,8 +56,17 @@ export function IhcScoringPanel({ v }: { v: Session }) {
   const [report, setReport] = useState<IhcScoringReport | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  useEffect(() => {
+    reqRef.current++
+    setReport(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, v.ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
@@ -68,13 +77,19 @@ export function IhcScoringPanel({ v }: { v: Session }) {
           tier_1_od: s.tiers[0],
           tier_2_od: s.tiers[1],
           tier_3_od: s.tiers[2],
+          um_per_px: effectivePixelSize(d, s) ?? null,
         },
       })
+      if (reqRef.current !== ticket) return
       setReport(rep)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -109,26 +124,60 @@ export function IhcScoringPanel({ v }: { v: Session }) {
           <MetricGrid
             items={[
               ['Cells', String(report.total_cells)],
-              ['H-Score', fmt(report.h_score, 1)],
+              ['H-Score', fmt(report.h_score as number | null | undefined, 1)],
               ...(report.ki67_positive_pct != null
                 ? [['Ki-67 Pos %', `${fmt(report.ki67_positive_pct, 1)}%`] as [string, string]]
-                : []),
+                : report.mode === 'ki67'
+                  ? [['Ki-67 Pos %', 'Non-evaluable'] as [string, string]]
+                  : []),
               ...(report.her2
                 ? [
-                    ['HER2 Score', report.her2.score] as [string, string],
-                    ['Membrane %', `${fmt(report.her2.mean_membrane_completeness_pct, 1)}%`] as [string, string],
+                    [
+                      'HER2 Score',
+                      (report.her2.score as string) === 'non_evaluable'
+                        ? 'Non-evaluable'
+                        : report.her2.score,
+                    ] as [string, string],
+                    [
+                      'Membrane %',
+                      (report.her2.mean_membrane_completeness_pct as number | null | undefined) != null
+                        ? `${fmt(report.her2.mean_membrane_completeness_pct, 1)}%`
+                        : 'N/A',
+                    ] as [string, string],
                   ]
                 : []),
               ...(report.allred
-                ? [['Allred Score', `${report.allred.total_score} / 8 (P${report.allred.proportion_score}+I${report.allred.intensity_score})`] as [string, string]]
+                ? [
+                    [
+                      'Allred Score',
+                      (report.allred.total_score as number | null | undefined) != null
+                        ? `${report.allred.total_score} / 8 (P${report.allred.proportion_score}+I${report.allred.intensity_score})`
+                        : 'Non-evaluable',
+                    ] as [string, string],
+                  ]
                 : []),
               ...(report.pdl1
                 ? [
-                    ['PD-L1 TPS', `${fmt(report.pdl1.tps_pct, 1)}%`] as [string, string],
-                    ['PD-L1 CPS', fmt(report.pdl1.cps, 1)] as [string, string],
+                    [
+                      'PD-L1 TPS',
+                      (report.pdl1.tps_pct as number | null | undefined) != null
+                        ? `${fmt(report.pdl1.tps_pct, 1)}%`
+                        : 'Non-evaluable',
+                    ] as [string, string],
+                    [
+                      'PD-L1 CPS',
+                      (report.pdl1.cps as number | null | undefined) != null
+                        ? fmt(report.pdl1.cps, 1)
+                        : 'Non-evaluable',
+                    ] as [string, string],
                   ]
                 : []),
-              ['Pos %', `${fmt(report.positive_cell_pct, 1)}%`],
+              [
+                'Pos %',
+                (report.positive_cell_pct as number | null | undefined) != null
+                  ? `${fmt(report.positive_cell_pct, 1)}%`
+                  : 'N/A',
+              ],
             ]}
           />
           <button
@@ -154,8 +203,19 @@ export function BrightfieldStainsPanel({ v }: { v: Session }) {
   const [report, setReport] = useState<BrightfieldStainReport | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  const effPx = effectivePixelSize(d, s)
+
+  useEffect(() => {
+    reqRef.current++
+    setReport(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, v.ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
@@ -163,16 +223,23 @@ export function BrightfieldStainsPanel({ v }: { v: Session }) {
       const rep = await runBrightfieldStainWasm(r, g, b, d.width, d.height, {
         preset,
         area_denominator: denom,
-        pixel_size_um: effectivePixelSize(d, s) ?? 0.5,
+        pixel_size_um: effPx ?? undefined,
         target_od_threshold: odThresh,
       })
+      if (reqRef.current !== ticket) return
       setReport(rep)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
+
+  const iodPerMm2 = report?.integrated_od_per_mm2 as number | null | undefined
 
   return (
     <div className="stack" data-testid="brightfield-stains-panel">
@@ -198,6 +265,9 @@ export function BrightfieldStainsPanel({ v }: { v: Session }) {
         </select>
       </label>
       <Slider name="Target OD" min={0.05} max={0.8} step={0.01} value={odThresh} set={setOdThresh} />
+      {effPx == null && (
+        <small className="amber">Uncalibrated image: reporting % area and raw OD (set scale via Line ROI for mm² density).</small>
+      )}
       <button type="button" className="primary" disabled={busy} onClick={() => void run()}>
         <Play size={13} /> {busy ? 'Deconvolving Stain…' : 'Quantify Brightfield Stain (WASM)'}
       </button>
@@ -207,7 +277,10 @@ export function BrightfieldStainsPanel({ v }: { v: Session }) {
           items={[
             ['Positive %', `${fmt(report.positive_area_pct, 2)}%`],
             ['Target OD', fmt(report.mean_target_od_positive, 3)],
-            ['IOD / mm²', fmt(report.integrated_od_per_mm2, 1)],
+            [
+              iodPerMm2 != null ? 'IOD / mm²' : 'Raw IOD',
+              iodPerMm2 != null ? fmt(iodPerMm2, 1) : fmt(report.integrated_od, 1),
+            ],
             ['Objects', String(report.positive_object_count)],
           ]}
         />
@@ -259,7 +332,9 @@ export function StereologyPanel({ v }: { v: Session }) {
   const [usedDemoFallback, setUsedDemoFallback] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
 
+  const effPx = effectivePixelSize(d, s)
   const is2DStack = d.planes.length <= 1
 
   const detectedObjects = useMemo(() => {
@@ -275,11 +350,16 @@ export function StereologyPanel({ v }: { v: Session }) {
   }, [v.wasmSnap?.histology?.nucleiLabels, v.wasmSnap?.cellTable, v.wasmSnap?.segmentation?.nucleiLabels, segmentedObjects, d.width, d.height])
 
   useEffect(() => {
+    reqRef.current++
+    setCavalieri(null)
+    setFractionator(null)
     setSegmentedObjects(null)
     setUsedDemoFallback(false)
-  }, [d, s.z])
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, v.ch])
 
-  // Publish live Stereology Point / Counting Frame Grid Overlay onto the viewport!
+  // Publish live Stereology Point / Counting Frame Grid Overlay onto the viewport (never inject synthetic points unless demo is explicitly active).
   useEffect(() => {
     const tissueMask = v.wasmSnap?.histology?.tissueMask
     if (stereoMode === 'cavalieri') {
@@ -298,7 +378,9 @@ export function StereologyPanel({ v }: { v: Session }) {
       }))
     } else {
       const frames = buildStereologyFrames(d.width, d.height, 3, 3, 0.48)
-      const objects = detectedObjects ?? buildDemoStereologyObjects(d.width, d.height)
+      const objects = usedDemoFallback
+        ? buildDemoStereologyObjects(d.width, d.height)
+        : (detectedObjects ?? [])
       setAdvancedOverlay((prev) => ({
         ...prev,
         stereology: {
@@ -313,7 +395,7 @@ export function StereologyPanel({ v }: { v: Session }) {
         },
       }))
     }
-  }, [stereoMode, gridSpacingPx, cavalieri, d.width, d.height, v.wasmSnap?.histology?.tissueMask, detectedObjects, setAdvancedOverlay])
+  }, [stereoMode, gridSpacingPx, cavalieri, d.width, d.height, v.wasmSnap?.histology?.tissueMask, detectedObjects, usedDemoFallback, setAdvancedOverlay])
 
   useEffect(() => {
     return () => {
@@ -321,12 +403,43 @@ export function StereologyPanel({ v }: { v: Session }) {
     }
   }, [setAdvancedOverlay])
 
-  async function run() {
+  async function run(forceDemo = false) {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
-      const pxUm = effectivePixelSize(d, s) ?? 0.5
       if (stereoMode === 'cavalieri') {
+        if (forceDemo) {
+          const w = 64
+          const h = 64
+          const sections = 6
+          const flat = new Uint8Array(sections * w * h)
+          for (let k = 0; k < sections; k++) {
+            const z = (k - 2.5) * 8
+            const r2 = Math.max(0, 24 * 24 - z * z)
+            for (let y = 0; y < h; y++) {
+              for (let x = 0; x < w; x++) {
+                if ((x - 32) ** 2 + (y - 32) ** 2 <= r2) flat[k * w * h + y * w + x] = 1
+              }
+            }
+          }
+          const rep = await runStereologyCavalieriMasksWasm(flat, sections, w, h, {
+            section_spacing_um: sectionSpacingUm,
+            pixel_size_um: 1.0,
+            grid_spacing_px: Math.min(gridSpacingPx, 12),
+            smoothness,
+            rng_seed: 42,
+          })
+          if (reqRef.current !== ticket) return
+          setUsedDemoFallback(true)
+          setCavalieri(rep)
+          return
+        }
+        if (effPx == null) {
+          throw Error(
+            'Cavalieri stereology requires calibrated pixel size (set scale via Line ROI) to compute physical volume (mm³).',
+          )
+        }
         const w = d.width
         const h = d.height
         const tissue = v.wasmSnap?.histology?.tissueMask
@@ -347,35 +460,46 @@ export function StereologyPanel({ v }: { v: Session }) {
         }
         const rep = await runStereologyCavalieriMasksWasm(flat, sections, w, h, {
           section_spacing_um: sectionSpacingUm,
-          pixel_size_um: pxUm,
+          pixel_size_um: effPx,
           grid_spacing_px: gridSpacingPx,
           smoothness,
           rng_seed: 42,
         })
+        if (reqRef.current !== ticket) return
+        setUsedDemoFallback(false)
         setCavalieri(rep)
       } else {
         const frames = buildStereologyFrames(d.width, d.height, 3, 3, 0.48)
+        if (forceDemo) {
+          const demoObjects = buildDemoStereologyObjects(d.width, d.height)
+          const rep = await runStereologyFractionatorWasm(
+            [
+              { section_index: 0, frames, objects: demoObjects },
+              { section_index: 1, frames, objects: demoObjects },
+              { section_index: 2, frames, objects: demoObjects },
+            ],
+            { ssf: 0.1, asf: 0.23, hsf: 0.8, smoothness },
+          )
+          if (reqRef.current !== ticket) return
+          setUsedDemoFallback(true)
+          setFractionator(rep)
+          return
+        }
         let objects = detectedObjects
         if (!objects || objects.length === 0) {
-          try {
-            const hPlane = v.wasmSnap?.histology?.stain1Od ?? activePlaneF32(d, s.z, 0)
-            const seg = await runSegmentationWasm(hPlane, d.width, d.height, {
-              compute_cytoplasm_rings: false,
-              pixel_size_um: pxUm,
-              watershed: { min_area_px: 8, threshold_method: 'otsu', manual_threshold: null },
-            })
-            const centroids = extractLabelCentroids(seg.nucleiLabels, d.width, d.height)
-            if (centroids.length > 0) {
-              objects = centroids
-              setSegmentedObjects(centroids)
-            }
-          } catch {
-            // Fall through to synthetic demo fallback with explicit badge
-          }
+          const hPlane = v.wasmSnap?.histology?.stain1Od ?? activePlaneF32(d, s.z, 0)
+          const seg = await runSegmentationWasm(hPlane, d.width, d.height, {
+            compute_cytoplasm_rings: false,
+            pixel_size_um: effPx ?? 1.0,
+            watershed: { min_area_px: 8, threshold_method: 'otsu', manual_threshold: null },
+          })
+          if (reqRef.current !== ticket) return
+          const centroids = extractLabelCentroids(seg.nucleiLabels, d.width, d.height)
+          objects = centroids
+          setSegmentedObjects(centroids)
         }
-        const isSynthetic = !objects || objects.length === 0
-        setUsedDemoFallback(isSynthetic)
-        const finalObjects = isSynthetic ? buildDemoStereologyObjects(d.width, d.height) : objects!
+        setUsedDemoFallback(false)
+        const finalObjects = objects ?? []
         const rep = await runStereologyFractionatorWasm(
           [
             { section_index: 0, frames, objects: finalObjects },
@@ -384,17 +508,22 @@ export function StereologyPanel({ v }: { v: Session }) {
           ],
           { ssf: 0.1, asf: 0.23, hsf: 0.8, smoothness },
         )
+        if (reqRef.current !== ticket) return
         setFractionator(rep)
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
   const cavalieri2DAreaMm2 =
-    cavalieri && is2DStack
+    cavalieri && is2DStack && !usedDemoFallback
       ? (cavalieri.total_points * cavalieri.area_per_point_um2) / (5 * 1e6)
       : null
 
@@ -404,14 +533,20 @@ export function StereologyPanel({ v }: { v: Session }) {
         <button
           type="button"
           className={stereoMode === 'cavalieri' ? 'active' : ''}
-          onClick={() => setStereoMode('cavalieri')}
+          onClick={() => {
+            setStereoMode('cavalieri')
+            setUsedDemoFallback(false)
+          }}
         >
           Cavalieri Grid
         </button>
         <button
           type="button"
           className={stereoMode === 'fractionator' ? 'active' : ''}
-          onClick={() => setStereoMode('fractionator')}
+          onClick={() => {
+            setStereoMode('fractionator')
+            setUsedDemoFallback(false)
+          }}
         >
           Fractionator
         </button>
@@ -434,50 +569,80 @@ export function StereologyPanel({ v }: { v: Session }) {
           <option value="m0">Rough (m = 0)</option>
         </select>
       </label>
-      <button type="button" className="primary" disabled={busy} onClick={() => void run()}>
-        <Play size={13} /> {busy ? 'Estimating Stereology…' : 'Run Unbiased Stereology (WASM)'}
-      </button>
-      {stereoMode === 'cavalieri' && is2DStack && (
+      <div className="row">
+        <button type="button" className="primary grow" disabled={busy} onClick={() => void run(false)}>
+          <Play size={13} /> {busy ? 'Estimating Stereology…' : 'Run Unbiased Stereology (WASM)'}
+        </button>
+        <button type="button" className="secondary" disabled={busy} onClick={() => void run(true)}>
+          Run Synthetic Demo
+        </button>
+      </div>
+      {usedDemoFallback && (
+        <DemoInputBadge label="DEMO (Synthetic): deterministic stereology phantom (not measured from active image)" />
+      )}
+      {!usedDemoFallback && stereoMode === 'cavalieri' && is2DStack && (
         <DemoInputBadge label="2D single-section image: 3D Cavalieri volume extrapolated from 5 identical virtual sections (2D area shown below)" />
       )}
-      {stereoMode === 'fractionator' && (
-        <DemoInputBadge
-          label={
-            usedDemoFallback || !detectedObjects
-              ? 'Synthetic fallback objects cloned across 3 virtual sections with default ssf=0.1, asf=0.23, hsf=0.8'
-              : 'Optical Fractionator clones the active 2D slice 3x with default sampling fractions (ssf=0.1, asf=0.23, hsf=0.8)'
-          }
-        />
+      {!usedDemoFallback && stereoMode === 'fractionator' && (
+        <DemoInputBadge label="Optical Fractionator clones the active 2D slice 3x with default sampling fractions (ssf=0.1, asf=0.23, hsf=0.8)" />
       )}
       {error && <small className="danger">{error}</small>}
       {stereoMode === 'cavalieri' && cavalieri && (
-        <MetricGrid
-          items={
-            is2DStack && cavalieri2DAreaMm2 != null
-              ? [
-                  ['2D Area (mm²)', fmt(cavalieri2DAreaMm2, 4)],
-                  ['Extrapol. Vol (mm³)', fmt(cavalieri.estimated_volume_mm3, 4)],
-                  ['Points / Sect', String(Math.round(cavalieri.total_points / 5))],
-                  ['Gundersen CE (2D)', fmt(cavalieri.selected_ce, 4)],
-                ]
-              : [
-                  ['Volume (mm³)', fmt(cavalieri.estimated_volume_mm3, 4)],
-                  ['Total Points', String(cavalieri.total_points)],
-                  ['Gundersen CE', fmt(cavalieri.selected_ce, 4)],
-                  ['Area/pt (µm²)', fmt(cavalieri.area_per_point_um2, 1)],
-                ]
-          }
-        />
+        <>
+          <MetricGrid
+            items={
+              is2DStack && !usedDemoFallback && cavalieri2DAreaMm2 != null
+                ? [
+                    ['2D Area (mm²)', fmt(cavalieri2DAreaMm2, 4)],
+                    ['Extrapol. Vol (mm³)', fmt(cavalieri.estimated_volume_mm3, 4)],
+                    ['Points / Sect', String(Math.round(cavalieri.total_points / 5))],
+                    ['Gundersen CE (2D)', fmt(cavalieri.selected_ce, 4)],
+                  ]
+                : [
+                    ['Volume (mm³)', fmt(cavalieri.estimated_volume_mm3, 4)],
+                    ['Total Points', String(cavalieri.total_points)],
+                    ['Gundersen CE', fmt(cavalieri.selected_ce, 4)],
+                    ['Area/pt (µm²)', fmt(cavalieri.area_per_point_um2, 1)],
+                  ]
+            }
+          />
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => {
+              download(
+                usedDemoFallback ? 'pixelogy-cavalieri-demo.json' : 'pixelogy-cavalieri-ruo.json',
+                JSON.stringify({ synthetic: usedDemoFallback, report: cavalieri }, null, 2),
+              )
+            }}
+          >
+            <Download size={13} /> Export Cavalieri JSON
+          </button>
+        </>
       )}
       {stereoMode === 'fractionator' && fractionator && (
-        <MetricGrid
-          items={[
-            ['Est. Total N', fmt(fractionator.estimated_total_n, 0)],
-            ['Counted Q⁻', String(fractionator.total_counted_q)],
-            ['Forbidden Excl', String(fractionator.excluded_by_forbidden_line)],
-            ['Gundersen CE', fmt(fractionator.selected_ce, 4)],
-          ]}
-        />
+        <>
+          <MetricGrid
+            items={[
+              ['Est. Total N', fmt(fractionator.estimated_total_n, 0)],
+              ['Counted Q⁻', String(fractionator.total_counted_q)],
+              ['Forbidden Excl', String(fractionator.excluded_by_forbidden_line)],
+              ['Gundersen CE', fmt(fractionator.selected_ce, 4)],
+            ]}
+          />
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => {
+              download(
+                usedDemoFallback ? 'pixelogy-fractionator-demo.json' : 'pixelogy-fractionator-ruo.json',
+                JSON.stringify({ synthetic: usedDemoFallback, report: fractionator }, null, 2),
+              )
+            }}
+          >
+            <Download size={13} /> Export Fractionator JSON
+          </button>
+        </>
       )}
     </div>
   )
@@ -494,8 +659,17 @@ export function KirbyBauerPanel({ v }: { v: Session }) {
   const [report, setReport] = useState<KirbyBauerReport | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  useEffect(() => {
+    reqRef.current++
+    setReport(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
@@ -506,11 +680,16 @@ export function KirbyBauerPanel({ v }: { v: Session }) {
         halo_mode: 'auto',
         default_breakpoints: { resistant_max_mm: 14, susceptible_min_mm: 18 },
       })
+      if (reqRef.current !== ticket) return
       setReport(rep)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -556,8 +735,17 @@ export function ViralPlaquePanel({ v }: { v: Session }) {
   const [report, setReport] = useState<ViralPlaqueReport | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  useEffect(() => {
+    reqRef.current++
+    setReport(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
@@ -567,11 +755,16 @@ export function ViralPlaquePanel({ v }: { v: Session }) {
         single_dish_dilution_fraction: 10 ** -dilutionExp,
         single_dish_inoculum_volume_ml: inoculumMl,
       })
+      if (reqRef.current !== ticket) return
       setReport(rep)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -628,8 +821,17 @@ export function BlueWhiteGfpPanel({ v }: { v: Session }) {
   const [report, setReport] = useState<ColonyScreeningReport | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  useEffect(() => {
+    reqRef.current++
+    setReport(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, v.ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
@@ -642,11 +844,16 @@ export function BlueWhiteGfpPanel({ v }: { v: Session }) {
         const gfp = activePlaneF32(d, s.z, d.names.length > 1 ? 1 : 0)
         rep = await runColonyScreeningGfpWasm(total, gfp, d.width, d.height)
       }
+      if (reqRef.current !== ticket) return
       setReport(rep)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -699,8 +906,19 @@ export function EliSpotPanel({ v }: { v: Session }) {
   const [report, setReport] = useState<EliSpotReport | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  const effPx = effectivePixelSize(d, s)
+
+  useEffect(() => {
+    reqRef.current++
+    setReport(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, v.ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
@@ -712,13 +930,18 @@ export function EliSpotPanel({ v }: { v: Session }) {
       const rep = await runEliSpotWasm(channels, d.width, d.height, {
         mode,
         default_cells_seeded: seeded,
-        pixel_size_um: effectivePixelSize(d, s) ?? 5.0,
+        pixel_size_um: effPx ?? 1.0,
       })
+      if (reqRef.current !== ticket) return
       setReport(rep)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -774,8 +997,17 @@ export function HemocytometerPanel({ v }: { v: Session }) {
   const [report, setReport] = useState<HemocytometerReport | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  useEffect(() => {
+    reqRef.current++
+    setReport(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, v.ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
@@ -785,11 +1017,16 @@ export function HemocytometerPanel({ v }: { v: Session }) {
         chamber_depth_mm: 0.1,
         square_side_mm: 1.0,
       })
+      if (reqRef.current !== ticket) return
       setReport(rep)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -820,27 +1057,46 @@ export function TranswellPanel({ v }: { v: Session }) {
   const [report, setReport] = useState<TranswellInvasionReport | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  const effPx = effectivePixelSize(d, s)
+
+  useEffect(() => {
+    reqRef.current++
+    setReport(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
       const plane = activePlaneF32(d, s.z, ch)
       const rep = await runTranswellInvasionWasm(plane, d.width, d.height, {
-        pixel_size_um: effectivePixelSize(d, s) ?? 1.0,
+        pixel_size_um: effPx ?? 1.0,
         pore_diameter_um: poreUm,
       })
+      if (reqRef.current !== ticket) return
       setReport(rep)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
   return (
     <div className="stack" data-testid="transwell-panel">
-      <Slider name="Pore Ø (µm)" min={3} max={12} step={1} value={poreUm} set={setPoreUm} />
+      <Slider name={effPx != null ? 'Pore Ø (µm)' : 'Pore Ø (px)'} min={3} max={12} step={1} value={poreUm} set={setPoreUm} />
+      {effPx == null && (
+        <small className="amber">Uncalibrated image: cells/mm² density requires pixel calibration (set scale via Line ROI).</small>
+      )}
       <button type="button" className="primary" disabled={busy} onClick={() => void run()}>
         <Play size={13} /> {busy ? 'Analyzing Invasion…' : 'Run Transwell Invasion (WASM)'}
       </button>
@@ -850,7 +1106,7 @@ export function TranswellPanel({ v }: { v: Session }) {
           items={[
             ['Invading Cells', String(report.invading_cell_count)],
             ['Rejected Pores', String(report.rejected_pore_count)],
-            ['Cells / mm²', fmt(report.invading_cells_per_mm2, 1)],
+            ['Cells / mm²', effPx != null ? fmt(report.invading_cells_per_mm2, 1) : 'Uncalibrated'],
             ['Invading Area', `${fmt(report.invading_area_pct, 2)}%`],
           ]}
         />
@@ -866,36 +1122,58 @@ export function OrganoidPanel({ v }: { v: Session }) {
   const [usedProxyPi, setUsedProxyPi] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  const effPx = effectivePixelSize(d, s)
+  const lenUnit = effPx != null ? 'µm' : 'px'
+
+  useEffect(() => {
+    reqRef.current++
+    setReport(null)
+    setUsedProxyPi(false)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, v.ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
       const calcein = activePlaneF32(d, s.z, 0)
       let pi: Float32Array
+      let proxyFlag = false
       if (d.names.length >= 2) {
         pi = activePlaneF32(d, s.z, 1)
-        setUsedProxyPi(false)
       } else {
         // Invert single channel as dark-core proxy when only 1 channel is open
         const mx = calcein.reduce((m, val) => (val > m ? val : m), 1)
         pi = Float32Array.from(calcein, (val) => Math.max(0, mx - val))
-        setUsedProxyPi(true)
+        proxyFlag = true
       }
       const rep = await runOrganoidViabilityWasm(calcein, pi, d.width, d.height, {
-        params: { pixel_size_um: effectivePixelSize(d, s) ?? 2.0, num_radial_bins: bins },
+        params: { pixel_size_um: effPx ?? 1.0, num_radial_bins: bins },
       })
+      if (reqRef.current !== ticket) return
+      setUsedProxyPi(proxyFlag)
       setReport(rep)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
   return (
     <div className="stack" data-testid="organoid-panel">
       <Slider name="Radial bins" min={5} max={24} value={bins} set={setBins} />
+      {effPx == null && (
+        <small className="amber">Uncalibrated image: diameters reported in px (set scale via Line ROI for µm).</small>
+      )}
       <button type="button" className="primary" disabled={busy} onClick={() => void run()}>
         <Play size={13} /> {busy ? 'Profiling Organoid…' : 'Run Organoid Core–Shell (WASM)'}
       </button>
@@ -908,8 +1186,8 @@ export function OrganoidPanel({ v }: { v: Session }) {
           <MetricGrid
             items={[
               ['Viability %', `${fmt(report.overall_viability_pct, 1)}%`],
-              ['Diameter (µm)', fmt(report.diameter_um, 1)],
-              ['Necrotic Core', `${fmt(report.necrotic_core_diameter_um, 1)} µm`],
+              [`Diameter (${lenUnit})`, fmt(report.diameter_um, 1)],
+              ['Necrotic Core', `${fmt(report.necrotic_core_diameter_um, 1)} ${lenUnit}`],
               ['Core/Shell', fmt(report.core_shell_ratio, 2)],
             ]}
           />

@@ -94,6 +94,10 @@ pub struct HistologyParams {
     /// Optional cytoplasmic/membranous ring width in pixels around segmented nuclei (`0` = nuclear only).
     #[serde(default)]
     pub cytoplasm_ring_px: usize,
+    /// When true, segment nuclei strictly from stain 1 (Hematoxylin) so membranous/cytoplasmic DAB
+    /// staining is never mistaken for nuclear objects.
+    #[serde(default, alias = "membranous_hematoxylin_only")]
+    pub nuclear_channel_only: bool,
     /// Optional physical pixel size in µm/px (`None` = uncalibrated; physical mm² & density stay `None`).
     #[serde(default, alias = "pixel_size_um")]
     pub um_per_px: Option<f64>,
@@ -112,6 +116,7 @@ impl Default for HistologyParams {
             min_nucleus_area_px: default_min_nuc_area(),
             nuclei_h_maxima_h: default_h_max(),
             cytoplasm_ring_px: 0,
+            nuclear_channel_only: false,
             um_per_px: None,
         }
     }
@@ -702,11 +707,15 @@ pub fn analyze_histology_rgb(
         let mut nuc_tissue_vals = Vec::with_capacity(tissue_area_px);
         for i in 0..n {
             if tissue_bool[i] {
-                let v = match params.preset {
-                    StainPreset::HDab | StainPreset::HAec => {
-                        stain1_f64[i].max(dec.stain2_od[i] as f64)
+                let v = if params.nuclear_channel_only {
+                    stain1_f64[i]
+                } else {
+                    match params.preset {
+                        StainPreset::HDab | StainPreset::HAec => {
+                            stain1_f64[i].max(dec.stain2_od[i] as f64)
+                        }
+                        _ => stain1_f64[i],
                     }
-                    _ => stain1_f64[i],
                 };
                 nuc_signal[i] = v;
                 nuc_tissue_vals.push(v);
@@ -1131,5 +1140,61 @@ mod tests {
         .unwrap();
         assert_eq!(ihc_cal.um_per_px, Some(0.5));
         assert!(ihc_cal.tissue_area_mm2.unwrap() > 0.0);
+    }
+
+    #[test]
+    fn test_nuclear_channel_only_prevents_membranous_dab_false_nuclei() {
+        let w = 64usize;
+        let h = 64usize;
+        let (cols, _) = stain_vectors(StainPreset::HDab);
+        let wp = [248.0, 248.0, 248.0];
+        let mut r = vec![wp[0]; w * h];
+        let mut g = vec![wp[1]; w * h];
+        let mut b = vec![wp[2]; w * h];
+
+        // Tissue region with 1 real Hematoxylin nucleus at (20, 32) and 1 pure DAB membranous deposit at (46, 32)
+        for y in 8..56 {
+            for x in 8..56 {
+                let d_nuc = det_hypot((x as f64) - 20.0, (y as f64) - 32.0);
+                let d_dab = det_hypot((x as f64) - 46.0, (y as f64) - 32.0);
+                let mut h_od = 0.08;
+                let mut dab_od = 0.01;
+                if d_nuc <= 5.0 {
+                    h_od = 0.65;
+                } else if d_dab <= 5.0 {
+                    dab_od = 0.85;
+                }
+                let od_r = cols[0][0] * h_od + cols[1][0] * dab_od;
+                let od_g = cols[0][1] * h_od + cols[1][1] * dab_od;
+                let od_b = cols[0][2] * h_od + cols[1][2] * dab_od;
+                let idx = y * w + x;
+                r[idx] = wp[0] * det_pow(10.0, -od_r);
+                g[idx] = wp[1] * det_pow(10.0, -od_g);
+                b[idx] = wp[2] * det_pow(10.0, -od_b);
+            }
+        }
+
+        let default_res =
+            analyze_histology_rgb(&r, &g, &b, w, h, &HistologyParams::default()).unwrap();
+        assert_eq!(default_res.report.nuclei_count, 2);
+
+        let hem_only_res = analyze_histology_rgb(
+            &r,
+            &g,
+            &b,
+            w,
+            h,
+            &HistologyParams {
+                nuclear_channel_only: true,
+                ..HistologyParams::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(hem_only_res.report.nuclei_count, 1);
+
+        // Verify alias deserialization works identically
+        let alias_params: HistologyParams =
+            serde_json::from_str(r#"{"membranous_hematoxylin_only": true}"#).unwrap();
+        assert!(alias_params.nuclear_channel_only);
     }
 }

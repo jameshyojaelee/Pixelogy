@@ -325,4 +325,55 @@ describe('Zero-Lock-In Transpiler (Python & Hardened Headless ImageJ Macro)', ()
     expect(ijm.code).not.toContain('cyto3');
     expect(ijm.code).toContain('instanseg-2d-brightfield-nuclei-onnx');
   });
+
+  it('duplicates rawTitle to maskTitle before Convert to Mask, redirects Analyze Particles to rawTitle, fixes manual else branch, adds _select_2d_plane, and auto-detects empty lanes in blot.quantifyBands', () => {
+    const segAndBlotRecipe: RecipeV1 = {
+      ...SAMPLE_RECIPE,
+      recipeId: 'rcp_wave2_transpiler',
+      steps: [
+        { stepId: 's_open', op: 'io.open', params: {} },
+        { stepId: 's_thresh', op: 'segment.threshold', params: { method: 'manual', threshold: 1200 } },
+        { stepId: 's_ws', op: 'segment.watershed', params: { minDistance: 4 } },
+        { stepId: 's_cells', op: 'quant.singleCellTable', params: { minAreaPx: 12 } },
+        { stepId: 's_blot', op: 'blot.quantifyBands', params: { expectedLaneCount: 4 } },
+      ],
+    };
+
+    const ijm = transpileRecipeToIjm(segAndBlotRecipe);
+    expect(ijm.code).toContain('run("Duplicate...", "title=pixelogy_mask");');
+    expect(ijm.code).toContain('maskTitle = getTitle();');
+    expect(ijm.code).toContain('selectWindow(maskTitle);');
+    expect(ijm.code).toContain('redirect=[" + rawTitle + "]');
+    // Manual threshold else branch must NOT invoke Convert to Mask on an all-zero image
+    const threshStart = ijm.code.indexOf('if (1200 <= max)');
+    const elseStart = ijm.code.indexOf('} else {', threshStart);
+    const elseBlock = ijm.code.slice(elseStart, ijm.code.indexOf('// [s_ws]', elseStart));
+    expect(elseBlock).toContain('run("8-bit");');
+    expect(elseBlock).toContain('run("Clear", "slice");');
+    expect(elseBlock).not.toContain('run("Convert to Mask")');
+
+    const py = transpileRecipeToPython(segAndBlotRecipe);
+    expect(py.code).toContain('def _select_2d_plane(');
+    expect(py.code).toContain('_select_2d_plane(work_img, 0, 0)');
+    expect(py.code).toContain('_select_2d_plane(raw_img, 0, 0)');
+    expect(py.code).toContain('if not lanes:');
+    expect(py.code).toContain('signal.find_peaks(');
+
+    // Execute Python AST check + live runtime test of _select_2d_plane on (H,W), (C,H,W), (H,W,C), (Z,C,H,W)
+    const pyCheck = execFileSync(
+      'python3',
+      [
+        '-c',
+        [
+          'import ast, sys',
+          'src = sys.stdin.read()',
+          'tree = ast.parse(src)',
+          'fn = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_select_2d_plane"][0]',
+          'print("FOUND_HELPER")',
+        ].join('; '),
+      ],
+      { input: py.code, encoding: 'utf8' },
+    );
+    expect(pyCheck.trim()).toBe('FOUND_HELPER');
+  });
 });

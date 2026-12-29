@@ -1,7 +1,7 @@
 import { automaticColony, mergedMeasures, maskObjects, pairLabel } from '../lib/results'
 import { useMemo, useState } from 'react'
 import { Download, FileCode2, Image as ImageIcon, Send, Table } from 'lucide-react'
-import { FlowCytoHandoffV1Schema, encodeZ1Handoff } from '@pixelogy/data'
+import { BIOSUITE_PORTS, FlowCytoHandoffV1Schema, encodeZ1Handoff, type CellRecord } from '@pixelogy/data'
 import {
   buildSigCurveHandoff,
   fitPchipLadderCalibration,
@@ -16,9 +16,28 @@ import { quantify } from '../lib/measure'
 import { isOsiMobileHost } from '../lib/desktop-bridge'
 import { handoffCalibratedImageToFigSmith, handoffCsvToSigCurve } from '../lib/osi-handoff'
 
+const STRICT_SCALAR_RE =
+  /^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(%|µm²|um2|µm|um|mm²|mm2|mm|nm|px²|px2|px|s|ms|Hz|BPM|deg|°|×|x)?\s*$/
+
+/**
+ * Strictly parse a single scalar metric string (rejecting compound values such as "4 L · 12 B",
+ * "10 / 20", or "512 × 512 px").
+ */
+export function parseStrictScalarMetric(raw: string): { value: number; unit?: string } | null {
+  const m = raw.match(STRICT_SCALAR_RE)
+  if (!m) return null
+  const value = Number(m[1])
+  if (!Number.isFinite(value)) return null
+  return { value, unit: m[2] || undefined }
+}
+
 function transfer(index: number, token: string, payload: unknown) {
+  const port = ports[index]
+  if (port == null) {
+    return Promise.reject(Error('This bridge uses JSON file import rather than a live WebSocket port.'))
+  }
   return new Promise<void>((resolve, reject) => {
-    const socket = new WebSocket('ws://127.0.0.1:' + ports[index])
+    const socket = new WebSocket('ws://127.0.0.1:' + port)
     const timeout = setTimeout(() => socket.close(), 2500)
     socket.onopen = () => socket.send(JSON.stringify({ type: 'suite_handoff', token, payload }))
     socket.onmessage = (e) => {
@@ -46,25 +65,70 @@ export function fcs(
   points: { id?: number; x: number; y: number; area: number }[],
   size: number,
   provenance?: { imageId: string; imageSha256: string; widthUm: number; heightUm: number },
+  cellTable?: readonly CellRecord[],
+  channelNames?: readonly string[],
 ) {
-  if (!points.length) throw Error('Choose a nonempty subset of objects.')
-  const events = new Float32Array(points.length * 4)
-  for (let i = 0; i < points.length; i++) {
-    const p = points[i]!
-    events[i * 4 + 0] = p.id ?? i + 1
-    events[i * 4 + 1] = p.x * size
-    events[i * 4 + 2] = p.y * size
-    events[i * 4 + 3] = p.area
+  const useCellTable = Boolean(cellTable && cellTable.length > 0)
+  const count = useCellTable ? cellTable!.length : points.length
+  if (!count) throw Error('Choose a nonempty subset of objects.')
+
+  const markerNames = useCellTable
+    ? (channelNames && channelNames.length > 0
+        ? Array.from(channelNames)
+        : Object.keys(cellTable![0]!.intensities ?? {}))
+    : []
+
+  const parameters: { shortName: string; displayName: string; range?: number }[] = [
+    { shortName: 'CellID', displayName: 'Cell ID', range: Math.max(count + 1, 1024) },
+    { shortName: 'X_um', displayName: 'Centroid X (um)' },
+    { shortName: 'Y_um', displayName: 'Centroid Y (um)' },
+    { shortName: useCellTable ? 'Area_um2' : 'Area_px', displayName: useCellTable ? 'Area (um2)' : 'Area (px)' },
+  ]
+  if (useCellTable) {
+    parameters.push(
+      { shortName: 'NuclearArea_um2', displayName: 'Nuclear Area (um2)' },
+      { shortName: 'Circularity', displayName: 'Circularity' },
+    )
+    markerNames.forEach((chName, idx) => {
+      const safe = chName.replace(/[^A-Za-z0-9_]+/g, '_').replace(/^_+|_+$/g, '') || `Ch${idx + 1}`
+      parameters.push({
+        shortName: `Mean_${safe}`,
+        displayName: `${chName} Whole-Cell Mean`,
+      })
+    })
   }
+
+  const stride = parameters.length
+  const events = new Float32Array(count * stride)
+  if (useCellTable) {
+    for (let i = 0; i < count; i++) {
+      const c = cellTable![i]!
+      const base = i * stride
+      events[base + 0] = c.cell_id
+      events[base + 1] = c.centroid_x_px * size
+      events[base + 2] = c.centroid_y_px * size
+      events[base + 3] = c.area_um2
+      events[base + 4] = c.nucleus_area_um2
+      events[base + 5] = c.circularity
+      for (let m = 0; m < markerNames.length; m++) {
+        const val = c.intensities[markerNames[m]!]?.whole_cell.mean ?? 0
+        events[base + 6 + m] = Number.isFinite(val) ? val : 0
+      }
+    }
+  } else {
+    for (let i = 0; i < count; i++) {
+      const p = points[i]!
+      events[i * stride + 0] = p.id ?? i + 1
+      events[i * stride + 1] = p.x * size
+      events[i * stride + 2] = p.y * size
+      events[i * stride + 3] = p.area
+    }
+  }
+
   const result = writeFcsBinary({
     fcsVersion: '3.1',
     delimiter: '|',
-    parameters: [
-      { shortName: 'CellID', displayName: 'Cell ID', range: Math.max(points.length + 1, 1024) },
-      { shortName: 'X_um', displayName: 'Centroid X (um)' },
-      { shortName: 'Y_um', displayName: 'Centroid Y (um)' },
-      { shortName: 'Area_px', displayName: 'Area (px)' },
-    ],
+    parameters,
     events,
     provenance: provenance
       ? {
@@ -94,19 +158,21 @@ export function Bridges({ u, v, status }: { u: Studio; v?: Session; status: stri
     () => (automatic ? [] : seg ? maskObjects(seg.nucleiLabels, seg.width) : (q?.points ?? [])),
     [automatic, q, seg],
   )
-  const entries = Object.entries(v && q ? mergedMeasures(v, q, true) : {}).filter(([, value]) =>
-    Number.isFinite(parseFloat(value)),
+  const entries = Object.entries(v && q ? mergedMeasures(v, q, true) : {}).filter(
+    ([, value]) => parseStrictScalarMetric(value) !== null,
   )
   const chosen = entries.find(([name]) => name === metric) ?? entries[0]
 
   function buildCurrentSigCurvePayload() {
     if (!d || !chosen || !rep.trim()) return null
-    const [name, value] = chosen
+    const [name, rawValue] = chosen
+    const parsed = parseStrictScalarMetric(rawValue)
+    if (!parsed) return null
     const { payload } = buildSigCurveHandoff({
       studyTitle: d.fixture != null ? `${d.name} (SuperPlot)` : `${d.name}`,
       tableTitle: name,
       yTitle: name,
-      yUnits: value.endsWith('%') ? '%' : undefined,
+      yUnits: parsed.unit,
       metricChannel: v?.wasmSnap?.colocalization ? pairLabel(d, v.s) : d.names[v!.ch],
       handoffId: crypto.randomUUID(),
       observations: [
@@ -115,7 +181,7 @@ export function Bridges({ u, v, status }: { u: Studio; v?: Session; status: stri
           donor: rep.trim(),
           biologicalReplicateId: rep.trim(),
           sampleName: rep.trim(),
-          value: parseFloat(value),
+          value: parsed.value,
         },
       ],
     })
@@ -158,6 +224,13 @@ export function Bridges({ u, v, status }: { u: Studio; v?: Session; status: stri
           Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), (x) =>
             x.toString(16).padStart(2, '0'),
           ).join('')
+        const cellTable = v.wasmSnap?.cellTable
+        const markerNames = cellTable?.length
+          ? d.names.map((chName, idx) => {
+              const safe = chName.replace(/[^A-Za-z0-9_]+/g, '_').replace(/^_+|_+$/g, '') || `Ch${idx + 1}`
+              return `Mean_${safe}`
+            })
+          : []
         const payload = FlowCytoHandoffV1Schema.parse({
           protocol: 'flowcyto-handoff-v1',
           sourceApp: 'Pixelogy',
@@ -167,9 +240,22 @@ export function Bridges({ u, v, status }: { u: Studio; v?: Session; status: stri
           studyTitle: d.fixture != null ? `${d.name} Spatial Cytometry` : d.name,
           imageId: 'source-' + hash.slice(0, 12),
           imageSha256: hash,
-          cellCount: points.length,
+          cellCount: cellTable?.length ? cellTable.length : points.length,
           fcsPath: path,
           spatialMeta: { widthUm: d.width * effPx!, heightUm: d.height * effPx! },
+          recommendedPreset: {
+            transform: 'arcsinh',
+            cofactor: 150,
+            initialAxes:
+              markerNames.length >= 2 ? [markerNames[0]!, markerNames[1]!] : undefined,
+            enableSpatialPlot: true,
+          },
+          backsync: {
+            enabled: true,
+            targetWsUrl: `ws://127.0.0.1:${BIOSUITE_PORTS.pixelogy}`,
+            targetRuntimePath: '~/.pixelogy/desktop-runtime.json',
+            sessionChannel: 'biosuite-handoff-v1',
+          },
         })
         if (mode === 'json') {
           download(payload.protocol + '.json', JSON.stringify(payload, null, 2))
@@ -284,11 +370,20 @@ export function Bridges({ u, v, status }: { u: Studio; v?: Session; status: stri
             ))}
           </div>
           <div className="row">
-            <code>127.0.0.1:{ports[i]}</code>
-            <span className="tag">
-              <i className={'led ' + status[i]} />
-              {status[i] === 'on' ? 'Port reachable' : status[i]}
-            </span>
+            {ports[i] != null ? (
+              <>
+                <code>127.0.0.1:{ports[i]}</code>
+                <span className="tag">
+                  <i className={'led ' + status[i]} />
+                  {status[i] === 'on' ? 'Port reachable' : status[i]}
+                </span>
+              </>
+            ) : (
+              <>
+                <code>pstash-gel-ladder-v1</code>
+                <span className="tag">JSON import</span>
+              </>
+            )}
           </div>
         </>
       )}
@@ -399,6 +494,8 @@ export function Bridges({ u, v, status }: { u: Studio; v?: Session; status: stri
                             heightUm: d.height * effPx!,
                           }
                         : undefined,
+                      v.wasmSnap?.cellTable,
+                      d.names,
                     ),
                   )
                 }

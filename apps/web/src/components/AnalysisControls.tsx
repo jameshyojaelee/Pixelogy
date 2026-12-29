@@ -56,17 +56,28 @@ function Segmentation({v}:Props){
   </>
 }
 
-function shiftPlane2d(plane: Samples, w: number, h: number, dx: number, dy: number): Float32Array {
+export function shiftPlane2d(plane: Samples, w: number, h: number, dx: number, dy: number): Float32Array {
   const out = new Float32Array(w * h)
-  const ix = Math.round(dx)
-  const iy = Math.round(dy)
   for (let y = 0; y < h; y++) {
-    const sy = clamp(y - iy, 0, h - 1)
+    const sy = clamp(y - dy, 0, h - 1)
+    const y0 = Math.floor(sy)
+    const y1 = Math.min(h - 1, y0 + 1)
+    const fy = sy - y0
+    const wy0 = 1 - fy
+    const row0 = y0 * w
+    const row1 = y1 * w
     const dstRow = y * w
-    const srcRow = sy * w
     for (let x = 0; x < w; x++) {
-      const sx = clamp(x - ix, 0, w - 1)
-      out[dstRow + x] = plane[srcRow + sx]!
+      const sx = clamp(x - dx, 0, w - 1)
+      const x0 = Math.floor(sx)
+      const x1 = Math.min(w - 1, x0 + 1)
+      const fx = sx - x0
+      const wx0 = 1 - fx
+      const v00 = plane[row0 + x0]!
+      const v10 = plane[row0 + x1]!
+      const v01 = plane[row1 + x0]!
+      const v11 = plane[row1 + x1]!
+      out[dstRow + x] = (v00 * wx0 + v10 * fx) * wy0 + (v01 * wx0 + v11 * fx) * fy
     }
   }
   return out
@@ -88,8 +99,16 @@ export function PreprocessingControls({ v }: Props) {
   const [busy, setBusy] = useState(false)
   const [driftInfo, setDriftInfo] = useState('')
   const [bleed, setBleed] = useState(0.12)
+  const reqRef = useRef(0)
+
+  useEffect(() => {
+    reqRef.current++
+    setDriftInfo('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   async function runDrift() {
+    const ticket = ++reqRef.current
     setBusy(true)
     try {
       const frames = v.source.timepoints
@@ -100,6 +119,7 @@ export function PreprocessingControls({ v }: Props) {
         for (let t = 1; t < frames.length; t++) {
           const slice = frames[t]![clamp(s.z, 0, frames[t]!.length - 1)]!
           const res = await runDriftCorrect2dWasm(refPlane, slice[ch]!, d.width, d.height)
+          if (reqRef.current !== ticket) return
           if (t === 1) shifts.push(`T2 (${res.dx.toFixed(2)}, ${res.dy.toFixed(2)}) px`)
           shiftedTimepoints.push(
             frames[t]!.map((zSlice) =>
@@ -107,45 +127,55 @@ export function PreprocessingControls({ v }: Props) {
             ),
           )
         }
+        if (reqRef.current !== ticket) return
         v.applyPreprocess('2D Drift Corrected', shiftedTimepoints[0]!, shiftedTimepoints)
         setDriftInfo(shifts.join(', ') || 'Registered across timepoints')
-        v.u.notify('Applied 2D subpixel drift correction (Rust WASM)')
+        v.u.notify('Applied 2D bilinear subpixel drift correction (Rust WASM)')
       } else if (v.source.planes.length > 1) {
         const refPlane = v.source.planes[0]![ch]!
         const shiftedPlanes: Samples[][] = [v.source.planes[0]!]
         let firstMsg = ''
         for (let z = 1; z < v.source.planes.length; z++) {
           const res = await runDriftCorrect2dWasm(refPlane, v.source.planes[z]![ch]!, d.width, d.height)
+          if (reqRef.current !== ticket) return
           if (z === 1) firstMsg = `Z2 (${res.dx.toFixed(2)}, ${res.dy.toFixed(2)}) px`
           shiftedPlanes.push(
             v.source.planes[z]!.map((p) => shiftPlane2d(p, d.width, d.height, -res.dx, -res.dy)),
           )
         }
+        if (reqRef.current !== ticket) return
         v.applyPreprocess('2D Drift Corrected', shiftedPlanes)
         setDriftInfo(firstMsg)
-        v.u.notify('Applied 2D Z-stack drift correction (Rust WASM)')
+        v.u.notify('Applied 2D bilinear Z-stack drift correction (Rust WASM)')
       } else if (v.source.planes[0]!.length >= 2) {
         const res = await runDriftCorrect2dWasm(v.source.planes[0]![0]!, v.source.planes[0]![1]!, d.width, d.height)
+        if (reqRef.current !== ticket) return
         const nextSlice = v.source.planes[0]!.map((p, idx) =>
           idx === 1 ? shiftPlane2d(p, d.width, d.height, -res.dx, -res.dy) : p,
         )
         v.applyPreprocess('2D Channel Aligned', [nextSlice])
         setDriftInfo(`Ch2 vs Ch1 (${res.dx.toFixed(2)}, ${res.dy.toFixed(2)}) px`)
-        v.u.notify(`Registered Ch2 to Ch1: dx=${res.dx.toFixed(2)}, dy=${res.dy.toFixed(2)} px`)
+        v.u.notify(`Registered Ch2 to Ch1 (bilinear): dx=${res.dx.toFixed(2)}, dy=${res.dy.toFixed(2)} px`)
       }
     } catch (err) {
-      v.u.notify('Drift correction failed: ' + (err instanceof Error ? err.message : String(err)))
+      if (reqRef.current === ticket) {
+        v.u.notify('Drift correction failed: ' + (err instanceof Error ? err.message : String(err)))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
   async function runFlatField(file?: File) {
+    const ticket = ++reqRef.current
     setBusy(true)
     try {
       let flatPlane: Samples
       if (file) {
         const flatDs = await openSource(file)
+        if (reqRef.current !== ticket) return
         if (flatDs.width !== d.width || flatDs.height !== d.height) {
           throw Error(`Flat-field dimensions (${flatDs.width}×${flatDs.height}) must match image (${d.width}×${d.height})`)
         }
@@ -194,6 +224,7 @@ export function PreprocessingControls({ v }: Props) {
             ),
           ),
         )
+        if (reqRef.current !== ticket) return
         v.applyPreprocess(
           file ? `Flat-Field (${file.name})` : 'Flat-Field (Auto)',
           nextTimepoints[0]!,
@@ -205,18 +236,24 @@ export function PreprocessingControls({ v }: Props) {
             Promise.all(slice.map((p) => runFlatFieldCorrectWasm(p, null, flatPlane, d.width, d.height))),
           ),
         )
+        if (reqRef.current !== ticket) return
         v.applyPreprocess(file ? `Flat-Field (${file.name})` : 'Flat-Field (Auto)', nextPlanes)
       }
       v.u.notify('Applied flat-field illumination correction (Rust WASM)')
     } catch (err) {
-      v.u.notify('Flat-field failed: ' + (err instanceof Error ? err.message : String(err)))
+      if (reqRef.current === ticket) {
+        v.u.notify('Flat-field failed: ' + (err instanceof Error ? err.message : String(err)))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
   async function runSpectralUnmix() {
     if (d.names.length < 2) return
+    const ticket = ++reqRef.current
     setBusy(true)
     try {
       const m = d.names.length
@@ -230,6 +267,7 @@ export function PreprocessingControls({ v }: Props) {
             Promise.all(stack.map((slice) => runSpectralUnmixWasm(slice, mat, d.width, d.height, m))),
           ),
         )
+        if (reqRef.current !== ticket) return
         v.applyPreprocess(
           `NNLS Unmixed (${(bleed * 100).toFixed(0)}%)`,
           nextTimepoints[0]!,
@@ -239,13 +277,18 @@ export function PreprocessingControls({ v }: Props) {
         const nextPlanes = await Promise.all(
           v.source.planes.map((slice) => runSpectralUnmixWasm(slice, mat, d.width, d.height, m)),
         )
+        if (reqRef.current !== ticket) return
         v.applyPreprocess(`NNLS Unmixed (${(bleed * 100).toFixed(0)}%)`, nextPlanes)
       }
       v.u.notify('Applied NNLS spectral unmixing (Rust WASM)')
     } catch (err) {
-      v.u.notify('Spectral unmixing failed: ' + (err instanceof Error ? err.message : String(err)))
+      if (reqRef.current === ticket) {
+        v.u.notify('Spectral unmixing failed: ' + (err instanceof Error ? err.message : String(err)))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -518,8 +561,8 @@ export function SpatialControls({v}:Props){
       Marker Mean {fmt(chosen.marker)} · {d.names[s.signal]}
     </div>:<small>Select a cell to inspect it. Graph links six nearest centroids.</small>}
     {gate&&<div className="row export-gate">Export {activeGateNode ? activeGateNode.node.label : 'Gated Cells'}
-      <button className="secondary" aria-label="Export Gated Cells TSV" disabled={!(effectivePositive ?? gate.positive).size} onClick={()=>exportGated(d,s,gate,false,effectivePositive,activeGateNode?'gated-tree':'gated-cells')}>TSV</button>
-      <button className="secondary" aria-label="Export Gated Cells FlowCyto FCS" disabled={!(effectivePositive ?? gate.positive).size} onClick={()=>exportGated(d,s,gate,true,effectivePositive,activeGateNode?'gated-tree':'gated-cells')}>FlowCyto FCS</button>
+      <button className="secondary" aria-label="Export Gated Cells TSV" disabled={!(effectivePositive ?? gate.positive).size} onClick={()=>exportGated(d,s,gate,false,effectivePositive,activeGateNode?'gated-tree':'gated-cells',activeGateNode,v.ratios)}>TSV</button>
+      <button className="secondary" aria-label="Export Gated Cells FlowCyto FCS" disabled={!(effectivePositive ?? gate.positive).size} onClick={()=>exportGated(d,s,gate,true,effectivePositive,activeGateNode?'gated-tree':'gated-cells',activeGateNode,v.ratios)}>FlowCyto FCS</button>
     </div>}
     <div className="row">Ripley scope<div className="segment">{['All cells','Gated (+)'].map((name,i)=><button key={name} aria-pressed={s.gatedRipley===!!i} className={s.gatedRipley===!!i?'active':''} onClick={()=>change({gatedRipley:!!i})}>{name}</button>)}</div></div>
     {s.gatedRipley&&gate&&(effectivePositive ?? gate.positive).size<2&&<small>Ripley requires at least two positive cells.</small>}

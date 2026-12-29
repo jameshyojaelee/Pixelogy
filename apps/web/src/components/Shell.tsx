@@ -506,7 +506,7 @@ export function Home({ u }: { u: Studio }) {
 }
 
 export const bridges = ['SigCurve', 'FlowCyto', 'pStash']
-export const ports = [47841, 47831, 47851]
+export const ports: readonly (number | null)[] = [47841, 47831, null]
 
 export function Footer({ u, hud, status }: { u: Studio; hud?: string; status: string[] }) {
   const mobileHost = isOsiMobileHost()
@@ -529,12 +529,19 @@ export function Footer({ u, hud, status }: { u: Studio; hud?: string; status: st
         {mobileHost ? 'Handoff' : 'Open BioSuite'}
       </button>
       {!mobileHost &&
-        bridges.map((b, i) => (
-          <button key={b} title={b + ' · ' + status[i]} onClick={() => u.handoff(i)}>
-            <i className={'led ' + status[i]} />
-            {b} <span>:{ports[i]}</span>
-          </button>
-        ))}
+        bridges.map((b, i) => {
+          const port = ports[i]
+          return (
+            <button
+              key={b}
+              title={port != null ? `${b} · ${status[i]}` : `${b} · JSON import`}
+              onClick={() => u.handoff(i)}
+            >
+              {port != null && <i className={'led ' + status[i]} />}
+              {b} <span>{port != null ? ':' + port : 'JSON'}</span>
+            </button>
+          )
+        })}
       {!mobileHost && (
         <IconButton icon={Workflow} label="Open BioSuite bridges" click={() => u.handoff(0)} />
       )}
