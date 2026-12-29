@@ -795,7 +795,7 @@ fn test_nd2_clx_xml_json_uncompressed_zlib_zstd_and_lossy_fallback() {
         <uiComp value="1"/>
         <uiBpcInMemory value="16"/>
         <uiBpcSignificant value="16"/>
-        <eCompression value="1"/>
+        <eCompression value="0"/>
         <dCalibration value="0.5"/>
     </variant>"#;
     let px_zlib: Vec<u16> = vec![1024, 2048, 32768, 65535];
@@ -851,7 +851,7 @@ fn test_nd2_clx_xml_json_uncompressed_zlib_zstd_and_lossy_fallback() {
     assert_eq!(dec_zstd.channels[0].name, "Ratio340_380");
 
     // 1D: Lossy compression -> graceful ExternalBridgeRequired fallback
-    let lossy_json = r#"{"uiWidth":2,"uiHeight":2,"uiComp":1,"uiBpcInMemory":8,"eCompression":2}"#;
+    let lossy_json = r#"{"uiWidth":2,"uiHeight":2,"uiComp":1,"uiBpcInMemory":8,"eCompression":1}"#;
     let nd2_lossy = build_synthetic_nd2(
         &[
             ("ImageAttributes!", lossy_json.as_bytes().to_vec()),

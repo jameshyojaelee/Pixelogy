@@ -133,6 +133,35 @@ fn parse_directory_entry(bytes: &[u8], offset: usize) -> Result<(CziDirEntry, us
     ))
 }
 
+fn czi_color_to_hex(txt: &str) -> String {
+    if txt.starts_with('#') && txt.is_ascii() && txt.len() == 9 {
+        // CZI stores #AARRGGBB -> convert to #RRGGBB
+        format!("#{}", txt[3..9].to_ascii_uppercase())
+    } else if txt.starts_with('#') && txt.is_ascii() && txt.len() == 7 {
+        txt.to_ascii_uppercase()
+    } else {
+        txt.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CziChannelScope {
+    Info,
+    Display,
+}
+
+fn czi_channel_scope(stack: &[String]) -> Option<CziChannelScope> {
+    if stack.iter().any(|s| s == "Experiment") {
+        return None;
+    }
+    if stack.iter().any(|s| s == "DisplaySetting") {
+        return Some(CziChannelScope::Display);
+    }
+    // Authoritative acquired channels live under Information/Image/Dimensions/Channels
+    // (or top-level Channels in minimal synthetic XML).
+    Some(CziChannelScope::Info)
+}
+
 fn parse_czi_xml(xml: &str) -> CziXmlMeta {
     let mut out = CziXmlMeta {
         calibration: PhysicalCalibration {
@@ -148,7 +177,28 @@ fn parse_czi_xml(xml: &str) -> CziXmlMeta {
     reader.config_mut().trim_text(true);
     let mut stack: Vec<String> = Vec::new();
     let mut current_distance_id: Option<String> = None;
-    let mut current_channel: Option<ChannelMeta> = None;
+    let mut current_channel: Option<(CziChannelScope, ChannelMeta)> = None;
+    let mut display_channels: Vec<ChannelMeta> = Vec::new();
+
+    let build_channel = |idx: usize, attrs: &BTreeMap<String, String>| ChannelMeta {
+        index: idx,
+        id: attrs
+            .get("Id")
+            .cloned()
+            .unwrap_or_else(|| format!("CZI:Channel:{idx}")),
+        name: attrs
+            .get("Name")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Channel {idx}")),
+        color_hex: None,
+        excitation_nm: None,
+        emission_nm: None,
+        fluorophore: None,
+        exposure_ms: None,
+        display_min: None,
+        display_max: None,
+    };
 
     loop {
         match reader.read_event() {
@@ -161,31 +211,42 @@ fn parse_czi_xml(xml: &str) -> CziXmlMeta {
                         attrs.insert(k, v.into_owned());
                     }
                 }
-                if local == "Distance" {
+                if local == "Distance" && !stack.iter().any(|s| s == "Experiment") {
                     current_distance_id = attrs.get("Id").cloned();
                 } else if local == "Channel" {
-                    let idx = out.channels.len();
-                    current_channel = Some(ChannelMeta {
-                        index: idx,
-                        id: attrs
-                            .get("Id")
-                            .cloned()
-                            .unwrap_or_else(|| format!("CZI:Channel:{idx}")),
-                        name: attrs
-                            .get("Name")
-                            .cloned()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| format!("Channel {idx}")),
-                        color_hex: None,
-                        excitation_nm: None,
-                        emission_nm: None,
-                        fluorophore: None,
-                        exposure_ms: None,
-                        display_min: None,
-                        display_max: None,
-                    });
+                    if let Some(scope) = czi_channel_scope(&stack) {
+                        let idx = match scope {
+                            CziChannelScope::Info => out.channels.len(),
+                            CziChannelScope::Display => display_channels.len(),
+                        };
+                        current_channel = Some((scope, build_channel(idx, &attrs)));
+                    }
                 }
                 stack.push(local);
+            }
+            Ok(Event::Empty(e)) => {
+                let local = e.local_name().into_inner().to_string();
+                if local == "Channel" {
+                    if let Some(scope) = czi_channel_scope(&stack) {
+                        let mut attrs = BTreeMap::new();
+                        for attr in e.attributes().flatten() {
+                            let k = attr.key.local_name().into_inner().to_string();
+                            if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
+                                attrs.insert(k, v.into_owned());
+                            }
+                        }
+                        match scope {
+                            CziChannelScope::Info => {
+                                let idx = out.channels.len();
+                                out.channels.push(build_channel(idx, &attrs));
+                            }
+                            CziChannelScope::Display => {
+                                let idx = display_channels.len();
+                                display_channels.push(build_channel(idx, &attrs));
+                            }
+                        }
+                    }
+                }
             }
             Ok(Event::Text(t)) => {
                 let txt = t.into_inner().trim().to_string();
@@ -196,29 +257,28 @@ fn parse_czi_xml(xml: &str) -> CziXmlMeta {
                 if cur == "Value" {
                     if let (Some(axis_id), Ok(meters)) = (&current_distance_id, txt.parse::<f64>())
                     {
-                        let um = meters * 1_000_000.0;
-                        match axis_id.as_str() {
-                            "X" => out.calibration.size_x = Some(um),
-                            "Y" => out.calibration.size_y = Some(um),
-                            "Z" => out.calibration.size_z = Some(um),
-                            _ => {}
+                        if meters.is_finite() && meters > 0.0 {
+                            let um = meters * 1_000_000.0;
+                            match axis_id.as_str() {
+                                "X" => out.calibration.size_x = Some(um),
+                                "Y" => out.calibration.size_y = Some(um),
+                                "Z" => out.calibration.size_z = Some(um),
+                                _ => {}
+                            }
                         }
                     }
-                } else if let Some(ref mut ch) = current_channel {
+                } else if let Some((_, ref mut ch)) = current_channel {
                     match cur {
                         "Fluor" => ch.fluorophore = Some(txt),
+                        "DyeName" => {
+                            if ch.fluorophore.is_none() {
+                                ch.fluorophore = Some(txt);
+                            }
+                        }
                         "ExcitationWavelength" => ch.excitation_nm = txt.parse::<f64>().ok(),
                         "EmissionWavelength" => ch.emission_nm = txt.parse::<f64>().ok(),
                         "Color" => {
-                            let hex = if txt.starts_with('#') && txt.is_ascii() && txt.len() == 9 {
-                                // CZI stores #AARRGGBB -> convert to #RRGGBB
-                                format!("#{}", txt[3..9].to_ascii_uppercase())
-                            } else if txt.starts_with('#') && txt.is_ascii() && txt.len() == 7 {
-                                txt.to_ascii_uppercase()
-                            } else {
-                                txt
-                            };
-                            ch.color_hex = Some(hex);
+                            ch.color_hex = Some(czi_color_to_hex(&txt));
                         }
                         "ExposureTime" => {
                             if let Ok(v) = txt.parse::<f64>() {
@@ -237,14 +297,40 @@ fn parse_czi_xml(xml: &str) -> CziXmlMeta {
                 if local == "Distance" {
                     current_distance_id = None;
                 } else if local == "Channel" {
-                    if let Some(ch) = current_channel.take() {
-                        out.channels.push(ch);
+                    if let Some((scope, ch)) = current_channel.take() {
+                        match scope {
+                            CziChannelScope::Info => out.channels.push(ch),
+                            CziChannelScope::Display => display_channels.push(ch),
+                        }
                     }
                 }
                 stack.pop();
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
+        }
+    }
+
+    // Merge DisplaySetting channel attributes (such as Color and DyeName) onto the
+    // authoritative Information/Image/Dimensions/Channels entries without duplicating channels.
+    if out.channels.is_empty() {
+        out.channels = display_channels;
+    } else {
+        for (disp_idx, disp) in display_channels.into_iter().enumerate() {
+            let target_idx = out
+                .channels
+                .iter()
+                .position(|ch| ch.id == disp.id)
+                .or_else(|| out.channels.iter().position(|ch| ch.name == disp.name))
+                .or_else(|| (disp_idx < out.channels.len()).then_some(disp_idx));
+            if let Some(ch) = target_idx.and_then(|idx| out.channels.get_mut(idx)) {
+                if ch.color_hex.is_none() {
+                    ch.color_hex = disp.color_hex;
+                }
+                if ch.fluorophore.is_none() {
+                    ch.fluorophore = disp.fluorophore;
+                }
+            }
         }
     }
 
@@ -547,14 +633,14 @@ pub fn decode_czi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         CziXmlMeta::default()
     };
 
-    // Parse ZISRAWDIR directory entries
+    // Parse ZISRAWDIRECTORY (real ZEISS spec) or legacy synthetic ZISRAWDIR directory entries
     let mut entries = Vec::new();
     if dir_pos > 0 {
         let off = usize::try_from(dir_pos).map_err(|_| CodecError::OutOfBounds)?;
         let (did, _, _) = read_segment_header(bytes, off)?;
-        if did != "ZISRAWDIR" {
+        if did != "ZISRAWDIRECTORY" && did != "ZISRAWDIR" {
             return Err(CodecError::MalformedHeader(format!(
-                "Expected ZISRAWDIR segment at offset {dir_pos}, found {did}"
+                "Expected ZISRAWDIRECTORY segment at offset {dir_pos}, found {did}"
             )));
         }
         let dir_payload = off.checked_add(32).ok_or(CodecError::OutOfBounds)?;
@@ -871,14 +957,19 @@ pub fn encode_synthetic_czi(
         buf.extend_from_slice(&sb.payload);
     }
 
-    // Write ZISRAWDIR segment
+    // Write ZISRAWDIRECTORY segment (real ZEISS ZISRAW spec: 15 bytes + NUL padding)
     let dir_pos = buf.len() as u64;
     let mut dir_entries_bytes = Vec::new();
     for (sb, &pos) in subblocks.iter().zip(sb_positions.iter()) {
         dir_entries_bytes.extend_from_slice(&encode_dv_bytes(sb, pos));
     }
     let dir_payload_len = (128 + dir_entries_bytes.len()) as u64;
-    push_segment_header(&mut buf, "ZISRAWDIR", dir_payload_len, dir_payload_len);
+    push_segment_header(
+        &mut buf,
+        "ZISRAWDIRECTORY",
+        dir_payload_len,
+        dir_payload_len,
+    );
     buf.extend_from_slice(&(subblocks.len() as u32).to_le_bytes());
     buf.resize(buf.len() + 124, 0);
     buf.extend_from_slice(&dir_entries_bytes);
