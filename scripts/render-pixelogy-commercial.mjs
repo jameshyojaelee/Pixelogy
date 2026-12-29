@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 /**
- * Pixelogy v0.2.3 Cinema Commercial, 28.0s at 60 Hz (1920x1080 WebGL2 + crisp vector overlays).
+ * Pixelogy v0.2.3 Cinema Commercial, 30.75s at 60 Hz (1920x1080 WebGL2 + crisp vector overlays).
  *
  * Full-bleed optical bio-imaging film (zero framed SaaS cards, zero dark opening frame, zero
  * third-party names, zero em-dashes, phone-legible typography >= 108px headlines):
+ *   - Intro, 0.0-2.75s: PSF field racks into focus, Pixelogy lockup, field diaphragm opens on H-DAB
+ *   Beat times below are local (film time minus INTRO):
  *   - 0.0-3.0s:   Click one gland. Find the rest. (Full-bleed H-DAB lit at frame 0 + 8px similarity ripple)
  *   - 3.0-5.5s:   Outline it in one click. (Smart Tissue Wand cyan contour draw)
  *   - 5.5-9.0s:   Measure from the margin out. (Exact signed distance rings + 388 segmented nuclei pop)
@@ -12,17 +14,17 @@
  *   - 16.0-19.0s: Display != Quantification (Demo 16-bit blot brightness sweep + locked area + HiLo magenta)
  *   - 19.0-22.0s: Catch reused panels before review. (90-degree rotated duplicate scan + alignment lock)
  *   - 22.0-25.0s: Your agent can run it too. (51 local MCP tools · Slurm ready, real zero-egress JSON pulse)
- *   - 25.0-28.0s: Pixelogy / Blots. Cells. Slides. Figures. One app. / Free. Local. MIT. (loops cleanly to frame 0)
+ *   - 25.0-28.0s: Pixelogy / Blots. Cells. Slides. Figures. One app. / Free. Local. MIT. (racks out to intro frame 0)
  *
  * Outputs:
- *   - /Users/hyojaelee/Downloads/pixelogy-commercial.mp4  (28s 1080p60 18 Mbps BT.709 H.264 +faststart for X)
- *   - assets/pixelogy-commercial.webp                     (12s high-impact full-keyframe WebP for GitHub README)
+ *   - /Users/hyojaelee/Downloads/pixelogy-commercial.mp4  (30.75s 1080p60 18 Mbps BT.709 H.264 +faststart for X)
+ *   - assets/pixelogy-commercial.webp                     (15.5s high-impact full-keyframe WebP for GitHub README)
  *   - assets/pixelogy-commercial-poster.png               (1920x1080 lit opening hero poster)
- *   - /tmp/pixelogy-commercial-v3/contact-sheet.png       (16-frame 4x4 QC contact sheet)
+ *   - /tmp/pixelogy-commercial-v3/contact-sheet.png       (20-frame 4x5 QC contact sheet)
  *
  * Usage:
- *   node scripts/render-pixelogy-commercial.mjs --proof   # Render 16 keyframe PNGs + contact sheet in ~10s
- *   node scripts/render-pixelogy-commercial.mjs           # Full 28s 1080p60 MP4 + 12s README WebP + poster
+ *   node scripts/render-pixelogy-commercial.mjs --proof   # Render 20 keyframe PNGs + contact sheet in ~10s
+ *   node scripts/render-pixelogy-commercial.mjs           # Full 30.75s 1080p60 MP4 + 15.5s README WebP + poster
  */
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -50,18 +52,20 @@ const sheet = 'contact-sheet.png';
 const W = 1920;
 const H = 1080;
 const FPS = 60;
-const DURATION = 28;
+const INTRO = 2.75; // 165 frames, divisible by WEBP_STRIDE
+const DURATION = INTRO + 28;
 const frames = DURATION * FPS;
-const POSTER_FRAME = Math.round(1.75 * FPS); // Lit H-DAB tissue + glowing matching glands + headline
+const POSTER_FRAME = Math.round((INTRO + 1.75) * FPS); // Lit H-DAB tissue + glowing matching glands + headline
 const WEBP_STRIDE = 5; // Every 5th 60 Hz frame = 12 fps direct uncompressed RGB
 
 // 16 keyframe timestamps covering every beat including Frame 0 and seamless loop tail
 const checks = [
+  -2.75, -2.25, -1.55, -0.45, // intro: PSF field, mid-rack, lockup, iris
   0.0, 1.35, 2.55, 4.45,
   6.45, 8.20, 10.40, 11.80,
   13.40, 15.20, 16.95, 18.40,
   20.10, 21.35, 23.90, 26.20,
-];
+].map((t) => t + INTRO);
 
 const proof = process.argv.includes('--proof');
 mkdirSync(scratch, { recursive: true });
@@ -125,7 +129,7 @@ function exposeSources() {
 // ---------------------------------------------------------------------------
 // Headless Chrome Cinema Engine (WebGL2 full-bleed optical shaders + crisp 2D overlays)
 // ---------------------------------------------------------------------------
-async function studio({ fonts, W, H, FPS, meta }) {
+async function studio({ fonts, W, H, FPS, INTRO, meta }) {
   await Promise.all(
     fonts.map(async ([family, weight]) => {
       const font = new FontFace(family, 'url(/' + family[0] + weight + '.ttf)', {
@@ -148,7 +152,7 @@ async function studio({ fonts, W, H, FPS, meta }) {
   };
 
   window.contact = async (times) => {
-    const c = mkCanvas(1992, 1286);
+    const c = mkCanvas(1992, 30 + 314 * Math.ceil(times.length / 4));
     const ctx = c.getContext('2d');
     ctx.fillStyle = '#07090e';
     ctx.fillRect(0, 0, c.width, c.height);
@@ -229,34 +233,31 @@ async function studio({ fonts, W, H, FPS, meta }) {
     uniform float uWipeTiers;
     uniform float uDimBg;
 
-    // Sharp Catmull-Rom cubic texture fetch for crisp full-bleed 512->1080p tissue
-    vec4 cubicWeight(float v) {
-      vec4 n = vec4(1.0, 2.0, 3.0, 4.0) - v;
-      vec4 s = n * n * n;
-      float x = s.x;
-      float y = s.y - 4.0 * s.x;
-      float z = s.z - 4.0 * s.y + 6.0 * s.x;
-      float w = 6.0 - x - y - z;
-      return vec4(x, y, z, w) * (1.0 / 6.0);
-    }
+    // True Catmull-Rom, 9 bilinear taps. Interpolating: passes through every source pixel.
     vec3 sampleCrisp(sampler2D tex, vec2 uv) {
-      vec2 texSize = vec2(textureSize(tex, 0));
-      vec2 inv = 1.0 / texSize;
-      vec2 coord = uv * texSize - 0.5;
-      vec2 f = fract(coord);
-      coord -= f;
-      vec4 xc = cubicWeight(f.x);
-      vec4 yc = cubicWeight(f.y);
-      vec4 c = coord.xxyy + vec2(-0.5, 1.5).xyxy;
-      vec4 s = vec4(xc.xz + xc.yw, yc.xz + yc.yw);
-      vec4 off = (c + vec4(xc.yw, yc.yw) / s) * inv.xxyy;
-      vec3 s0 = texture(tex, off.xz).rgb;
-      vec3 s1 = texture(tex, off.yz).rgb;
-      vec3 s2 = texture(tex, off.xw).rgb;
-      vec3 s3 = texture(tex, off.yw).rgb;
-      float sx = s.x / (s.x + s.y);
-      float sy = s.z / (s.z + s.w);
-      return mix(mix(s3, s2, sx), mix(s1, s0, sx), sy);
+      vec2 size = vec2(textureSize(tex, 0));
+      vec2 pos = uv * size;
+      vec2 c1 = floor(pos - 0.5) + 0.5;
+      vec2 f = pos - c1;
+      vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+      vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+      vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+      vec2 w3 = f * f * (-0.5 + 0.5 * f);
+      vec2 w12 = w1 + w2;
+      vec2 p0 = (c1 - 1.0) / size;
+      vec2 p3 = (c1 + 2.0) / size;
+      vec2 p12 = (c1 + w2 / w12) / size;
+      vec3 r = vec3(0.0);
+      r += textureLod(tex, vec2(p0.x, p0.y), 0.0).rgb * w0.x * w0.y;
+      r += textureLod(tex, vec2(p12.x, p0.y), 0.0).rgb * w12.x * w0.y;
+      r += textureLod(tex, vec2(p3.x, p0.y), 0.0).rgb * w3.x * w0.y;
+      r += textureLod(tex, vec2(p0.x, p12.y), 0.0).rgb * w0.x * w12.y;
+      r += textureLod(tex, vec2(p12.x, p12.y), 0.0).rgb * w12.x * w12.y;
+      r += textureLod(tex, vec2(p3.x, p12.y), 0.0).rgb * w3.x * w12.y;
+      r += textureLod(tex, vec2(p0.x, p3.y), 0.0).rgb * w0.x * w3.y;
+      r += textureLod(tex, vec2(p12.x, p3.y), 0.0).rgb * w12.x * w3.y;
+      r += textureLod(tex, vec2(p3.x, p3.y), 0.0).rgb * w3.x * w3.y;
+      return clamp(r, 0.0, 1.0);
     }
 
     void main() {
@@ -359,9 +360,9 @@ async function studio({ fonts, W, H, FPS, meta }) {
       vec2 bg = mix(vec2(0.028, 0.036), vec2(0.055, 0.072), 1.0 - length(vUv - 0.5));
       vec3 col = vec3(bg.x, bg.y, bg.y * 1.25);
 
-      // Fit blot aspect cleanly & zoom onto the band strip so exposure sweeps + HiLo magenta pop boldly
-      float bw = 0.92;
-      float bh = 1.15;
+      // Fit blot aspect cleanly & zoom onto the band strip so exposure sweeps + HiLo magenta pop boldly on phone
+      float bw = 0.94;
+      float bh = 1.38;
       vec2 buv = (vUv - vec2(0.5, 0.48)) / vec2(bw, bh) + 0.5;
       if (buv.x >= 0.0 && buv.x <= 1.0 && buv.y >= 0.0 && buv.y <= 1.0) {
         float raw = texture(uBlot, buv).r;
@@ -699,9 +700,324 @@ async function studio({ fonts, W, H, FPS, meta }) {
     return { dx, dy, drawW, drawH };
   }
 
-  function renderFrame(t) {
+  // ===== INTRO: "First Light" (lives inside studio(); it is serialized with toString) =====
+  if (!gl.getExtension('EXT_color_buffer_float')) throw Error('Need EXT_color_buffer_float');
+  const PSF_PX = 2.6;      // screen px per optical unit v. Airy first zero (v = 3.83) = 10 px
+  const Z0 = 52;           // defocus at frame 0, optical units u. Disc radius = 52 * 2.6 = 135 px
+  const HERO = { x: W * 0.5, y: 430, zoom: 1.3 };
+  const ICON = 208;
+
+  // Scalar diffraction PSF: h(v,u) = |2 * int_0^1 J0(v p) exp(i u p^2 / 2) p dp|^2
+  const LUT_V = 512, LUT_U = 256, V_MAX = 104, U_MAX = 84;
+  const psfLut = (() => {
+    const NQ = 161;
+    const J0 = (x) => {
+      if (x < 8) {
+        const y = x * x;
+        return (57568490574 + y * (-13362590354 + y * (651619640.7 + y * (-11214424.18 + y * (77392.33017 - y * 184.9052456))))) /
+          (57568490411 + y * (1029532985 + y * (9494680.718 + y * (59272.64853 + y * (267.8532712 + y)))));
+      }
+      const z = 8 / x, y = z * z, a = x - 0.785398164;
+      return Math.sqrt(0.636619772 / x) * (Math.cos(a) * (1 + y * (-0.001098628627 + y * 0.00002734510407)) -
+        z * Math.sin(a) * (-0.01562499995 + y * 0.0001430488765));
+    };
+    const rho = Array.from({ length: NQ }, (_, i) => i / (NQ - 1));
+    const wt = rho.map((p, i) => (2 * p * (i === 0 || i === NQ - 1 ? 1 : i % 2 ? 4 : 2)) / (3 * (NQ - 1)));
+    const bes = new Float32Array(LUT_V * NQ);
+    for (let i = 0; i < LUT_V; i++)
+      for (let q = 0; q < NQ; q++) bes[i * NQ + q] = J0((i / (LUT_V - 1)) * V_MAX * rho[q]) * wt[q];
+    const out = new Float32Array(LUT_V * LUT_U);
+    for (let j = 0; j < LUT_U; j++) {
+      const u = (j / (LUT_U - 1)) * U_MAX;
+      const c = rho.map((p) => Math.cos(0.5 * u * p * p));
+      const s = rho.map((p) => Math.sin(0.5 * u * p * p));
+      for (let i = 0; i < LUT_V; i++) {
+        let re = 0, im = 0;
+        for (let q = 0; q < NQ; q++) { const b = bes[i * NQ + q]; re += b * c[q]; im += b * s[q]; }
+        out[j * LUT_V + i] = re * re + im * im;
+      }
+    }
+    return out;
+  })();
+  const rawTex = (internal, w, h, format, type, data, filter = gl.LINEAR) => {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    for (const [k, v] of [[gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE],
+      [gl.TEXTURE_MIN_FILTER, filter], [gl.TEXTURE_MAG_FILTER, filter]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+    gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, format, type, data);
+    return t;
+  };
+  const texPsf = rawTex(gl.R16F, LUT_V, LUT_U, gl.RED, gl.FLOAT, psfLut);
+  const texBeads = rawTex(gl.RGBA16F, W, H, gl.RGBA, gl.HALF_FLOAT, null);
+  const fboBeads = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fboBeads);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texBeads, 0);
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw Error('Bead FBO incomplete');
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  const texDabMip = mkTex(imgs.dab, false);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.MIRRORED_REPEAT);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.MIRRORED_REPEAT);
+
+  // Emitters: amber at the engine's object centroids in the DAB glands, aqua at hematoxylin peaks
+  // picked below. Decorative placement on real tissue, not a segmentation claim. Index 0 = click point.
+  const beads = (() => {
+    const c = mkCanvas(512, 512), x = c.getContext('2d');
+    x.drawImage(imgs.hdab, 0, 0);
+    const px = x.getImageData(0, 0, 512, 512).data;
+    const hash = (i) => { const s = Math.sin(i * 127.1 + 11.7) * 43758.5453; return s - Math.floor(s); };
+    const rows = [[meta.hdab.simClickPt[0], meta.hdab.simClickPt[1], 0, 0.85, 1, 1]];
+    meta.hdab.nuclei.forEach((n, i) => {
+      let r = 0, b = 0;
+      for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+        const k = 4 * (Math.min(511, Math.max(0, Math.round(n.y * 512) + dy)) * 512 +
+          Math.min(511, Math.max(0, Math.round(n.x * 512) + dx)));
+        r += px[k]; b += px[k + 2];
+      }
+      const amber = clamp01((r / Math.max(1, b) - 0.92) / 0.45);
+      rows.push([n.x, n.y, (hash(i) - 0.5) * 0.36, 0.05 + 1.15 * Math.pow(hash(i + 999), 5), amber, 0]);
+    });
+    // Blue stromal nuclei: greedy peaks of the smoothed hematoxylin channel, min 13 px apart.
+    const hc = mkCanvas(512, 512), hx = hc.getContext('2d');
+    hx.filter = 'blur(2.5px)';
+    hx.drawImage(imgs.dab, 0, 0);
+    const hp = hx.getImageData(0, 0, 512, 512).data, cand = [];
+    for (let y = 4; y < 508; y++) for (let q = 4; q < 508; q++) {
+      const k = 4 * (y * 512 + q), v = hp[k + 2];
+      if (hp[k] < 70 && v > 50 && v >= hp[k - 2] && v >= hp[k + 6] && v >= hp[k + 2 - 2048] && v >= hp[k + 2 + 2048]) cand.push([v, q, y]);
+    }
+    cand.sort((a, b) => b[0] - a[0]);
+    const kept = [];
+    for (const [v, q, y] of cand) {
+      if (kept.every((o) => Math.hypot(o[0] - q, o[1] - y) > 13)) {
+        const i = kept.push([q, y]);
+        rows.push([q / 512, y / 512, (hash(i + 77) - 0.5) * 0.36, 0.10 + 1.25 * Math.pow(hash(i + 555), 3), 0, 0]);
+      }
+    }
+    return { n: rows.length, data: new Float32Array(rows.flat()) };
+  })();
+  const vaoBeads = gl.createVertexArray();
+  gl.bindVertexArray(vaoBeads);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, beads.data, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 24, 0);
+  gl.vertexAttribDivisor(0, 1);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 24, 16);
+  gl.vertexAttribDivisor(1, 1);
+  gl.bindVertexArray(null);
+
+  const progBeads = link(`#version 300 es
+    layout(location=0) in vec4 aBead;   // uv.xy, relative axial offset, weight
+    layout(location=1) in vec2 aTint;   // amber 0..1, hero flag
+    uniform vec2 uCenter; uniform float uZoom, uZ, uPsfPx;
+    out vec2 vPx; flat out float vZ; flat out vec3 vCol;
+    void main() {
+      vec2 q = vec2((gl_VertexID & 1) * 2 - 1, ((gl_VertexID >> 1) & 1) * 2 - 1);
+      vZ = uZ * (1.0 + aBead.z);
+      float ext = (abs(vZ) * 1.12 + 16.0) * uPsfPx;
+      vec2 s = 0.5 + (aBead.xy - uCenter) * uZoom * vec2(1.0, 16.0 / 9.0);
+      vPx = q * ext;
+      vec2 p = s + vPx / vec2(1920.0, 1080.0);
+      // Partial energy conservation: the disc dims as it grows, but never to black.
+      float gain = pow(1.0 + 0.25 * vZ * vZ, 0.90);
+      vCol = mix(vec3(0.34, 0.92, 1.0), vec3(1.0, 0.60, 0.22), aTint.x) * aBead.w * gain;
+      gl_Position = vec4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+    }`, `#version 300 es
+    precision highp float;
+    in vec2 vPx; flat in float vZ; flat in vec3 vCol; out vec4 o;
+    uniform sampler2D uPsf; uniform float uPsfPx, uAxialCA;
+    float psf(float r, float z, float lam) {      // lam = wavelength / 530 nm
+      return texture(uPsf, vec2(r / (uPsfPx * lam) / 104.0, abs(z) / lam / 84.0)).r;
+    }
+    void main() {
+      float r = length(vPx);
+      vec3 h = vec3(psf(r, vZ * (1.0 + uAxialCA), 620.0 / 530.0),
+                    psf(r, vZ, 1.0),
+                    psf(r, vZ * (1.0 - uAxialCA), 460.0 / 530.0));
+      o = vec4(h * vCol, 1.0);
+    }`);
+
+  const progIntro = link(vsSrc, `#version 300 es
+    precision highp float;
+    in vec2 vUv; out vec4 fragColor;
+    uniform sampler2D uBase, uDab, uBeads;
+    uniform vec2 uCenter, uHeroPx;
+    uniform float uZoom, uBlurPx, uAxialCA, uIrisR, uIrisRot, uBeadAmt, uFieldGain, uScrim;
+    ${fsTissueSrc.slice(fsTissueSrc.indexOf('vec3 sampleCrisp'), fsTissueSrc.indexOf('void main()'))}
+    const float PI = 3.14159265;
+    vec2 toUv(vec2 px) { return uCenter + (px / vec2(1920.0, 1080.0) - 0.5) * vec2(1.0, 0.5625) / uZoom; }
+    vec3 grade(vec3 t) {                          // DAB OD -> amber light, hematoxylin OD -> aqua light
+      float dab = clamp((t.r - 0.055) / 0.933, 0.0, 1.0);
+      float hem = clamp((t.b - 0.110) / 0.255, 0.0, 1.0);
+      return vec3(1.0, 0.50, 0.10) * pow(dab, 1.5) * 1.25 + vec3(0.05, 0.42, 0.50) * pow(hem, 1.4) * 0.75
+           + vec3(0.020, 0.024, 0.026);
+    }
+    vec3 field(vec2 px) {
+      if (uBlurPx < 0.75) return grade(sampleCrisp(uDab, toUv(px)));
+      float lod = max(0.0, log2(uBlurPx * 0.18 * 512.0 * 1.0 / (1920.0 * uZoom)) + 0.5);
+      vec3 a = vec3(0.0);
+      for (int i = 0; i < 96; i++) {              // golden-angle disc, one radius per wavelength
+        float k = sqrt((float(i) + 0.5) / 96.0), th = float(i) * 2.39996323;
+        vec2 d = vec2(cos(th), sin(th)) * k * uBlurPx;
+        a.r += grade(textureLod(uDab, toUv(px + d * (1.0 + uAxialCA)), lod).rgb).r;
+        a.g += grade(textureLod(uDab, toUv(px + d), lod).rgb).g;
+        a.b += grade(textureLod(uDab, toUv(px + d * (1.0 - uAxialCA)), lod).rgb).b;
+      }
+      return mix(grade(sampleCrisp(uDab, toUv(px))), a / 96.0, smoothstep(0.75, 5.0, uBlurPx));
+    }
+    float iris(vec2 p) {                          // regular 9-blade polygon, returns apothem distance
+      float n = 2.0 * PI / 9.0, a = atan(p.y, p.x) - uIrisRot;
+      return length(p) * cos(mod(a + 0.5 * n, n) - 0.5 * n);
+    }
+    void main() {
+      vec2 px = vUv * vec2(1920.0, 1080.0);
+      vec2 c = (vUv - 0.5) * 1.35;
+      float vig = 1.0 - 0.16 * dot(c, c);         // identical to progTissue
+      vec3 col = vec3(0.0);
+      if (uIrisR < 2400.0) {
+        vec3 lin = field(px) * uFieldGain + texture(uBeads, vec2(vUv.x, 1.0 - vUv.y)).rgb * uBeadAmt;
+        vec2 sp = (px - vec2(960.0, 520.0)) / vec2(760.0, 420.0);
+        lin *= 1.0 - uScrim * exp(-dot(sp, sp) * 1.4);
+        col = pow(1.0 - exp(-lin * 1.55), vec3(1.0 / 2.2)) * vig;
+      }
+      if (uIrisR > 0.0) {
+        float d = iris(px - uHeroPx);
+        float ca = 0.8 + 2.4 * smoothstep(0.0, 260.0, uIrisR);
+        vec3 m = smoothstep(vec3(1.4), vec3(-1.4), vec3(d) - uIrisR - vec3(-ca, 0.0, ca));
+        vec3 bf = sampleCrisp(uBase, clamp(toUv(px), 0.002, 0.998)) * vig;
+        col = mix(col, bf, m);
+        float out1 = max(0.0, d - uIrisR);
+        col += vec3(1.0, 0.93, 0.80) * exp(-out1 * 0.045) * 0.30 * (1.0 - m.g);   // glare off the blades
+      }
+      fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+    }`);
+
+  const heroUv = meta.hdab.simClickPt;
+  const heroEnd = tissueUvToScreen(heroUv[0], heroUv[1], 0.52, 0.62, 1.08);
+  // Camera is solved from "where is the hero on screen", so the click point never leaves its mark.
+  function introCamera(k) {
+    if (k >= 1) return { cx: 0.52, cy: 0.62, zoom: 1.08, hx: heroEnd[0], hy: heroEnd[1] };
+    const hx = lerp(HERO.x, heroEnd[0], k), hy = lerp(HERO.y, heroEnd[1], k), zoom = lerp(HERO.zoom, 1.08, k);
+    return { hx, hy, zoom, cx: heroUv[0] - (hx / W - 0.5) / zoom, cy: heroUv[1] - (hy / H - 0.5) / (zoom * (W / H)) };
+  }
+  function renderIntroGL(p) {
+    const set = (prog) => (n, ...v) => gl['uniform' + v.length + 'f'](gl.getUniformLocation(prog, n), ...v);
+    const bind = (prog, unit, t, n) => {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.uniform1i(gl.getUniformLocation(prog, n), unit);
+    };
+    gl.viewport(0, 0, W, H);
+    bind0();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboBeads);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.useProgram(progBeads);
+    let u = set(progBeads);
+    bind(progBeads, 0, texPsf, 'uPsf');
+    u('uCenter', p.cx, p.cy); u('uZoom', p.zoom); u('uZ', p.z); u('uPsfPx', PSF_PX); u('uAxialCA', 0.11);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);
+    gl.bindVertexArray(vaoBeads);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, beads.n);
+    gl.bindVertexArray(null);
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    gl.useProgram(progIntro);
+    u = set(progIntro);
+    bind(progIntro, 0, tex.hdab, 'uBase');
+    bind(progIntro, 1, texDabMip, 'uDab');
+    bind(progIntro, 2, texBeads, 'uBeads');
+    u('uCenter', p.cx, p.cy); u('uHeroPx', p.hx, p.hy); u('uZoom', p.zoom);
+    u('uBlurPx', Math.abs(p.z) * PSF_PX); u('uAxialCA', 0.11);
+    u('uIrisR', p.irisR ?? 0); u('uIrisRot', p.irisRot ?? 0);
+    u('uBeadAmt', p.beadAmt); u('uFieldGain', p.fieldGain); u('uScrim', p.scrim ?? 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    ctx.drawImage(glCanvas, 0, 0);
+  }
+  function bind0() { for (let i = 0; i < 5; i++) { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, null); } }
+
+  // Fine-focus knob: moving at t = 0, overshoots focus by 6 units, settles.
+  function focusZ(t) {
+    if (t < 0.96) return lerp(Z0, -6, 1 - Math.pow(1 - t / 0.96, 1.5));
+    return lerp(-6, 0, smooth(0.96, 1.20, t));
+  }
+  function drawFocalPixel(x, y, size, alpha) {      // same geometry as the amber cell in icon.svg
+    if (alpha <= 0.01) return;
+    ctx.save();
+    ctx.globalAlpha = clamp01(alpha);
+    ctx.shadowColor = 'rgba(120, 53, 15, 0.55)';
+    ctx.shadowBlur = 8;
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.roundRect(x - size / 2, y - size / 2, size, size, size * 0.24);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = size * 0.17;
+    ctx.stroke();
+    ctx.restore();
+  }
+  function renderIntro(t) {
+    const cam = introCamera(smooth(2.07, 2.71, t));
+    const z = focusZ(t);
+    const open = clamp01((t - 1.95) / 0.70);
+    const irisR = open <= 0 ? 0 : 1400 * Math.pow(open, 2.4);
+    const irisRot = 0.17 + open * 0.5;
+    const near = 1 - clamp01(Math.abs(z) / Z0);
+    const settle = smooth(0.78, 1.12, t);
+    renderIntroGL({
+      ...cam, z, irisR, irisRot,
+      beadAmt: lerp(0.54, 0.40, near) * (1 - 0.35 * settle),
+      fieldGain: lerp(0.42, 0.95, smooth(0.35, 0.95, near)) * (1 - 0.34 * settle),
+      scrim: 0.62 * settle,
+    });
+    // Lockup resolves on the same focus move, then the diaphragm wipes it from its own centre pixel.
+    const a = smooth(0.80, 1.06, t);
+    if (a > 0.01 && irisR < 1400) {
+      ctx.save();
+      if (irisR > 0) {
+        const R = irisR / Math.cos(Math.PI / 9);
+        ctx.beginPath();
+        ctx.rect(0, 0, W, H);
+        for (let i = 0; i <= 9; i++) {
+          const th = irisRot + (i + 0.5) * ((2 * Math.PI) / 9);
+          ctx[i ? 'lineTo' : 'moveTo'](cam.hx + R * Math.cos(th), cam.hy + R * Math.sin(th));
+        }
+        ctx.clip('evenodd');
+      }
+      const soft = (1 - smooth(0.80, 1.18, t)) * 22;
+      ctx.globalAlpha = a * (1 - smooth(2.10, 2.19, t));
+      ctx.filter = soft > 0.3 ? `blur(${soft.toFixed(2)}px)` : 'none';
+      const s = ICON * (1 + 0.10 * (1 - easeOut4((t - 0.80) / 0.42)));
+      ctx.drawImage(imgs.icon, HERO.x - s / 2, HERO.y - s / 2, s, s);
+      ctx.globalAlpha = a * (1 - smooth(1.92, 2.08, t));
+      ctx.textAlign = 'center';
+      ctx.font = '700 168px "Plus Jakarta Sans"';
+      ctx.fillStyle = '#f8fafc';
+      ctx.shadowColor = 'rgba(0,0,0,0.55)';
+      ctx.shadowBlur = 30;
+      ctx.fillText('Pixelogy', W * 0.5, 712);
+      ctx.restore();
+    }
+    if (t >= 1.85) drawFocalPixel(cam.hx, cam.hy, (ICON * 46) / 512, smooth(1.85, 1.93, t));
+  }
+  // Loop tail: endcard field racks out until it is pixel-identical to renderIntro(0).
+  function renderLoopTail(k) {
+    const cam = introCamera(0);
+    renderIntroGL({ ...cam, z: Z0 * k, beadAmt: lerp(0.40, 0.54, k), fieldGain: lerp(0.42, 0.95, smooth(0.35, 0.95, 1 - k)) });
+  }
+  // ===== END INTRO =====
+
+  function renderFrame(T) {
     ctx.fillStyle = '#070a10';
     ctx.fillRect(0, 0, W, H);
+    if (T < INTRO) return renderIntro(T);
+    const t = T - INTRO; // every beat below keeps its original local time
 
     // =========================================================================
     // BEATS 1-4 (0.0s - 12.5s): UNBROKEN REAL H-DAB TISSUE SEQUENCE
@@ -714,8 +1030,8 @@ async function studio({ fonts, W, H, FPS, meta }) {
       const push2 = smooth(3.0, 5.5, t);
       const pull4 = smooth(9.0, 10.6, t);
       const cx = lerp(0.52, 0.58, push1 * 0.5 + push2 * 0.5) - pull4 * 0.06;
-      const cy = lerp(0.62, 0.72, push1 * 0.35 + push2 * 0.65) - pull4 * 0.10;
-      const zoom = lerp(1.08, 1.24, push1 * 0.35 + push2 * 0.65) - pull4 * 0.14;
+      const cy = lerp(0.62, 0.78, push1 * 0.28 + push2 * 0.72) - pull4 * 0.16;
+      const zoom = lerp(1.08, 1.22, push1 * 0.35 + push2 * 0.65) - pull4 * 0.12;
 
       // Beat 1: Similarity heatmap reveal from click at 0.35s, recedes cleanly at 3.0-3.5s
       const heatIn = smooth(0.35, 0.55, t);
@@ -747,6 +1063,8 @@ async function studio({ fonts, W, H, FPS, meta }) {
       // Beat 1 cursor arrives & clicks at 0.35s
       if (t < 1.9) {
         const [tx, ty] = tissueUvToScreen(meta.hdab.simClickPt[0], meta.hdab.simClickPt[1], cx, cy, zoom);
+        // Intro's amber focal pixel is the click target; the click consumes it.
+        drawFocalPixel(tx, ty, ((ICON * 46) / 512) * (1 + 0.7 * smooth(0.35, 0.55, t)), 1 - smooth(0.35, 0.55, t));
         const move = easeOut4(t / 0.35);
         const px = lerp(tx + 170, tx, move);
         const py = lerp(ty + 110, ty, move);
@@ -762,31 +1080,6 @@ async function studio({ fonts, W, H, FPS, meta }) {
         drawWandContour(wandProg, wandAlpha, cx, cy, zoom);
       }
 
-      // Beat 3: Real segmented nuclei illuminate as each signed distance ring passes over them!
-      if (ringFade > 0.01) {
-        const maxWavePx = lerp(-35, 125, ringProgress);
-        ctx.save();
-        for (const nuc of meta.hdab.nuclei) {
-          if (nuc.d > maxWavePx) continue;
-          const pop = clamp01((maxWavePx - nuc.d) / 18);
-          const [nx, ny] = tissueUvToScreen(nuc.x, nuc.y, cx, cy, zoom);
-          if (nx < 0 || nx > W || ny < 0 || ny > H) continue;
-          let col = '#fb7185';
-          if (nuc.d < 0) col = '#38bdf8';
-          else if (nuc.d < 24) col = '#fbbf24';
-          else if (nuc.d < 56) col = '#fb923c';
-          ctx.globalAlpha = pop * ringFade * 0.95;
-          ctx.beginPath();
-          ctx.arc(nx, ny, 4.6 + (1 - pop) * 3.8, 0, Math.PI * 2);
-          ctx.fillStyle = col;
-          ctx.fill();
-          ctx.strokeStyle = 'rgba(8, 12, 20, 0.75)';
-          ctx.lineWidth = 1.4;
-          ctx.stroke();
-        }
-        ctx.restore();
-      }
-
       // Headlines (108px, <= 2 elements per beat, >= 1.2s stillness!)
       if (t < 3.0) {
         const a = smooth(0.0, 0.25, t) * (1.0 - smooth(2.65, 2.98, t));
@@ -798,7 +1091,7 @@ async function studio({ fonts, W, H, FPS, meta }) {
         const a = smooth(5.55, 5.85, t) * (1.0 - smooth(8.6, 8.95, t));
         drawHeadline(
           'Measure from the margin out.',
-          `${meta.hdab.nuclei.length} segmented nuclei · 6 signed bands`,
+          '6 concentric signed distance bands · exact EDT',
           a,
           'bottom-left',
           '#fbbf24',
@@ -904,8 +1197,8 @@ async function studio({ fonts, W, H, FPS, meta }) {
       const headA = smooth(12.6, 12.9, t) * (1.0 - smooth(15.65, 15.98, t));
       const sub =
         t < 14.2
-          ? 'Fluorescence puncta & nuclear contours'
-          : `${meta.u2os.objectCount} nuclei · ${meta.u2os.edges.length} neighbor edges · r = 0.949`;
+          ? 'Fluorescence puncta'
+          : `${meta.u2os.objectCount} segmented nuclei · ${meta.u2os.edges.length} neighbor edges`;
       drawHeadline('From tissue to single cells.', sub, headA, 'bottom-left', '#67e8f9');
     }
 
@@ -926,35 +1219,35 @@ async function studio({ fonts, W, H, FPS, meta }) {
       ctx.globalAlpha = enter * exit;
       renderBlotGL({ sweepX, gain, gamma, hiloWipe });
 
-      // Crisp locked quantitative readout floating cleanly at top-right (zero box!)
+      // Crisp locked quantitative readout floating cleanly at top-right (zero box, phone-legible!)
       ctx.textAlign = 'right';
-      ctx.font = '500 32px "Geist Mono"';
+      ctx.font = '500 38px "Geist Mono"';
       ctx.fillStyle = '#94a3b8';
-      ctx.fillText('DEMO 16-BIT BLOT · RAW QUANTIFICATION', W - 86, 108);
+      ctx.fillText('DEMO 16-BIT BLOT · RAW QUANTIFICATION', W - 86, 106);
 
-      ctx.font = '700 54px "Geist Mono"';
+      ctx.font = '700 64px "Geist Mono"';
       ctx.fillStyle = '#38bdf8';
       ctx.shadowColor = 'rgba(56, 189, 248, 0.45)';
       ctx.shadowBlur = 16;
       ctx.fillText(
         `Lane 1: ${meta.blot.lane0Area.toLocaleString('en-US')} (locked)`,
         W - 86,
-        172,
+        178,
       );
 
       ctx.shadowBlur = 0;
-      ctx.font = '500 32px "Geist Mono"';
+      ctx.font = '500 38px "Geist Mono"';
       ctx.fillStyle = '#cbd5e1';
-      ctx.fillText(`Display gain: ${gain.toFixed(2)}x  ·  gamma: ${gamma.toFixed(2)}`, W - 86, 224);
+      ctx.fillText(`Display gain: ${gain.toFixed(2)}x  ·  gamma: ${gamma.toFixed(2)}`, W - 86, 236);
 
       if (hiloWipe > 0.25) {
         const ha = smooth(17.65, 18.0, t);
         ctx.globalAlpha = enter * exit * ha;
-        ctx.font = '700 44px "Geist Mono"';
+        ctx.font = '700 54px "Geist Mono"';
         ctx.fillStyle = '#ff2a8a';
         ctx.shadowColor = 'rgba(255, 42, 138, 0.65)';
         ctx.shadowBlur = 18;
-        ctx.fillText(`HiLo: ${meta.blot.saturatedPixels} clipped px`, W - 86, 282);
+        ctx.fillText(`HiLo: ${meta.blot.saturatedPixels} clipped px`, W - 86, 304);
       }
       ctx.textAlign = 'left';
       ctx.restore();
@@ -1051,7 +1344,7 @@ async function studio({ fonts, W, H, FPS, meta }) {
         ctx.fillStyle = '#fda4af';
         ctx.textAlign = 'center';
         ctx.fillText(
-          `90° DUPLICATE · NCC ${meta.scanner.topNcc.toFixed(3)} · LOCAL SCAN`,
+          `DEMO · 90° DUPLICATE · NCC ${meta.scanner.topNcc.toFixed(3)} · LOCAL SCAN`,
           W * 0.5,
           py + panelSize + 52,
         );
@@ -1147,27 +1440,33 @@ async function studio({ fonts, W, H, FPS, meta }) {
     }
 
     // =========================================================================
-    // BEAT 9 (25.0s - 28.0s): ENDCARD -> SEAMLESS LOOP BACK TO FRAME 0 LIT TISSUE
+    // BEAT 9 (25.0s - 28.0s): ENDCARD -> RACK FOCUS OUT TO INTRO FRAME 0
     // =========================================================================
     if (t >= 24.95) {
       const enter = smooth(24.95, 25.35, t);
-      const loopBack = smooth(27.15, 28.0, t);
-      // Matches Frame 0 exact camera (0.52, 0.62, 1.08) so 28.0s === 0.0s with zero blink!
-      const dimBg = (1.0 - loopBack) * 0.85;
+      const dimBg = 0.85;
       ctx.save();
       ctx.globalAlpha = enter;
       renderTissueGL({ cx: 0.52, cy: 0.62, zoom: 1.08, dimBg });
 
       // Soft radial optical focus scrim behind endcard text (no box!)
-      if (1.0 - loopBack > 0.01) {
+      {
         const rg = ctx.createRadialGradient(W * 0.5, H * 0.48, 80, W * 0.5, H * 0.48, 760);
-        rg.addColorStop(0, `rgba(6, 9, 15, ${(1.0 - loopBack) * 0.72})`);
+        rg.addColorStop(0, `rgba(6, 9, 15, 0.72)`);
         rg.addColorStop(1, 'rgba(6, 9, 15, 0)');
         ctx.fillStyle = rg;
         ctx.fillRect(0, 0, W, H);
       }
 
-      const textAlpha = enter * (1.0 - smooth(27.0, 27.65, t));
+      // Rack focus back out: crossfade to the in-focus field, then defocus onto intro frame 0.
+      const tail = smooth(27.0, 27.4, t);
+      if (tail > 0) {
+        ctx.globalAlpha = tail;
+        renderLoopTail(smooth(27.05, 28.0, t));
+        ctx.globalAlpha = enter;
+      }
+
+      const textAlpha = enter * (1.0 - smooth(27.0, 27.4, t));
       if (textAlpha > 0.01) {
         ctx.globalAlpha = textAlpha;
         ctx.textAlign = 'center';
@@ -1216,7 +1515,7 @@ async function studio({ fonts, W, H, FPS, meta }) {
 }
 
 // ---------------------------------------------------------------------------
-// Node Orchestrator: Headless Chrome -> 1080p60 18 Mbps MP4 + 12s README WebP
+// Node Orchestrator: Headless Chrome -> 1080p60 18 Mbps MP4 + 15.5s README WebP
 // ---------------------------------------------------------------------------
 const sequence = proof
   ? checks.map((t) => Math.round(t * FPS))
@@ -1287,9 +1586,9 @@ function tagMaster() {
 }
 
 function encodeReadmeWebp() {
-  // Build a crisp 12.0s highlight cut for GitHub README directly from uncompressed 12 fps RGB frames:
-  //   0.0-2.6s (Similarity) + 3.1-5.1s (Smart Wand) + 5.6-8.0s (Distance Rings)
-  //   + 16.0-18.8s (Display != Quantification + HiLo) + 25.0-27.2s (Endcard) = 12.0s @ 12 fps (144 frames)
+  // Build a crisp 15.5s highlight cut for GitHub README directly from uncompressed 12 fps RGB frames:
+  //   intro + similarity, smart wand, distance rings, display vs quantification + HiLo,
+  //   endcard through the loop tail = 15.55s @ 12 fps. Windows are film time (INTRO included).
   const pyScript = `
 import sys
 from pathlib import Path
@@ -1303,13 +1602,13 @@ base_fps = float(sys.argv[4])
 paths = sorted(raw_dir.glob('f_*.png'))
 assert len(paths) > 0, f'No direct RGB frames in {raw_dir}'
 
-# Select 12.0s highlight windows (at base_fps = 12 fps)
+# Select 15.5s highlight windows (at base_fps = 12 fps)
 windows_sec = [
-    (0.0, 2.6),
-    (3.1, 5.1),
-    (5.6, 8.0),
-    (16.0, 18.8),
-    (25.0, 27.2),
+    (0.0, 5.35),   # intro + similarity
+    (5.85, 7.85),
+    (8.35, 10.75),
+    (18.75, 21.55),
+    (27.75, 30.75), # endcard through the loop tail
 ]
 selected = []
 for a, b in windows_sec:
@@ -1341,7 +1640,7 @@ for w, h, q in candidates:
         kmax=1,
     )
     sz = webp_out.stat().st_size
-    print(f'README 12s WebP ({w}x{h}@{base_fps:.0f}fps q={q}, {len(imgs)}f, kmax=1): {sz / 1048576:.2f} MB', flush=True)
+    print(f'README 15.5s WebP ({w}x{h}@{base_fps:.0f}fps q={q}, {len(imgs)}f, kmax=1): {sz / 1048576:.2f} MB', flush=True)
     if sz <= 6.5 * 1024 * 1024:
         sys.exit(0)
 print(f'ERROR: WebP still exceeded 6.5 MB ({webp_out.stat().st_size} bytes)', file=sys.stderr)
@@ -1388,7 +1687,7 @@ const server = createServer(async (req, res) => {
         <title>Pixelogy Cinema v3</title><script type="module">
         try {
           console.log = msg => fetch('/log', { method: 'POST', body: String(msg) });
-          await (${studio.toString()})(${JSON.stringify({ fonts, W, H, FPS, meta: commercialMeta })});
+          await (${studio.toString()})(${JSON.stringify({ fonts, W, H, FPS, INTRO, meta: commercialMeta })});
           await window.render(${JSON.stringify(sequence)});
           const r = await fetch('/verify', { method: 'POST' });
           if (!r.ok) throw Error(await r.text());
@@ -1500,7 +1799,7 @@ try {
   console.log(
     proof
       ? 'Proof contact sheet ready: ' + join(workDir, sheet)
-      : `28s 1080p60 MP4 ready at ${downloadsMp4} + 12s README WebP & poster updated in assets/`,
+      : `30.75s 1080p60 MP4 ready at ${downloadsMp4} + 15.5s README WebP & poster updated in assets/`,
   );
 } finally {
   encoder?.stdin.end();
