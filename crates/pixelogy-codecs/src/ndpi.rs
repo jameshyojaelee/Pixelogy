@@ -8,8 +8,8 @@
 use crate::error::CodecError;
 use crate::svs::is_structural_svs_pyramid_level;
 use crate::tiff_io::{
-    decode_ifd_plane, decode_ifd_tile, estimate_ifd_decoded_bytes, TiffDocument, TiffIfd,
-    MAX_DECODED_IMAGE_BYTES, TAG_IMAGE_DESCRIPTION,
+    decode_ifd_tile, estimate_ifd_decoded_bytes, physical_um_per_px, TiffBytesSource, TiffDocument,
+    TiffIfd, TiffSource, MAX_DECODED_IMAGE_BYTES, TAG_IMAGE_DESCRIPTION,
 };
 use crate::types::{ChannelMeta, DecodedImage, DetectedFormat, ImagePlane, PyramidLevelMeta};
 use std::collections::BTreeMap;
@@ -22,10 +22,6 @@ pub const TAG_NDPI_Y_OFFSET_NM: u16 = 65423;
 pub const TAG_NDPI_Z_OFFSET_NM: u16 = 65424;
 pub const TAG_NDPI_REFERENCE: u16 = 65427;
 pub const TAG_NDPI_METADATA_STR: u16 = 65449;
-
-fn parse_ndpi_source_lens(bytes: &[u8], ifd: &TiffIfd) -> Option<f64> {
-    ifd.tag_f64(bytes, TAG_NDPI_SOURCE_LENS)
-}
 
 fn parse_ndpi_kv(raw: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
@@ -43,43 +39,43 @@ fn parse_ndpi_kv(raw: &str) -> BTreeMap<String, String> {
 }
 
 fn is_ndpi_associated_ifd(
-    bytes: &[u8],
+    source: &mut impl TiffSource,
     base: &TiffIfd,
     ifd: &TiffIfd,
     idx: usize,
-) -> Option<&'static str> {
-    let desc_lower = ifd
-        .tag_ascii(bytes, TAG_IMAGE_DESCRIPTION)
+) -> Result<Option<&'static str>, CodecError> {
+    let desc_lower = source
+        .ascii(ifd, TAG_IMAGE_DESCRIPTION)?
         .unwrap_or_default()
         .to_ascii_lowercase();
     if desc_lower.contains("macro") {
-        return Some("macro");
+        return Ok(Some("macro"));
     }
     if desc_lower.contains("label") {
-        return Some("label");
+        return Ok(Some("label"));
     }
     if desc_lower.contains("map") || desc_lower.contains("overview") {
-        return Some("map");
+        return Ok(Some("map"));
     }
     if desc_lower.contains("thumbnail") {
-        return Some("thumbnail");
+        return Ok(Some("thumbnail"));
     }
-    if let Some(lens) = parse_ndpi_source_lens(bytes, ifd) {
+    if let Some(lens) = source.number(ifd, TAG_NDPI_SOURCE_LENS)? {
         // Hamamatsu convention: -1.0 = macro image, -2.0 = map image, <= 0 = non-pyramid associated.
         if (lens + 1.0).abs() < 1e-6 {
-            return Some("macro");
+            return Ok(Some("macro"));
         }
         if (lens + 2.0).abs() < 1e-6 {
-            return Some("map");
+            return Ok(Some("map"));
         }
         if lens <= 0.0 {
-            return Some("associated");
+            return Ok(Some("associated"));
         }
     }
     if !is_structural_svs_pyramid_level(base, ifd, idx, &desc_lower) {
-        return Some("unclassified_associated");
+        return Ok(Some("unclassified_associated"));
     }
-    None
+    Ok(None)
 }
 
 /// Decode a single tile from a Hamamatsu `.ndpi` IFD.
@@ -96,13 +92,22 @@ pub fn decode_ndpi_tile(
 /// Decode a Hamamatsu `.ndpi` whole-slide pathology TIFF (metadata, pyramid tiers, and bounded baseline plane).
 pub fn decode_ndpi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> {
     let doc = TiffDocument::parse(bytes)?;
+    decode_ndpi_source(&mut TiffBytesSource(bytes), &doc, name)
+}
+
+/// Decode NDPI from any TIFF source, reading only headers and the chosen pyramid level.
+pub(crate) fn decode_ndpi_source(
+    source: &mut impl TiffSource,
+    doc: &TiffDocument,
+    name: &str,
+) -> Result<DecodedImage, CodecError> {
     let base = &doc.ifds[0];
 
-    let mut calibration = base.calibration_from_resolution(bytes);
-    if calibration.size_x.is_some() {
+    let mut calibration = source.calibration(base)?;
+    if physical_um_per_px(&calibration).is_some() {
         calibration.source = "hamamatsu_ndpi_resolution".to_string();
     }
-    let base_calibration_um = calibration.size_x;
+    let base_calibration_um = physical_um_per_px(&calibration);
 
     let mut pyramid_levels = vec![PyramidLevelMeta {
         level: 0,
@@ -115,7 +120,7 @@ pub fn decode_ndpi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError>
     let mut associated = Vec::new();
 
     for (idx, ifd) in doc.ifds.iter().enumerate().skip(1) {
-        if let Some(kind) = is_ndpi_associated_ifd(bytes, base, ifd, idx) {
+        if let Some(kind) = is_ndpi_associated_ifd(source, base, ifd, idx)? {
             associated.push(format!("{kind}({}x{},ifd={idx})", ifd.width, ifd.height));
         } else {
             let level = pyramid_levels.len();
@@ -158,7 +163,7 @@ pub fn decode_ndpi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError>
     })?;
     let chosen_ifd = &doc.ifds[chosen_ifd_idx];
     let plane_label = format!("NDPI Level {chosen_level}");
-    let baseline_plane = decode_ifd_plane(bytes, chosen_ifd, 0, 0, 0, Some(plane_label))?;
+    let baseline_plane = source.plane(chosen_ifd, 0, Some(plane_label))?;
 
     let downsample_factor = if chosen_ifd.width > 0 {
         (f64::from(base.width) / f64::from(chosen_ifd.width)).max(1.0)
@@ -208,12 +213,12 @@ pub fn decode_ndpi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError>
         .collect();
 
     let mut metadata = BTreeMap::new();
-    if let Some(lens) = parse_ndpi_source_lens(bytes, base) {
+    if let Some(lens) = source.number(base, TAG_NDPI_SOURCE_LENS)? {
         if lens > 0.0 && lens.is_finite() {
             metadata.insert("ndpi.source_lens".to_string(), format!("{lens:.2}"));
         }
     }
-    if let Some(meta_raw) = base.tag_ascii(bytes, TAG_NDPI_METADATA_STR) {
+    if let Some(meta_raw) = source.ascii(base, TAG_NDPI_METADATA_STR)? {
         for (k, v) in parse_ndpi_kv(&meta_raw) {
             // Keep technical optics fields only (never pass raw patient/reference strings blindly).
             let kl = k.to_ascii_lowercase();
@@ -255,7 +260,7 @@ pub fn decode_ndpi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError>
             format!("{base_um:.6}"),
         );
     }
-    if let Some(eff_um) = calibration.size_x {
+    if let Some(eff_um) = physical_um_per_px(&calibration) {
         metadata.insert(
             "ndpi.effective_um_per_px".to_string(),
             format!("{eff_um:.6}"),

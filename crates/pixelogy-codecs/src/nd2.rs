@@ -968,6 +968,37 @@ fn parse_seq_index(name: &str) -> Option<usize> {
     trimmed.parse::<usize>().ok()
 }
 
+/// Require sorted frames to be numbered 0, 1, 2, ... without repeats or gaps. Z and T positions
+/// come from the frame number, so either defect would shift every later plane.
+fn validate_frame_sequence(frames: &[(usize, &Nd2ChunkRef)]) -> Result<(), CodecError> {
+    for (expected, (seq_idx, _)) in frames.iter().enumerate() {
+        if *seq_idx < expected {
+            return Err(CodecError::MalformedHeader(format!(
+                "ND2 image sequence index {seq_idx} appears more than once"
+            )));
+        }
+        if *seq_idx > expected {
+            return Err(CodecError::MalformedHeader(format!(
+                "ND2 image sequence index {expected} is missing (next index is {seq_idx})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Time step between consecutive T positions at the same Z, from per-frame timestamps.
+/// Frames are ordered Z-fastest and every frame holds all channels, so frame `i` and
+/// `i + size_z` differ only in T.
+fn fallback_time_increment_s(timestamps_ms: &[Option<f64>], size_z: usize) -> Option<f64> {
+    timestamps_ms
+        .iter()
+        .zip(timestamps_ms.iter().skip(size_z))
+        .find_map(|(a, b)| {
+            let dt = ((*b)? - (*a)?) / 1000.0;
+            (dt.is_finite() && dt > 0.0).then_some(dt)
+        })
+}
+
 /// Decode a Nikon NIS-Elements `.nd2` (v2/v3) binary container into a normalized `DecodedImage`.
 pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> {
     if bytes.len() < 16 || bytes[0..4] != ND2_CHUNK_MAGIC {
@@ -1029,6 +1060,7 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         });
     }
     frame_chunks.sort_by_key(|(idx, _)| *idx);
+    validate_frame_sequence(&frame_chunks)?;
 
     // Check early for unsupported compression declared in metadata
     if let Some(comp) = meta.compression {
@@ -1124,7 +1156,7 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
     let mut timestamps_ms = Vec::with_capacity(frame_count);
     let mut cumulative_bytes = 0usize;
 
-    for (frame_pos, (_seq_idx, chunk)) in frame_chunks.iter().enumerate() {
+    for (frame_pos, (_, chunk)) in frame_chunks.iter().enumerate() {
         let data_end = chunk
             .data_start
             .checked_add(chunk.data_len)
@@ -1134,19 +1166,19 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
             .ok_or(CodecError::OutOfBounds)?;
 
         // Standard ND2 ImageDataSeq chunks prepend an 8-byte f64 timestamp (ms) before pixel data
+        let mut timestamp_ms = None;
         let payload = if meta.compression == Some(ND2_COMPRESSION_NONE)
             && chunk_data.len() == expected_frame_bytes
         {
             chunk_data
         } else if chunk_data.len() >= 8 {
             let ts = le_f64(chunk_data, 0)?;
-            if ts.is_finite() && ts >= 0.0 {
-                timestamps_ms.push(ts);
-            }
+            timestamp_ms = (ts.is_finite() && ts >= 0.0).then_some(ts);
             &chunk_data[8..]
         } else {
             return Err(CodecError::OutOfBounds);
         };
+        timestamps_ms.push(timestamp_ms);
 
         let raw_frame = decompress_nd2_frame(payload, meta.compression, expected_frame_bytes)?;
         let z = frame_pos % size_z;
@@ -1217,14 +1249,9 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         }
     }
 
-    let time_increment_s = meta.time_increment_s.or_else(|| {
-        if timestamps_ms.len() >= 2 {
-            let dt = (timestamps_ms[1] - timestamps_ms[0]) / 1000.0;
-            (dt.is_finite() && dt > 0.0).then_some(dt)
-        } else {
-            None
-        }
-    });
+    let time_increment_s = meta
+        .time_increment_s
+        .or_else(|| fallback_time_increment_s(&timestamps_ms, size_z));
 
     let calibration = PhysicalCalibration {
         size_x: meta.calibration_x_um,

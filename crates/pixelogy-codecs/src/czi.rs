@@ -11,7 +11,7 @@ use crate::types::{
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 use quick_xml::XmlVersion;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const CZI_COMPRESSION_UNCOMPRESSED: i32 = 0;
 pub const CZI_COMPRESSION_JPEG: i32 = 1;
@@ -313,10 +313,7 @@ fn decompress_czi_subblock(
             Err(CodecError::OutOfBounds) => Err(CodecError::OutOfBounds),
             Err(_) => decode_lzw_bounded(raw, false, limit),
         },
-        CZI_COMPRESSION_JPEGXR => Err(CodecError::ExternalBridgeRequired {
-            format: DetectedFormat::ZeissCzi,
-            recommendation: bridge_recommendation_for(DetectedFormat::ZeissCzi),
-        }),
+        CZI_COMPRESSION_JPEGXR => Err(external_bridge_required()),
         CZI_COMPRESSION_ZSTD0 => decode_zstd_bounded(raw, limit),
         CZI_COMPRESSION_ZSTD1 => {
             if raw.is_empty() {
@@ -428,8 +425,87 @@ fn czi_bytes_to_buffer(
     }
 }
 
+fn external_bridge_required() -> CodecError {
+    CodecError::ExternalBridgeRequired {
+        format: DetectedFormat::ZeissCzi,
+        recommendation: bridge_recommendation_for(DetectedFormat::ZeissCzi),
+    }
+}
+
+/// Subblock group identity for layout validation: scene, mosaic tile, XY origin/resolution, and
+/// any non-`(C, Z, T)` extra dimension starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CziPlaneGroup {
+    scene: i32,
+    mosaic: i32,
+    x_origin: i32,
+    y_origin: i32,
+    x_logical: i32,
+    y_logical: i32,
+    x_stored: i32,
+    y_stored: i32,
+    extra_dims: Vec<(String, i32)>,
+}
+
+fn czi_plane_group_and_czt(dims: &[CziDimEntry]) -> (CziPlaneGroup, (i32, i32, i32)) {
+    let find = |name: &str| dims.iter().find(|d| d.name == name);
+    let start = |name: &str| find(name).map_or(0, |d| d.start);
+    let size = |name: &str| find(name).map_or(0, |d| d.size);
+    let stored = |name: &str| {
+        find(name).map_or(0, |d| {
+            if d.stored_size > 0 {
+                d.stored_size
+            } else {
+                d.size
+            }
+        })
+    };
+    let mut extra_dims: Vec<(String, i32)> = dims
+        .iter()
+        .filter(|d| !matches!(d.name.as_str(), "X" | "Y" | "C" | "Z" | "T" | "S" | "M"))
+        .map(|d| (d.name.clone(), d.start))
+        .collect();
+    extra_dims.sort();
+    let group = CziPlaneGroup {
+        scene: start("S"),
+        mosaic: start("M"),
+        x_origin: start("X"),
+        y_origin: start("Y"),
+        x_logical: size("X"),
+        y_logical: size("Y"),
+        x_stored: stored("X"),
+        y_stored: stored("Y"),
+        extra_dims,
+    };
+    let czt = (start("C"), start("Z"), start("T"));
+    (group, czt)
+}
+
+/// Check that all subblocks belong to one scene, one spatial origin/resolution, and unique `(C, Z, T)`.
+///
+/// `DecodedImage` holds a single XY plane per `(C, Z, T)` coordinate, so mosaic tiles, multiple
+/// scenes, mixed-resolution pyramid acquisitions, or extra varying dimensions (views, phases, ...)
+/// require stitching or selection that this decoder does not perform. Those files are referred to
+/// an external bridge.
+fn require_single_plane_layout<'a>(
+    dims_per_subblock: impl Iterator<Item = &'a [CziDimEntry]>,
+) -> Result<(), CodecError> {
+    let mut expected_group: Option<CziPlaneGroup> = None;
+    let mut seen_planes = BTreeSet::new();
+    for dims in dims_per_subblock {
+        let (group, czt) = czi_plane_group_and_czt(dims);
+        let same_group = *expected_group.get_or_insert_with(|| group.clone()) == group;
+        let new_plane = seen_planes.insert(czt);
+        if !same_group || !new_plane {
+            return Err(external_bridge_required());
+        }
+    }
+    Ok(())
+}
+
 /// Clean-room pure-Rust Zeiss ZISRAW `.czi` decoder supporting uncompressed, JPEG, LZW, Zstd0,
-/// and Zstd1 subblocks; returns `CodecError::ExternalBridgeRequired` on legacy JPEG-XR subblocks.
+/// and Zstd1 subblocks; returns `CodecError::ExternalBridgeRequired` on legacy JPEG-XR subblocks
+/// and on mosaic, multi-scene, or mixed-resolution acquisitions.
 pub fn decode_czi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> {
     if bytes.len() < 112 || &bytes[0..10] != b"ZISRAWFILE" {
         return Err(CodecError::InvalidMagic);
@@ -512,7 +588,11 @@ pub fn decode_czi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         ));
     }
 
+    require_single_plane_layout(entries.iter().map(|e| e.dims.as_slice()))?;
+
     let mut planes = Vec::with_capacity(entries.len());
+    let mut sb_group: Option<CziPlaneGroup> = None;
+    let mut sb_seen_planes = BTreeSet::new();
     let mut max_c = 0usize;
     let mut max_z = 0usize;
     let mut max_t = 0usize;
@@ -537,6 +617,12 @@ pub fn decode_czi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
             usize::try_from(le_u64(bytes, data_size_off)?).map_err(|_| CodecError::OutOfBounds)?;
         let dv_off = sb_payload.checked_add(16).ok_or(CodecError::OutOfBounds)?;
         let (sb_dv, dv_len) = parse_directory_entry(bytes, dv_off)?;
+        let (group, czt) = czi_plane_group_and_czt(&sb_dv.dims);
+        let same_group = *sb_group.get_or_insert_with(|| group.clone()) == group;
+        let new_plane = sb_seen_planes.insert(czt);
+        if !same_group || !new_plane {
+            return Err(external_bridge_required());
+        }
         let header_padded = 16usize
             .checked_add(dv_len)
             .ok_or(CodecError::OutOfBounds)?

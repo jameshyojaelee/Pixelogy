@@ -776,7 +776,8 @@ fn test_nd2_clx_xml_json_uncompressed_zlib_zstd_and_lossy_fallback() {
     assert!((dec.calibration.size_x.unwrap() - 0.325).abs() < 1e-9);
     assert!((dec.calibration.size_z.unwrap() - 1.5).abs() < 1e-9);
     assert_eq!(dec.calibration.unit, "µm");
-    assert!((dec.calibration.time_increment_s.unwrap() - 0.25).abs() < 1e-9);
+    // Single-timepoint Z-stack (size_t == 1) must not report adjacent Z-slice delay as time_increment_s.
+    assert_eq!(dec.calibration.time_increment_s, None);
     assert_eq!(dec.channels[0].name, "GFP");
     assert_eq!(dec.channels[0].color_hex.as_deref(), Some("#00FF00"));
     assert_eq!(dec.channels[1].name, "mCherry");

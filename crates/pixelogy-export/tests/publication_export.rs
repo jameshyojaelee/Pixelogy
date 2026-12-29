@@ -594,7 +594,7 @@ fn reg_export_p1_multisample_rgb_plane_icc_undefined_and_multi_sheet_indexing() 
     assert!(buf_rgba16.to_lossless_png().is_ok());
 
     // 2. ICC tag 34675 must use TIFF field type 7 (UNDEFINED), not 1 (BYTE)
-    let (mut scene, assets) = make_sample_scene(JournalPresetId::Plos);
+    let (mut scene, mut assets) = make_sample_scene(JournalPresetId::Plos);
     scene.width_mm = 25.4;
     scene.height_mm = 25.4;
     scene.panels.truncate(1);
@@ -646,6 +646,16 @@ fn reg_export_p1_multisample_rgb_plane_icc_undefined_and_multi_sheet_indexing() 
         display_max: 65535.0,
         saturated_pixels: 0,
     };
+    for id in ["m1", "m2", "m3"] {
+        assets.insert(
+            id,
+            PanelRasterBuffer::Gray8 {
+                width: 120,
+                height: 80,
+                data: vec![128u8; 120 * 80],
+            },
+        );
+    }
     let pkg = assemble_publication_package(
         &PublicationPackageInput {
             main_scene: scene,

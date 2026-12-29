@@ -86,6 +86,8 @@ pub const MAX_DECODED_IMAGE_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_CHANNELS: usize = 4_096;
 /// Maximum number of planes materialized for untrusted hyperstacks.
 pub const MAX_PLANES: usize = 65_536;
+/// Maximum strips or tiles addressed by a single TIFF IFD.
+const MAX_CHUNKS_PER_IFD: usize = 262_144;
 /// Maximum TIFF `ImageDescription` bytes read during seek-based file sniffing (2 MiB).
 pub const MAX_SNIFF_DESC_BYTES: usize = 2 * 1024 * 1024;
 
@@ -914,11 +916,14 @@ impl TiffIfd {
     }
 
     pub fn tag_rational(&self, bytes: &[u8], tag: u16) -> Option<(u32, u32)> {
+        self.decode_tag_rational(tag, self.tag_raw_bytes(bytes, tag)?)
+    }
+
+    fn decode_tag_rational(&self, tag: u16, raw: &[u8]) -> Option<(u32, u32)> {
         let entry = self.tags.get(&tag)?;
         if entry.field_type != TYPE_RATIONAL && entry.field_type != TYPE_SRATIONAL {
             return None;
         }
-        let raw = self.tag_raw_bytes(bytes, tag)?;
         if raw.len() < 8 {
             return None;
         }
@@ -931,8 +936,11 @@ impl TiffIfd {
     /// Decode the first scalar value of a numeric TIFF tag as `f64`
     /// (supports `FLOAT`, `DOUBLE`, `RATIONAL`, `SRATIONAL`, `SHORT`, `SSHORT`, `LONG`, `SLONG`).
     pub fn tag_f64(&self, bytes: &[u8], tag: u16) -> Option<f64> {
+        self.decode_tag_f64(tag, self.tag_raw_bytes(bytes, tag)?)
+    }
+
+    fn decode_tag_f64(&self, tag: u16, raw: &[u8]) -> Option<f64> {
         let entry = self.tags.get(&tag)?;
-        let raw = self.tag_raw_bytes(bytes, tag)?;
         let r = EndianReader::new(raw, self.little_endian);
         match entry.field_type {
             TYPE_FLOAT if raw.len() >= 4 => Some(f64::from(f32::from_bits(r.read_u32(0).ok()?))),
@@ -1003,46 +1011,169 @@ impl TiffIfd {
     }
 
     pub fn calibration_from_resolution(&self, bytes: &[u8]) -> PhysicalCalibration {
-        let unit_tag = self.tag_u64(bytes, TAG_RESOLUTION_UNIT).unwrap_or(1);
-        let x_res = self
-            .tag_rational(bytes, TAG_X_RESOLUTION)
-            .and_then(|(n, d)| (n > 0 && d > 0).then_some(f64::from(n) / f64::from(d)));
-        let y_res = self
-            .tag_rational(bytes, TAG_Y_RESOLUTION)
-            .and_then(|(n, d)| (n > 0 && d > 0).then_some(f64::from(n) / f64::from(d)));
+        calibration_from_resolution_tags(
+            self.tag_u64(bytes, TAG_RESOLUTION_UNIT),
+            self.tag_rational(bytes, TAG_X_RESOLUTION),
+            self.tag_rational(bytes, TAG_Y_RESOLUTION),
+        )
+    }
 
-        match unit_tag {
-            // Inch -> 25400 µm / px_per_inch
-            2 => PhysicalCalibration {
-                size_x: x_res.map(|r| 25_400.0 / r),
-                size_y: y_res.map(|r| 25_400.0 / r),
-                size_z: None,
-                unit: "µm".to_string(),
-                time_increment_s: None,
-                source: "tiff_resolution_inch".to_string(),
-            },
-            // Centimeter -> 10000 µm / px_per_cm
-            3 => PhysicalCalibration {
-                size_x: x_res.map(|r| 10_000.0 / r),
-                size_y: y_res.map(|r| 10_000.0 / r),
-                size_z: None,
-                unit: "µm".to_string(),
-                time_increment_s: None,
-                source: "tiff_resolution_cm".to_string(),
-            },
-            _ => PhysicalCalibration {
-                size_x: x_res.map(|r| 1.0 / r),
-                size_y: y_res.map(|r| 1.0 / r),
-                size_z: None,
-                unit: "px".to_string(),
-                time_increment_s: None,
-                source: if x_res.is_some() || y_res.is_some() {
-                    "tiff_resolution_none".to_string()
-                } else {
-                    "uncalibrated".to_string()
-                },
-            },
+    /// Read a strip/tile offset or byte-count table holding at most `expected` entries.
+    ///
+    /// The field type is validated and the entry count capped before the table is expanded, so
+    /// an inflated tag count cannot force an allocation larger than the image layout needs.
+    fn chunk_table(&self, bytes: &[u8], tag: u16, expected: usize) -> Result<Vec<u64>, CodecError> {
+        self.check_chunk_table(tag, expected)?;
+        Ok(self.tag_u64_vec_bounded(bytes, tag, expected.max(1)))
+    }
+
+    fn chunk_table_reader<R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        tag: u16,
+        expected: usize,
+    ) -> Result<Vec<u64>, CodecError> {
+        self.check_chunk_table(tag, expected)?;
+        self.tag_u64_vec_reader(reader, tag, expected.max(1))
+    }
+
+    fn check_chunk_table(&self, tag: u16, expected: usize) -> Result<(), CodecError> {
+        if expected > MAX_CHUNKS_PER_IFD {
+            return Err(CodecError::OutOfBounds);
         }
+        match self.tags.get(&tag).map(|entry| entry.field_type) {
+            None | Some(TYPE_SHORT | TYPE_LONG | TYPE_IFD | TYPE_LONG8 | TYPE_IFD8) => Ok(()),
+            Some(other) => Err(CodecError::MalformedHeader(format!(
+                "TIFF tag {tag} has field type {other}, which cannot hold strip or tile addresses"
+            ))),
+        }
+    }
+}
+
+fn calibration_from_resolution_tags(
+    unit_tag: Option<u64>,
+    x_resolution: Option<(u32, u32)>,
+    y_resolution: Option<(u32, u32)>,
+) -> PhysicalCalibration {
+    let to_f64 = |(n, d): (u32, u32)| (n > 0 && d > 0).then(|| f64::from(n) / f64::from(d));
+    let x_res = x_resolution.and_then(to_f64);
+    let y_res = y_resolution.and_then(to_f64);
+
+    match unit_tag.unwrap_or(1) {
+        // Inch -> 25400 µm / px_per_inch
+        2 => PhysicalCalibration {
+            size_x: x_res.map(|r| 25_400.0 / r),
+            size_y: y_res.map(|r| 25_400.0 / r),
+            size_z: None,
+            unit: "µm".to_string(),
+            time_increment_s: None,
+            source: "tiff_resolution_inch".to_string(),
+        },
+        // Centimeter -> 10000 µm / px_per_cm
+        3 => PhysicalCalibration {
+            size_x: x_res.map(|r| 10_000.0 / r),
+            size_y: y_res.map(|r| 10_000.0 / r),
+            size_z: None,
+            unit: "µm".to_string(),
+            time_increment_s: None,
+            source: "tiff_resolution_cm".to_string(),
+        },
+        _ => PhysicalCalibration {
+            size_x: x_res.map(|r| 1.0 / r),
+            size_y: y_res.map(|r| 1.0 / r),
+            size_z: None,
+            unit: "px".to_string(),
+            time_increment_s: None,
+            source: if x_res.is_some() || y_res.is_some() {
+                "tiff_resolution_none".to_string()
+            } else {
+                "uncalibrated".to_string()
+            },
+        },
+    }
+}
+
+/// Micrometres per pixel along X, or `None` when the calibration is not in a physical unit.
+///
+/// `ResolutionUnit = 1` yields a bare ratio with unit `"px"`, which must never be reported as µm.
+pub(crate) fn physical_um_per_px(calibration: &PhysicalCalibration) -> Option<f64> {
+    calibration.size_x.filter(|_| calibration.unit == "µm")
+}
+
+/// Where a TIFF-family decoder reads tags and pixels from, so whole-slide decoders can share one
+/// implementation between in-memory bytes and seek-based reads of very large files.
+pub(crate) trait TiffSource {
+    fn ascii(&mut self, ifd: &TiffIfd, tag: u16) -> Result<Option<String>, CodecError>;
+    fn number(&mut self, ifd: &TiffIfd, tag: u16) -> Result<Option<f64>, CodecError>;
+    fn calibration(&mut self, ifd: &TiffIfd) -> Result<PhysicalCalibration, CodecError>;
+    fn plane(
+        &mut self,
+        ifd: &TiffIfd,
+        z: usize,
+        label: Option<String>,
+    ) -> Result<ImagePlane, CodecError>;
+}
+
+pub(crate) struct TiffBytesSource<'a>(pub &'a [u8]);
+
+impl TiffSource for TiffBytesSource<'_> {
+    fn ascii(&mut self, ifd: &TiffIfd, tag: u16) -> Result<Option<String>, CodecError> {
+        Ok(ifd.tag_ascii(self.0, tag))
+    }
+
+    fn number(&mut self, ifd: &TiffIfd, tag: u16) -> Result<Option<f64>, CodecError> {
+        Ok(ifd.tag_f64(self.0, tag))
+    }
+
+    fn calibration(&mut self, ifd: &TiffIfd) -> Result<PhysicalCalibration, CodecError> {
+        Ok(ifd.calibration_from_resolution(self.0))
+    }
+
+    fn plane(
+        &mut self,
+        ifd: &TiffIfd,
+        z: usize,
+        label: Option<String>,
+    ) -> Result<ImagePlane, CodecError> {
+        decode_ifd_plane(self.0, ifd, 0, z, 0, label)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct TiffReaderSource<'a, R> {
+    pub reader: &'a mut R,
+    pub file_len: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<R: Read + Seek> TiffSource for TiffReaderSource<'_, R> {
+    fn ascii(&mut self, ifd: &TiffIfd, tag: u16) -> Result<Option<String>, CodecError> {
+        ifd.tag_ascii_reader(self.reader, tag, MAX_SNIFF_DESC_BYTES)
+    }
+
+    fn number(&mut self, ifd: &TiffIfd, tag: u16) -> Result<Option<f64>, CodecError> {
+        let raw = ifd.tag_raw_bytes_reader(self.reader, tag, 8)?;
+        Ok(raw.and_then(|raw| ifd.decode_tag_f64(tag, &raw)))
+    }
+
+    fn calibration(&mut self, ifd: &TiffIfd) -> Result<PhysicalCalibration, CodecError> {
+        let unit = ifd.tag_u64_reader(self.reader, TAG_RESOLUTION_UNIT)?;
+        let mut rational = |tag| -> Result<Option<(u32, u32)>, CodecError> {
+            let raw = ifd.tag_raw_bytes_reader(self.reader, tag, 8)?;
+            Ok(raw.and_then(|raw| ifd.decode_tag_rational(tag, &raw)))
+        };
+        let x = rational(TAG_X_RESOLUTION)?;
+        let y = rational(TAG_Y_RESOLUTION)?;
+        Ok(calibration_from_resolution_tags(unit, x, y))
+    }
+
+    fn plane(
+        &mut self,
+        ifd: &TiffIfd,
+        z: usize,
+        label: Option<String>,
+    ) -> Result<ImagePlane, CodecError> {
+        decode_ifd_plane_reader(self.reader, self.file_len, ifd, 0, z, 0, label)
     }
 }
 
@@ -2507,6 +2638,8 @@ pub fn decode_ifd_tile(
             "Requested tile on non-tiled IFD".to_string(),
         ));
     }
+    ifd.check_chunk_table(TAG_TILE_OFFSETS, 1)?;
+    ifd.check_chunk_table(TAG_TILE_BYTE_COUNTS, 1)?;
     let off = ifd
         .tag_u64_at(bytes, TAG_TILE_OFFSETS, tile_index)
         .ok_or(CodecError::OutOfBounds)?;
@@ -2579,11 +2712,8 @@ pub fn decode_ifd_plane_reader<R: Read + Seek>(
         let total_tiles = planes
             .checked_mul(tiles_per_plane)
             .ok_or(CodecError::OutOfBounds)?;
-        if total_tiles > 262_144 {
-            return Err(CodecError::OutOfBounds);
-        }
-        let offsets = ifd.tag_u64_vec_reader(reader, TAG_TILE_OFFSETS, total_tiles)?;
-        let counts = ifd.tag_u64_vec_reader(reader, TAG_TILE_BYTE_COUNTS, total_tiles)?;
+        let offsets = ifd.chunk_table_reader(reader, TAG_TILE_OFFSETS, total_tiles)?;
+        let counts = ifd.chunk_table_reader(reader, TAG_TILE_BYTE_COUNTS, total_tiles)?;
         if offsets.len() < total_tiles || counts.len() < total_tiles {
             return Err(CodecError::OutOfBounds);
         }
@@ -2693,14 +2823,11 @@ pub fn decode_ifd_plane_reader<R: Read + Seek>(
     let total_strips = planes
         .checked_mul(strips_per_plane)
         .ok_or(CodecError::OutOfBounds)?;
-    if total_strips > 262_144 {
-        return Err(CodecError::OutOfBounds);
-    }
     let row_samples = width
         .checked_mul(spp_in_chunk)
         .ok_or(CodecError::OutOfBounds)?;
-    let offsets = ifd.tag_u64_vec_reader(reader, TAG_STRIP_OFFSETS, total_strips.max(1))?;
-    let counts = ifd.tag_u64_vec_reader(reader, TAG_STRIP_BYTE_COUNTS, total_strips.max(1))?;
+    let offsets = ifd.chunk_table_reader(reader, TAG_STRIP_OFFSETS, total_strips)?;
+    let counts = ifd.chunk_table_reader(reader, TAG_STRIP_BYTE_COUNTS, total_strips)?;
 
     if ifd.planar_config == 2 && planes > 1 && offsets.len() == 1 && counts.len() <= 1 {
         let plane_bytes = height
@@ -2963,8 +3090,6 @@ pub fn decode_ifd_plane(
         let tiles_per_plane = tiles_across
             .checked_mul(tiles_down)
             .ok_or(CodecError::OutOfBounds)?;
-        let offsets = ifd.tag_u64_vec(bytes, TAG_TILE_OFFSETS);
-        let counts = ifd.tag_u64_vec(bytes, TAG_TILE_BYTE_COUNTS);
         let planes = if ifd.planar_config == 2 { spp } else { 1 };
         let spp_in_chunk = if ifd.planar_config == 2 { 1 } else { spp };
         let row_bytes = row_byte_stride(tw, spp_in_chunk, encoding)?;
@@ -2972,6 +3097,8 @@ pub fn decode_ifd_plane(
         let total_tiles = planes
             .checked_mul(tiles_per_plane)
             .ok_or(CodecError::OutOfBounds)?;
+        let offsets = ifd.chunk_table(bytes, TAG_TILE_OFFSETS, total_tiles)?;
+        let counts = ifd.chunk_table(bytes, TAG_TILE_BYTE_COUNTS, total_tiles)?;
         if offsets.len() < total_tiles || counts.len() < total_tiles {
             return Err(CodecError::OutOfBounds);
         }
@@ -3069,8 +3196,6 @@ pub fn decode_ifd_plane(
             label,
         })
     } else {
-        let offsets = ifd.tag_u64_vec(bytes, TAG_STRIP_OFFSETS);
-        let counts = ifd.tag_u64_vec(bytes, TAG_STRIP_BYTE_COUNTS);
         let rows_per_strip = match ifd.tag_u64(bytes, TAG_ROWS_PER_STRIP) {
             None | Some(0) => height,
             Some(v) if v >= height as u64 => height,
@@ -3086,6 +3211,8 @@ pub fn decode_ifd_plane(
         let row_samples = width
             .checked_mul(spp_in_chunk)
             .ok_or(CodecError::OutOfBounds)?;
+        let offsets = ifd.chunk_table(bytes, TAG_STRIP_OFFSETS, total_strips)?;
+        let counts = ifd.chunk_table(bytes, TAG_STRIP_BYTE_COUNTS, total_strips)?;
 
         // ImageJ and legacy writers sometimes emit `PlanarConfiguration=2` with a single
         // contiguous strip storing all `spp` planes back-to-back (`offsets.len() == 1`).
@@ -3294,6 +3421,15 @@ pub fn decode_ifd_plane(
 /// Decode a standard Classic TIFF or BigTIFF into a `DecodedImage`.
 pub fn decode_tiff(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> {
     let doc = TiffDocument::parse(bytes)?;
+    decode_tiff_source(&mut TiffBytesSource(bytes), &doc, name)
+}
+
+/// Decode a TIFF from any source, reading only the tags and pixel chunks it needs.
+pub(crate) fn decode_tiff_source(
+    source: &mut impl TiffSource,
+    doc: &TiffDocument,
+    name: &str,
+) -> Result<DecodedImage, CodecError> {
     let first = &doc.ifds[0];
     let format = if doc.is_bigtiff {
         DetectedFormat::BigTiff
@@ -3323,7 +3459,7 @@ pub fn decode_tiff(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError>
         {
             return Err(CodecError::OutOfBounds);
         }
-        let plane = decode_ifd_plane(bytes, ifd, 0, z_idx, 0, None)?;
+        let plane = source.plane(ifd, z_idx, None)?;
         cumulative_bytes = cumulative_bytes
             .checked_add(plane.pixels.byte_len())
             .ok_or(CodecError::OutOfBounds)?;
@@ -3338,14 +3474,14 @@ pub fn decode_tiff(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError>
         .ok_or_else(|| CodecError::MalformedHeader("No decodable planes in TIFF".to_string()))?;
     let source_pixel_type = first_plane.source_pixel_type;
     let effective_bit_depth = first_plane.effective_bit_depth;
-    let calibration = first.calibration_from_resolution(bytes);
+    let calibration = source.calibration(first)?;
     let pyramid_levels = doc.inspect_pyramid_levels();
 
     let mut metadata = BTreeMap::new();
-    if let Some(desc) = first.tag_ascii(bytes, TAG_IMAGE_DESCRIPTION) {
+    if let Some(desc) = source.ascii(first, TAG_IMAGE_DESCRIPTION)? {
         metadata.insert("image_description".to_string(), desc);
     }
-    if let Some(sw) = first.tag_ascii(bytes, TAG_SOFTWARE) {
+    if let Some(sw) = source.ascii(first, TAG_SOFTWARE)? {
         metadata.insert("software".to_string(), sw);
     }
     metadata.insert("compression".to_string(), first.compression.to_string());

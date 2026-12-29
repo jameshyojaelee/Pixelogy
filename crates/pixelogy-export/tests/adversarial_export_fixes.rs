@@ -646,3 +646,229 @@ fn loop11_p0_scale_bar_refuses_uncalibrated_and_never_clamps_without_updating_la
         "must never emit clamped 0.500 mm bar labeled 1 µm"
     );
 }
+
+#[test]
+fn d2_10_methods_input_none_never_fabricates_instrument_bit_depth_or_tpn() {
+    let (mut scene, mut assets) = base_micrograph_scene(JournalPresetId::Plos);
+    scene.panels[0].kind = FigurePanelKind::WesternBlot;
+    scene.panels[0].source_asset_id = Some("raw_blot_1".into());
+    scene.legend_draft = Some("Lanes 1-3 shown from single gel.".into());
+    assets.insert(
+        "raw_blot_1",
+        PanelRasterBuffer::Gray8 {
+            width: 32,
+            height: 24,
+            data: vec![120u8; 32 * 24],
+        },
+    );
+
+    let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let pkg = assemble_publication_package(
+        &PublicationPackageInput {
+            main_scene: scene,
+            source_data_sheets: Vec::new(),
+            raw_membranes: vec![RawMembraneSheetInput {
+                asset_id: "raw_blot_1".into(),
+                raw_sha256: sha.into(),
+                width_px: 32,
+                height_px: 24,
+                target_name: "p-ERK".into(),
+                main_panel_label: "A".into(),
+                crop_box_px: SourceCropPx {
+                    x: 4.0,
+                    y: 4.0,
+                    width: 20.0,
+                    height: 16.0,
+                },
+                all_lanes: vec![(1, "Ctrl".into(), 10.0), (2, "Drug".into(), 22.0)],
+                included_lanes: vec![1, 2],
+                cut_prior_to_hybridization: false,
+                display_min: 0.0,
+                display_max: 255.0,
+                saturated_pixels: 0,
+            }],
+            raw_provenance_hashes: BTreeMap::new(),
+            methods_input: None,
+        },
+        &assets,
+        &ExportOptions {
+            dpi_override: Some(300),
+            enforce_journal_preflight: true,
+            ..ExportOptions::default()
+        },
+    )
+    .unwrap();
+
+    let text = &pkg.methods_boilerplate;
+    assert!(text.contains("Pixelogy"));
+    assert!(text.contains(env!("CARGO_PKG_VERSION")));
+    assert!(text.contains("methodsInput = None"));
+    assert!(text.contains("raw_blot_1=0123456789abcdef"));
+    assert!(text.contains("Lanes 1-3 shown from single gel"));
+    for fabricated in [
+        "Calibrated 16-bit Bio-Imager",
+        "16-bit",
+        "Total Protein Normalization",
+        "linear physical-intensity quantification",
+        "gamma = 1.0",
+        "CIEDE2000",
+    ] {
+        assert!(
+            !text.contains(fabricated),
+            "methods_input: None fabricated claim '{fabricated}': {text}"
+        );
+    }
+}
+
+#[test]
+fn d2_11_package_requires_assets_reconciles_hashes_and_digests_all_outputs() {
+    use pixelogy_engine::provenance::{hash_bytes_blake3, hash_bytes_sha256};
+    use pixelogy_export::ExportError;
+
+    let (mut scene, assets) = base_micrograph_scene(JournalPresetId::Nature);
+    scene.panels[0].source_asset_id = Some("missing_main_asset".into());
+    scene.panels[0].panel_id = "unattached_panel".into();
+
+    // 1. Missing main figure asset must fail instead of rendering a placeholder.
+    let err_main = assemble_publication_package(
+        &PublicationPackageInput {
+            main_scene: scene.clone(),
+            source_data_sheets: Vec::new(),
+            raw_membranes: Vec::new(),
+            raw_provenance_hashes: BTreeMap::new(),
+            methods_input: None,
+        },
+        &assets,
+        &ExportOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err_main, ExportError::PreflightError(_)));
+
+    // 2. Missing raw membrane asset must fail instead of rendering a placeholder labeled as uncropped source data.
+    let (ok_scene, mut ok_assets) = base_micrograph_scene(JournalPresetId::Plos);
+    let mem = RawMembraneSheetInput {
+        asset_id: "missing_membrane".into(),
+        raw_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        width_px: 32,
+        height_px: 24,
+        target_name: "Actin".into(),
+        main_panel_label: "A".into(),
+        crop_box_px: SourceCropPx {
+            x: 2.0,
+            y: 2.0,
+            width: 20.0,
+            height: 16.0,
+        },
+        all_lanes: vec![(1, "Ctrl".into(), 12.0)],
+        included_lanes: vec![1],
+        cut_prior_to_hybridization: false,
+        display_min: 0.0,
+        display_max: 255.0,
+        saturated_pixels: 0,
+    };
+    let err_mem = assemble_publication_package(
+        &PublicationPackageInput {
+            main_scene: ok_scene.clone(),
+            source_data_sheets: Vec::new(),
+            raw_membranes: vec![mem.clone()],
+            raw_provenance_hashes: BTreeMap::new(),
+            methods_input: None,
+        },
+        &ok_assets,
+        &ExportOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err_mem, ExportError::PreflightError(_)));
+
+    // 3. Conflicting raw SHA-256 hash between raw_provenance_hashes and raw_membranes must fail.
+    ok_assets.insert(
+        "missing_membrane",
+        PanelRasterBuffer::Gray8 {
+            width: 32,
+            height: 24,
+            data: vec![100u8; 32 * 24],
+        },
+    );
+    let mut bad_hashes = BTreeMap::new();
+    bad_hashes.insert(
+        "missing_membrane".into(),
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+    );
+    let err_hash = assemble_publication_package(
+        &PublicationPackageInput {
+            main_scene: ok_scene.clone(),
+            source_data_sheets: Vec::new(),
+            raw_membranes: vec![mem.clone()],
+            raw_provenance_hashes: bad_hashes,
+            methods_input: None,
+        },
+        &ok_assets,
+        &ExportOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err_hash, ExportError::PreflightError(m) if m.contains("conflicting raw SHA-256")),
+        "expected conflicting hash error, got {err_hash:?}"
+    );
+
+    // 4. Valid package reconciles membrane hashes into manifest and hashes all returned outputs
+    //    (main SVG/PDF/TIFF, source data SVGs, source data PDF, and Methods text).
+    let pkg = assemble_publication_package(
+        &PublicationPackageInput {
+            main_scene: ok_scene,
+            source_data_sheets: Vec::new(),
+            raw_membranes: vec![mem],
+            raw_provenance_hashes: BTreeMap::new(),
+            methods_input: None,
+        },
+        &ok_assets,
+        &ExportOptions {
+            dpi_override: Some(300),
+            enforce_journal_preflight: true,
+            ..ExportOptions::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        pkg.manifest
+            .raw_asset_sha256
+            .get("missing_membrane")
+            .map(String::as_str),
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+
+    let find_digest = |name: &str| {
+        pkg.manifest
+            .artifacts
+            .iter()
+            .find(|a| a.filename == name)
+            .unwrap_or_else(|| panic!("missing artifact digest for {name}"))
+    };
+    let sd_svg_name = format!("{}.svg", pkg.source_data_sheets[0].figure_id);
+    let sd_svg_digest = find_digest(&sd_svg_name);
+    assert_eq!(sd_svg_digest.byte_len, pkg.source_data_svgs[0].len());
+    assert_eq!(
+        sd_svg_digest.sha256,
+        hash_bytes_sha256(pkg.source_data_svgs[0].as_bytes())
+    );
+    assert_eq!(
+        sd_svg_digest.blake3,
+        hash_bytes_blake3(pkg.source_data_svgs[0].as_bytes())
+    );
+
+    let methods_name = format!("{}_methods.md", pkg.manifest.figure_id);
+    let methods_digest = find_digest(&methods_name);
+    assert_eq!(methods_digest.byte_len, pkg.methods_boilerplate.len());
+    assert_eq!(
+        methods_digest.sha256,
+        hash_bytes_sha256(pkg.methods_boilerplate.as_bytes())
+    );
+    assert_eq!(
+        methods_digest.blake3,
+        hash_bytes_blake3(pkg.methods_boilerplate.as_bytes())
+    );
+
+    // Total digests: main svg + main pdf + main tif + 1 source svg + source pdf + methods md = 6
+    assert_eq!(pkg.manifest.artifacts.len(), 6);
+}

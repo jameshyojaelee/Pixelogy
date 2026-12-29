@@ -479,6 +479,48 @@ fn lif_channel_color(ch: &LifChannelDesc) -> Option<String> {
     }
 }
 
+/// Find the memory block holding a series' pixels, never borrowing another series' block.
+///
+/// A declared `MemoryBlockID` must match exactly one block and belong to exactly one series.
+/// Without a declared id the pairing is only unambiguous for one series and one block.
+fn resolve_series_block<'a>(
+    catalog: &LifXmlCatalog,
+    img: &LifImageElement,
+    blocks: &'a [LifMemoryBlock],
+    block_map: &BTreeMap<&str, &'a LifMemoryBlock>,
+) -> Result<&'a LifMemoryBlock, CodecError> {
+    let Some(id) = img.memory_block_id.as_deref().filter(|id| !id.is_empty()) else {
+        return match blocks {
+            [] => Err(CodecError::ExternalBridgeRequired {
+                format: DetectedFormat::LeicaLif,
+                recommendation: bridge_recommendation_for(DetectedFormat::LeicaLif),
+            }),
+            [only] if catalog.images.len() == 1 => Ok(only),
+            _ => Err(CodecError::MalformedHeader(format!(
+                "LIF series '{}' declares no MemoryBlockID and cannot be paired with one of {} memory blocks",
+                img.name,
+                blocks.len()
+            ))),
+        };
+    };
+    let claims = catalog
+        .images
+        .iter()
+        .filter(|other| other.memory_block_id.as_deref() == Some(id))
+        .count();
+    if claims > 1 {
+        return Err(CodecError::MalformedHeader(format!(
+            "LIF memory block id '{id}' is declared by {claims} series"
+        )));
+    }
+    block_map.get(id).copied().ok_or_else(|| {
+        CodecError::MalformedHeader(format!(
+            "LIF series '{}' declares memory block '{id}', which is not present in the file",
+            img.name
+        ))
+    })
+}
+
 /// Decode a specific series index from a Leica `.lif` container.
 pub fn decode_lif_series(
     bytes: &[u8],
@@ -489,9 +531,15 @@ pub fn decode_lif_series(
     let catalog = parse_lif_xml(&xml_str)?;
     let blocks = parse_memory_blocks(bytes, mem_start, catalog.version)?;
 
+    // Block ids are the only link between a series and its pixels, so a repeated id is ambiguous.
     let mut block_map: BTreeMap<&str, &LifMemoryBlock> = BTreeMap::new();
-    for blk in &blocks {
-        block_map.insert(blk.id.as_str(), blk);
+    for blk in blocks.iter().filter(|b| !b.id.is_empty()) {
+        if block_map.insert(blk.id.as_str(), blk).is_some() {
+            return Err(CodecError::MalformedHeader(format!(
+                "Duplicate LIF memory block id '{}'",
+                blk.id
+            )));
+        }
     }
 
     if catalog.images.is_empty() {
@@ -506,16 +554,7 @@ pub fn decode_lif_series(
         .get(series_index)
         .ok_or(CodecError::OutOfBounds)?;
 
-    let block = img
-        .memory_block_id
-        .as_deref()
-        .and_then(|id| block_map.get(id).copied())
-        .or_else(|| blocks.get(series_index))
-        .or_else(|| blocks.first())
-        .ok_or_else(|| CodecError::ExternalBridgeRequired {
-            format: DetectedFormat::LeicaLif,
-            recommendation: bridge_recommendation_for(DetectedFormat::LeicaLif),
-        })?;
+    let block = resolve_series_block(&catalog, img, &blocks, &block_map)?;
 
     let block_end = block
         .data_start

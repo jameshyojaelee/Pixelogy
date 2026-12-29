@@ -7,7 +7,14 @@ use crate::types::{ChannelMeta, DecodedImage, DetectedFormat, PhysicalCalibratio
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader;
 use quick_xml::XmlVersion;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+/// Longest attribute value accepted anywhere in an OME-XML document.
+const MAX_OME_ATTR_BYTES: usize = 64 * 1024;
+/// Longest retained name, id, or companion filename (channel names are copied onto every plane).
+const MAX_OME_NAME_BYTES: usize = 4 * 1024;
+/// Most heap that retained OME metadata may occupy after parsing.
+const MAX_OME_RETAINED_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct OmeTiffDataEntry {
@@ -33,6 +40,33 @@ pub struct OmeMetadata {
     pub channels: Vec<ChannelMeta>,
     pub tiff_data: Vec<OmeTiffDataEntry>,
     pub plane_exposures_ms: BTreeMap<(usize, usize, usize), f64>,
+}
+
+impl OmeMetadata {
+    /// Approximate heap held by the parsed metadata, charged against the decoded-image budget.
+    fn retained_bytes(&self) -> usize {
+        let channels: usize = self.channels.iter().map(channel_retained_bytes).sum();
+        let tiff_data: usize = self.tiff_data.iter().map(tiff_data_retained_bytes).sum();
+        self.image_name.as_ref().map_or(0, String::len)
+            + self.dimension_order.len()
+            + channels
+            + tiff_data
+            + self.plane_exposures_ms.len() * PLANE_EXPOSURE_BYTES
+    }
+}
+
+const PLANE_EXPOSURE_BYTES: usize = std::mem::size_of::<((usize, usize, usize), f64)>();
+
+fn channel_retained_bytes(ch: &ChannelMeta) -> usize {
+    std::mem::size_of::<ChannelMeta>()
+        + ch.id.len()
+        + ch.name.len()
+        + ch.color_hex.as_ref().map_or(0, String::len)
+        + ch.fluorophore.as_ref().map_or(0, String::len)
+}
+
+fn tiff_data_retained_bytes(td: &OmeTiffDataEntry) -> usize {
+    std::mem::size_of::<OmeTiffDataEntry>() + td.uuid_filename.as_ref().map_or(0, String::len)
 }
 
 fn convert_length_to_um(value: f64, unit: &str) -> Option<f64> {
@@ -103,9 +137,43 @@ fn read_attrs(e: &BytesStart<'_>) -> Result<BTreeMap<String, String>, CodecError
         let val = attr
             .normalized_value(XmlVersion::Implicit1_0)
             .map_err(|err| CodecError::XmlParse(err.to_string()))?;
+        if val.len() > MAX_OME_ATTR_BYTES {
+            return Err(CodecError::MalformedHeader(format!(
+                "OME-XML attribute of {} bytes exceeds the {MAX_OME_ATTR_BYTES}-byte limit",
+                val.len()
+            )));
+        }
         map.insert(key, val.into_owned());
     }
     Ok(map)
+}
+
+/// Fetch a non-empty attribute that will be retained, enforcing the name-length limit.
+fn retained_attr(
+    attrs: &BTreeMap<String, String>,
+    key: &str,
+) -> Result<Option<String>, CodecError> {
+    match attrs.get(key).filter(|v| !v.is_empty()) {
+        Some(v) if v.len() > MAX_OME_NAME_BYTES => Err(CodecError::MalformedHeader(format!(
+            "OME-XML {key} of {} bytes exceeds the {MAX_OME_NAME_BYTES}-byte limit",
+            v.len()
+        ))),
+        found => Ok(found.cloned()),
+    }
+}
+
+/// Parse an optional plane index or count, rejecting values that are not non-negative integers.
+fn index_attr(attrs: &BTreeMap<String, String>, key: &str) -> Result<Option<usize>, CodecError> {
+    attrs
+        .get(key)
+        .map(|raw| {
+            raw.trim().parse::<usize>().map_err(|_| {
+                CodecError::MalformedHeader(format!(
+                    "OME-XML {key} is not a valid plane index or count"
+                ))
+            })
+        })
+        .transpose()
 }
 
 struct OmeParseState {
@@ -124,21 +192,49 @@ struct OmeParseState {
     in_first_image: bool,
     seen_first_image: bool,
     current_tiff_data: Option<OmeTiffDataEntry>,
+    retained_bytes: usize,
 }
 
 impl OmeParseState {
-    fn handle_element(&mut self, name: &str, attrs: BTreeMap<String, String>, is_empty: bool) {
+    /// Charge metadata that outlives parsing, failing before it can grow without limit.
+    fn retain(&mut self, bytes: usize) -> Result<(), CodecError> {
+        self.retained_bytes = self.retained_bytes.saturating_add(bytes);
+        if self.retained_bytes > MAX_OME_RETAINED_BYTES {
+            return Err(CodecError::MalformedHeader(
+                "OME-XML metadata exceeds the 64 MiB retained-size limit".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn push_tiff_data(&mut self, entry: OmeTiffDataEntry) -> Result<(), CodecError> {
+        if self.tiff_data.len() >= MAX_PLANES {
+            return Err(CodecError::MalformedHeader(format!(
+                "OME-XML declares more than {MAX_PLANES} TiffData elements"
+            )));
+        }
+        self.retain(tiff_data_retained_bytes(&entry))?;
+        self.tiff_data.push(entry);
+        Ok(())
+    }
+
+    fn handle_element(
+        &mut self,
+        name: &str,
+        attrs: BTreeMap<String, String>,
+        is_empty: bool,
+    ) -> Result<(), CodecError> {
         match name {
             "Image" => {
                 if !self.seen_first_image {
                     self.seen_first_image = true;
                     self.in_first_image = true;
-                    self.image_name = attrs.get("Name").cloned().filter(|s| !s.is_empty());
+                    self.image_name = retained_attr(&attrs, "Name")?;
                 }
             }
             "Pixels" if self.in_first_image => {
-                if let Some(order) = attrs.get("DimensionOrder") {
-                    self.dimension_order = order.clone();
+                if let Some(order) = retained_attr(&attrs, "DimensionOrder")? {
+                    self.dimension_order = order;
                 }
                 if let Some(t) = attrs.get("Type") {
                     self.pixel_type = parse_ome_pixel_type(t);
@@ -208,15 +304,15 @@ impl OmeParseState {
             }
             "Channel" if self.in_first_image => {
                 let idx = self.channels.len();
-                let id = attrs
-                    .get("ID")
-                    .cloned()
-                    .unwrap_or_else(|| format!("Channel:0:{idx}"));
-                let name = attrs
-                    .get("Name")
-                    .cloned()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| attrs.get("Fluor").cloned().filter(|s| !s.is_empty()))
+                if idx >= MAX_CHANNELS {
+                    return Err(CodecError::MalformedHeader(format!(
+                        "OME-XML declares more than {MAX_CHANNELS} channels"
+                    )));
+                }
+                let fluorophore = retained_attr(&attrs, "Fluor")?;
+                let id = retained_attr(&attrs, "ID")?.unwrap_or_else(|| format!("Channel:0:{idx}"));
+                let name = retained_attr(&attrs, "Name")?
+                    .or_else(|| fluorophore.clone())
                     .unwrap_or_else(|| format!("Channel {idx}"));
                 let color_hex = attrs.get("Color").and_then(|c| parse_ome_color_hex(c));
                 let excitation_nm = attrs
@@ -225,8 +321,7 @@ impl OmeParseState {
                 let emission_nm = attrs
                     .get("EmissionWavelength")
                     .and_then(|s| s.parse::<f64>().ok());
-                let fluorophore = attrs.get("Fluor").cloned().filter(|s| !s.is_empty());
-                self.channels.push(ChannelMeta {
+                let channel = ChannelMeta {
                     index: idx,
                     id,
                     name,
@@ -237,52 +332,36 @@ impl OmeParseState {
                     exposure_ms: None,
                     display_min: None,
                     display_max: None,
-                });
+                };
+                self.retain(channel_retained_bytes(&channel))?;
+                self.channels.push(channel);
             }
             "TiffData" if self.in_first_image => {
                 let entry = OmeTiffDataEntry {
-                    first_c: attrs
-                        .get("FirstC")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0),
-                    first_z: attrs
-                        .get("FirstZ")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0),
-                    first_t: attrs
-                        .get("FirstT")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0),
-                    ifd: attrs.get("IFD").and_then(|s| s.parse().ok()).unwrap_or(0),
-                    plane_count: attrs.get("PlaneCount").and_then(|s| s.parse().ok()),
+                    first_c: index_attr(&attrs, "FirstC")?.unwrap_or(0),
+                    first_z: index_attr(&attrs, "FirstZ")?.unwrap_or(0),
+                    first_t: index_attr(&attrs, "FirstT")?.unwrap_or(0),
+                    ifd: index_attr(&attrs, "IFD")?.unwrap_or(0),
+                    plane_count: index_attr(&attrs, "PlaneCount")?,
                     uuid_filename: None,
                 };
                 if is_empty {
-                    self.tiff_data.push(entry);
+                    self.push_tiff_data(entry)?;
                 } else {
                     self.current_tiff_data = Some(entry);
                 }
             }
             "UUID" if self.in_first_image => {
                 if let Some(ref mut td) = self.current_tiff_data {
-                    if let Some(fname) = attrs.get("FileName") {
-                        td.uuid_filename = Some(fname.clone());
+                    if let Some(fname) = retained_attr(&attrs, "FileName")? {
+                        td.uuid_filename = Some(fname);
                     }
                 }
             }
             "Plane" if self.in_first_image => {
-                let the_c = attrs
-                    .get("TheC")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0usize);
-                let the_z = attrs
-                    .get("TheZ")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0usize);
-                let the_t = attrs
-                    .get("TheT")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0usize);
+                let the_c = index_attr(&attrs, "TheC")?.unwrap_or(0);
+                let the_z = index_attr(&attrs, "TheZ")?.unwrap_or(0);
+                let the_t = index_attr(&attrs, "TheT")?.unwrap_or(0);
                 if let Some(exp) = attrs
                     .get("ExposureTime")
                     .and_then(|s| s.parse::<f64>().ok())
@@ -292,6 +371,7 @@ impl OmeParseState {
                         .map(String::as_str)
                         .unwrap_or("s");
                     if let Some(exp_s) = convert_time_to_s(exp, u) {
+                        self.retain(PLANE_EXPOSURE_BYTES)?;
                         self.plane_exposures_ms
                             .insert((the_c, the_z, the_t), exp_s * 1_000.0);
                     }
@@ -299,6 +379,7 @@ impl OmeParseState {
             }
             _ => {}
         }
+        Ok(())
     }
 }
 
@@ -327,6 +408,7 @@ pub fn parse_ome_xml(xml: &str) -> Result<OmeMetadata, CodecError> {
         in_first_image: false,
         seen_first_image: false,
         current_tiff_data: None,
+        retained_bytes: 0,
     };
 
     loop {
@@ -337,12 +419,12 @@ pub fn parse_ome_xml(xml: &str) -> Result<OmeMetadata, CodecError> {
             Event::Start(e) => {
                 let local = e.local_name().into_inner().to_string();
                 let attrs = read_attrs(&e)?;
-                state.handle_element(&local, attrs, false);
+                state.handle_element(&local, attrs, false)?;
             }
             Event::Empty(e) => {
                 let local = e.local_name().into_inner().to_string();
                 let attrs = read_attrs(&e)?;
-                state.handle_element(&local, attrs, true);
+                state.handle_element(&local, attrs, true)?;
             }
             Event::End(e) => {
                 let local = e.local_name().into_inner();
@@ -350,7 +432,7 @@ pub fn parse_ome_xml(xml: &str) -> Result<OmeMetadata, CodecError> {
                     state.in_first_image = false;
                 } else if local == "TiffData" {
                     if let Some(td) = state.current_tiff_data.take() {
-                        state.tiff_data.push(td);
+                        state.push_tiff_data(td)?;
                     }
                 }
             }
@@ -515,6 +597,90 @@ fn basename_matches(uuid_filename: &str, current_name: &str) -> bool {
     base_uuid.eq_ignore_ascii_case(base_cur)
 }
 
+/// Where one decoded plane comes from and which `(c, z, t)` coordinate it fills.
+struct OmePlaneMapping {
+    ifd: usize,
+    c: usize,
+    z: usize,
+    t: usize,
+}
+
+/// Expand one `<TiffData>` element into plane mappings for a file holding `ifd_count` IFDs.
+///
+/// Coordinates outside the declared dimensions, and coordinates already present in `seen`, are
+/// malformed metadata: guessing a position would silently mislabel a channel, slice, or frame.
+fn map_tiff_data_planes(
+    ome: &OmeMetadata,
+    td: &OmeTiffDataEntry,
+    plane_c_count: usize,
+    ifd_count: usize,
+    seen: &mut HashSet<(usize, usize, usize)>,
+) -> Result<Vec<OmePlaneMapping>, CodecError> {
+    let out_of_range = || {
+        CodecError::MalformedHeader(format!(
+            "OME-XML TiffData (C={}, Z={}, T={}) runs outside the declared {plane_c_count}x{}x{} C/Z/T planes",
+            td.first_c, td.first_z, td.first_t, ome.size_z, ome.size_t
+        ))
+    };
+    let start = czt_to_index(
+        &ome.dimension_order,
+        plane_c_count,
+        ome.size_z,
+        ome.size_t,
+        td.first_c,
+        td.first_z,
+        td.first_t,
+    )
+    .ok_or_else(out_of_range)?;
+    let total = czt_total_planes(plane_c_count, ome.size_z, ome.size_t)?;
+    let requested = match td.plane_count {
+        Some(n) => n,
+        None if ome.tiff_data.len() == 1 && td.ifd == 0 => total.saturating_sub(start),
+        None => 1,
+    };
+    let count = requested.min(ifd_count.saturating_sub(td.ifd));
+    if seen.len().saturating_add(count) > MAX_PLANES {
+        return Err(CodecError::OutOfBounds);
+    }
+
+    let mut mappings = Vec::with_capacity(count);
+    for offset in 0..count {
+        let (c, z, t) = start
+            .checked_add(offset)
+            .and_then(|pos| {
+                czt_at_index(
+                    &ome.dimension_order,
+                    plane_c_count,
+                    ome.size_z,
+                    ome.size_t,
+                    pos,
+                )
+            })
+            .ok_or_else(out_of_range)?;
+        if !seen.insert((c, z, t)) {
+            return Err(CodecError::MalformedHeader(format!(
+                "OME-XML maps more than one TIFF page to plane C={c}, Z={z}, T={t}"
+            )));
+        }
+        mappings.push(OmePlaneMapping {
+            ifd: td.ifd + offset,
+            c,
+            z,
+            t,
+        });
+    }
+    Ok(mappings)
+}
+
+/// Add `bytes` to the running decode total, failing once it exceeds `MAX_DECODED_IMAGE_BYTES`.
+fn charge_budget(total: &mut usize, bytes: usize) -> Result<(), CodecError> {
+    *total = total
+        .checked_add(bytes)
+        .filter(|&t| t <= MAX_DECODED_IMAGE_BYTES)
+        .ok_or(CodecError::OutOfBounds)?;
+    Ok(())
+}
+
 /// Decode an OME-TIFF (`2016-06` XML) hyperstack into a normalized `DecodedImage`.
 pub fn decode_ome_tiff(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> {
     let doc = TiffDocument::parse(bytes)?;
@@ -549,7 +715,7 @@ pub fn decode_ome_tiff(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecEr
 
     let full_seq_len = czt_total_planes(plane_c_count, ome.size_z, ome.size_t)?;
     let max_local_planes = doc.ifds.len().min(MAX_PLANES);
-    let mut plane_mappings: Vec<(usize, usize, usize, usize)> = Vec::new(); // (ifd_idx, c, z, t)
+    let mut plane_mappings: Vec<OmePlaneMapping> = Vec::new();
     let mut external_companions: Vec<String> = Vec::new();
 
     if ome.tiff_data.is_empty() {
@@ -563,60 +729,28 @@ pub fn decode_ome_tiff(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecEr
                 ome.size_t,
                 idx,
             ) {
-                plane_mappings.push((idx, c, z, t));
+                plane_mappings.push(OmePlaneMapping { ifd: idx, c, z, t });
             }
         }
     } else {
+        let mut seen_planes = HashSet::new();
+        let mut seen_companions: BTreeSet<&str> = BTreeSet::new();
         for td in &ome.tiff_data {
             if let Some(ref fname) = td.uuid_filename {
                 if !fname.is_empty() && !name.is_empty() && !basename_matches(fname, name) {
-                    if !external_companions.iter().any(|existing| existing == fname) {
+                    if seen_companions.insert(fname) {
                         external_companions.push(fname.clone());
                     }
                     continue;
                 }
             }
-            let count = td.plane_count.unwrap_or_else(|| {
-                if ome.tiff_data.len() == 1 && td.ifd == 0 {
-                    full_seq_len.min(max_local_planes)
-                } else {
-                    1
-                }
-            });
-            let start_pos = czt_to_index(
-                &ome.dimension_order,
+            plane_mappings.extend(map_tiff_data_planes(
+                &ome,
+                td,
                 plane_c_count,
-                ome.size_z,
-                ome.size_t,
-                td.first_c,
-                td.first_z,
-                td.first_t,
-            )
-            .unwrap_or(0);
-            let avail_ifds = doc.ifds.len().saturating_sub(td.ifd);
-            let capped_count = count.min(avail_ifds);
-            for offset in 0..capped_count {
-                if plane_mappings.len() >= MAX_PLANES {
-                    return Err(CodecError::OutOfBounds);
-                }
-                let ifd_idx = td.ifd.checked_add(offset).ok_or(CodecError::OutOfBounds)?;
-                if ifd_idx >= doc.ifds.len() {
-                    break;
-                }
-                let (c, z, t) = start_pos
-                    .checked_add(offset)
-                    .and_then(|pos| {
-                        czt_at_index(
-                            &ome.dimension_order,
-                            plane_c_count,
-                            ome.size_z,
-                            ome.size_t,
-                            pos,
-                        )
-                    })
-                    .unwrap_or((td.first_c, td.first_z, td.first_t));
-                plane_mappings.push((ifd_idx, c, z, t));
-            }
+                doc.ifds.len(),
+                &mut seen_planes,
+            )?);
         }
     }
 
@@ -627,20 +761,22 @@ pub fn decode_ome_tiff(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecEr
                 external_companions.join(", ")
             )));
         }
-        plane_mappings.push((0, 0, 0, 0));
+        plane_mappings.push(OmePlaneMapping {
+            ifd: 0,
+            c: 0,
+            z: 0,
+            t: 0,
+        });
     }
 
     let mut planes = Vec::with_capacity(plane_mappings.len());
     let mut cumulative_bytes = 0usize;
-    for (ifd_idx, c, z, t) in plane_mappings {
-        let label = ome.channels.get(c).map(|ch| ch.name.clone());
-        let plane = decode_ifd_plane(bytes, &doc.ifds[ifd_idx], c, z, t, label)?;
-        cumulative_bytes = cumulative_bytes
-            .checked_add(plane.pixels.byte_len())
-            .ok_or(CodecError::OutOfBounds)?;
-        if cumulative_bytes > MAX_DECODED_IMAGE_BYTES {
-            return Err(CodecError::OutOfBounds);
-        }
+    charge_budget(&mut cumulative_bytes, ome.retained_bytes())?;
+    for m in plane_mappings {
+        let label = ome.channels.get(m.c).map(|ch| ch.name.clone());
+        charge_budget(&mut cumulative_bytes, label.as_ref().map_or(0, String::len))?;
+        let plane = decode_ifd_plane(bytes, &doc.ifds[m.ifd], m.c, m.z, m.t, label)?;
+        charge_budget(&mut cumulative_bytes, plane.pixels.byte_len())?;
         planes.push(plane);
     }
 
@@ -780,12 +916,23 @@ pub(crate) fn open_regular_file_no_follow(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn read_bounded_regular_file(
+pub(crate) fn read_bounded_regular_file(
     path: &std::path::Path,
     max_bytes: usize,
 ) -> Result<Vec<u8>, CodecError> {
-    use std::io::Read;
     let (file, file_len) = open_regular_file_no_follow(path)?;
+    read_bounded_open_file(file, file_len, max_bytes)
+}
+
+/// Read an already opened file, checking its length up front and capping the read itself in case
+/// the file grows meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_bounded_open_file(
+    file: std::fs::File,
+    file_len: u64,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CodecError> {
+    use std::io::Read;
     if file_len > max_bytes as u64 {
         return Err(CodecError::OutOfBounds);
     }
@@ -851,16 +998,18 @@ pub fn decode_ome_tiff_path(path: &std::path::Path) -> Result<DecodedImage, Code
     } else {
         ome.size_c
     };
-    let full_seq_len = czt_total_planes(plane_c_count, ome.size_z, ome.size_t)?;
 
     // Cache loaded sibling files (keyed by validated basename)
     let mut companion_cache: BTreeMap<String, Option<(Vec<u8>, TiffDocument)>> = BTreeMap::new();
     let mut companion_raw_bytes_loaded = bytes.len();
     let mut loaded_companions: Vec<String> = Vec::new();
     let mut missing_companions: Vec<String> = Vec::new();
+    let mut unsafe_companions: BTreeSet<&str> = BTreeSet::new();
 
-    let mut planes = Vec::new();
-    let mut cumulative_decoded_bytes = 0usize;
+    // Map every plane to its (file, IFD) source first, so conflicting coordinates are rejected
+    // before any pixels are decoded.
+    let mut seen_planes = HashSet::new();
+    let mut plan: Vec<(Option<String>, OmePlaneMapping)> = Vec::new();
 
     for td in &ome.tiff_data {
         let is_local = td
@@ -873,7 +1022,7 @@ pub fn decode_ome_tiff_path(path: &std::path::Path) -> Result<DecodedImage, Code
         } else {
             let raw_fname = td.uuid_filename.as_deref().unwrap_or("");
             let Some(safe_base) = safe_sibling_basename(raw_fname) else {
-                if !missing_companions.iter().any(|x| x == raw_fname) {
+                if unsafe_companions.insert(raw_fname) {
                     missing_companions.push(raw_fname.to_string());
                 }
                 continue;
@@ -903,7 +1052,7 @@ pub fn decode_ome_tiff_path(path: &std::path::Path) -> Result<DecodedImage, Code
                     } else {
                         None
                     };
-                if loaded_opt.is_none() && !missing_companions.iter().any(|x| x == safe_base) {
+                if loaded_opt.is_none() {
                     missing_companions.push(safe_base.to_string());
                 }
                 companion_cache.insert(safe_base.to_string(), loaded_opt);
@@ -918,67 +1067,40 @@ pub fn decode_ome_tiff_path(path: &std::path::Path) -> Result<DecodedImage, Code
             Some(safe_base.to_string())
         };
 
+        let ifd_count = match &companion_key {
+            None => doc.ifds.len(),
+            Some(key) => companion_cache
+                .get(key)
+                .and_then(|opt| opt.as_ref())
+                .map_or(0, |(_, sib_doc)| sib_doc.ifds.len()),
+        };
+        for mapping in map_tiff_data_planes(&ome, td, plane_c_count, ifd_count, &mut seen_planes)? {
+            plan.push((companion_key.clone(), mapping));
+        }
+    }
+
+    let mut planes = Vec::with_capacity(plan.len());
+    let mut cumulative_decoded_bytes = 0usize;
+    charge_budget(&mut cumulative_decoded_bytes, ome.retained_bytes())?;
+    for (companion_key, m) in plan {
         let (src_bytes, src_doc): (&[u8], &TiffDocument) = match &companion_key {
             None => (&bytes, &doc),
             Some(key) => {
-                let (sb, sd) = companion_cache
+                let (sib_bytes, sib_doc) = companion_cache
                     .get(key)
                     .and_then(|opt| opt.as_ref())
-                    .unwrap();
-                (sb.as_slice(), sd)
+                    .ok_or(CodecError::OutOfBounds)?;
+                (sib_bytes.as_slice(), sib_doc)
             }
         };
-
-        let count = td.plane_count.unwrap_or_else(|| {
-            if ome.tiff_data.len() == 1 && td.ifd == 0 {
-                full_seq_len.min(src_doc.ifds.len().min(MAX_PLANES))
-            } else {
-                1
-            }
-        });
-        let start_pos = czt_to_index(
-            &ome.dimension_order,
-            plane_c_count,
-            ome.size_z,
-            ome.size_t,
-            td.first_c,
-            td.first_z,
-            td.first_t,
-        )
-        .unwrap_or(0);
-        let avail_ifds = src_doc.ifds.len().saturating_sub(td.ifd);
-        let capped_count = count.min(avail_ifds);
-
-        for offset in 0..capped_count {
-            if planes.len() >= MAX_PLANES {
-                return Err(CodecError::OutOfBounds);
-            }
-            let ifd_idx = td.ifd.checked_add(offset).ok_or(CodecError::OutOfBounds)?;
-            if ifd_idx >= src_doc.ifds.len() {
-                break;
-            }
-            let (c, z, t) = start_pos
-                .checked_add(offset)
-                .and_then(|pos| {
-                    czt_at_index(
-                        &ome.dimension_order,
-                        plane_c_count,
-                        ome.size_z,
-                        ome.size_t,
-                        pos,
-                    )
-                })
-                .unwrap_or((td.first_c, td.first_z, td.first_t));
-            let label = ome.channels.get(c).map(|ch| ch.name.clone());
-            let plane = decode_ifd_plane(src_bytes, &src_doc.ifds[ifd_idx], c, z, t, label)?;
-            cumulative_decoded_bytes = cumulative_decoded_bytes
-                .checked_add(plane.pixels.byte_len())
-                .ok_or(CodecError::OutOfBounds)?;
-            if cumulative_decoded_bytes > MAX_DECODED_IMAGE_BYTES {
-                return Err(CodecError::OutOfBounds);
-            }
-            planes.push(plane);
-        }
+        let label = ome.channels.get(m.c).map(|ch| ch.name.clone());
+        charge_budget(
+            &mut cumulative_decoded_bytes,
+            label.as_ref().map_or(0, String::len),
+        )?;
+        let plane = decode_ifd_plane(src_bytes, &src_doc.ifds[m.ifd], m.c, m.z, m.t, label)?;
+        charge_budget(&mut cumulative_decoded_bytes, plane.pixels.byte_len())?;
+        planes.push(plane);
     }
 
     if planes.is_empty() {

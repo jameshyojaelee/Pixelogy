@@ -113,12 +113,57 @@ fn decode_bytes_impl(
     }
 }
 
+/// Most bytes `decode_path` loads for formats whose decoder reads one series or pyramid level out
+/// of a larger container (2 GiB). All other formats are limited to `MAX_DECODED_IMAGE_BYTES`.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_MULTI_SERIES_FILE_BYTES: usize = 2 * 1024 * 1024 * 1024 - 1;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn max_in_memory_file_bytes(format: DetectedFormat) -> usize {
+    match format {
+        DetectedFormat::LeicaLif | DetectedFormat::OlympusVsi => MAX_MULTI_SERIES_FILE_BYTES,
+        _ => tiff_io::MAX_DECODED_IMAGE_BYTES,
+    }
+}
+
+/// Decode a TIFF-family file by seeking to the headers and pixel chunks it needs.
+/// Returns `None` for formats without a seek-based decoder.
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_tiff_family_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    format: DetectedFormat,
+    name: &str,
+) -> Option<Result<DecodedImage, CodecError>> {
+    use tiff_io::{TiffDocument, TiffReaderSource};
+    if !matches!(
+        format,
+        DetectedFormat::Tiff
+            | DetectedFormat::BigTiff
+            | DetectedFormat::AperioSvs
+            | DetectedFormat::HamamatsuNdpi
+    ) {
+        return None;
+    }
+    Some(
+        TiffDocument::parse_reader(reader).and_then(|(doc, file_len)| {
+            let mut source = TiffReaderSource { reader, file_len };
+            match format {
+                DetectedFormat::AperioSvs => svs::decode_svs_source(&mut source, &doc, name),
+                DetectedFormat::HamamatsuNdpi => ndpi::decode_ndpi_source(&mut source, &doc, name),
+                _ => tiff_io::decode_tiff_source(&mut source, &doc, name),
+            }
+        }),
+    )
+}
+
 /// Decode a local file or OME-Zarr v0.4/v0.5 directory store on native platforms.
+///
+/// Only regular files are read, and never more than a fixed limit into memory. TIFF, BigTIFF, SVS
+/// and NDPI files above the limit are decoded by seeking instead.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn decode_path(path: &std::path::Path) -> Result<DecodedImage, CodecError> {
-    let sniff = sniff_path(path)?;
     if path.is_dir() {
-        return match sniff.format {
+        return match sniff_path(path)?.format {
             DetectedFormat::OmeZarrV04 | DetectedFormat::OmeZarrV05 => {
                 zarr::decode_ome_zarr_path(path)
             }
@@ -126,6 +171,12 @@ pub fn decode_path(path: &std::path::Path) -> Result<DecodedImage, CodecError> {
             _ => Err(CodecError::InvalidMagic),
         };
     }
+
+    // Open before sniffing so a FIFO or device is refused instead of blocking. Symlinks are
+    // resolved first because workflow engines routinely stage inputs as links.
+    let resolved = std::fs::canonicalize(path)?;
+    let (mut file, file_len) = ome::open_regular_file_no_follow(&resolved)?;
+    let sniff = sniff_path(path)?;
 
     if sniff.requires_external_bridge {
         return Err(CodecError::ExternalBridgeRequired {
@@ -143,7 +194,17 @@ pub fn decode_path(path: &std::path::Path) -> Result<DecodedImage, CodecError> {
         return mrxs::decode_mrxs_path(path);
     }
 
-    let bytes = std::fs::read(path)?;
     let hint = path.file_name().and_then(|s| s.to_str());
+    let limit = max_in_memory_file_bytes(sniff.format);
+    if file_len > limit as u64 {
+        return decode_tiff_family_reader(&mut file, sniff.format, hint.unwrap_or("untitled"))
+            .unwrap_or_else(|| {
+                Err(CodecError::UnsupportedFormat(format!(
+                    "{:?} file of {file_len} bytes exceeds the {limit}-byte in-memory decode limit",
+                    sniff.format
+                )))
+            });
+    }
+    let bytes = ome::read_bounded_open_file(file, file_len, limit)?;
     decode_bytes(&bytes, hint)
 }
