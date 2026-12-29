@@ -891,6 +891,491 @@ pub fn compute_ripley_k_l(
     })
 }
 
+// ---------------------------------------------------------------------------
+// 4. Exact 2D Signed Euclidean Distance Transform & Tumor-Margin Distance Bands
+// ---------------------------------------------------------------------------
+
+/// 1D squared Euclidean distance transform via Felzenszwalb & Huttenlocher (2012)
+/// parabolic lower envelope in exact O(n) time.
+fn edt_1d_sq(f: &[f64], out: &mut [f64], v: &mut [usize], z: &mut [f64]) {
+    let n = f.len();
+    if n == 0 {
+        return;
+    }
+    let mut k = 0usize;
+    v[0] = 0;
+    z[0] = f64::NEG_INFINITY;
+    z[1] = f64::INFINITY;
+
+    for q in 1..n {
+        let fq = f[q];
+        if fq >= 1e29 {
+            continue;
+        }
+        loop {
+            let vk = v[k];
+            let s = ((fq + (q * q) as f64) - (f[vk] + (vk * vk) as f64))
+                / (2.0 * ((q as f64) - (vk as f64)));
+            if s <= z[k] {
+                if k == 0 {
+                    v[0] = q;
+                    z[0] = f64::NEG_INFINITY;
+                    z[1] = f64::INFINITY;
+                    break;
+                }
+                k -= 1;
+            } else {
+                k += 1;
+                v[k] = q;
+                z[k] = s;
+                z[k + 1] = f64::INFINITY;
+                break;
+            }
+        }
+    }
+
+    k = 0;
+    for (q, slot) in out.iter_mut().enumerate().take(n) {
+        let qf = q as f64;
+        while z[k + 1] < qf {
+            k += 1;
+        }
+        let vk = v[k];
+        let diff = qf - (vk as f64);
+        *slot = diff * diff + f[vk];
+    }
+}
+
+/// Exact 2D squared Euclidean distance to the nearest `false` pixel (0.0 on `false` pixels).
+pub fn edt_2d_sq(foreground: &[bool], width: usize, height: usize) -> EngineResult<Vec<f64>> {
+    if width == 0 || height == 0 || foreground.len() != width.saturating_mul(height) {
+        return Err(EngineError::DimensionMismatch {
+            expected: width.saturating_mul(height).to_string(),
+            actual: foreground.len().to_string(),
+        });
+    }
+    let inf = 1e30_f64;
+    let has_bg = foreground.iter().any(|&b| !b);
+    if !has_bg {
+        return Ok(vec![inf; foreground.len()]);
+    }
+
+    let mut temp = vec![inf; width * height];
+    let mut col_in = vec![0.0_f64; height];
+    let mut col_out = vec![0.0_f64; height];
+    let mut v_col = vec![0usize; height];
+    let mut z_col = vec![0.0_f64; height + 1];
+
+    for x in 0..width {
+        let mut any_zero = false;
+        for y in 0..height {
+            let val = if foreground[y * width + x] { inf } else { 0.0 };
+            if val == 0.0 {
+                any_zero = true;
+            }
+            col_in[y] = val;
+        }
+        if !any_zero {
+            continue;
+        }
+        edt_1d_sq(&col_in, &mut col_out, &mut v_col, &mut z_col);
+        for y in 0..height {
+            temp[y * width + x] = col_out[y];
+        }
+    }
+
+    let mut out = vec![inf; width * height];
+    let mut row_out = vec![0.0_f64; width];
+    let mut v_row = vec![0usize; width];
+    let mut z_row = vec![0.0_f64; width + 1];
+    for y in 0..height {
+        let row_slice = &temp[y * width..(y + 1) * width];
+        if !row_slice.iter().any(|&val| val < 1e29) {
+            continue;
+        }
+        edt_1d_sq(row_slice, &mut row_out, &mut v_row, &mut z_row);
+        out[y * width..(y + 1) * width].copy_from_slice(&row_out);
+    }
+    Ok(out)
+}
+
+/// Signed Euclidean distance in pixels from a binary region boundary:
+/// negative inside `region_mask` (interior depth), positive outside (exterior distance).
+pub fn signed_distance_transform_px(
+    region_mask: &[bool],
+    width: usize,
+    height: usize,
+) -> EngineResult<Vec<f64>> {
+    if width == 0 || height == 0 || region_mask.len() != width.saturating_mul(height) {
+        return Err(EngineError::DimensionMismatch {
+            expected: width.saturating_mul(height).to_string(),
+            actual: region_mask.len().to_string(),
+        });
+    }
+    let has_inside = region_mask.iter().any(|&b| b);
+    let has_outside = region_mask.iter().any(|&b| !b);
+    if !has_inside || !has_outside {
+        return Err(EngineError::InvalidInput(
+            "Region mask must contain both interior and exterior pixels to define a boundary"
+                .to_string(),
+        ));
+    }
+
+    let d_in_sq = edt_2d_sq(region_mask, width, height)?;
+    let inverted: Vec<bool> = region_mask.iter().map(|&b| !b).collect();
+    let d_out_sq = edt_2d_sq(&inverted, width, height)?;
+
+    let mut signed = vec![0.0_f64; region_mask.len()];
+    for i in 0..region_mask.len() {
+        signed[i] = if region_mask[i] {
+            -det_sqrt(d_in_sq[i].max(0.0))
+        } else {
+            det_sqrt(d_out_sq[i].max(0.0))
+        };
+    }
+    Ok(signed)
+}
+
+/// Deterministically rasterize a closed 2D polygon (`(x_px, y_px)`) into a `width x height` mask
+/// using pixel-center even-odd ray casting.
+pub fn rasterize_polygon_mask(
+    polygon: &[(f64, f64)],
+    width: usize,
+    height: usize,
+) -> EngineResult<Vec<bool>> {
+    if width == 0 || height == 0 {
+        return Err(EngineError::InvalidInput(
+            "rasterize_polygon_mask: width and height must be > 0".to_string(),
+        ));
+    }
+    if polygon.len() < 3 {
+        return Err(EngineError::InvalidInput(
+            "rasterize_polygon_mask: polygon requires at least 3 vertices".to_string(),
+        ));
+    }
+    let mut mask = vec![false; width.saturating_mul(height)];
+    let n = polygon.len();
+    for y in 0..height {
+        let py = (y as f64) + 0.5;
+        let mut xs = Vec::new();
+        for i in 0..n {
+            let (x1, y1) = polygon[i];
+            let (x2, y2) = polygon[(i + 1) % n];
+            if (y1 <= py && y2 > py) || (y2 <= py && y1 > py) {
+                let t = (py - y1) / (y2 - y1);
+                xs.push(x1 + t * (x2 - x1));
+            }
+        }
+        xs.sort_by(|a, b| a.total_cmp(b));
+        for pair in xs.chunks_exact(2) {
+            let x_start = (det_floor(pair[0]).max(0.0) as usize).min(width);
+            let x_end = ((det_floor(pair[1]) + 1.0).max(0.0) as usize).min(width);
+            for x in x_start..x_end {
+                let cx = (x as f64) + 0.5;
+                if cx >= pair[0] && cx <= pair[1] {
+                    mask[y * width + x] = true;
+                }
+            }
+        }
+    }
+    Ok(mask)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LabeledCellPoint {
+    pub x_px: f64,
+    pub y_px: f64,
+    pub phenotype: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhenotypeBandStat {
+    pub phenotype: String,
+    pub cell_count: usize,
+    pub cells_per_mm2: Option<f64>,
+    pub fraction_of_band_cells: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DistanceBandRow {
+    pub band_index: usize,
+    pub label: String,
+    pub min_distance: f64,
+    pub max_distance: f64,
+    pub units: String,
+    pub compartment: String,
+    pub area_px: usize,
+    pub area_um2: Option<f64>,
+    pub area_mm2: Option<f64>,
+    pub total_cells: usize,
+    pub cells_per_mm2: Option<f64>,
+    pub per_phenotype: Vec<PhenotypeBandStat>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhenotypeMarginSummary {
+    pub phenotype: String,
+    pub total_cells: usize,
+    pub inside_count: usize,
+    pub outside_count: usize,
+    pub infiltration_ratio: f64,
+    pub mean_signed_distance: f64,
+    pub median_signed_distance: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TumorMarginBandsReport {
+    pub width: usize,
+    pub height: usize,
+    pub um_per_px: Option<f64>,
+    pub calibration_status: String,
+    pub distance_units: String,
+    pub region_area_px: usize,
+    pub region_area_mm2: Option<f64>,
+    pub tissue_area_px: usize,
+    pub tissue_area_mm2: Option<f64>,
+    pub bands: Vec<DistanceBandRow>,
+    pub phenotype_summaries: Vec<PhenotypeMarginSummary>,
+    pub ruo_notice: String,
+}
+
+/// Quantify cell counts and densities (`cells/mm^2`) in concentric signed distance bands
+/// inside (negative distances) and outside (positive distances) a tumor/compartment border.
+///
+/// Honors calibration honesty: when `um_per_px` is `None`, band edges are evaluated in pixels
+/// and all physical area/density fields (`area_um2`, `area_mm2`, `cells_per_mm2`) return `None`.
+pub fn compute_tumor_margin_distance_bands(
+    region_mask: &[bool],
+    tissue_mask: Option<&[bool]>,
+    width: usize,
+    height: usize,
+    um_per_px: Option<f64>,
+    band_edges: &[f64],
+    cells: &[LabeledCellPoint],
+) -> EngineResult<TumorMarginBandsReport> {
+    if band_edges.len() < 2 {
+        return Err(EngineError::InvalidInput(
+            "band_edges requires at least 2 strictly increasing edge values".to_string(),
+        ));
+    }
+    for w in band_edges.windows(2) {
+        if !w[0].is_finite() || !w[1].is_finite() || w[1] <= w[0] {
+            return Err(EngineError::InvalidInput(
+                "band_edges must be finite and strictly increasing".to_string(),
+            ));
+        }
+    }
+    if let Some(tm) = tissue_mask {
+        if tm.len() != width.saturating_mul(height) {
+            return Err(EngineError::DimensionMismatch {
+                expected: width.saturating_mul(height).to_string(),
+                actual: tm.len().to_string(),
+            });
+        }
+    }
+
+    let valid_um = um_per_px.filter(|v| v.is_finite() && *v > 0.0);
+    let scale = valid_um.unwrap_or(1.0);
+    let distance_units = if valid_um.is_some() { "um" } else { "px" }.to_string();
+    let calibration_status = if valid_um.is_some() {
+        "calibrated"
+    } else {
+        "refused"
+    }
+    .to_string();
+
+    let signed_px = signed_distance_transform_px(region_mask, width, height)?;
+    let num_bands = band_edges.len() - 1;
+    let mut band_area_px = vec![0usize; num_bands];
+    let mut region_area_px = 0usize;
+    let mut tissue_area_px = 0usize;
+
+    for i in 0..signed_px.len() {
+        let in_tissue = tissue_mask.is_none_or(|tm| tm[i]);
+        if !in_tissue {
+            continue;
+        }
+        tissue_area_px += 1;
+        if region_mask[i] {
+            region_area_px += 1;
+        }
+        let d = signed_px[i] * scale;
+        for b in 0..num_bands {
+            let lo = band_edges[b];
+            let hi = band_edges[b + 1];
+            let in_band = if b + 1 == num_bands {
+                d >= lo && d <= hi
+            } else {
+                d >= lo && d < hi
+            };
+            if in_band {
+                band_area_px[b] += 1;
+                break;
+            }
+        }
+    }
+
+    let mut phenotypes_set: Vec<String> = cells
+        .iter()
+        .map(|c| c.phenotype.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if phenotypes_set.is_empty() {
+        phenotypes_set.push("All".to_string());
+    }
+
+    let mut band_pheno_counts: Vec<BTreeMap<String, usize>> = vec![BTreeMap::new(); num_bands];
+    let mut band_total_cells = vec![0usize; num_bands];
+    let mut pheno_distances: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+
+    for cell in cells {
+        if !cell.x_px.is_finite() || !cell.y_px.is_finite() {
+            continue;
+        }
+        let ix = det_floor(cell.x_px) as isize;
+        let iy = det_floor(cell.y_px) as isize;
+        if ix < 0 || iy < 0 || (ix as usize) >= width || (iy as usize) >= height {
+            continue;
+        }
+        let idx = (iy as usize) * width + (ix as usize);
+        if let Some(tm) = tissue_mask {
+            if !tm[idx] {
+                continue;
+            }
+        }
+        let d = signed_px[idx] * scale;
+        pheno_distances
+            .entry(cell.phenotype.clone())
+            .or_default()
+            .push(d);
+
+        for b in 0..num_bands {
+            let lo = band_edges[b];
+            let hi = band_edges[b + 1];
+            let in_band = if b + 1 == num_bands {
+                d >= lo && d <= hi
+            } else {
+                d >= lo && d < hi
+            };
+            if in_band {
+                band_total_cells[b] += 1;
+                *band_pheno_counts[b]
+                    .entry(cell.phenotype.clone())
+                    .or_insert(0) += 1;
+                break;
+            }
+        }
+    }
+
+    let px_area_um2 = valid_um.map(|u| u * u);
+    let mut bands = Vec::with_capacity(num_bands);
+    for b in 0..num_bands {
+        let lo = band_edges[b];
+        let hi = band_edges[b + 1];
+        let area_px = band_area_px[b];
+        let area_um2 = px_area_um2.map(|pa| (area_px as f64) * pa);
+        let area_mm2 = area_um2.map(|u2| u2 / 1_000_000.0);
+        let total = band_total_cells[b];
+        let cells_per_mm2 = area_mm2.and_then(|mm2| {
+            if mm2 > 0.0 {
+                Some((total as f64) / mm2)
+            } else {
+                None
+            }
+        });
+
+        let compartment = if hi <= 0.0 {
+            "interior"
+        } else if lo >= 0.0 {
+            "exterior"
+        } else {
+            "interface"
+        }
+        .to_string();
+
+        let per_phenotype = phenotypes_set
+            .iter()
+            .map(|ph| {
+                let cnt = *band_pheno_counts[b].get(ph).unwrap_or(&0);
+                let density = area_mm2.and_then(|mm2| {
+                    if mm2 > 0.0 {
+                        Some((cnt as f64) / mm2)
+                    } else {
+                        None
+                    }
+                });
+                let frac = if total > 0 {
+                    (cnt as f64) / (total as f64)
+                } else {
+                    0.0
+                };
+                PhenotypeBandStat {
+                    phenotype: ph.clone(),
+                    cell_count: cnt,
+                    cells_per_mm2: density,
+                    fraction_of_band_cells: frac,
+                }
+            })
+            .collect();
+
+        bands.push(DistanceBandRow {
+            band_index: b,
+            label: format!("{lo:.0} to {hi:.0} {distance_units}"),
+            min_distance: lo,
+            max_distance: hi,
+            units: distance_units.clone(),
+            compartment,
+            area_px,
+            area_um2,
+            area_mm2,
+            total_cells: total,
+            cells_per_mm2,
+            per_phenotype,
+        });
+    }
+
+    let mut phenotype_summaries = Vec::new();
+    for (ph, dists) in &pheno_distances {
+        let inside_count = dists.iter().filter(|&&d| d < 0.0).count();
+        let outside_count = dists.len().saturating_sub(inside_count);
+        let (mean_d, _) = mean_std_f64(dists).unwrap_or((0.0, 0.0));
+        let median_d = median_f64(dists).unwrap_or(0.0);
+        let infiltration_ratio = if !dists.is_empty() {
+            (inside_count as f64) / (dists.len() as f64)
+        } else {
+            0.0
+        };
+        phenotype_summaries.push(PhenotypeMarginSummary {
+            phenotype: ph.clone(),
+            total_cells: dists.len(),
+            inside_count,
+            outside_count,
+            infiltration_ratio,
+            mean_signed_distance: mean_d,
+            median_signed_distance: median_d,
+        });
+    }
+
+    let region_area_mm2 = px_area_um2.map(|pa| (region_area_px as f64) * pa / 1_000_000.0);
+    let tissue_area_mm2 = px_area_um2.map(|pa| (tissue_area_px as f64) * pa / 1_000_000.0);
+
+    Ok(TumorMarginBandsReport {
+        width,
+        height,
+        um_per_px: valid_um,
+        calibration_status,
+        distance_units,
+        region_area_px,
+        region_area_mm2,
+        tissue_area_px,
+        tissue_area_mm2,
+        bands,
+        phenotype_summaries,
+        ruo_notice: "Research Use Only (Not for Clinical Diagnosis)".to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -992,5 +1477,71 @@ mod tests {
             "Clustered L={}",
             cl_res.curve[1].l_centered
         );
+    }
+
+    #[test]
+    fn test_tumor_margin_distance_bands_calibrated_and_refused_uncalibrated() {
+        let w = 80usize;
+        let h = 80usize;
+        // 30x30 square tumor compartment from (25,25) to (55,55)
+        let poly = vec![(25.0, 25.0), (55.0, 25.0), (55.0, 55.0), (25.0, 55.0)];
+        let mask = rasterize_polygon_mask(&poly, w, h).unwrap();
+        let cells = vec![
+            LabeledCellPoint {
+                x_px: 40.0,
+                y_px: 40.0,
+                phenotype: "Tumor".to_string(),
+            },
+            LabeledCellPoint {
+                x_px: 30.0,
+                y_px: 40.0,
+                phenotype: "CD8".to_string(),
+            },
+            LabeledCellPoint {
+                x_px: 58.0,
+                y_px: 40.0,
+                phenotype: "CD8".to_string(),
+            },
+            LabeledCellPoint {
+                x_px: 70.0,
+                y_px: 40.0,
+                phenotype: "Stroma".to_string(),
+            },
+        ];
+        // Calibrated at 2.0 um/px: edges [-40, -10, 0, 15, 60] um
+        let cal = compute_tumor_margin_distance_bands(
+            &mask,
+            None,
+            w,
+            h,
+            Some(2.0),
+            &[-40.0, -10.0, 0.0, 15.0, 60.0],
+            &cells,
+        )
+        .unwrap();
+        assert_eq!(cal.calibration_status, "calibrated");
+        assert_eq!(cal.distance_units, "um");
+        assert!(cal.region_area_mm2.unwrap() > 0.0);
+        assert_eq!(cal.bands.len(), 4);
+        assert_eq!(cal.bands[0].total_cells, 2); // (40,40) at -30um, (30,40) at -10um? Let's check sum across interior
+        let total_counted: usize = cal.bands.iter().map(|b| b.total_cells).sum();
+        assert_eq!(total_counted, 4);
+        assert!(cal.bands.iter().all(|b| b.area_mm2.is_some()));
+
+        // Uncalibrated: physical fields MUST be None (refused, never 1.0 fallback)
+        let uncal = compute_tumor_margin_distance_bands(
+            &mask,
+            None,
+            w,
+            h,
+            None,
+            &[-20.0, 0.0, 20.0],
+            &cells,
+        )
+        .unwrap();
+        assert_eq!(uncal.calibration_status, "refused");
+        assert_eq!(uncal.distance_units, "px");
+        assert!(uncal.region_area_mm2.is_none());
+        assert!(uncal.bands.iter().all(|b| b.cells_per_mm2.is_none()));
     }
 }

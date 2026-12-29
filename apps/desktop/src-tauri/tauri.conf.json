@@ -73,6 +73,20 @@
         "role": "Viewer"
       },
       {
+        "ext": ["ndpi"],
+        "name": "Hamamatsu NanoZoomer Whole-Slide Image",
+        "description": "Hamamatsu NDPI pathology whole-slide pyramid",
+        "mimeType": "image/tiff",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["mrxs"],
+        "name": "3DHISTECH MIRAX Whole-Slide Image",
+        "description": "3DHISTECH MIRAX whole-slide pyramid",
+        "mimeType": "application/octet-stream",
+        "role": "Viewer"
+      },
+      {
         "ext": ["qptiff"],
         "name": "Akoya Multiplex QPTIFF",
         "description": "Akoya / PerkinElmer multiplex QPTIFF slide",

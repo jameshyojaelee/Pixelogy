@@ -36,6 +36,7 @@ import {
 } from '../lib/measure'
 import type { Session, Tool } from '../studio'
 import { ScientificOverlay } from './ScientificOverlay'
+import { runSmartTissueWandWasm } from '@pixelogy/data'
 import { BRUSH_CLASS_PALETTE } from './PixelClassifierPanel'
 import { IconButton } from './Shell'
 import { Volume3D } from './Volume3D'
@@ -1119,17 +1120,43 @@ export function Viewport({
         return
       }
 
-      // 6b. Magic Wand single-click flood-fill ROI
+      // 6b. Edge-Aware Smart Tissue Wand single-click ROI (multi-channel pure-Rust WASM with sync fallback)
       if (v.tool === 'Wand' && !space.current && e.button === 0 && inside) {
-        const wandRoi = magicWandRegion(planes[v.ch]!, d.width, d.height, x, y, s.wandTolerance)
-        if (wandRoi) {
-          const rs = [...s.rois, wandRoi]
-          v.rois(rs)
-          v.select(rs.length - 1)
-          v.u.notify(`Magic Wand selected ${wandRoi.name}`)
-        } else {
-          v.u.notify('Magic Wand found no contiguous region at this seed.')
-        }
+        const tol = Math.max(0.6, Math.min(8.0, (s.wandTolerance / 100) * 4.5 + 1.0))
+        const chPlanes = planes.length > 0 ? planes : [planes[v.ch]!]
+        void runSmartTissueWandWasm(chPlanes, d.width, d.height, [[x, y]], {
+          tolerance: tol,
+          edge_weight: 0.65,
+          fill_holes: true,
+        })
+          .then((res) => {
+            if (res.area_px > 0 && res.polygon.length >= 3) {
+              const wandRoi: Roi = {
+                name: `Tissue Wand ${s.rois.length + 1}`,
+                kind: 'Polygon',
+                x: res.bbox_x,
+                y: res.bbox_y,
+                w: Math.max(1, res.bbox_w),
+                h: Math.max(1, res.bbox_h),
+                points: res.polygon,
+              }
+              const rs = [...v.s.rois, wandRoi]
+              v.rois(rs)
+              v.select(rs.length - 1)
+              v.u.notify(`Smart Tissue Wand selected ${wandRoi.name} (${res.area_px} px)`)
+            } else {
+              v.u.notify('Smart Tissue Wand found no contiguous region at this seed.')
+            }
+          })
+          .catch(() => {
+            const wandRoi = magicWandRegion(planes[v.ch]!, d.width, d.height, x, y, s.wandTolerance)
+            if (wandRoi) {
+              const rs = [...v.s.rois, wandRoi]
+              v.rois(rs)
+              v.select(rs.length - 1)
+              v.u.notify(`Magic Wand selected ${wandRoi.name}`)
+            }
+          })
         return
       }
 

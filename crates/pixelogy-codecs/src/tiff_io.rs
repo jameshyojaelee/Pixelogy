@@ -45,6 +45,8 @@ pub const TAG_MD_FILE_UNITS: u16 = 33452;
 pub const TAG_CZ_LSMINFO: u16 = 34412;
 pub const TAG_IJ_METADATA_BYTE_COUNTS: u16 = 50838;
 pub const TAG_IJ_METADATA: u16 = 50839;
+pub const TAG_NDPI_FORMAT_FLAG: u16 = 65420;
+pub const TAG_NDPI_SOURCE_LENS: u16 = 65421;
 
 // TIFF field types
 pub const TYPE_BYTE: u16 = 1;
@@ -102,6 +104,7 @@ pub struct TiffIfd0Info {
     pub has_md_file_tag: bool,
     pub has_ij_metadata: bool,
     pub has_cz_lsminfo: bool,
+    pub has_ndpi_tags: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -925,6 +928,41 @@ impl TiffIfd {
         Some((num, den))
     }
 
+    /// Decode the first scalar value of a numeric TIFF tag as `f64`
+    /// (supports `FLOAT`, `DOUBLE`, `RATIONAL`, `SRATIONAL`, `SHORT`, `SSHORT`, `LONG`, `SLONG`).
+    pub fn tag_f64(&self, bytes: &[u8], tag: u16) -> Option<f64> {
+        let entry = self.tags.get(&tag)?;
+        let raw = self.tag_raw_bytes(bytes, tag)?;
+        let r = EndianReader::new(raw, self.little_endian);
+        match entry.field_type {
+            TYPE_FLOAT if raw.len() >= 4 => Some(f64::from(f32::from_bits(r.read_u32(0).ok()?))),
+            TYPE_DOUBLE if raw.len() >= 8 => Some(f64::from_bits(r.read_u64(0).ok()?)),
+            TYPE_RATIONAL if raw.len() >= 8 => {
+                let num = r.read_u32(0).ok()?;
+                let den = r.read_u32(4).ok()?;
+                if den == 0 {
+                    None
+                } else {
+                    Some(f64::from(num) / f64::from(den))
+                }
+            }
+            TYPE_SRATIONAL if raw.len() >= 8 => {
+                let num = r.read_u32(0).ok()? as i32;
+                let den = r.read_u32(4).ok()? as i32;
+                if den == 0 {
+                    None
+                } else {
+                    Some(f64::from(num) / f64::from(den))
+                }
+            }
+            TYPE_SHORT if raw.len() >= 2 => Some(f64::from(r.read_u16(0).ok()?)),
+            TYPE_SSHORT if raw.len() >= 2 => Some(f64::from(r.read_u16(0).ok()? as i16)),
+            TYPE_LONG if raw.len() >= 4 => Some(f64::from(r.read_u32(0).ok()?)),
+            TYPE_SLONG if raw.len() >= 4 => Some(f64::from(r.read_u32(0).ok()? as i32)),
+            _ => None,
+        }
+    }
+
     pub fn primary_bits_per_sample(&self) -> u16 {
         self.bits_per_sample.first().copied().unwrap_or(8)
     }
@@ -1214,6 +1252,7 @@ fn header_only_ifd0_info(is_bigtiff: bool, little_endian: bool) -> TiffIfd0Info 
         has_md_file_tag: false,
         has_ij_metadata: false,
         has_cz_lsminfo: false,
+        has_ndpi_tags: false,
     }
 }
 
@@ -1253,6 +1292,7 @@ pub fn inspect_tiff_ifd0(bytes: &[u8]) -> Result<TiffIfd0Info, CodecError> {
         has_md_file_tag: ifd0.has_tag(TAG_MD_FILE_TAG),
         has_ij_metadata: ifd0.has_tag(TAG_IJ_METADATA) || ifd0.has_tag(TAG_IJ_METADATA_BYTE_COUNTS),
         has_cz_lsminfo: ifd0.has_tag(TAG_CZ_LSMINFO),
+        has_ndpi_tags: ifd0.has_tag(TAG_NDPI_FORMAT_FLAG) || ifd0.has_tag(TAG_NDPI_SOURCE_LENS),
     })
 }
 
@@ -1385,6 +1425,7 @@ pub fn inspect_tiff_ifd0_reader<R: Read + Seek>(
             TAG_MD_FILE_TAG => info.has_md_file_tag = true,
             TAG_IJ_METADATA | TAG_IJ_METADATA_BYTE_COUNTS => info.has_ij_metadata = true,
             TAG_CZ_LSMINFO => info.has_cz_lsminfo = true,
+            TAG_NDPI_FORMAT_FLAG | TAG_NDPI_SOURCE_LENS => info.has_ndpi_tags = true,
             _ => {}
         }
     }

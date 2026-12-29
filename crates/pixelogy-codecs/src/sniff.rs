@@ -44,6 +44,13 @@ fn classify_tiff_info(info: &TiffIfd0Info, ext: &str) -> SniffResult {
             false,
         );
     }
+    if info.has_ndpi_tags || ext == "ndpi" {
+        return make_result(
+            DetectedFormat::HamamatsuNdpi,
+            "Hamamatsu NanoZoomer .ndpi whole-slide pathology TIFF",
+            false,
+        );
+    }
     if info.has_cz_lsminfo || ext == "lsm" {
         return make_result(
             DetectedFormat::ZeissLsm,
@@ -288,6 +295,16 @@ pub fn sniff_format(bytes: &[u8], filename_hint: Option<&str>) -> SniffResult {
     // 10. Extension-only fallback hints for unreadable/truncated vendor headers
     let fallback = match ext.as_str() {
         "lsm" => Some((DetectedFormat::ZeissLsm, "Zeiss .lsm file", false)),
+        "ndpi" => Some((
+            DetectedFormat::HamamatsuNdpi,
+            "Hamamatsu NanoZoomer .ndpi whole-slide image",
+            false,
+        )),
+        "mrxs" => Some((
+            DetectedFormat::MiraxMrxs,
+            "3DHISTECH MIRAX .mrxs whole-slide image",
+            false,
+        )),
         "scn" => Some((
             DetectedFormat::BioRadScn,
             "Possible Bio-Rad .scn file (magic not matched)",
@@ -334,6 +351,13 @@ pub fn sniff_path(path: &std::path::Path) -> Result<SniffResult, crate::CodecErr
             return Ok(make_result(
                 DetectedFormat::OmeZarrV04,
                 "OME-Zarr v0.4 (Zarr v2) directory store",
+                false,
+            ));
+        }
+        if path.join("Slidedat.ini").is_file() && path.join("Index.dat").is_file() {
+            return Ok(make_result(
+                DetectedFormat::MiraxMrxs,
+                "3DHISTECH MIRAX .mrxs whole-slide directory",
                 false,
             ));
         }
