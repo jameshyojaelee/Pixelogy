@@ -327,18 +327,11 @@ export function TumorMarginBandsPanel({ v }: { v: Session }) {
           ]
       const mask = await rasterizePolygonMaskWasm(poly, d.width, d.height)
       const segCells = v.wasmSnap?.cellTable ?? []
-      const cells: LabeledCellPoint[] =
-        segCells.length > 0
-          ? segCells.map((c) => ({
-              x_px: c.centroid_x_px,
-              y_px: c.centroid_y_px,
-              phenotype: c.nc_area_ratio > 0.45 ? 'Nuclear-High' : 'Stromal',
-            }))
-          : Array.from({ length: 48 }, (_, i) => ({
-              x_px: ((i * 37) % Math.max(8, d.width - 4)) + 2,
-              y_px: ((i * 53) % Math.max(8, d.height - 4)) + 2,
-              phenotype: i % 3 === 0 ? 'CD8+' : 'Tumor',
-            }))
+      const cells: LabeledCellPoint[] = segCells.map((c) => ({
+        x_px: c.centroid_x_px,
+        y_px: c.centroid_y_px,
+        phenotype: c.nc_area_ratio > 0.45 ? 'Nuclear-High' : 'Stromal',
+      }))
       const rep = await computeTumorMarginBandsWasm(mask, d.width, d.height, umPerPx, edges, cells)
       setReport(rep)
     } catch (err) {
@@ -353,7 +346,10 @@ export function TumorMarginBandsPanel({ v }: { v: Session }) {
       <RuoBanner notice={report?.ruo_notice} />
       <small>
         Quantifies concentric signed distance bands inside (negative) and outside (positive) your selected ROI
-        border. {umPerPx ? `Calibrated at ${umPerPx.toFixed(4)} um/px.` : 'Uncalibrated: reporting px bands only.'}
+        border. {umPerPx ? `Calibrated at ${umPerPx.toFixed(4)} um/px.` : 'Uncalibrated: reporting px bands only.'}{' '}
+        {(v.wasmSnap?.cellTable?.length ?? 0) === 0
+          ? 'No segmented cells loaded yet: band areas will be computed with 0 cells until you run segmentation.'
+          : `${v.wasmSnap?.cellTable?.length ?? 0} segmented cells ready.`}
       </small>
       <label className="stack">
         <span>Band edges ({umPerPx ? 'um' : 'px'}, comma-separated)</span>
