@@ -58,6 +58,8 @@ export interface HttpMcpServerOptions extends McpServerOptions {
   ollamaModelChecker?: OllamaLocalModelChecker;
   /** Maximum JSON body size in bytes (default 4 MB). */
   maxBodyBytes?: number;
+  /** Explicitly allow Vite dev/preview localhost origins (:5173, :4173). Defaults to dev env check. */
+  allowDevOrigins?: boolean;
 }
 
 export interface HttpMcpServerHandle {
@@ -79,7 +81,7 @@ function readJsonBody(req: http.IncomingMessage, maxBytes: number): Promise<stri
     if (typeof contentLengthHeader === 'string' && contentLengthHeader.trim().length > 0) {
       const declared = Number(contentLengthHeader);
       if (Number.isFinite(declared) && declared > maxBytes) {
-        req.resume();
+        req.pause();
         reject(new PayloadTooLargeError(maxBytes));
         return;
       }
@@ -97,8 +99,7 @@ function readJsonBody(req: http.IncomingMessage, maxBytes: number): Promise<stri
       if (total > maxBytes) {
         settled = true;
         chunks.length = 0;
-        // Drain remaining bytes cleanly instead of calling req.destroy() so HTTP 413 can flush
-        req.resume();
+        req.pause();
         reject(new PayloadTooLargeError(maxBytes));
         return;
       }
@@ -119,6 +120,23 @@ function readJsonBody(req: http.IncomingMessage, maxBytes: number): Promise<stri
       }
     });
   });
+}
+
+function sendPayloadTooLargeAndClose(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  body: unknown,
+  corsHeaders: Record<string, string>,
+): void {
+  const destroySocket = () => {
+    if (req.socket && !req.socket.destroyed) {
+      req.socket.destroy();
+    }
+  };
+  res.once('finish', destroySocket);
+  const fallbackTimer = setTimeout(destroySocket, 250);
+  fallbackTimer.unref();
+  writeJson(res, 413, body, { ...corsHeaders, Connection: 'close' });
 }
 
 function writeJson(
@@ -256,10 +274,13 @@ export async function startMcpHttpServer(
   const maxBodyBytes = options?.maxBodyBytes ?? 4 * 1024 * 1024;
 
   const mcpServer = options?.server ?? new PixelogyMcpServer(options);
-  // P0-PX-7: Rotate bearer token per launch (0600 atomic write) unless caller passed an explicit token
-  const ensured = options?.bearerToken
-    ? ensureMcpToken(mcpServer.pixelogyHomeDir)
-    : rotateMcpToken(mcpServer.pixelogyHomeDir);
+  // Check for a live foreign Pixelogy runtime BEFORE rotating `~/.pixelogy/mcp-token`
+  // so a secondary server instance never invalidates an active sibling runtime's token.
+  const liveForeign = await hasLiveForeignRuntime(mcpServer.pixelogyHomeDir);
+  const ensured =
+    options?.bearerToken || liveForeign
+      ? ensureMcpToken(mcpServer.pixelogyHomeDir)
+      : rotateMcpToken(mcpServer.pixelogyHomeDir);
   const token = options?.bearerToken ?? ensured.token;
 
   let boundPort = preferredPort;
@@ -278,7 +299,11 @@ export async function startMcpHttpServer(
 
         const originHeader =
           typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-        if (!isAllowedOriginHeader(originHeader, boundPort)) {
+        if (
+          !isAllowedOriginHeader(originHeader, boundPort, {
+            allowDevOrigins: options?.allowDevOrigins,
+          })
+        ) {
           writeJson(res, 403, {
             error: 'FORBIDDEN_ORIGIN',
             message: 'Cross-site Origin header rejected by Pixelogy loopback guard.',
@@ -374,15 +399,15 @@ export async function startMcpHttpServer(
             rawText = await readJsonBody(req, maxBodyBytes);
           } catch (err) {
             if (err instanceof PayloadTooLargeError) {
-              writeJson(
+              sendPayloadTooLargeAndClose(
+                req,
                 res,
-                413,
                 {
                   ok: false,
                   code: 'PAYLOAD_TOO_LARGE',
                   message: err.message,
                 },
-                { ...corsHeaders, Connection: 'close' },
+                corsHeaders,
               );
               return;
             }
@@ -440,22 +465,22 @@ export async function startMcpHttpServer(
             rawText = await readJsonBody(req, maxBodyBytes);
           } catch (err) {
             const isTooLarge = err instanceof PayloadTooLargeError;
-            writeJson(
-              res,
-              isTooLarge ? 413 : 400,
-              {
-                jsonrpc: '2.0',
-                id: null,
-                error: {
-                  code: JSON_RPC_ERRORS.INVALID_REQUEST,
-                  message: sanitizeErrorMessage(
-                    err instanceof Error ? err.message : 'Body read failed.',
-                    mcpServer.policy.scrubPhiMetadata,
-                  ),
-                },
+            const errPayload = {
+              jsonrpc: '2.0',
+              id: null,
+              error: {
+                code: JSON_RPC_ERRORS.INVALID_REQUEST,
+                message: sanitizeErrorMessage(
+                  err instanceof Error ? err.message : 'Body read failed.',
+                  mcpServer.policy.scrubPhiMetadata,
+                ),
               },
-              isTooLarge ? { ...corsHeaders, Connection: 'close' } : corsHeaders,
-            );
+            };
+            if (isTooLarge) {
+              sendPayloadTooLargeAndClose(req, res, errPayload, corsHeaders);
+              return;
+            }
+            writeJson(res, 400, errPayload, corsHeaders);
             return;
           }
 
@@ -553,6 +578,11 @@ export async function startMcpHttpServer(
     })();
   });
 
+  httpServer.headersTimeout = 5_000;
+  httpServer.requestTimeout = 15_000;
+  httpServer.keepAliveTimeout = 5_000;
+  httpServer.maxConnections = 32;
+
   let usedEphemeralFallback = false;
   try {
     const bound = await listenLoopback(httpServer, preferredPort);
@@ -568,7 +598,6 @@ export async function startMcpHttpServer(
     }
   }
 
-  const liveForeign = await hasLiveForeignRuntime(mcpServer.pixelogyHomeDir);
   let ownedRuntimeFile = false;
   let runtimePath = path.join(mcpServer.pixelogyHomeDir, 'desktop-runtime.json');
   if (!liveForeign) {

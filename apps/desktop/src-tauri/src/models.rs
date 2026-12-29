@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 /// Safety limit for a single local ONNX model weight file (1 GiB).
 pub const MAX_ONNX_MODEL_BYTES: u64 = 1024 * 1024 * 1024;
@@ -56,19 +58,62 @@ fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+fn open_regular_file_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        const NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "arm", target_arch = "aarch64"))
+        ))]
+        const NOFOLLOW_NONBLOCK: i32 = 0x20000 | 0x0800;
+        #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+        const NOFOLLOW_NONBLOCK: i32 = 0x10000 | 0x0800;
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "linux"
+        )))]
+        const NOFOLLOW_NONBLOCK: i32 = 0;
+        opts.custom_flags(NOFOLLOW_NONBLOCK);
+    }
+    opts.open(path)
+}
+
 fn read_regular_file_bounded(
     path: &Path,
     max_bytes: u64,
     label: &str,
 ) -> Result<Vec<u8>, DesktopError> {
-    // Pre-check metadata before `File::open` to avoid blocking indefinitely on a FIFO/special file.
-    let pre_meta = fs::metadata(path).map_err(|err| {
+    // Pre-check symlink_metadata before opening to refuse symlinks and avoid blocking on FIFOs/special files.
+    let pre_meta = fs::symlink_metadata(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             DesktopError::NotFound(format!("{label} not found: {}", path.display()))
         } else {
             DesktopError::Io(err)
         }
     })?;
+    if pre_meta.file_type().is_symlink() {
+        return Err(DesktopError::BadRequest(format!(
+            "Refusing symlinked {label}: {}",
+            path.display()
+        )));
+    }
     if !pre_meta.is_file() {
         return Err(DesktopError::BadRequest(format!(
             "{label} is not a regular file: {}",
@@ -81,9 +126,9 @@ fn read_regular_file_bounded(
         )));
     }
 
-    // Open once, inspect `fstat` on the open descriptor, and cap the read with `.take(max + 1)`
-    // to eliminate file-size / file-swap TOCTOU races.
-    let file = fs::File::open(path).map_err(|err| {
+    // Open once with O_NOFOLLOW|O_NONBLOCK on Unix, inspect `fstat` on the open descriptor,
+    // and cap the read with `.take(max + 1)` to eliminate symlink/size/file-swap TOCTOU races.
+    let file = open_regular_file_nofollow(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             DesktopError::NotFound(format!("{label} not found: {}", path.display()))
         } else {
@@ -631,7 +676,16 @@ fn write_atomic_0600(path: &Path, content: &[u8]) -> Result<(), DesktopError> {
     let parent = path
         .parent()
         .ok_or_else(|| DesktopError::BadRequest("Path missing parent directory".to_string()))?;
+    crate::bridge::reject_symlink_dir_chain(parent)?;
     create_dir_0700(parent)?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(DesktopError::BadRequest(format!(
+                "Refusing to overwrite symlink or non-regular file at {}",
+                path.display()
+            )));
+        }
+    }
 
     let mut nonce = [0u8; 12];
     getrandom::fill(&mut nonce)
@@ -654,6 +708,16 @@ fn write_atomic_0600(path: &Path, content: &[u8]) -> Result<(), DesktopError> {
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(err);
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(&tmp);
+            return Err(DesktopError::BadRequest(format!(
+                "Refusing to overwrite symlink at {}",
+                path.display()
+            )));
+        }
     }
 
     if let Err(err) = fs::rename(&tmp, path) {
@@ -807,7 +871,15 @@ pub fn install_onnx_model_from_file_in(
 
     let bytes = read_regular_file_bounded(source_path, MAX_ONNX_MODEL_BYTES, "ONNX model source")?;
     // Mandatory license + constant-time SHA-256 verification BEFORE touching `models_dir`.
-    let verified = verify_model_manifest_and_bytes(manifest, &bytes)?;
+    // Redact the computed SHA-256 on mismatch so WebView callers cannot oracle arbitrary local file hashes.
+    let verified = verify_model_manifest_and_bytes(manifest, &bytes).map_err(|err| {
+        let msg = err.to_string();
+        if msg.contains("SHA-256") {
+            DesktopError::BadRequest(format!("ONNX model '{safe_id}' SHA-256 mismatch"))
+        } else {
+            DesktopError::from(err)
+        }
+    })?;
 
     let mut normalized_manifest = manifest.clone();
     normalized_manifest.id = safe_id.clone();
@@ -839,10 +911,163 @@ pub fn install_onnx_model_from_file_in(
 
 const ALLOWED_MODEL_DOWNLOAD_PREFIXES: &[&str] = &[
     "https://github.com/jameshyojaelee/Pixelogy/releases/download/",
+    "https://objects.githubusercontent.com/",
+    "https://release-assets.githubusercontent.com/",
     "https://huggingface.co/",
     "https://cdn-lfs.hf.co/",
     "https://cdn-lfs-us-1.hf.co/",
+    "https://cas-bridge.xethub.hf.co/",
 ];
+
+const MAX_MODEL_REDIRECT_HOPS: usize = 5;
+const MAX_REDIRECT_HEADER_BYTES: u64 = 64 * 1024;
+
+/// Returns true for any non-public IP address (loopback, private RFC1918/ULA, link-local,
+/// CGNAT 100.64/10, multicast, broadcast, unspecified, or IPv4-mapped non-public IPv6).
+pub fn is_disallowed_download_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_ipv4(v4),
+        IpAddr::V6(v6) => is_disallowed_ipv6(v6),
+    }
+}
+
+fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
+        || o[0] == 0 // 0.0.0.0/8 "this network"
+        || o[0] >= 240 // 240.0.0.0/4 reserved
+}
+
+fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_disallowed_ipv4(mapped);
+    }
+    let segs = v6.segments();
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 Unique Local
+        || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 Link-local
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8) // documentation
+}
+
+/// Extract `(host, port)` from an already-validated `https://...` URL.
+pub(crate) fn extract_https_host_port(url: &str) -> Result<(String, u16), DesktopError> {
+    let after_scheme = url
+        .strip_prefix("https://")
+        .ok_or_else(|| DesktopError::BadRequest("Download URL must use https://".to_string()))?;
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(DesktopError::BadRequest(
+            "Model download URL has an invalid host authority".to_string(),
+        ));
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        let port = port_str.parse::<u16>().map_err(|_| {
+            DesktopError::BadRequest("Model download URL has an invalid port".to_string())
+        })?;
+        if port != 443 {
+            return Err(DesktopError::BadRequest(
+                "Model download URL must use standard HTTPS port 443".to_string(),
+            ));
+        }
+        Ok((host.to_string(), port))
+    } else {
+        Ok((authority.to_string(), 443))
+    }
+}
+
+fn resolve_and_verify_public_https_host(url: &str) -> Result<(), DesktopError> {
+    let (host, port) = extract_https_host_port(url)?;
+    let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| {
+            DesktopError::ToolError(format!("Failed to resolve model host '{host}': {e}"))
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(DesktopError::ToolError(format!(
+            "Model host '{host}' resolved to no IP addresses"
+        )));
+    }
+    for addr in addrs {
+        if is_disallowed_download_ip(addr.ip()) {
+            return Err(DesktopError::BadRequest(format!(
+                "Refusing model download from disallowed non-public IP address for host '{host}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Parse final HTTP status code and optional `Location` header from a curl `-D` header dump.
+pub(crate) fn parse_http_status_and_location(raw_headers: &str) -> Option<(u16, Option<String>)> {
+    let mut status: Option<u16> = None;
+    let mut location: Option<String> = None;
+    for line in raw_headers.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("HTTP/") {
+            let code = trimmed
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok());
+            if code.is_some() {
+                status = code;
+                location = None;
+            }
+            continue;
+        }
+        if let Some((name, val)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("location") {
+                let loc = val.trim();
+                if !loc.is_empty() {
+                    location = Some(loc.to_string());
+                }
+            }
+        }
+    }
+    status.map(|s| (s, location))
+}
+
+/// Stream bytes from `reader` into a `0600` file using a hard Rust byte cap (`max_bytes`).
+/// Returns `Ok(bytes_written)` or `Err(DesktopError::BadRequest)` if stream exceeds `max_bytes`.
+pub(crate) fn stream_reader_bounded_to_file<R: Read>(
+    reader: R,
+    dest_path: &Path,
+    max_bytes: u64,
+) -> Result<u64, DesktopError> {
+    let mut file = open_file_0600_create_new(dest_path)?;
+    let mut limited = reader.take(max_bytes.saturating_add(1));
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = limited.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            drop(file);
+            let _ = fs::remove_file(dest_path);
+            return Err(DesktopError::BadRequest(format!(
+                "Downloaded ONNX model exceeds maximum supported size of {max_bytes} bytes"
+            )));
+        }
+        file.write_all(&buf[..n])?;
+    }
+    file.sync_all()?;
+    Ok(total)
+}
 
 /// Strictly validate an opt-in ONNX model download URL (HTTPS only, allowlisted hosts,
 /// no whitespace/control chars/credentials).
@@ -873,12 +1098,16 @@ pub fn validate_permissive_model_download_url(raw_url: &str) -> Result<String, D
                 .to_string(),
         ));
     }
+    let _ = extract_https_host_port(trimmed)?;
     Ok(trimmed.to_string())
 }
 
 /// Opt-in 1-click download and verified installation of a permissive ONNX model from an
 /// allowlisted HTTPS mirror. Strictly blocked in `AirgappedLocalOnly` mode and requires both
 /// a valid permissive SPDX manifest and a pinned expected SHA-256 digest before persisting.
+/// Disables curl auto-redirects and manually resolves up to 5 HTTPS-only redirect hops,
+/// re-validating every `Location` against the URL allowlist and public IP check, while
+/// streaming stdout through a hard Rust `.take(MAX_ONNX_MODEL_BYTES + 1)` cap.
 pub fn install_onnx_model_from_url_in(
     models_dir: &Path,
     raw_url: &str,
@@ -893,10 +1122,10 @@ pub fn install_onnx_model_from_url_in(
                     .to_string(),
         });
     }
-    let safe_url = validate_permissive_model_download_url(raw_url)?;
+    let mut current_url = validate_permissive_model_download_url(raw_url)?;
     let safe_id = sanitize_and_validate_model_id(&manifest.id)?;
     validate_byo_manifest_extra_policy(manifest)?;
-    let expected = manifest
+    let _expected = manifest
         .expected_sha256
         .as_deref()
         .map(str::trim)
@@ -907,48 +1136,143 @@ pub fn install_onnx_model_from_url_in(
                     .to_string(),
             )
         })?;
-    let _ = expected;
 
+    crate::bridge::reject_symlink_dir_chain(models_dir)?;
     create_dir_0700(models_dir)?;
-    let mut nonce = [0u8; 8];
-    getrandom::fill(&mut nonce)
-        .map_err(|e| DesktopError::ToolError(format!("CSPRNG error: {e}")))?;
-    let tmp_path = models_dir.join(format!(".dl-{safe_id}-{}.tmp", bytes_to_hex(&nonce)));
 
-    let mut cmd = std::process::Command::new("curl");
-    cmd.args([
-        "-fsSL",
-        "--proto",
-        "=https",
-        "--max-time",
-        "180",
-        "--max-filesize",
-        &MAX_ONNX_MODEL_BYTES.to_string(),
-        "-o",
-    ])
-    .arg(&tmp_path)
-    .arg(&safe_url);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+    for hop in 0..=MAX_MODEL_REDIRECT_HOPS {
+        current_url = validate_permissive_model_download_url(&current_url)?;
+        resolve_and_verify_public_https_host(&current_url)?;
+
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce)
+            .map_err(|e| DesktopError::ToolError(format!("CSPRNG error: {e}")))?;
+        let tag = bytes_to_hex(&nonce);
+        let body_tmp = models_dir.join(format!(".dl-{safe_id}-{tag}.tmp"));
+        let hdr_tmp = models_dir.join(format!(".dl-{safe_id}-{tag}.hdr"));
+        // Pre-create 0600 header dump file so curl writes to an owner-only file.
+        drop(open_file_0600_create_new(&hdr_tmp)?);
+
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-sS",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-redirs",
+            "0",
+            "--max-time",
+            "180",
+            "--max-filesize",
+            &MAX_ONNX_MODEL_BYTES.to_string(),
+            "-D",
+        ])
+        .arg(&hdr_tmp)
+        .arg(&current_url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = fs::remove_file(&hdr_tmp);
+                return Err(DesktopError::ToolError(format!(
+                    "Failed to launch curl for model download: {e}"
+                )));
+            }
+        };
+
+        let stderr_handle = child.stderr.take().map(|err_pipe| {
+            std::thread::spawn(move || {
+                let mut err_buf = Vec::new();
+                let _ = err_pipe.take(8192).read_to_end(&mut err_buf);
+                String::from_utf8_lossy(&err_buf).trim().to_string()
+            })
+        });
+
+        let stream_res = match child.stdout.take() {
+            Some(stdout_pipe) => {
+                stream_reader_bounded_to_file(stdout_pipe, &body_tmp, MAX_ONNX_MODEL_BYTES)
+            }
+            None => Err(DesktopError::ToolError(
+                "Failed to capture curl stdout stream".to_string(),
+            )),
+        };
+
+        if let Err(err) = stream_res {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            let _ = fs::remove_file(&body_tmp);
+            let _ = fs::remove_file(&hdr_tmp);
+            return Err(err);
+        }
+
+        let status = child.wait().map_err(|e| {
+            let _ = fs::remove_file(&body_tmp);
+            let _ = fs::remove_file(&hdr_tmp);
+            DesktopError::ToolError(format!("Failed waiting for curl process: {e}"))
+        })?;
+        let stderr_text = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        let header_bytes =
+            read_regular_file_bounded(&hdr_tmp, MAX_REDIRECT_HEADER_BYTES, "HTTP response headers")
+                .unwrap_or_default();
+        let _ = fs::remove_file(&hdr_tmp);
+        let header_text = String::from_utf8_lossy(&header_bytes);
+        let parsed_http = parse_http_status_and_location(&header_text);
+
+        if let Some((code @ (301 | 302 | 303 | 307 | 308), location)) = parsed_http {
+            let _ = fs::remove_file(&body_tmp);
+            if hop >= MAX_MODEL_REDIRECT_HOPS {
+                return Err(DesktopError::BadRequest(format!(
+                    "Model download exceeded maximum redirect limit ({MAX_MODEL_REDIRECT_HOPS} hops)"
+                )));
+            }
+            let next_loc = location.ok_or_else(|| {
+                DesktopError::ToolError(format!(
+                    "Model download received HTTP {code} redirect without Location header"
+                ))
+            })?;
+            current_url = validate_permissive_model_download_url(&next_loc)?;
+            continue;
+        }
+
+        if !status.success() {
+            let _ = fs::remove_file(&body_tmp);
+            return Err(DesktopError::ToolError(format!(
+                "Model download failed: {}",
+                stderr_text
+            )));
+        }
+
+        if let Some((code, _)) = parsed_http {
+            if !(200..300).contains(&code) {
+                let _ = fs::remove_file(&body_tmp);
+                return Err(DesktopError::ToolError(format!(
+                    "Model download failed with HTTP status {code}"
+                )));
+            }
+        }
+
+        let result = install_onnx_model_from_file_in(models_dir, &body_tmp, manifest);
+        let _ = fs::remove_file(&body_tmp);
+        return result;
     }
 
-    let output = cmd.output().map_err(|e| {
-        DesktopError::ToolError(format!("Failed to launch curl for model download: {e}"))
-    })?;
-    if !output.status.success() {
-        let _ = fs::remove_file(&tmp_path);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(DesktopError::ToolError(format!(
-            "Model download failed: {}",
-            stderr.trim()
-        )));
-    }
-
-    let result = install_onnx_model_from_file_in(models_dir, &tmp_path, manifest);
-    let _ = fs::remove_file(&tmp_path);
-    result
+    Err(DesktopError::BadRequest(format!(
+        "Model download exceeded maximum redirect limit ({MAX_MODEL_REDIRECT_HOPS} hops)"
+    )))
 }
 
 /// Remove an installed ONNX model and its sidecar manifest from `models_dir`.
@@ -1660,6 +1984,66 @@ mod tests {
             crate::bridge::PrivacyTier::OpenLocalDefault,
         );
         assert!(matches!(err_unpinned, Err(DesktopError::BadRequest(_))));
+
+        // D4B-03: non-public IPs (loopback, private, link-local, CGNAT, ULA, IPv4-mapped) rejected
+        assert!(is_disallowed_download_ip(IpAddr::V4(Ipv4Addr::new(
+            127, 0, 0, 1
+        ))));
+        assert!(is_disallowed_download_ip(IpAddr::V4(Ipv4Addr::new(
+            10, 0, 0, 1
+        ))));
+        assert!(is_disallowed_download_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 168, 1, 10
+        ))));
+        assert!(is_disallowed_download_ip(IpAddr::V4(Ipv4Addr::new(
+            169, 254, 169, 254
+        ))));
+        assert!(is_disallowed_download_ip(IpAddr::V4(Ipv4Addr::new(
+            100, 64, 0, 1
+        ))));
+        assert!(is_disallowed_download_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(!is_disallowed_download_ip(IpAddr::V4(Ipv4Addr::new(
+            140, 82, 112, 4
+        ))));
+
+        // D4B-03: redirect header parser extracts status + Location cleanly
+        let (code, loc) = parse_http_status_and_location(
+            "HTTP/2 302\r\nlocation: https://objects.githubusercontent.com/model.onnx\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(code, 302);
+        assert_eq!(
+            loc.as_deref(),
+            Some("https://objects.githubusercontent.com/model.onnx")
+        );
+
+        // D4B-03: streaming reader hard byte-cap aborts and deletes partial temp file
+        let capped_dest = base.join("capped.tmp");
+        let oversized = vec![0x42u8; 1025];
+        let cap_err =
+            stream_reader_bounded_to_file(std::io::Cursor::new(oversized), &capped_dest, 1024);
+        assert!(matches!(cap_err, Err(DesktopError::BadRequest(_))));
+        assert!(!capped_dest.exists());
+
+        // D4B-07: install_onnx_model_from_file_in redacts computed SHA-256 on mismatch & rejects symlinks
+        let local_secret = base.join("secret.bin");
+        let secret_payload = b"sensitive-local-file-contents";
+        fs::write(&local_secret, secret_payload).unwrap();
+        let actual_secret_hash = hash_bytes_sha256(secret_payload);
+        let mismatch_err = install_onnx_model_from_file_in(&base, &local_secret, &manifest)
+            .expect_err("expected SHA-256 mismatch");
+        let mismatch_msg = mismatch_err.to_string();
+        assert!(mismatch_msg.contains("SHA-256 mismatch"));
+        assert!(!mismatch_msg.contains(&actual_secret_hash));
+
+        #[cfg(unix)]
+        {
+            let sym_src = base.join("sym-model.onnx");
+            std::os::unix::fs::symlink(&local_secret, &sym_src).unwrap();
+            let sym_err = read_regular_file_bounded(&sym_src, 1024, "ONNX model source")
+                .expect_err("symlink must be rejected");
+            assert!(sym_err.to_string().contains("symlink"));
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

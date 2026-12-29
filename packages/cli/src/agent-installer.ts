@@ -58,7 +58,7 @@ export interface InstallAgentOptions {
   explicitPrivacy?: boolean;
   /** Explicit workspace/vault root passed as `--workspace-root` to Pixelogy MCP (defaults safely to `~/OSI-Vault` or project `cwd`). */
   workspaceRoot?: string;
-  /** Opt-in to follow symlinks strictly inside `allowedRootDir` (disabled by default — P0-PX-1 / P0-XS-1). */
+  /** Opt-in to follow symlinks strictly inside `allowedRootDir` (disabled by default, P0-PX-1 / P0-XS-1). */
   allowFollowSymlinks?: boolean;
   command?: string;
   homeDir?: string;
@@ -90,34 +90,35 @@ export interface InstallAgentResult {
 
 const AGENTS_MD_CONTENT = `# Bio-Imaging AI Agent Rules (Pixelogy V2)
 
-This repository uses **Pixelogy** (Open BioSuite) for reproducible quantitative bio-imaging across **8 Studio Modes**, deterministic Rust/WASM/HPC compute engines, and a local Manuscript Integrity Scanner.
+This repository uses **Pixelogy** (Open Science Infra) for reproducible quantitative bio-imaging across **8 Studio Modes**, deterministic Rust/WASM/HPC compute engines, and a local Manuscript Integrity Scanner.
 
 ## Non-Negotiable Scientific Integrity & Legal Guardrails
 1. **Raw Pixels Are Immutable:** Never alter, compress with lossy JPEG, or bake 8-bit display stretches into raw 12/14/16-bit sensor files before quantification.
 2. **Display/Quant Firewall:** LUT, contrast min/max, and gamma changes belong exclusively to \`display_dag\` and must never feed quantitative steps.
 3. **Locked Comparison Contrast:** Never independently modify contrast bounds on a locked \`DisplayGroup\`; stage proposals (\`status: "proposed"\`) for human scientist approval.
 4. **Reviewer #2 Audit & Local Manuscript Integrity Scanner:** Always run \`run_reviewer2_audit\` (or \`pixelogy audit <workspace.pixelogy.json>\`) and \`pixelogy_scan_manuscript\` (or \`pixelogy scan-manuscript <files-or-dirs...>\`, which exits \`4\` on cross-panel/cross-folder duplication, dihedral rotation/flip clones, or blot splice seams) before submitting figures. Never silently waive \`ERROR\` or \`WARNING\` flags.
-5. **Research Use Only (RUO) Guardrails:** All **Histology & Pathology** (IHC Ki-67/HER2/Allred/PD-L1, special stains, Cavalieri & Optical Fractionator stereology), **Cytogenetics / DNA-FISH** (HER2/CEP17 & break-apart), and **Preclinical 3D & In Vivo** (IVIS photon flux, Micro-CT bone morphometry, 3D DICOM/NIfTI tumor volume) outputs carry a permanent **"Research Use Only - Not for Clinical Diagnosis (RUO)"** notice. Never remove or soften RUO disclaimers or present outputs as clinical diagnoses.
+5. **Research Use Only (RUO) Guardrails:** All **Histology & Pathology** (IHC Ki-67/HER2/Allred/PD-L1, special stains, Cavalieri & Optical Fractionator stereology, pathology AI tumor margin / tissue retrieval / MIL / cell phenotyping / serial registration / smart wand), **Cytogenetics / DNA-FISH** (HER2/CEP17 & break-apart), and **Preclinical 3D & In Vivo** (IVIS photon flux, Micro-CT bone morphometry, 3D DICOM/NIfTI tumor volume) outputs carry a permanent **"Research Use Only - Not for Clinical Diagnosis (RUO)"** notice. Never remove or soften RUO disclaimers or present outputs as clinical diagnoses.
 6. **No Pseudoreplication:** When handing off measurements to \`SigCurve\` (\`:47841\`), always aggregate by independent biological replicate / donor (\`biological_replicate_id\`, $N \\ge 2$) for SuperPlots (Lord et al., *JCB* 2020).
 7. **Human-in-the-Loop Overlays:** Push AI-proposed blot lanes, band boxes, cell masks, brush classifier overlays, or ROIs strictly via \`push_proposed_overlay\` (\`status: "proposed"\`).
-8. **3-Tier Air-Gapped Privacy Shield:** Strictly honor \`open_local_default\`, \`metrics_only_redaction\` (blocks all \`type: "image"\` pixel egress with \`PRIVACY_PIXEL_REDACTED\` and scrubs PHI/paths), and \`airgapped_local_only\` (zero cloud egress; loopback Ollama/vLLM only). All 15 V2 MCP tools execute 100% locally in deterministic Rust WASM and emit structured metrics/bboxes/SHA-256 digests with zero raw pixel egress by default.
+8. **3-Tier Air-Gapped Privacy Shield:** Strictly honor \`open_local_default\`, \`metrics_only_redaction\` (blocks all \`type: "image"\` pixel egress with \`PRIVACY_PIXEL_REDACTED\` and scrubs PHI/paths), and \`airgapped_local_only\` (zero cloud egress; loopback Ollama/vLLM only). All 21 V2 MCP tools execute 100% locally in deterministic Rust WASM and emit structured metrics/bboxes/SHA-256 digests with zero raw pixel egress by default.
 
 ## The 8 Pixelogy V2 Studio Modes
 1. **Blot & Gel:** Western Blot, DNA/RNA Gel, EMSA / Gel-Shift ($K_d$), 2D-PAGE / DIGE, Cytokine Array, TLC Plate.
 2. **Fluorescence & 3D:** Multi-ch Z-Stack & 3D MIP, Colocalization, Richardson-Lucy 2D/3D Deconvolution, 3D Object Segmentation & Morphometry, FRAP, RNAscope / smFISH / DNA-FISH *(RUO)*, FLIM Phasor/Decay, SMLM DBSCAN & FRC.
 3. **Spatial IF & AI:** Multiplex IF Gate Tree, Ripley $K/L$, Opt-in Local ONNX (\`pixelogy_models_list\`, \`pixelogy_models_inspect\`, SPDX/SHA-256 gated), Interactive Brush-to-Train Random Forest Pixel Classifier.
-4. **Histology & Pathology *(RUO)*:** H-DAB, Quantitative IHC (Ki-67, HER2 0-3+, ER/PR Allred, PD-L1 TPS/CPS), 5 Brightfield Special Stains, Unbiased Stereology (Cavalieri & Optical Fractionator).
+4. **Histology & Pathology *(RUO)*:** H-DAB, Quantitative IHC (Ki-67, HER2 0-3+, ER/PR Allred, PD-L1 TPS/CPS), 5 Brightfield Special Stains, Unbiased Stereology (Cavalieri & Optical Fractionator), Local Pathology AI Suite (\`pixelogy_tumor_margin_bands\`, \`pixelogy_find_similar_tissue\`, \`pixelogy_slide_embeddings_mil\`, \`pixelogy_phenotype_cells\`, \`pixelogy_register_serial_slides\`, \`pixelogy_smart_tissue_wand\`).
 5. **Microbiology & Plates:** Colony & Wound Scratch, Kirby-Bauer Disk Diffusion, Viral Plaque/FFU, Blue-White (X-Gal) & GFP Screening, ELISPOT/FluoroSpot, Hemocytometer, Transwell Invasion, Organoid Viability.
 6. **Live, Kinetics & Behavior:** $\\Delta F/F_0$ & FRET, Miniscope CNMF-lite, Cardiomyocyte/Cilia Beat Kinetics, Overhead Arena Behavior, CASA Motility.
 7. **Morphology, EM & Bioeng:** Multi-scale Frangi Vesselness, Dendritic Spine Typing, Comet Assay, TEM/SEM Suite (Mitochondria/ER-mito, Myelin g-ratio, Vesicles/NP, FFT d-spacing), Plant Root/Leaf, Microfluidic Droplets & Contact Angle.
 8. **Preclinical 3D & Integrity:** Local Manuscript Integrity Scanner, IVIS Photon Flux *(RUO)*, Micro-CT Bone Morphometry & 3D Tumor Volume *(RUO)*, Sandboxed Plugin SDK.
 
-## Recommended Tool Workflow (45 MCP Tools: 30 V1 + 15 V2)
+## Recommended Tool Workflow (51 MCP Tools: 30 V1 + 21 V2)
 - Stage 0 (0 vision tokens): \`sniff_format\` -> \`inspect_image\` -> \`get_provenance\` -> \`get_privacy_policy\`
 - Stage 1 (~255-350 vision tokens, only when permitted by privacy tier): \`render_preview_png(maxDim=512)\`
 - Stage 2 (full raw precision, V1 & V2 deterministic WASM):
   - V1 core: \`detect_lanes\`, \`quantify_bands\`, \`normalize_blot\`, \`compute_colocalization\`, \`segment_cells\`, \`compute_spatial_metrics\`
-  - V2 suite: \`pixelogy_scan_manuscript\`, \`pixelogy_deconvolve\`, \`pixelogy_objects_3d\`, \`pixelogy_vesselness\`, \`pixelogy_classify_pixels\`, \`pixelogy_molbio_analyze\`, \`pixelogy_cellbio_analyze\`, \`pixelogy_microbio_analyze\`, \`pixelogy_pathology_analyze\`, \`pixelogy_em_analyze\`, \`pixelogy_physiology_analyze\`, \`pixelogy_preclinical_analyze\`, \`pixelogy_biophysics_analyze\`, \`pixelogy_models_list\`, \`pixelogy_models_inspect\`
+  - V2 core suite: \`pixelogy_scan_manuscript\`, \`pixelogy_deconvolve\`, \`pixelogy_objects_3d\`, \`pixelogy_vesselness\`, \`pixelogy_classify_pixels\`, \`pixelogy_molbio_analyze\`, \`pixelogy_cellbio_analyze\`, \`pixelogy_microbio_analyze\`, \`pixelogy_pathology_analyze\`, \`pixelogy_em_analyze\`, \`pixelogy_physiology_analyze\`, \`pixelogy_preclinical_analyze\`, \`pixelogy_biophysics_analyze\`, \`pixelogy_models_list\`, \`pixelogy_models_inspect\`
+  - V2 pathology AI suite *(RUO)*: \`pixelogy_tumor_margin_bands\`, \`pixelogy_find_similar_tissue\`, \`pixelogy_slide_embeddings_mil\`, \`pixelogy_phenotype_cells\`, \`pixelogy_register_serial_slides\`, \`pixelogy_smart_tissue_wand\`
 - Stage 3 (integrity & handoff): \`run_reviewer2_audit\` + \`pixelogy_scan_manuscript\` -> \`push_proposed_overlay\` -> \`compose_figure\` / \`handoff_sigcurve\` / \`handoff_flowcyto\`
 `;
 
@@ -125,7 +126,7 @@ const CLAUDE_MD_CONTENT = `# CLAUDE.md - Pixelogy V2 Bio-Imaging Workspace
 
 Follow all scientific rigor, RUO guardrails, 3-tier Air-Gapped Privacy Shield rules, and provenance constraints in [AGENTS.md](./AGENTS.md) and the full 8-mode workflow playbook in [SKILL.md](./SKILL.md).
 
-## MCP Server Connection (45 Annotated Local Tools: 30 V1 + 15 V2)
+## MCP Server Connection (51 Annotated Local Tools: 30 V1 + 21 V2)
 - Server name: \`pixelogy\`
 - Default local STDIO command: \`pixelogy mcp stdio\` (linked from source via \`npm link -w @pixelogy/cli -w @pixelogy/mcp-server\`)
 - Metrics-Only Redaction mode: \`pixelogy mcp stdio --metrics-only\` (zero pixel blocks; PHI/path scrubbing)
@@ -135,7 +136,7 @@ Follow all scientific rigor, RUO guardrails, 3-tier Air-Gapped Privacy Shield ru
 ## Quick CLI & HPC Checks
 - \`pixelogy doctor --json\`: verify bridge, \`bioformats2raw\`, and local AI CLIs
 - \`pixelogy audit <workspace.pixelogy.json> --json\`: exits \`4\` on saturation, gamma, splice, or pseudoreplication blockers
-- \`pixelogy scan-manuscript <files-or-dirs...> --json\` (or \`pixelogy-hpc scan-manuscript <files...> --json\`): local Proofig-style cross-panel/cross-folder duplication & blot-splice scan; exits \`4\` on detections unless \`--allow-flagged\`
+- \`pixelogy scan-manuscript <files-or-dirs...> --json\` (or \`pixelogy-hpc scan-manuscript <files...> --json\`): local cross-panel/cross-folder duplication & blot-splice scan; exits \`4\` on detections unless \`--allow-flagged\`
 - \`pixelogy v2 <assay> [--input <file> | --fixture <id>] [--assay <sub-assay>] [--params <json>] --json\`: run any V2 engine (\`deconv\`, \`objects3d\`, \`vesselness\`, \`classify-pixels\`, \`emsa\`, \`dige\`, \`cytokine-array\`, \`tlc\`, \`fish\`, \`comet\`, \`frap\`, \`microbio\`, \`pathology\`, \`em\`, \`physio\`, \`preclinical\`, \`biophysics\`)
 - \`pixelogy models list|inspect <id> --json\`: inspect commercial-safe BYO-ONNX templates (also via \`pixelogy_models_list\` and \`pixelogy_models_inspect\` MCP tools)
 - \`pixelogy plugin list|validate|run\`: inspect, license-check (permissive SPDX only), and run sandboxed read-only plugins
@@ -144,14 +145,14 @@ Follow all scientific rigor, RUO guardrails, 3-tier Air-Gapped Privacy Shield ru
 
 const SKILL_MD_CONTENT = `---
 name: pixelogy-bioimaging
-description: Full-spectrum Pixelogy V2 bio-imaging workflows across all 8 Studio Modes, 45 local MCP tools (30 V1 + 15 V2), local Manuscript Integrity Scanner, permanent RUO guardrails, and 3-tier Air-Gapped Privacy Shield.
+description: Full-spectrum Pixelogy V2 bio-imaging workflows across all 8 Studio Modes, 51 local MCP tools (30 V1 + 21 V2), local Manuscript Integrity Scanner, permanent RUO guardrails, and 3-tier Air-Gapped Privacy Shield.
 ---
 
 # Pixelogy V2 Bio-Imaging Skill Playbook
 
 ## Privacy & RUO Operating Rules
-- **3-Tier Air-Gapped Privacy Shield:** Check \`get_privacy_policy\` first. Under \`metrics_only_redaction\` or \`airgapped_local_only\`, never request raw pixel previews; rely on zero-pixel-egress V1/V2 numeric tools (\`inspect_image\`, \`pixelogy_scan_manuscript\`, \`pixelogy_models_list\`, \`pixelogy_models_inspect\`, and all 12 V2 quantitative tools), which run 100% locally in deterministic Rust WASM and scrub local paths/PHI.
-- **Permanent RUO Guardrail:** Preserve the **"Research Use Only - Not for Clinical Diagnosis (RUO)"** notice on all DNA-FISH (\`pixelogy_cellbio_analyze\`), Pathology/IHC/Stereology (\`pixelogy_pathology_analyze\`), and Preclinical IVIS/Micro-CT/3D Tumor (\`pixelogy_preclinical_analyze\`) outputs.
+- **3-Tier Air-Gapped Privacy Shield:** Check \`get_privacy_policy\` first. Under \`metrics_only_redaction\` or \`airgapped_local_only\`, never request raw pixel previews; rely on zero-pixel-egress V1/V2 numeric tools (\`inspect_image\`, \`pixelogy_scan_manuscript\`, \`pixelogy_models_list\`, \`pixelogy_models_inspect\`, all 12 V2 quantitative tools, and all 6 pathology AI tools), which run 100% locally in deterministic Rust WASM and scrub local paths/PHI.
+- **Permanent RUO Guardrail:** Preserve the **"Research Use Only - Not for Clinical Diagnosis (RUO)"** notice on all DNA-FISH (\`pixelogy_cellbio_analyze\`), Pathology/IHC/Stereology (\`pixelogy_pathology_analyze\`), Pathology AI (\`pixelogy_tumor_margin_bands\`, \`pixelogy_find_similar_tissue\`, \`pixelogy_slide_embeddings_mil\`, \`pixelogy_phenotype_cells\`, \`pixelogy_register_serial_slides\`, \`pixelogy_smart_tissue_wand\`), and Preclinical IVIS/Micro-CT/3D Tumor (\`pixelogy_preclinical_analyze\`) outputs.
 
 ## Mode 1: Blot & Gel (Western, DNA Gel, EMSA, 2D-PAGE DIGE, Cytokine Array, TLC)
 1. Western/Gel: \`inspect_image\` -> \`detect_lanes\` -> \`quantify_bands\` -> \`calibrate_mw\` -> \`normalize_blot(method="total_protein")\` -> \`run_reviewer2_audit(journalProfile="jbc")\`.
@@ -170,6 +171,7 @@ description: Full-spectrum Pixelogy V2 bio-imaging workflows across all 8 Studio
 
 ## Mode 4: Histology & Pathology *(Research Use Only - RUO)*
 - Call \`pixelogy_pathology_analyze\` with \`assay="ihc"\` (Ki-67, HER2 0-3+, ER/PR Allred, PD-L1 TPS/CPS), \`"brightfield_stain"\` (Masson's Trichrome, Picrosirius Red, Oil Red O, Alizarin Red, SA-$\\beta$-gal), \`"stereology_cavalieri_counts"\` / \`"stereology_cavalieri_masks"\`, or \`"stereology_fractionator"\`. Always surface \`ruo_notice\`.
+- Call the 6 local Pathology AI tools for invasive margin bands (\`pixelogy_tumor_margin_bands\`), patch similarity search (\`pixelogy_find_similar_tissue\`), slide-level MIL embeddings (\`pixelogy_slide_embeddings_mil\`), cell phenotyping (\`pixelogy_phenotype_cells\`), serial-section registration (\`pixelogy_register_serial_slides\`), and smart tissue selection (\`pixelogy_smart_tissue_wand\`). Always preserve \`ruo_notice\`.
 
 ## Mode 5: Microbiology & Plates
 - Call \`pixelogy_microbio_analyze\` with \`"kirby_bauer"\`, \`"viral_plaque"\` (PFU/FFU per mL), \`"colony_xgal"\`, \`"colony_gfp"\`, \`"elispot"\`, \`"hemocytometer"\`, \`"transwell"\`, or \`"organoid"\`.
@@ -295,6 +297,83 @@ function privacyFlagSlug(tier: PrivacyTier): 'open' | 'metrics_only' | 'airgappe
   if (tier === 'metrics_only_redaction') return 'metrics_only';
   if (tier === 'airgapped_local_only') return 'airgapped';
   return 'open';
+}
+
+export function quoteShellArg(arg: string, platform: NodeJS.Platform = process.platform): string {
+  const sanitized = arg.replace(/[\0\r\n]/g, '');
+  if (platform === 'win32') {
+    // Double-quote safely for Windows cmd/PowerShell command lines, escaping embedded quotes,
+    // trailing backslashes before quotes, and `%` environment variable expansion tokens.
+    const escaped = sanitized
+      .replace(/(\\*)"/g, '$1$1\\"')
+      .replace(/(\\+)$/g, '$1$1')
+      .replace(/%/g, '%%');
+    return `"${escaped}"`;
+  }
+  return `'${sanitized.replace(/'/g, "'\\''")}'`;
+}
+
+function isPathContainedInDir(candidate: string, baseDir: string): boolean {
+  const rel = path.relative(path.resolve(baseDir), path.resolve(candidate));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function validateEnvConfigDirOverride(
+  rawDir: string,
+  envVarName: string,
+  homeDir: string,
+): string {
+  const resolved = path.resolve(rawDir);
+  const realCandidate = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+  const resolvedHome = path.resolve(homeDir);
+  const realHome = fs.existsSync(resolvedHome) ? fs.realpathSync(resolvedHome) : resolvedHome;
+  const osHome = path.resolve(os.homedir());
+  const realOsHome = fs.existsSync(osHome) ? fs.realpathSync(osHome) : osHome;
+  const resolvedTmp = path.resolve(os.tmpdir());
+  const realTmp = fs.existsSync(resolvedTmp) ? fs.realpathSync(resolvedTmp) : resolvedTmp;
+
+  const parsedResolved = path.parse(resolved);
+  const parsedReal = path.parse(realCandidate);
+  if (resolved === parsedResolved.root || realCandidate === parsedReal.root) {
+    throw new Error(
+      `FORBIDDEN_CONFIG_ROOT: Refusing filesystem root "${rawDir}" for ${envVarName}.`,
+    );
+  }
+  const forbiddenExact = new Set([
+    '/tmp',
+    '/private/tmp',
+    '/var',
+    '/private/var',
+    '/usr',
+    '/bin',
+    '/sbin',
+    '/System',
+    resolvedTmp,
+    realTmp,
+  ]);
+  if (forbiddenExact.has(resolved) || forbiddenExact.has(realCandidate)) {
+    throw new Error(
+      `FORBIDDEN_CONFIG_ROOT: Refusing shared/system directory "${rawDir}" for ${envVarName}.`,
+    );
+  }
+  for (const sysPrefix of ['/etc', '/private/etc']) {
+    if (isPathContainedInDir(resolved, sysPrefix) || isPathContainedInDir(realCandidate, sysPrefix)) {
+      throw new Error(
+        `FORBIDDEN_CONFIG_ROOT: Refusing system directory "${rawDir}" for ${envVarName}.`,
+      );
+    }
+  }
+  for (const h of [resolvedHome, realHome, osHome, realOsHome]) {
+    for (const secretSub of ['.ssh', '.aws', '.gnupg']) {
+      const secretDir = path.join(h, secretSub);
+      if (isPathContainedInDir(resolved, secretDir) || isPathContainedInDir(realCandidate, secretDir)) {
+        throw new Error(
+          `FORBIDDEN_CONFIG_ROOT: Refusing credential directory "${rawDir}" for ${envVarName}.`,
+        );
+      }
+    }
+  }
+  return resolved;
 }
 
 /**
@@ -598,7 +677,10 @@ function resolveClaudeDesktopConfigPath(
     );
   }
   if (platform === 'win32') {
-    const localAppData = env.LOCALAPPDATA ?? path.join(homeDir, 'AppData', 'Local');
+    const localAppData =
+      env.LOCALAPPDATA && env.LOCALAPPDATA.trim().length > 0
+        ? validateEnvConfigDirOverride(env.LOCALAPPDATA, 'LOCALAPPDATA', homeDir)
+        : path.join(homeDir, 'AppData', 'Local');
     const msixPath = path.join(
       localAppData,
       'Packages',
@@ -611,7 +693,10 @@ function resolveClaudeDesktopConfigPath(
     if (fs.existsSync(path.dirname(msixPath))) {
       return msixPath;
     }
-    const appData = env.APPDATA ?? path.join(homeDir, 'AppData', 'Roaming');
+    const appData =
+      env.APPDATA && env.APPDATA.trim().length > 0
+        ? validateEnvConfigDirOverride(env.APPDATA, 'APPDATA', homeDir)
+        : path.join(homeDir, 'AppData', 'Roaming');
     return path.join(appData, 'Claude', 'claude_desktop_config.json');
   }
   return path.join(homeDir, '.config', 'Claude', 'claude_desktop_config.json');
@@ -625,7 +710,7 @@ export function installAgentHosts(options: InstallAgentOptions): InstallAgentRes
   const scope = options.scope ?? 'user';
   const dryRun = Boolean(options.dryRun);
   const allowFollowSymlinks = Boolean(options.allowFollowSymlinks);
-  const privacyTier: PrivacyTier = options.privacyTier ?? 'open_local_default';
+  const privacyTier: PrivacyTier = options.privacyTier ?? 'metrics_only_redaction';
   const explicitPrivacy = Boolean(options.explicitPrivacy);
   const homeDir = path.resolve(options.homeDir ?? os.homedir());
   const cwd = path.resolve(options.cwd ?? process.cwd());
@@ -724,8 +809,9 @@ export function installAgentHosts(options: InstallAgentOptions): InstallAgentRes
         }
       }
 
+      const configDir = path.dirname(configPath);
       const allowedRootDir =
-        scope === 'project' ? cwd : path.dirname(configPath).startsWith(homeDir) ? homeDir : path.dirname(configPath);
+        scope === 'project' ? cwd : isPathContainedInDir(configDir, homeDir) ? homeDir : configDir;
       assertPathContainedInRoot(configPath, allowedRootDir, { allowFollowSymlinks });
 
       let existed = false;
@@ -787,15 +873,16 @@ export function installAgentHosts(options: InstallAgentOptions): InstallAgentRes
 
     if (host === 'codex') {
       const codexHome =
-        env.CODEX_HOME && env.CODEX_HOME.trim().length > 0
-          ? path.resolve(env.CODEX_HOME)
+        scope === 'user' && env.CODEX_HOME && env.CODEX_HOME.trim().length > 0
+          ? validateEnvConfigDirOverride(env.CODEX_HOME, 'CODEX_HOME', homeDir)
           : path.join(homeDir, '.codex');
       const configPath =
         scope === 'project'
           ? path.join(cwd, '.codex', 'config.toml')
           : path.join(codexHome, 'config.toml');
 
-      const allowedRootDir = scope === 'project' ? cwd : codexHome.startsWith(homeDir) ? homeDir : codexHome;
+      const allowedRootDir =
+        scope === 'project' ? cwd : isPathContainedInDir(codexHome, homeDir) ? homeDir : codexHome;
       assertPathContainedInRoot(configPath, allowedRootDir, { allowFollowSymlinks });
 
       let existed = false;
@@ -875,12 +962,22 @@ export function installAgentHosts(options: InstallAgentOptions): InstallAgentRes
 
       const cardPath = path.join(homeDir, '.pixelogy', 'chatgpt-connector-card.json');
       assertPathContainedInRoot(cardPath, homeDir, { allowFollowSymlinks });
+      const startCommand = [
+        quoteShellArg(command, platform),
+        ...invocation.httpArgsPrefix.map((a) => quoteShellArg(a, platform)),
+        '--port',
+        String(BIOSUITE_PORTS.pixelogy),
+        '--privacy',
+        privacyFlagSlug(privacyTier),
+        '--workspace-root',
+        quoteShellArg(effectiveWorkspaceRoot, platform),
+      ].join(' ');
       const connectorCard = {
         schemaVersion: 'pixelogy-chatgpt-connector-v1',
         host: 'chatgpt',
         transport: 'streamable_http',
         endpointUrl: `http://127.0.0.1:${BIOSUITE_PORTS.pixelogy}/mcp`,
-        startCommand: `${command} ${invocation.httpArgsPrefix.join(' ')} --port ${BIOSUITE_PORTS.pixelogy} --privacy ${privacyFlagSlug(privacyTier)} --workspace-root ${JSON.stringify(effectiveWorkspaceRoot)}`,
+        startCommand,
         auth: {
           type: 'bearer',
           tokenFile: path.join(homeDir, '.pixelogy', 'mcp-token'),

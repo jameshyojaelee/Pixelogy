@@ -573,15 +573,24 @@ describe('@pixelogy/cli V2 parity: scan-manuscript, v2 assays, plugin SDK CLI & 
       'pixelogy_biophysics_analyze',
       'pixelogy_models_list',
       'pixelogy_models_inspect',
+      'pixelogy_tumor_margin_bands',
+      'pixelogy_find_similar_tissue',
+      'pixelogy_slide_embeddings_mil',
+      'pixelogy_phenotype_cells',
+      'pixelogy_register_serial_slides',
+      'pixelogy_smart_tissue_wand',
     ]) {
       expect(agentsMd).toContain(tool);
       expect(skillMd).toContain(tool);
     }
 
-    // 45 MCP tools count, RUO guardrails, local manuscript scanner, 3-tier Privacy Shield, ZERO em-dashes
-    expect(agentsMd).toContain('45 MCP Tools');
-    expect(claudeMd).toContain('45 Annotated Local Tools');
-    expect(skillMd).toContain('45 local MCP tools');
+    // 51 MCP tools count, RUO guardrails, local manuscript scanner, 3-tier Privacy Shield, ZERO em-dashes
+    expect(agentsMd).toContain('51 MCP Tools');
+    expect(claudeMd).toContain('51 Annotated Local Tools');
+    expect(skillMd).toContain('51 local MCP tools');
+    expect(agentsMd).toContain('Open Science Infra');
+    expect(agentsMd).not.toContain('Open BioSuite');
+    expect(claudeMd).not.toContain('Proofig');
     expect(agentsMd).toContain('Research Use Only - Not for Clinical Diagnosis (RUO)');
     expect(skillMd).toContain('Research Use Only - Not for Clinical Diagnosis (RUO)');
     expect(agentsMd).not.toContain('\u2014');
