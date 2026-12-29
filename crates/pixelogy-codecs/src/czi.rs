@@ -11,7 +11,7 @@ use crate::types::{
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 use quick_xml::XmlVersion;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const CZI_COMPRESSION_UNCOMPRESSED: i32 = 0;
 pub const CZI_COMPRESSION_JPEG: i32 = 1;
@@ -133,6 +133,35 @@ fn parse_directory_entry(bytes: &[u8], offset: usize) -> Result<(CziDirEntry, us
     ))
 }
 
+fn czi_color_to_hex(txt: &str) -> String {
+    if txt.starts_with('#') && txt.is_ascii() && txt.len() == 9 {
+        // CZI stores #AARRGGBB -> convert to #RRGGBB
+        format!("#{}", txt[3..9].to_ascii_uppercase())
+    } else if txt.starts_with('#') && txt.is_ascii() && txt.len() == 7 {
+        txt.to_ascii_uppercase()
+    } else {
+        txt.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CziChannelScope {
+    Info,
+    Display,
+}
+
+fn czi_channel_scope(stack: &[String]) -> Option<CziChannelScope> {
+    if stack.iter().any(|s| s == "Experiment") {
+        return None;
+    }
+    if stack.iter().any(|s| s == "DisplaySetting") {
+        return Some(CziChannelScope::Display);
+    }
+    // Authoritative acquired channels live under Information/Image/Dimensions/Channels
+    // (or top-level Channels in minimal synthetic XML).
+    Some(CziChannelScope::Info)
+}
+
 fn parse_czi_xml(xml: &str) -> CziXmlMeta {
     let mut out = CziXmlMeta {
         calibration: PhysicalCalibration {
@@ -148,7 +177,28 @@ fn parse_czi_xml(xml: &str) -> CziXmlMeta {
     reader.config_mut().trim_text(true);
     let mut stack: Vec<String> = Vec::new();
     let mut current_distance_id: Option<String> = None;
-    let mut current_channel: Option<ChannelMeta> = None;
+    let mut current_channel: Option<(CziChannelScope, ChannelMeta)> = None;
+    let mut display_channels: Vec<ChannelMeta> = Vec::new();
+
+    let build_channel = |idx: usize, attrs: &BTreeMap<String, String>| ChannelMeta {
+        index: idx,
+        id: attrs
+            .get("Id")
+            .cloned()
+            .unwrap_or_else(|| format!("CZI:Channel:{idx}")),
+        name: attrs
+            .get("Name")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Channel {idx}")),
+        color_hex: None,
+        excitation_nm: None,
+        emission_nm: None,
+        fluorophore: None,
+        exposure_ms: None,
+        display_min: None,
+        display_max: None,
+    };
 
     loop {
         match reader.read_event() {
@@ -161,31 +211,42 @@ fn parse_czi_xml(xml: &str) -> CziXmlMeta {
                         attrs.insert(k, v.into_owned());
                     }
                 }
-                if local == "Distance" {
+                if local == "Distance" && !stack.iter().any(|s| s == "Experiment") {
                     current_distance_id = attrs.get("Id").cloned();
                 } else if local == "Channel" {
-                    let idx = out.channels.len();
-                    current_channel = Some(ChannelMeta {
-                        index: idx,
-                        id: attrs
-                            .get("Id")
-                            .cloned()
-                            .unwrap_or_else(|| format!("CZI:Channel:{idx}")),
-                        name: attrs
-                            .get("Name")
-                            .cloned()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| format!("Channel {idx}")),
-                        color_hex: None,
-                        excitation_nm: None,
-                        emission_nm: None,
-                        fluorophore: None,
-                        exposure_ms: None,
-                        display_min: None,
-                        display_max: None,
-                    });
+                    if let Some(scope) = czi_channel_scope(&stack) {
+                        let idx = match scope {
+                            CziChannelScope::Info => out.channels.len(),
+                            CziChannelScope::Display => display_channels.len(),
+                        };
+                        current_channel = Some((scope, build_channel(idx, &attrs)));
+                    }
                 }
                 stack.push(local);
+            }
+            Ok(Event::Empty(e)) => {
+                let local = e.local_name().into_inner().to_string();
+                if local == "Channel" {
+                    if let Some(scope) = czi_channel_scope(&stack) {
+                        let mut attrs = BTreeMap::new();
+                        for attr in e.attributes().flatten() {
+                            let k = attr.key.local_name().into_inner().to_string();
+                            if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
+                                attrs.insert(k, v.into_owned());
+                            }
+                        }
+                        match scope {
+                            CziChannelScope::Info => {
+                                let idx = out.channels.len();
+                                out.channels.push(build_channel(idx, &attrs));
+                            }
+                            CziChannelScope::Display => {
+                                let idx = display_channels.len();
+                                display_channels.push(build_channel(idx, &attrs));
+                            }
+                        }
+                    }
+                }
             }
             Ok(Event::Text(t)) => {
                 let txt = t.into_inner().trim().to_string();
@@ -196,29 +257,28 @@ fn parse_czi_xml(xml: &str) -> CziXmlMeta {
                 if cur == "Value" {
                     if let (Some(axis_id), Ok(meters)) = (&current_distance_id, txt.parse::<f64>())
                     {
-                        let um = meters * 1_000_000.0;
-                        match axis_id.as_str() {
-                            "X" => out.calibration.size_x = Some(um),
-                            "Y" => out.calibration.size_y = Some(um),
-                            "Z" => out.calibration.size_z = Some(um),
-                            _ => {}
+                        if meters.is_finite() && meters > 0.0 {
+                            let um = meters * 1_000_000.0;
+                            match axis_id.as_str() {
+                                "X" => out.calibration.size_x = Some(um),
+                                "Y" => out.calibration.size_y = Some(um),
+                                "Z" => out.calibration.size_z = Some(um),
+                                _ => {}
+                            }
                         }
                     }
-                } else if let Some(ref mut ch) = current_channel {
+                } else if let Some((_, ref mut ch)) = current_channel {
                     match cur {
                         "Fluor" => ch.fluorophore = Some(txt),
+                        "DyeName" => {
+                            if ch.fluorophore.is_none() {
+                                ch.fluorophore = Some(txt);
+                            }
+                        }
                         "ExcitationWavelength" => ch.excitation_nm = txt.parse::<f64>().ok(),
                         "EmissionWavelength" => ch.emission_nm = txt.parse::<f64>().ok(),
                         "Color" => {
-                            let hex = if txt.starts_with('#') && txt.is_ascii() && txt.len() == 9 {
-                                // CZI stores #AARRGGBB -> convert to #RRGGBB
-                                format!("#{}", txt[3..9].to_ascii_uppercase())
-                            } else if txt.starts_with('#') && txt.is_ascii() && txt.len() == 7 {
-                                txt.to_ascii_uppercase()
-                            } else {
-                                txt
-                            };
-                            ch.color_hex = Some(hex);
+                            ch.color_hex = Some(czi_color_to_hex(&txt));
                         }
                         "ExposureTime" => {
                             if let Ok(v) = txt.parse::<f64>() {
@@ -237,14 +297,40 @@ fn parse_czi_xml(xml: &str) -> CziXmlMeta {
                 if local == "Distance" {
                     current_distance_id = None;
                 } else if local == "Channel" {
-                    if let Some(ch) = current_channel.take() {
-                        out.channels.push(ch);
+                    if let Some((scope, ch)) = current_channel.take() {
+                        match scope {
+                            CziChannelScope::Info => out.channels.push(ch),
+                            CziChannelScope::Display => display_channels.push(ch),
+                        }
                     }
                 }
                 stack.pop();
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
+        }
+    }
+
+    // Merge DisplaySetting channel attributes (such as Color and DyeName) onto the
+    // authoritative Information/Image/Dimensions/Channels entries without duplicating channels.
+    if out.channels.is_empty() {
+        out.channels = display_channels;
+    } else {
+        for (disp_idx, disp) in display_channels.into_iter().enumerate() {
+            let target_idx = out
+                .channels
+                .iter()
+                .position(|ch| ch.id == disp.id)
+                .or_else(|| out.channels.iter().position(|ch| ch.name == disp.name))
+                .or_else(|| (disp_idx < out.channels.len()).then_some(disp_idx));
+            if let Some(ch) = target_idx.and_then(|idx| out.channels.get_mut(idx)) {
+                if ch.color_hex.is_none() {
+                    ch.color_hex = disp.color_hex;
+                }
+                if ch.fluorophore.is_none() {
+                    ch.fluorophore = disp.fluorophore;
+                }
+            }
         }
     }
 
@@ -313,10 +399,7 @@ fn decompress_czi_subblock(
             Err(CodecError::OutOfBounds) => Err(CodecError::OutOfBounds),
             Err(_) => decode_lzw_bounded(raw, false, limit),
         },
-        CZI_COMPRESSION_JPEGXR => Err(CodecError::ExternalBridgeRequired {
-            format: DetectedFormat::ZeissCzi,
-            recommendation: bridge_recommendation_for(DetectedFormat::ZeissCzi),
-        }),
+        CZI_COMPRESSION_JPEGXR => Err(external_bridge_required()),
         CZI_COMPRESSION_ZSTD0 => decode_zstd_bounded(raw, limit),
         CZI_COMPRESSION_ZSTD1 => {
             if raw.is_empty() {
@@ -428,8 +511,87 @@ fn czi_bytes_to_buffer(
     }
 }
 
+fn external_bridge_required() -> CodecError {
+    CodecError::ExternalBridgeRequired {
+        format: DetectedFormat::ZeissCzi,
+        recommendation: bridge_recommendation_for(DetectedFormat::ZeissCzi),
+    }
+}
+
+/// Subblock group identity for layout validation: scene, mosaic tile, XY origin/resolution, and
+/// any non-`(C, Z, T)` extra dimension starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CziPlaneGroup {
+    scene: i32,
+    mosaic: i32,
+    x_origin: i32,
+    y_origin: i32,
+    x_logical: i32,
+    y_logical: i32,
+    x_stored: i32,
+    y_stored: i32,
+    extra_dims: Vec<(String, i32)>,
+}
+
+fn czi_plane_group_and_czt(dims: &[CziDimEntry]) -> (CziPlaneGroup, (i32, i32, i32)) {
+    let find = |name: &str| dims.iter().find(|d| d.name == name);
+    let start = |name: &str| find(name).map_or(0, |d| d.start);
+    let size = |name: &str| find(name).map_or(0, |d| d.size);
+    let stored = |name: &str| {
+        find(name).map_or(0, |d| {
+            if d.stored_size > 0 {
+                d.stored_size
+            } else {
+                d.size
+            }
+        })
+    };
+    let mut extra_dims: Vec<(String, i32)> = dims
+        .iter()
+        .filter(|d| !matches!(d.name.as_str(), "X" | "Y" | "C" | "Z" | "T" | "S" | "M"))
+        .map(|d| (d.name.clone(), d.start))
+        .collect();
+    extra_dims.sort();
+    let group = CziPlaneGroup {
+        scene: start("S"),
+        mosaic: start("M"),
+        x_origin: start("X"),
+        y_origin: start("Y"),
+        x_logical: size("X"),
+        y_logical: size("Y"),
+        x_stored: stored("X"),
+        y_stored: stored("Y"),
+        extra_dims,
+    };
+    let czt = (start("C"), start("Z"), start("T"));
+    (group, czt)
+}
+
+/// Check that all subblocks belong to one scene, one spatial origin/resolution, and unique `(C, Z, T)`.
+///
+/// `DecodedImage` holds a single XY plane per `(C, Z, T)` coordinate, so mosaic tiles, multiple
+/// scenes, mixed-resolution pyramid acquisitions, or extra varying dimensions (views, phases, ...)
+/// require stitching or selection that this decoder does not perform. Those files are referred to
+/// an external bridge.
+fn require_single_plane_layout<'a>(
+    dims_per_subblock: impl Iterator<Item = &'a [CziDimEntry]>,
+) -> Result<(), CodecError> {
+    let mut expected_group: Option<CziPlaneGroup> = None;
+    let mut seen_planes = BTreeSet::new();
+    for dims in dims_per_subblock {
+        let (group, czt) = czi_plane_group_and_czt(dims);
+        let same_group = *expected_group.get_or_insert_with(|| group.clone()) == group;
+        let new_plane = seen_planes.insert(czt);
+        if !same_group || !new_plane {
+            return Err(external_bridge_required());
+        }
+    }
+    Ok(())
+}
+
 /// Clean-room pure-Rust Zeiss ZISRAW `.czi` decoder supporting uncompressed, JPEG, LZW, Zstd0,
-/// and Zstd1 subblocks; returns `CodecError::ExternalBridgeRequired` on legacy JPEG-XR subblocks.
+/// and Zstd1 subblocks; returns `CodecError::ExternalBridgeRequired` on legacy JPEG-XR subblocks
+/// and on mosaic, multi-scene, or mixed-resolution acquisitions.
 pub fn decode_czi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> {
     if bytes.len() < 112 || &bytes[0..10] != b"ZISRAWFILE" {
         return Err(CodecError::InvalidMagic);
@@ -471,14 +633,14 @@ pub fn decode_czi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         CziXmlMeta::default()
     };
 
-    // Parse ZISRAWDIR directory entries
+    // Parse ZISRAWDIRECTORY (real ZEISS spec) or legacy synthetic ZISRAWDIR directory entries
     let mut entries = Vec::new();
     if dir_pos > 0 {
         let off = usize::try_from(dir_pos).map_err(|_| CodecError::OutOfBounds)?;
         let (did, _, _) = read_segment_header(bytes, off)?;
-        if did != "ZISRAWDIR" {
+        if did != "ZISRAWDIRECTORY" && did != "ZISRAWDIR" {
             return Err(CodecError::MalformedHeader(format!(
-                "Expected ZISRAWDIR segment at offset {dir_pos}, found {did}"
+                "Expected ZISRAWDIRECTORY segment at offset {dir_pos}, found {did}"
             )));
         }
         let dir_payload = off.checked_add(32).ok_or(CodecError::OutOfBounds)?;
@@ -512,7 +674,11 @@ pub fn decode_czi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         ));
     }
 
+    require_single_plane_layout(entries.iter().map(|e| e.dims.as_slice()))?;
+
     let mut planes = Vec::with_capacity(entries.len());
+    let mut sb_group: Option<CziPlaneGroup> = None;
+    let mut sb_seen_planes = BTreeSet::new();
     let mut max_c = 0usize;
     let mut max_z = 0usize;
     let mut max_t = 0usize;
@@ -537,6 +703,12 @@ pub fn decode_czi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
             usize::try_from(le_u64(bytes, data_size_off)?).map_err(|_| CodecError::OutOfBounds)?;
         let dv_off = sb_payload.checked_add(16).ok_or(CodecError::OutOfBounds)?;
         let (sb_dv, dv_len) = parse_directory_entry(bytes, dv_off)?;
+        let (group, czt) = czi_plane_group_and_czt(&sb_dv.dims);
+        let same_group = *sb_group.get_or_insert_with(|| group.clone()) == group;
+        let new_plane = sb_seen_planes.insert(czt);
+        if !same_group || !new_plane {
+            return Err(external_bridge_required());
+        }
         let header_padded = 16usize
             .checked_add(dv_len)
             .ok_or(CodecError::OutOfBounds)?
@@ -785,14 +957,19 @@ pub fn encode_synthetic_czi(
         buf.extend_from_slice(&sb.payload);
     }
 
-    // Write ZISRAWDIR segment
+    // Write ZISRAWDIRECTORY segment (real ZEISS ZISRAW spec: 15 bytes + NUL padding)
     let dir_pos = buf.len() as u64;
     let mut dir_entries_bytes = Vec::new();
     for (sb, &pos) in subblocks.iter().zip(sb_positions.iter()) {
         dir_entries_bytes.extend_from_slice(&encode_dv_bytes(sb, pos));
     }
     let dir_payload_len = (128 + dir_entries_bytes.len()) as u64;
-    push_segment_header(&mut buf, "ZISRAWDIR", dir_payload_len, dir_payload_len);
+    push_segment_header(
+        &mut buf,
+        "ZISRAWDIRECTORY",
+        dir_payload_len,
+        dir_payload_len,
+    );
     buf.extend_from_slice(&(subblocks.len() as u32).to_le_bytes());
     buf.resize(buf.len() + 124, 0);
     buf.extend_from_slice(&dir_entries_bytes);

@@ -1,7 +1,7 @@
 use crate::error::CodecError;
 use crate::tiff_io::{
-    decode_ifd_plane, decode_ifd_tile, estimate_ifd_decoded_bytes, TiffDocument, TiffIfd,
-    MAX_DECODED_IMAGE_BYTES, TAG_IMAGE_DESCRIPTION,
+    decode_ifd_tile, estimate_ifd_decoded_bytes, physical_um_per_px, TiffBytesSource, TiffDocument,
+    TiffIfd, TiffSource, MAX_DECODED_IMAGE_BYTES, TAG_IMAGE_DESCRIPTION,
 };
 use crate::types::{
     ChannelMeta, DecodedImage, DetectedFormat, ImagePlane, PhysicalCalibration, PyramidLevelMeta,
@@ -89,16 +89,25 @@ pub fn decode_svs_tile(
 /// Decode an Aperio `.svs` whole-slide pathology TIFF (metadata, pyramid levels, and baseline image).
 pub fn decode_svs(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> {
     let doc = TiffDocument::parse(bytes)?;
+    decode_svs_source(&mut TiffBytesSource(bytes), &doc, name)
+}
+
+/// Decode SVS from any TIFF source, reading only headers and the chosen pyramid level.
+pub(crate) fn decode_svs_source(
+    source: &mut impl TiffSource,
+    doc: &TiffDocument,
+    name: &str,
+) -> Result<DecodedImage, CodecError> {
     let base = &doc.ifds[0];
-    let desc0 = base
-        .tag_ascii(bytes, TAG_IMAGE_DESCRIPTION)
+    let desc0 = source
+        .ascii(base, TAG_IMAGE_DESCRIPTION)?
         .unwrap_or_default();
     let aperio_kv = parse_aperio_description(&desc0);
 
     let mut calibration = if let Some(mpp) = aperio_kv
         .get("MPP")
         .and_then(|s| s.parse::<f64>().ok())
-        .filter(|&v| v > 0.0)
+        .filter(|&v| v > 0.0 && v.is_finite())
     {
         PhysicalCalibration {
             size_x: Some(mpp),
@@ -109,10 +118,10 @@ pub fn decode_svs(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
             source: "aperio_svs_mpp".to_string(),
         }
     } else {
-        base.calibration_from_resolution(bytes)
+        source.calibration(base)?
     };
 
-    let base_calibration_um = calibration.size_x;
+    let base_calibration_um = physical_um_per_px(&calibration);
     let mut pyramid_levels = vec![PyramidLevelMeta {
         level: 0,
         width: base.width,
@@ -124,8 +133,8 @@ pub fn decode_svs(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
     let mut associated = Vec::new();
 
     for (idx, ifd) in doc.ifds.iter().enumerate().skip(1) {
-        let d = ifd
-            .tag_ascii(bytes, TAG_IMAGE_DESCRIPTION)
+        let d = source
+            .ascii(ifd, TAG_IMAGE_DESCRIPTION)?
             .unwrap_or_default()
             .to_ascii_lowercase();
         if d.contains("label") {
@@ -183,7 +192,7 @@ pub fn decode_svs(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
     })?;
     let chosen_ifd = &doc.ifds[chosen_ifd_idx];
     let plane_label = format!("SVS Level {chosen_level}");
-    let baseline_plane = decode_ifd_plane(bytes, chosen_ifd, 0, 0, 0, Some(plane_label))?;
+    let baseline_plane = source.plane(chosen_ifd, 0, Some(plane_label))?;
 
     let downsample_factor = if chosen_ifd.width > 0 {
         (f64::from(base.width) / f64::from(chosen_ifd.width)).max(1.0)
@@ -265,7 +274,7 @@ pub fn decode_svs(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
             format!("{base_um:.6}"),
         );
     }
-    if let Some(eff_um) = calibration.size_x {
+    if let Some(eff_um) = physical_um_per_px(&calibration) {
         metadata.insert(
             "svs.effective_um_per_px".to_string(),
             format!("{eff_um:.6}"),

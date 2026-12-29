@@ -2029,18 +2029,17 @@ pub fn decode_nifti(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError
 
     // Physical calibration: NIfTI spatial units -> µm
     let spatial_code = hdr.xyzt_units & 0x07;
+    // An undeclared unit (code 0 or reserved) leaves the calibration unset rather than assuming mm.
     let (spatial_scale_to_um, spatial_unit_name) = match spatial_code {
-        1 => (1_000_000.0, "meter"),
-        2 => (1_000.0, "mm"),
-        3 => (1.0, "um"),
-        _ => (1_000.0, "mm_default"),
+        1 => (Some(1_000_000.0), "meter"),
+        2 => (Some(1_000.0), "mm"),
+        3 => (Some(1.0), "um"),
+        _ => (None, "unknown"),
     };
     let pos_dim = |v: f64| -> Option<f64> {
-        if v.is_finite() && v > 0.0 {
-            Some(v * spatial_scale_to_um)
-        } else {
-            None
-        }
+        spatial_scale_to_um
+            .filter(|_| v.is_finite() && v > 0.0)
+            .map(|scale| v * scale)
     };
     let size_x_um = pos_dim(hdr.pixdim[1]);
     let size_y_um = pos_dim(hdr.pixdim[2]);
@@ -2053,11 +2052,11 @@ pub fn decode_nifti(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError
     let temporal_code = hdr.xyzt_units & 0x38;
     let time_increment_s = if dim_t > 1 && hdr.pixdim[4].is_finite() && hdr.pixdim[4] > 0.0 {
         match temporal_code {
-            8 | 0 => Some(hdr.pixdim[4]),
+            8 => Some(hdr.pixdim[4]),
             16 => Some(hdr.pixdim[4] * 1e-3),
             24 => Some(hdr.pixdim[4] * 1e-6),
             32 => Some(1.0 / hdr.pixdim[4]),
-            // 40 = PPM, 48 = RADS (spectral/angular, not time)
+            // 0 = undeclared; 40 = PPM, 48 = RADS (spectral/angular, not time)
             _ => None,
         }
     } else {
@@ -2130,6 +2129,23 @@ pub fn decode_nifti(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError
         "nifti.spatial_units".to_string(),
         spatial_unit_name.to_string(),
     );
+    // Keep the header's bare numbers when their unit is undeclared, so the user can calibrate.
+    let mut keep_raw_spacing = |axis: &str, v: f64| {
+        if v.is_finite() && v > 0.0 {
+            metadata.insert(format!("nifti.raw_pixdim_{axis}"), v.to_string());
+        }
+    };
+    if spatial_scale_to_um.is_none() {
+        keep_raw_spacing("x", hdr.pixdim[1]);
+        keep_raw_spacing("y", hdr.pixdim[2]);
+        if ndim >= 3 {
+            keep_raw_spacing("z", hdr.pixdim[3]);
+        }
+    }
+    if temporal_code == 0 && dim_t > 1 {
+        keep_raw_spacing("t", hdr.pixdim[4]);
+        metadata.insert("nifti.temporal_units".to_string(), "unknown".to_string());
+    }
     metadata.insert("nifti.qform_code".to_string(), hdr.qform_code.to_string());
     metadata.insert("nifti.sform_code".to_string(), hdr.sform_code.to_string());
     if !hdr.descrip.is_empty() {

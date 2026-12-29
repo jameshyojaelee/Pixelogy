@@ -5,13 +5,17 @@
 //! and zero LGPL OpenSlide linkage.
 
 use crate::error::CodecError;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::ome::{open_regular_file_no_follow, read_bounded_regular_file};
 use crate::raster::{decode_jpeg, decode_png};
 use crate::tiff_io::MAX_DECODED_IMAGE_BYTES;
 use crate::types::{
     ChannelMeta, DecodedImage, DetectedFormat, ImagePlane, PhysicalCalibration, PixelBuffer,
     PixelType, PyramidLevelMeta,
 };
-use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 use std::io::Read;
@@ -237,6 +241,9 @@ fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, CodecError> {
 }
 
 /// Parse MIRAX `Index.dat` hierarchical tile records for a requested zoom level.
+///
+/// Zero-length records mark sparse absent tiles and are skipped. Every other record is returned,
+/// including oversized ones, so that a tile the index promises is never dropped silently.
 pub fn parse_index_dat_level(
     index_bytes: &[u8],
     config: &MrxsSlideConfig,
@@ -281,7 +288,7 @@ pub fn parse_index_dat_level(
             let data_length = read_u32_le(index_bytes, cursor + 8)?;
             let file_number = read_u32_le(index_bytes, cursor + 12)?;
             cursor += 16;
-            if data_length > 0 && (data_length as usize) <= MAX_MRXS_TILE_BYTES {
+            if data_length > 0 {
                 records.push(MrxsTileRecord {
                     image_index,
                     data_offset,
@@ -322,6 +329,7 @@ fn decode_mrxs_tile_bytes(tile_bytes: &[u8]) -> Result<ImagePlane, CodecError> {
     ))
 }
 
+/// Copy an 8-bit gray or RGB(A) tile onto the RGB canvas, failing if nothing valid can be drawn.
 fn blit_rgb_tile(
     canvas: &mut [u8],
     canvas_w: usize,
@@ -329,33 +337,119 @@ fn blit_rgb_tile(
     dst_x: usize,
     dst_y: usize,
     tile: &ImagePlane,
-) {
+) -> Result<(), CodecError> {
     let tw = tile.width as usize;
     let th = tile.height as usize;
     let spp = usize::from(tile.samples_per_pixel);
     let PixelBuffer::U8(ref src) = tile.pixels else {
-        return;
+        return Err(CodecError::UnsupportedFormat(
+            "MRXS tile is not 8-bit".to_string(),
+        ));
     };
-    let copy_w = tw.min(canvas_w.saturating_sub(dst_x));
-    let copy_h = th.min(canvas_h.saturating_sub(dst_y));
+    if spp != 1 && spp < 3 {
+        return Err(CodecError::UnsupportedFormat(format!(
+            "MRXS tile has {spp} samples per pixel (expected gray or RGB)"
+        )));
+    }
+    let needed = tw
+        .checked_mul(th)
+        .and_then(|n| n.checked_mul(spp))
+        .ok_or(CodecError::OutOfBounds)?;
+    if needed == 0 || src.len() < needed || dst_x >= canvas_w || dst_y >= canvas_h {
+        return Err(CodecError::OutOfBounds);
+    }
+    let copy_w = tw.min(canvas_w - dst_x);
+    let copy_h = th.min(canvas_h - dst_y);
     for row in 0..copy_h {
         let dy = dst_y + row;
         for col in 0..copy_w {
-            let dx = dst_x + col;
-            let dst_off = (dy * canvas_w + dx) * 3;
+            let dst_off = (dy * canvas_w + dst_x + col) * 3;
             let src_off = (row * tw + col) * spp;
-            if spp >= 3 && src_off + 2 < src.len() {
-                canvas[dst_off] = src[src_off];
-                canvas[dst_off + 1] = src[src_off + 1];
-                canvas[dst_off + 2] = src[src_off + 2];
-            } else if spp == 1 && src_off < src.len() {
-                let g = src[src_off];
-                canvas[dst_off] = g;
-                canvas[dst_off + 1] = g;
-                canvas[dst_off + 2] = g;
+            if spp >= 3 {
+                canvas[dst_off..dst_off + 3].copy_from_slice(&src[src_off..src_off + 3]);
+            } else {
+                canvas[dst_off..dst_off + 3].fill(src[src_off]);
             }
         }
     }
+    Ok(())
+}
+
+/// Outcome of compositing one zoom level. `failed` counts indexed records that could not be read
+/// or drawn; `absent` counts grid cells the index never mentions (normal for sparse slides).
+#[derive(Debug, Default)]
+struct MrxsTileStats {
+    decoded: usize,
+    failed: usize,
+    absent: u64,
+    first_failure: Option<String>,
+}
+
+/// Composite every indexed tile of `chosen` onto a white canvas, reading tile bytes via `fetch`.
+///
+/// Fails when no indexed tile decodes, so a blank canvas is never returned as slide content.
+fn composite_mrxs_tiles(
+    config: &MrxsSlideConfig,
+    chosen: &MrxsLevelSpec,
+    records: &[MrxsTileRecord],
+    mut fetch: impl FnMut(&MrxsTileRecord) -> Result<Vec<u8>, CodecError>,
+) -> Result<(Vec<u8>, MrxsTileStats), CodecError> {
+    let w = chosen.width as usize;
+    let h = chosen.height as usize;
+    let mut canvas = vec![255u8; w.saturating_mul(h).saturating_mul(3)];
+    let step = 1u32.checked_shl(chosen.level as u32).unwrap_or(1);
+    let mut stats = MrxsTileStats::default();
+    let mut indexed_cells: BTreeSet<(usize, usize)> = BTreeSet::new();
+
+    for rec in records {
+        let tile_col = (rec.image_index % config.image_number_x / step) as usize;
+        let tile_row = (rec.image_index / config.image_number_x / step) as usize;
+        if tile_col < chosen.grid_cols as usize && tile_row < chosen.grid_rows as usize {
+            indexed_cells.insert((tile_col, tile_row));
+        }
+        let outcome = if rec.data_length as usize > MAX_MRXS_TILE_BYTES {
+            Err(CodecError::MalformedHeader(format!(
+                "tile payload of {} bytes exceeds the 16 MiB limit",
+                rec.data_length
+            )))
+        } else {
+            fetch(rec)
+                .and_then(|raw| decode_mrxs_tile_bytes(&raw))
+                .and_then(|tile| {
+                    let dst_x = tile_col
+                        .checked_mul(chosen.tile_width as usize)
+                        .ok_or(CodecError::OutOfBounds)?;
+                    let dst_y = tile_row
+                        .checked_mul(chosen.tile_height as usize)
+                        .ok_or(CodecError::OutOfBounds)?;
+                    blit_rgb_tile(&mut canvas, w, h, dst_x, dst_y, &tile)
+                })
+        };
+        match outcome {
+            Ok(()) => stats.decoded += 1,
+            Err(err) => {
+                stats.failed += 1;
+                stats
+                    .first_failure
+                    .get_or_insert_with(|| format!("tile {}: {err}", rec.image_index));
+            }
+        }
+    }
+
+    if stats.decoded == 0 {
+        return Err(CodecError::MalformedHeader(format!(
+            "MRXS level {} decoded 0 of {} indexed tiles ({})",
+            chosen.level,
+            records.len(),
+            stats
+                .first_failure
+                .as_deref()
+                .unwrap_or("the index lists no tiles")
+        )));
+    }
+    stats.absent = (u64::from(chosen.grid_cols) * u64::from(chosen.grid_rows))
+        .saturating_sub(indexed_cells.len() as u64);
+    Ok((canvas, stats))
 }
 
 fn select_bounded_level(levels: &[MrxsLevelSpec]) -> Result<&MrxsLevelSpec, CodecError> {
@@ -379,7 +473,7 @@ fn build_mrxs_decoded_image(
     config: &MrxsSlideConfig,
     chosen: &MrxsLevelSpec,
     canvas: Vec<u8>,
-    tiles_decoded: usize,
+    stats: MrxsTileStats,
 ) -> DecodedImage {
     let base = &config.levels[0];
     let downsample_factor = if chosen.width > 0 {
@@ -491,7 +585,12 @@ fn build_mrxs_decoded_image(
         }
         .to_string(),
     );
-    metadata.insert("mrxs.tiles_decoded".to_string(), tiles_decoded.to_string());
+    metadata.insert("mrxs.tiles_decoded".to_string(), stats.decoded.to_string());
+    metadata.insert("mrxs.tiles_failed".to_string(), stats.failed.to_string());
+    metadata.insert("mrxs.tiles_absent".to_string(), stats.absent.to_string());
+    if let Some(reason) = stats.first_failure {
+        metadata.insert("mrxs.first_tile_failure".to_string(), reason);
+    }
     metadata.insert("mrxs.full_res_width".to_string(), base.width.to_string());
     metadata.insert("mrxs.full_res_height".to_string(), base.height.to_string());
     metadata.insert("mrxs.image_format".to_string(), chosen.image_format.clone());
@@ -540,49 +639,43 @@ pub fn decode_mrxs_from_files(
     let chosen = select_bounded_level(&config.levels)?;
     let records = parse_index_dat_level(index_dat, &config, chosen.level)?;
 
-    let w = chosen.width as usize;
-    let h = chosen.height as usize;
-    let mut canvas = vec![255u8; w.saturating_mul(h).saturating_mul(3)];
-    let mut decoded_count = 0usize;
-    let step = 1u32.checked_shl(chosen.level as u32).unwrap_or(1);
-
-    for rec in &records {
-        let Some(fname) = config.data_files.get(rec.file_number as usize) else {
-            continue;
-        };
-        let Some((_, data_buf)) = files.iter().find(|(k, _)| k.eq_ignore_ascii_case(fname)) else {
-            continue;
-        };
+    let (canvas, stats) = composite_mrxs_tiles(&config, chosen, &records, |rec| {
+        let fname = tile_data_file(&config, rec)?;
+        let (_, data) = files
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(fname))
+            .ok_or_else(|| {
+                CodecError::MalformedHeader(format!("MRXS archive missing data file {fname}"))
+            })?;
         let start = rec.data_offset as usize;
-        let end = start.saturating_add(rec.data_length as usize);
-        let Some(slice) = data_buf.get(start..end) else {
-            continue;
-        };
-        let Ok(tile) = decode_mrxs_tile_bytes(slice) else {
-            continue;
-        };
-        let raw_x = rec.image_index % config.image_number_x;
-        let raw_y = rec.image_index / config.image_number_x;
-        let tile_col = (raw_x / step) as usize;
-        let tile_row = (raw_y / step) as usize;
-        blit_rgb_tile(
-            &mut canvas,
-            w,
-            h,
-            tile_col * chosen.tile_width as usize,
-            tile_row * chosen.tile_height as usize,
-            &tile,
-        );
-        decoded_count += 1;
-    }
+        let end = start
+            .checked_add(rec.data_length as usize)
+            .ok_or(CodecError::OutOfBounds)?;
+        Ok(data
+            .get(start..end)
+            .ok_or(CodecError::OutOfBounds)?
+            .to_vec())
+    })?;
 
     Ok(build_mrxs_decoded_image(
-        name,
-        &config,
-        chosen,
-        canvas,
-        decoded_count,
+        name, &config, chosen, canvas, stats,
     ))
+}
+
+fn tile_data_file<'a>(
+    config: &'a MrxsSlideConfig,
+    rec: &MrxsTileRecord,
+) -> Result<&'a str, CodecError> {
+    config
+        .data_files
+        .get(rec.file_number as usize)
+        .map(String::as_str)
+        .ok_or_else(|| {
+            CodecError::MalformedHeader(format!(
+                "MRXS tile references undeclared data file {}",
+                rec.file_number
+            ))
+        })
 }
 
 /// Decode a standalone `.mrxs` stub (returns a clear error explaining that the companion
@@ -611,8 +704,18 @@ pub fn decode_mrxs_bytes(bytes: &[u8], name: &str) -> Result<DecodedImage, Codec
             if base_name.is_empty() {
                 continue;
             }
+            let remaining = MAX_DECODED_IMAGE_BYTES - total_bytes;
+            let limit = if base_name.eq_ignore_ascii_case("Slidedat.ini") {
+                MAX_MRXS_INI_BYTES
+            } else if base_name.eq_ignore_ascii_case("Index.dat") {
+                MAX_MRXS_INDEX_BYTES
+            } else {
+                remaining
+            }
+            .min(remaining);
+            // One byte past the limit is enough for the size checks to reject the entry.
             let mut buf = Vec::new();
-            std::io::Read::read_to_end(&mut entry.take(MAX_DECODED_IMAGE_BYTES as u64), &mut buf)?;
+            entry.take(limit as u64 + 1).read_to_end(&mut buf)?;
             total_bytes = total_bytes.saturating_add(buf.len());
             if total_bytes > MAX_DECODED_IMAGE_BYTES {
                 return Err(CodecError::UnsupportedFormat(
@@ -666,6 +769,22 @@ fn safe_companion_file(dir_canon: &Path, filename: &str) -> Result<PathBuf, Code
     Ok(canon)
 }
 
+/// Read a companion file, checking its size limit before and during the read.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_mrxs_companion(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+    limit_label: &str,
+) -> Result<Vec<u8>, CodecError> {
+    read_bounded_regular_file(path, max_bytes).map_err(|err| match err {
+        CodecError::OutOfBounds => {
+            CodecError::MalformedHeader(format!("MRXS {label} exceeds {limit_label} safety limit"))
+        }
+        other => other,
+    })
+}
+
 /// Decode a local 3DHISTECH `.mrxs` file (with companion directory) or slide folder.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn decode_mrxs_path(path: &Path) -> Result<DecodedImage, CodecError> {
@@ -674,73 +793,35 @@ pub fn decode_mrxs_path(path: &Path) -> Result<DecodedImage, CodecError> {
     let slidedat_path = safe_companion_file(&dir_canon, "Slidedat.ini")?;
     let index_path = safe_companion_file(&dir_canon, "Index.dat")?;
 
-    let slidedat_bytes = fs::read(&slidedat_path)?;
-    let index_bytes = fs::read(&index_path)?;
+    let slidedat_bytes =
+        read_mrxs_companion(&slidedat_path, MAX_MRXS_INI_BYTES, "Slidedat.ini", "2 MiB")?;
+    let index_bytes =
+        read_mrxs_companion(&index_path, MAX_MRXS_INDEX_BYTES, "Index.dat", "64 MiB")?;
     let config = parse_slidedat_ini(&slidedat_bytes)?;
     let chosen = select_bounded_level(&config.levels)?;
     let records = parse_index_dat_level(&index_bytes, &config, chosen.level)?;
 
-    let w = chosen.width as usize;
-    let h = chosen.height as usize;
-    let mut canvas = vec![255u8; w.saturating_mul(h).saturating_mul(3)];
-    let mut decoded_count = 0usize;
-    let step = 1u32.checked_shl(chosen.level as u32).unwrap_or(1);
-
     let mut open_handles: BTreeMap<u32, fs::File> = BTreeMap::new();
-    for rec in &records {
-        let Some(fname) = config.data_files.get(rec.file_number as usize) else {
-            continue;
+    let (canvas, stats) = composite_mrxs_tiles(&config, chosen, &records, |rec| {
+        let file = match open_handles.entry(rec.file_number) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let data_path = safe_companion_file(&dir_canon, tile_data_file(&config, rec)?)?;
+                e.insert(open_regular_file_no_follow(&data_path)?.0)
+            }
         };
-        if let std::collections::btree_map::Entry::Vacant(e) = open_handles.entry(rec.file_number) {
-            let Ok(fp) = safe_companion_file(&dir_canon, fname) else {
-                continue;
-            };
-            let Ok(f) = fs::File::open(fp) else {
-                continue;
-            };
-            e.insert(f);
-        }
-        let Some(file) = open_handles.get_mut(&rec.file_number) else {
-            continue;
-        };
-        if file
-            .seek(SeekFrom::Start(u64::from(rec.data_offset)))
-            .is_err()
-        {
-            continue;
-        }
+        file.seek(SeekFrom::Start(u64::from(rec.data_offset)))?;
         let mut tile_buf = vec![0u8; rec.data_length as usize];
-        if file.read_exact(&mut tile_buf).is_err() {
-            continue;
-        }
-        let Ok(tile) = decode_mrxs_tile_bytes(&tile_buf) else {
-            continue;
-        };
-        let raw_x = rec.image_index % config.image_number_x;
-        let raw_y = rec.image_index / config.image_number_x;
-        let tile_col = (raw_x / step) as usize;
-        let tile_row = (raw_y / step) as usize;
-        blit_rgb_tile(
-            &mut canvas,
-            w,
-            h,
-            tile_col * chosen.tile_width as usize,
-            tile_row * chosen.tile_height as usize,
-            &tile,
-        );
-        decoded_count += 1;
-    }
+        file.read_exact(&mut tile_buf)?;
+        Ok(tile_buf)
+    })?;
 
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("slide.mrxs");
     Ok(build_mrxs_decoded_image(
-        name,
-        &config,
-        chosen,
-        canvas,
-        decoded_count,
+        name, &config, chosen, canvas, stats,
     ))
 }
 

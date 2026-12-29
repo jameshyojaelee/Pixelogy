@@ -25,9 +25,10 @@ pub const ND2_CHUNK_MAGIC: [u8; 4] = [0xDA, 0xCE, 0xBE, 0x0A];
 pub const ND2_FILE_SIGNATURE_NAME: &str = "ND2 FILE SIGNATURE CHUNK NAME01!";
 pub const ND2_CHUNK_MAP_SIGNATURE: &[u8; 32] = b"ND2 CHUNK MAP SIGNATURE 0000001!";
 
-pub const ND2_COMPRESSION_NONE: u32 = 0;
-pub const ND2_COMPRESSION_ZLIB: u32 = 1;
-pub const ND2_COMPRESSION_LOSSY: u32 = 2;
+// Real Nikon ND2 `eCompression` enum: 0 = lossless (zlib), 1 = lossy, 2 = none (uncompressed).
+pub const ND2_COMPRESSION_ZLIB: u32 = 0;
+pub const ND2_COMPRESSION_LOSSY: u32 = 1;
+pub const ND2_COMPRESSION_NONE: u32 = 2;
 pub const ND2_COMPRESSION_ZSTD: u32 = 4;
 
 const MAX_CHUNKS: usize = 131_072;
@@ -77,6 +78,7 @@ struct Nd2Metadata {
     z_step_um: Option<f64>,
     time_increment_s: Option<f64>,
     channels: Vec<ChannelMeta>,
+    plane_comp_counts: Vec<usize>,
     kv: BTreeMap<String, String>,
 }
 
@@ -291,7 +293,31 @@ fn scan_chunks_sequentially(bytes: &[u8]) -> Result<Vec<Nd2ChunkRef>, CodecError
     Ok(chunks)
 }
 
-fn apply_nd2_scalar(meta: &mut Nd2Metadata, context: &[String], key: &str, val_num: f64) {
+fn is_direct_channel_context(context: &[String]) -> bool {
+    let Some(last) = context.last().map(String::as_str) else {
+        return false;
+    };
+    if last.eq_ignore_ascii_case("Channel")
+        || last.starts_with("Plane")
+        || last.starts_with("aPlane")
+    {
+        return true;
+    }
+    // Real ND2 CLX layout: SLxPictureMetadata -> sPicturePlanes -> sPlaneNew -> a0, a1, ...
+    let len = context.len();
+    len >= 3
+        && context[len - 3].eq_ignore_ascii_case("sPicturePlanes")
+        && context[len - 2].eq_ignore_ascii_case("sPlaneNew")
+        && last.starts_with('a')
+}
+
+fn apply_nd2_scalar(
+    meta: &mut Nd2Metadata,
+    context: &[String],
+    exp_loop_type: Option<u32>,
+    key: &str,
+    val_num: f64,
+) {
     if !val_num.is_finite() {
         return;
     }
@@ -301,51 +327,78 @@ fn apply_nd2_scalar(meta: &mut Nd2Metadata, context: &[String], key: &str, val_n
     let in_t_loop = context
         .iter()
         .any(|c| c.eq_ignore_ascii_case("TimeLoop") || c.eq_ignore_ascii_case("pTimeLoop"));
-    let in_channel = context.iter().any(|c| {
-        c.eq_ignore_ascii_case("Channel")
-            || c.eq_ignore_ascii_case("sPicturePlanes")
-            || c.starts_with("Plane")
-            || c.starts_with("aPlane")
+    let in_u_loop_pars = context
+        .last()
+        .is_some_and(|c| c.eq_ignore_ascii_case("uLoopPars"));
+    let in_focus = context
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("sAutoFocusBeforeCapture"));
+    let in_period = context.iter().any(|c| c.eq_ignore_ascii_case("pPeriod"));
+    let in_camera_or_sample_desc = context.iter().any(|c| {
+        c.eq_ignore_ascii_case("pCameraSetting")
+            || c.eq_ignore_ascii_case("fmtDesc")
+            || c.eq_ignore_ascii_case("sSampleSetting")
+            || c.eq_ignore_ascii_case("FormatFast")
+            || c.eq_ignore_ascii_case("FormatQuality")
     });
+    let in_picture_meta = context
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("SLxPictureMetadata"));
+    let in_channel = is_direct_channel_context(context);
 
     match key {
-        "uiWidth" | "width" => {
+        "uiWidth" | "width" if !in_camera_or_sample_desc => {
             if val_num >= 1.0 && val_num <= f64::from(u32::MAX) {
                 meta.width = Some(val_num as u32);
             }
         }
-        "uiHeight" | "height" => {
+        "uiHeight" | "height" if !in_camera_or_sample_desc => {
             if val_num >= 1.0 && val_num <= f64::from(u32::MAX) {
                 meta.height = Some(val_num as u32);
             }
         }
-        "uiWidthBytes" | "widthBytes" => {
+        "uiWidthBytes" | "widthBytes" if !in_camera_or_sample_desc => {
             if val_num >= 1.0 && val_num <= (MAX_DECODED_IMAGE_BYTES as f64) {
                 meta.width_bytes = Some(val_num as usize);
             }
         }
-        "uiComp" | "uiVirtualComponents" | "components" | "channels" => {
+        "uiComp" | "uiVirtualComponents" | "components" | "channels"
+            if !in_camera_or_sample_desc =>
+        {
             if val_num >= 1.0 && val_num <= (MAX_CHANNELS as f64) {
                 meta.comps = Some(val_num as usize);
             }
         }
-        "uiBpcInMemory" | "bitsPerComponentInMemory" => {
+        "uiCompCount" if in_channel => {
+            if val_num >= 1.0 && val_num <= (MAX_CHANNELS as f64) {
+                meta.plane_comp_counts.push(val_num as usize);
+            }
+        }
+        "uiBpcInMemory" | "bitsPerComponentInMemory" if !in_camera_or_sample_desc => {
             if matches!(val_num as u8, 8 | 16 | 32) {
                 meta.bpc_in_memory = Some(val_num as u8);
             }
         }
-        "uiBpcSignificant" | "bitsPerComponentSignificant" => {
+        "uiBpcSignificant" | "bitsPerComponentSignificant" if !in_camera_or_sample_desc => {
             if (1.0..=32.0).contains(&val_num) {
                 meta.bpc_significant = Some(val_num as u8);
             }
         }
-        "uiSequenceCount" | "sequenceCount" => {
+        "ePixelType" if !in_camera_or_sample_desc => {
+            // Nikon ND2 SLxImageAttributes.ePixelType: 0 = signed, 1 = unsigned, 2 = float
+            if val_num == 2.0 {
+                meta.is_float = true;
+            }
+        }
+        "uiSequenceCount" | "sequenceCount" if !in_camera_or_sample_desc => {
             if val_num >= 1.0 && val_num <= (MAX_PLANES as f64) {
                 meta.sequence_count = Some(val_num as usize);
             }
         }
-        "eCompression" | "compression" => {
-            if val_num >= 0.0 && val_num <= f64::from(u32::MAX) {
+        "eCompression" | "compression" if !in_camera_or_sample_desc => {
+            if val_num == -1.0 {
+                meta.compression = Some(ND2_COMPRESSION_NONE);
+            } else if val_num >= 0.0 && val_num <= f64::from(u32::MAX) {
                 meta.compression = Some(val_num as u32);
             }
         }
@@ -362,12 +415,22 @@ fn apply_nd2_scalar(meta: &mut Nd2Metadata, context: &[String], key: &str, val_n
                 meta.calibration_y_um = Some(val_num);
             }
         }
-        "dZStep" | "dStep" | "zStepUm" => {
+        "dZStep" | "dStep" | "zStepUm" if !in_focus => {
             if val_num > 0.0 {
                 meta.z_step_um = Some(val_num);
             }
         }
-        "dTimeMSec" | "dPeriod" | "timeIntervalMs" => {
+        "dTimeMSec" if !in_picture_meta => {
+            if val_num > 0.0 {
+                meta.time_increment_s = Some(val_num / 1000.0);
+            }
+        }
+        "timeIntervalMs" => {
+            if val_num > 0.0 {
+                meta.time_increment_s = Some(val_num / 1000.0);
+            }
+        }
+        "dPeriod" if !in_period => {
             if val_num > 0.0 {
                 meta.time_increment_s = Some(val_num / 1000.0);
             }
@@ -379,9 +442,9 @@ fn apply_nd2_scalar(meta: &mut Nd2Metadata, context: &[String], key: &str, val_n
         }
         "uiCount" => {
             if val_num >= 1.0 && val_num <= (MAX_PLANES as f64) {
-                if in_z_loop {
+                if in_z_loop || (in_u_loop_pars && exp_loop_type == Some(4)) {
                     meta.size_z = Some(val_num as usize);
-                } else if in_t_loop {
+                } else if in_t_loop || (in_u_loop_pars && matches!(exp_loop_type, Some(1 | 8))) {
                     meta.size_t = Some(val_num as usize);
                 }
             }
@@ -420,22 +483,23 @@ fn apply_nd2_scalar(meta: &mut Nd2Metadata, context: &[String], key: &str, val_n
     }
 }
 
-fn apply_nd2_string(meta: &mut Nd2Metadata, context: &[String], key: &str, val: &str) {
+fn apply_nd2_string(
+    meta: &mut Nd2Metadata,
+    context: &[String],
+    exp_loop_type: Option<u32>,
+    key: &str,
+    val: &str,
+) {
     let trimmed = val.trim();
     if trimmed.is_empty() {
         return;
     }
-    let in_channel = context.iter().any(|c| {
-        c.eq_ignore_ascii_case("Channel")
-            || c.eq_ignore_ascii_case("sPicturePlanes")
-            || c.starts_with("Plane")
-            || c.starts_with("aPlane")
-    });
+    let in_channel = is_direct_channel_context(context);
     match key {
         "eCompression" | "compression" => match trimmed.to_ascii_lowercase().as_str() {
-            "none" | "uncompressed" | "0" => meta.compression = Some(ND2_COMPRESSION_NONE),
-            "zlib" | "lossless" | "1" => meta.compression = Some(ND2_COMPRESSION_ZLIB),
-            "lossy" | "2" => meta.compression = Some(ND2_COMPRESSION_LOSSY),
+            "zlib" | "lossless" | "0" => meta.compression = Some(ND2_COMPRESSION_ZLIB),
+            "lossy" | "1" => meta.compression = Some(ND2_COMPRESSION_LOSSY),
+            "none" | "uncompressed" | "2" => meta.compression = Some(ND2_COMPRESSION_NONE),
             "zstd" | "4" => meta.compression = Some(ND2_COMPRESSION_ZSTD),
             other => {
                 if let Ok(code) = other.parse::<u32>() {
@@ -468,7 +532,7 @@ fn apply_nd2_string(meta: &mut Nd2Metadata, context: &[String], key: &str, val: 
         }
         _ => {
             if let Ok(num) = trimmed.parse::<f64>() {
-                apply_nd2_scalar(meta, context, key, num);
+                apply_nd2_scalar(meta, context, exp_loop_type, key, num);
             }
         }
     }
@@ -517,11 +581,25 @@ struct ClxParseState<'a> {
     meta: &'a mut Nd2Metadata,
 }
 
+fn is_experiment_level_context(context: &[String]) -> bool {
+    let len = context.len();
+    if len == 0 {
+        return false;
+    }
+    if context[len - 1].eq_ignore_ascii_case("SLxExperiment") {
+        return true;
+    }
+    len >= 2
+        && context[len - 2].eq_ignore_ascii_case("ppNextLevelEx")
+        && context[len - 1].is_empty()
+}
+
 fn parse_clx_items(
     bytes: &[u8],
     range: std::ops::Range<usize>,
     max_count: usize,
     depth: usize,
+    enclosing_exp_type: Option<u32>,
     state: &mut ClxParseState<'_>,
 ) -> usize {
     let std::ops::Range { start, end } = range;
@@ -530,8 +608,10 @@ fn parse_clx_items(
     }
     let mut pos = start;
     let mut count = 0usize;
+    let mut local_exp_type: Option<u32> = None;
 
     while pos < end && count < max_count && state.items_seen < MAX_CLX_ITEMS {
+        let item_start = pos;
         if pos.checked_add(2).is_none_or(|e| e > end) {
             break;
         }
@@ -560,7 +640,13 @@ fn parse_clx_items(
                 }
                 let v = bytes[pos];
                 pos += 1;
-                apply_nd2_scalar(state.meta, &state.context, &name, f64::from(v));
+                apply_nd2_scalar(
+                    state.meta,
+                    &state.context,
+                    enclosing_exp_type,
+                    &name,
+                    f64::from(v),
+                );
             }
             CLX_INT32 => {
                 let Ok(v) = le_i32(bytes, pos) else {
@@ -570,7 +656,16 @@ fn parse_clx_items(
                     break;
                 }
                 pos += 4;
-                apply_nd2_scalar(state.meta, &state.context, &name, f64::from(v));
+                if name == "eType" && v >= 0 && is_experiment_level_context(&state.context) {
+                    local_exp_type = Some(v as u32);
+                }
+                apply_nd2_scalar(
+                    state.meta,
+                    &state.context,
+                    enclosing_exp_type,
+                    &name,
+                    f64::from(v),
+                );
             }
             CLX_UINT32 => {
                 let Ok(v) = le_u32(bytes, pos) else {
@@ -580,7 +675,16 @@ fn parse_clx_items(
                     break;
                 }
                 pos += 4;
-                apply_nd2_scalar(state.meta, &state.context, &name, f64::from(v));
+                if name == "eType" && is_experiment_level_context(&state.context) {
+                    local_exp_type = Some(v);
+                }
+                apply_nd2_scalar(
+                    state.meta,
+                    &state.context,
+                    enclosing_exp_type,
+                    &name,
+                    f64::from(v),
+                );
             }
             CLX_INT64 => {
                 let Ok(v) = le_i64(bytes, pos) else {
@@ -590,7 +694,13 @@ fn parse_clx_items(
                     break;
                 }
                 pos += 8;
-                apply_nd2_scalar(state.meta, &state.context, &name, v as f64);
+                apply_nd2_scalar(
+                    state.meta,
+                    &state.context,
+                    enclosing_exp_type,
+                    &name,
+                    v as f64,
+                );
             }
             CLX_UINT64 | CLX_VOIDPOINTER => {
                 let Ok(v) = le_u64(bytes, pos) else {
@@ -600,7 +710,13 @@ fn parse_clx_items(
                     break;
                 }
                 pos += 8;
-                apply_nd2_scalar(state.meta, &state.context, &name, v as f64);
+                apply_nd2_scalar(
+                    state.meta,
+                    &state.context,
+                    enclosing_exp_type,
+                    &name,
+                    v as f64,
+                );
             }
             CLX_DOUBLE => {
                 let Ok(v) = le_f64(bytes, pos) else {
@@ -610,7 +726,7 @@ fn parse_clx_items(
                     break;
                 }
                 pos += 8;
-                apply_nd2_scalar(state.meta, &state.context, &name, v);
+                apply_nd2_scalar(state.meta, &state.context, enclosing_exp_type, &name, v);
             }
             CLX_STRING => {
                 let str_start = pos;
@@ -627,7 +743,7 @@ fn parse_clx_items(
                     break;
                 }
                 let s = String::from_utf16_lossy(&units);
-                apply_nd2_string(state.meta, &state.context, &name, &s);
+                apply_nd2_string(state.meta, &state.context, enclosing_exp_type, &name, &s);
             }
             CLX_BYTEARRAY => {
                 let Ok(len_u64) = le_u64(bytes, pos) else {
@@ -662,26 +778,58 @@ fn parse_clx_items(
                 let Ok(level_size) = usize::try_from(level_size_u64) else {
                     break;
                 };
-                let Some(level_end) = child_start.checked_add(level_size) else {
-                    break;
-                };
-                let bounded_end = level_end.min(end);
+                let synth_end = child_start.checked_add(level_size).unwrap_or(end).min(end);
+                // Real Nikon ND2 CLX_LEVEL stores `level_size` measured from `item_start`
+                // (including the level header) followed by a `child_count * 8` byte offset table.
+                let real_children_end = item_start.checked_add(level_size);
+                let real_total_end = real_children_end.and_then(|ce| {
+                    (child_count_u32 as usize)
+                        .checked_mul(8)
+                        .and_then(|tbl| ce.checked_add(tbl))
+                });
+
+                let in_picture_planes_new = state.context.len() >= 2
+                    && state.context[state.context.len() - 2]
+                        .eq_ignore_ascii_case("sPicturePlanes")
+                    && state.context[state.context.len() - 1].eq_ignore_ascii_case("sPlaneNew");
                 let is_plane_node = name.starts_with("Plane")
                     || name.starts_with("aPlane")
-                    || name.eq_ignore_ascii_case("Channel");
+                    || name.eq_ignore_ascii_case("Channel")
+                    || (in_picture_planes_new && name.starts_with('a'));
                 if is_plane_node {
                     ensure_channel_slot(state.meta, "");
                 }
+
+                let child_exp_type = if name.eq_ignore_ascii_case("uLoopPars") {
+                    local_exp_type
+                } else {
+                    None
+                };
+
                 state.context.push(name);
-                let _ = parse_clx_items(
+                let after_children = parse_clx_items(
                     bytes,
-                    child_start..bounded_end,
+                    child_start..synth_end,
                     (child_count_u32 as usize).min(MAX_CLX_ITEMS),
                     depth + 1,
+                    child_exp_type,
                     state,
                 );
                 state.context.pop();
-                pos = bounded_end;
+
+                if real_children_end == Some(after_children)
+                    && real_total_end.is_some_and(|tot| tot <= end)
+                {
+                    pos = real_total_end.unwrap();
+                } else if after_children == synth_end {
+                    pos = synth_end;
+                } else if real_children_end.is_some_and(|ce| ce >= child_start)
+                    && real_total_end.is_some_and(|tot| tot <= end)
+                {
+                    pos = real_total_end.unwrap();
+                } else {
+                    pos = synth_end;
+                }
             }
             CLX_COMPRESS => {
                 if pos.checked_add(8).is_none_or(|e| e > end) {
@@ -718,6 +866,7 @@ fn parse_clx_items(
                                 0..uncompressed.len(),
                                 MAX_CLX_ITEMS,
                                 depth + 1,
+                                None,
                                 state,
                             );
                             state.context.pop();
@@ -756,11 +905,11 @@ fn parse_nd2_xml(xml: &str, meta: &mut Nd2Metadata) {
                 }
                 stack.push(local.clone());
                 if let Some(val) = attrs.get("value").or_else(|| attrs.get("Value")) {
-                    apply_nd2_string(meta, &stack, &local, val);
+                    apply_nd2_string(meta, &stack, None, &local, val);
                 }
                 for (k, v) in &attrs {
                     if k != "value" && k != "Value" && k != "runtype" {
-                        apply_nd2_string(meta, &stack, k, v);
+                        apply_nd2_string(meta, &stack, None, k, v);
                     }
                 }
             }
@@ -779,11 +928,11 @@ fn parse_nd2_xml(xml: &str, meta: &mut Nd2Metadata) {
                 }
                 stack.push(local.clone());
                 if let Some(val) = attrs.get("value").or_else(|| attrs.get("Value")) {
-                    apply_nd2_string(meta, &stack, &local, val);
+                    apply_nd2_string(meta, &stack, None, &local, val);
                 }
                 for (k, v) in &attrs {
                     if k != "value" && k != "Value" && k != "runtype" {
-                        apply_nd2_string(meta, &stack, k, v);
+                        apply_nd2_string(meta, &stack, None, k, v);
                     }
                 }
                 stack.pop();
@@ -792,7 +941,7 @@ fn parse_nd2_xml(xml: &str, meta: &mut Nd2Metadata) {
                 let txt = t.into_inner().trim().to_string();
                 if !txt.is_empty() {
                     if let Some(cur) = stack.last().cloned() {
-                        apply_nd2_string(meta, &stack, &cur, &txt);
+                        apply_nd2_string(meta, &stack, None, &cur, &txt);
                     }
                 }
             }
@@ -815,14 +964,14 @@ fn walk_nd2_json(val: &JsonValue, context: &mut Vec<String>, meta: &mut Nd2Metad
                 match v {
                     JsonValue::Number(n) => {
                         if let Some(f) = n.as_f64() {
-                            apply_nd2_scalar(meta, context, k, f);
+                            apply_nd2_scalar(meta, context, None, k, f);
                         }
                     }
                     JsonValue::String(s) => {
-                        apply_nd2_string(meta, context, k, s);
+                        apply_nd2_string(meta, context, None, k, s);
                     }
                     JsonValue::Bool(b) => {
-                        apply_nd2_scalar(meta, context, k, if *b { 1.0 } else { 0.0 });
+                        apply_nd2_scalar(meta, context, None, k, if *b { 1.0 } else { 0.0 });
                     }
                     JsonValue::Array(arr) => {
                         if k.eq_ignore_ascii_case("channels")
@@ -892,7 +1041,7 @@ fn parse_metadata_chunk(data: &[u8], meta: &mut Nd2Metadata, inflated_bytes: &mu
                 context: Vec::new(),
                 meta,
             };
-            let _ = parse_clx_items(data, 0..data.len(), MAX_CLX_ITEMS, 0, &mut state);
+            let _ = parse_clx_items(data, 0..data.len(), MAX_CLX_ITEMS, 0, None, &mut state);
         }
     }
 }
@@ -968,6 +1117,37 @@ fn parse_seq_index(name: &str) -> Option<usize> {
     trimmed.parse::<usize>().ok()
 }
 
+/// Require sorted frames to be numbered 0, 1, 2, ... without repeats or gaps. Z and T positions
+/// come from the frame number, so either defect would shift every later plane.
+fn validate_frame_sequence(frames: &[(usize, &Nd2ChunkRef)]) -> Result<(), CodecError> {
+    for (expected, (seq_idx, _)) in frames.iter().enumerate() {
+        if *seq_idx < expected {
+            return Err(CodecError::MalformedHeader(format!(
+                "ND2 image sequence index {seq_idx} appears more than once"
+            )));
+        }
+        if *seq_idx > expected {
+            return Err(CodecError::MalformedHeader(format!(
+                "ND2 image sequence index {expected} is missing (next index is {seq_idx})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Time step between consecutive T positions at the same Z, from per-frame timestamps.
+/// Frames are ordered Z-fastest and every frame holds all channels, so frame `i` and
+/// `i + size_z` differ only in T.
+fn fallback_time_increment_s(timestamps_ms: &[Option<f64>], size_z: usize) -> Option<f64> {
+    timestamps_ms
+        .iter()
+        .zip(timestamps_ms.iter().skip(size_z))
+        .find_map(|(a, b)| {
+            let dt = ((*b)? - (*a)?) / 1000.0;
+            (dt.is_finite() && dt > 0.0).then_some(dt)
+        })
+}
+
 /// Decode a Nikon NIS-Elements `.nd2` (v2/v3) binary container into a normalized `DecodedImage`.
 pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> {
     if bytes.len() < 16 || bytes[0..4] != ND2_CHUNK_MAGIC {
@@ -1029,6 +1209,7 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         });
     }
     frame_chunks.sort_by_key(|(idx, _)| *idx);
+    validate_frame_sequence(&frame_chunks)?;
 
     // Check early for unsupported compression declared in metadata
     if let Some(comp) = meta.compression {
@@ -1110,11 +1291,14 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
     }
 
     let (size_z, size_t) = match (meta.size_z, meta.size_t) {
-        (Some(z), Some(t)) if z > 0 && t > 0 && z.saturating_mul(t) >= frame_count => (z, t),
-        (Some(z), _) if z > 0 => (z, frame_count.div_ceil(z).max(1)),
-        (_, Some(t)) if t > 0 => (frame_count.div_ceil(t).max(1), t),
+        (Some(z), Some(t)) if z > 0 && t > 0 && z.saturating_mul(t) == frame_count => (z, t),
+        (Some(z), _) if z > 0 && z <= frame_count => (z, frame_count.div_ceil(z).max(1)),
+        (_, Some(t)) if t > 0 && t <= frame_count => (frame_count.div_ceil(t).max(1), t),
         _ => (1, frame_count),
     };
+
+    // Nikon ND2 color camera frames (single picture plane with 3 components) are stored BGR.
+    let is_bgr_rgb = comps == 3 && meta.plane_comp_counts == [3];
 
     let pixel_count = (width as usize)
         .checked_mul(height as usize)
@@ -1124,7 +1308,7 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
     let mut timestamps_ms = Vec::with_capacity(frame_count);
     let mut cumulative_bytes = 0usize;
 
-    for (frame_pos, (_seq_idx, chunk)) in frame_chunks.iter().enumerate() {
+    for (frame_pos, (_, chunk)) in frame_chunks.iter().enumerate() {
         let data_end = chunk
             .data_start
             .checked_add(chunk.data_len)
@@ -1134,25 +1318,26 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
             .ok_or(CodecError::OutOfBounds)?;
 
         // Standard ND2 ImageDataSeq chunks prepend an 8-byte f64 timestamp (ms) before pixel data
+        let mut timestamp_ms = None;
         let payload = if meta.compression == Some(ND2_COMPRESSION_NONE)
             && chunk_data.len() == expected_frame_bytes
         {
             chunk_data
         } else if chunk_data.len() >= 8 {
             let ts = le_f64(chunk_data, 0)?;
-            if ts.is_finite() && ts >= 0.0 {
-                timestamps_ms.push(ts);
-            }
+            timestamp_ms = (ts.is_finite() && ts >= 0.0).then_some(ts);
             &chunk_data[8..]
         } else {
             return Err(CodecError::OutOfBounds);
         };
+        timestamps_ms.push(timestamp_ms);
 
         let raw_frame = decompress_nd2_frame(payload, meta.compression, expected_frame_bytes)?;
         let z = frame_pos % size_z;
         let t = frame_pos / size_z;
 
         for c in 0..comps {
+            let src_comp = if is_bgr_rgb { 2 - c } else { c };
             let plane_bytes = pixel_count
                 .checked_mul(bytes_per_sample)
                 .ok_or(CodecError::OutOfBounds)?;
@@ -1169,7 +1354,7 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
                     for y in 0..(height as usize) {
                         let row_off = y * row_stride;
                         for x in 0..(width as usize) {
-                            let idx = row_off + (x * comps + c);
+                            let idx = row_off + (x * comps + src_comp);
                             out.push(*raw_frame.get(idx).ok_or(CodecError::OutOfBounds)?);
                         }
                     }
@@ -1180,7 +1365,7 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
                     for y in 0..(height as usize) {
                         let row_off = y * row_stride;
                         for x in 0..(width as usize) {
-                            let idx = row_off + (x * comps + c) * 2;
+                            let idx = row_off + (x * comps + src_comp) * 2;
                             out.push(le_u16(&raw_frame, idx)?);
                         }
                     }
@@ -1191,7 +1376,7 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
                     for y in 0..(height as usize) {
                         let row_off = y * row_stride;
                         for x in 0..(width as usize) {
-                            let idx = row_off + (x * comps + c) * 4;
+                            let idx = row_off + (x * comps + src_comp) * 4;
                             let bits = le_u32(&raw_frame, idx)?;
                             out.push(f32::from_bits(bits));
                         }
@@ -1201,7 +1386,11 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
                 _ => return Err(CodecError::OutOfBounds),
             };
 
-            let label = meta.channels.get(c).map(|ch| ch.name.clone());
+            let label = if is_bgr_rgb {
+                Some(["Red", "Green", "Blue"][c].to_string())
+            } else {
+                meta.channels.get(c).map(|ch| ch.name.clone())
+            };
             planes.push(ImagePlane {
                 c,
                 z,
@@ -1217,14 +1406,12 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         }
     }
 
-    let time_increment_s = meta.time_increment_s.or_else(|| {
-        if timestamps_ms.len() >= 2 {
-            let dt = (timestamps_ms[1] - timestamps_ms[0]) / 1000.0;
-            (dt.is_finite() && dt > 0.0).then_some(dt)
-        } else {
-            None
-        }
-    });
+    let time_increment_s = if size_t > 1 {
+        meta.time_increment_s
+            .or_else(|| fallback_time_increment_s(&timestamps_ms, size_z))
+    } else {
+        meta.time_increment_s
+    };
 
     let calibration = PhysicalCalibration {
         size_x: meta.calibration_x_um,
@@ -1243,7 +1430,30 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         },
     };
 
-    let mut channels = meta.channels;
+    let mut channels = if is_bgr_rgb {
+        [
+            ("Red", "#FF0000"),
+            ("Green", "#00FF00"),
+            ("Blue", "#0000FF"),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(idx, (ch_name, hex))| ChannelMeta {
+            index: idx,
+            id: format!("ND2:Channel:{idx}"),
+            name: (*ch_name).to_string(),
+            color_hex: Some((*hex).to_string()),
+            excitation_nm: None,
+            emission_nm: None,
+            fluorophore: None,
+            exposure_ms: None,
+            display_min: None,
+            display_max: None,
+        })
+        .collect()
+    } else {
+        meta.channels
+    };
     channels.truncate(comps);
     while channels.len() < comps {
         let idx = channels.len();

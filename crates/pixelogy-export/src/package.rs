@@ -5,11 +5,9 @@
 //! bold `"X"` excluded-lane markers for PLOS `S1_raw_images.pdf`), deterministic Methods
 //! boilerplate prose, and a SHA-256 cryptographic provenance manifest.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use pixelogy_engine::integrity::{
-    generate_methods_boilerplate, JournalProfile, MethodsBoilerplateInput, PanelModality,
-};
+use pixelogy_engine::integrity::{generate_methods_boilerplate, MethodsBoilerplateInput};
 use pixelogy_engine::provenance::{hash_bytes_blake3, hash_bytes_sha256};
 use serde::{Deserialize, Serialize};
 
@@ -102,15 +100,152 @@ const OKABE_ITO_HEX: &[&str] = &[
     "#E69F00", "#56B4E9", "#009E73", "#F0E442", "#0072B2", "#D55E00", "#CC79A7",
 ];
 
-fn map_journal_profile(preset: JournalPresetId) -> JournalProfile {
-    match preset {
-        JournalPresetId::Nature => JournalProfile::NaturePortfolio,
-        JournalPresetId::Cell => JournalProfile::CellPress,
-        JournalPresetId::Science => JournalProfile::ScienceAaas,
-        JournalPresetId::Jbc => JournalProfile::JbcAsbmb,
-        JournalPresetId::Embo => JournalProfile::EmboPress,
-        JournalPresetId::Elife => JournalProfile::ELife,
-        JournalPresetId::Plos => JournalProfile::Plos,
+/// Ensure every publication panel that references a raster asset (or any non-plot image panel)
+/// resolves to a non-empty raster buffer instead of silently rendering a placeholder box.
+fn validate_package_assets(
+    scene: &FigureSceneIR,
+    scene_label: &str,
+    assets: &ExportAssets,
+) -> ExportResult<()> {
+    for panel in &scene.panels {
+        if let Some(asset_id) = &panel.source_asset_id {
+            if asset_id.trim().is_empty() {
+                return Err(ExportError::PreflightError(format!(
+                    "{scene_label} panel '{}' declares an empty sourceAssetId",
+                    panel.panel_id
+                )));
+            }
+        }
+        let requires_raster =
+            panel.source_asset_id.is_some() || !matches!(panel.kind, FigurePanelKind::QuantPlot);
+        if !requires_raster {
+            continue;
+        }
+        let Some(raster) = assets.resolve_for_panel(panel) else {
+            let asset_desc = panel.source_asset_id.as_deref().unwrap_or(&panel.panel_id);
+            return Err(ExportError::PreflightError(format!(
+                "{scene_label} panel '{}' references missing publication asset '{}' (placeholder rendering is refused)",
+                panel.panel_id, asset_desc
+            )));
+        };
+        let (w, h) = raster.dimensions();
+        if w == 0 || h == 0 {
+            return Err(ExportError::PreflightError(format!(
+                "{scene_label} panel '{}' resolved to an empty {w}x{h} raster",
+                panel.panel_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Reconcile `raw_provenance_hashes` and `raw_membranes[*].raw_sha256` into a single consistent
+/// manifest hash map, rejecting empty hashes or conflicting digests for the same asset.
+fn reconcile_source_hashes(
+    input: &PublicationPackageInput,
+) -> ExportResult<BTreeMap<String, String>> {
+    let mut reconciled = BTreeMap::new();
+    for (asset_id, hash) in &input.raw_provenance_hashes {
+        let id = asset_id.trim();
+        let trimmed = hash.trim();
+        if id.is_empty() || trimmed.is_empty() {
+            return Err(ExportError::PreflightError(
+                "raw_provenance_hashes entries must have non-empty asset IDs and hashes".into(),
+            ));
+        }
+        reconciled.insert(asset_id.clone(), trimmed.to_string());
+    }
+    for mem in &input.raw_membranes {
+        let id = mem.asset_id.trim();
+        let mem_hash = mem.raw_sha256.trim();
+        if id.is_empty() || mem_hash.is_empty() {
+            return Err(ExportError::PreflightError(format!(
+                "raw membrane '{}' must provide a non-empty asset_id and raw_sha256 hash",
+                mem.asset_id
+            )));
+        }
+        if let Some(existing) = reconciled.get(&mem.asset_id) {
+            if !existing.eq_ignore_ascii_case(mem_hash) {
+                return Err(ExportError::PreflightError(format!(
+                    "conflicting raw SHA-256 hash for asset '{}': manifest has '{}', raw membrane declares '{}'",
+                    mem.asset_id, existing, mem_hash
+                )));
+            }
+        } else {
+            reconciled.insert(mem.asset_id.clone(), mem_hash.to_string());
+        }
+    }
+    Ok(reconciled)
+}
+
+/// Emit an honest minimal Methods provenance summary derived strictly from verified package inputs
+/// when structured `methods_input` is omitted (`None`).
+fn build_minimal_methods_provenance(
+    input: &PublicationPackageInput,
+    sheets: &[FigureSceneIR],
+    reconciled_hashes: &BTreeMap<String, String>,
+    preset: JournalPresetId,
+) -> String {
+    let spec = journal_preset_spec(preset);
+    let mut sentences = vec![
+        format!(
+            "Figure '{}' was assembled with Pixelogy v{} using the {} preset ({} main panel(s), {} source data sheet(s)).",
+            input.main_scene.figure_id,
+            env!("CARGO_PKG_VERSION"),
+            spec.display_name,
+            input.main_scene.panels.len(),
+            sheets.len()
+        ),
+        "Structured acquisition and analysis metadata (instrument, sensor bit depth, physical calibration, quantitative analysis, normalization, display transform, and color-vision-deficiency verification) was not supplied (methodsInput = None).".to_string(),
+    ];
+    if reconciled_hashes.is_empty() {
+        sentences.push("No raw source asset SHA-256 hashes were supplied.".to_string());
+    } else {
+        let entries: Vec<String> = reconciled_hashes
+            .iter()
+            .map(|(id, sha)| {
+                let prefix: String = sha.chars().take(16).collect();
+                format!("{id}={prefix}")
+            })
+            .collect();
+        sentences.push(format!(
+            "Recorded raw asset SHA-256 prefixes: {}.",
+            entries.join(", ")
+        ));
+    }
+    if !input.raw_membranes.is_empty() {
+        let total_sat: u64 = input.raw_membranes.iter().map(|m| m.saturated_pixels).sum();
+        sentences.push(format!(
+            "Attached {} uncropped raw membrane sheet(s) (reported saturated pixels in supplied membrane descriptors: {}).",
+            input.raw_membranes.len(),
+            total_sat
+        ));
+    }
+    if let Some(note) = input
+        .main_scene
+        .legend_draft
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sentences.push(format!(
+            "Supplied figure note: {}.",
+            note.trim_end_matches('.')
+        ));
+    }
+    format!(
+        "### Methods Provenance ({} - Unspecified Metadata)\n\n{}",
+        spec.display_name,
+        sentences.join(" ")
+    )
+}
+
+fn digest_artifact(filename: String, bytes: &[u8]) -> ArtifactDigest {
+    ArtifactDigest {
+        filename,
+        byte_len: bytes.len(),
+        sha256: hash_bytes_sha256(bytes),
+        blake3: hash_bytes_blake3(bytes),
     }
 }
 
@@ -318,9 +453,7 @@ pub fn assemble_publication_package(
     let preset = input.main_scene.journal_preset;
     let spec = journal_preset_spec(preset);
 
-    let main_svg = export_svg(&input.main_scene, assets, options)?;
-    let main_pdf = export_pdf(&input.main_scene, assets, options)?;
-    let main_tiff_lzw = export_lzw_tiff(&input.main_scene, assets, options)?;
+    let reconciled_hashes = reconcile_source_hashes(input)?;
 
     let mut sheets = input.source_data_sheets.clone();
     for mem in &input.raw_membranes {
@@ -333,6 +466,15 @@ pub fn assemble_publication_package(
             false,
         )?);
     }
+
+    validate_package_assets(&input.main_scene, "main figure", assets)?;
+    for (idx, sheet) in sheets.iter().enumerate() {
+        validate_package_assets(sheet, &format!("source data sheet {}", idx + 1), assets)?;
+    }
+
+    let main_svg = export_svg(&input.main_scene, assets, options)?;
+    let main_pdf = export_pdf(&input.main_scene, assets, options)?;
+    let main_tiff_lzw = export_lzw_tiff(&input.main_scene, assets, options)?;
 
     let mut source_data_svgs = Vec::with_capacity(sheets.len());
     for sheet in &sheets {
@@ -353,94 +495,53 @@ pub fn assemble_publication_package(
     let methods_boilerplate = if let Some(mi) = &input.methods_input {
         generate_methods_boilerplate(mi)
     } else {
-        let first_sha = input
-            .raw_provenance_hashes
-            .values()
-            .next()
-            .map(|s| s.chars().take(16).collect::<String>())
-            .unwrap_or_else(|| "unlinked".into());
-        let inferred_modality = if !input.raw_membranes.is_empty()
-            || input
-                .main_scene
-                .panels
-                .iter()
-                .any(|p| p.kind == FigurePanelKind::WesternBlot)
-        {
-            PanelModality::WesternBlot
-        } else if input
-            .main_scene
-            .panels
-            .iter()
-            .any(|p| p.kind == FigurePanelKind::DnaGel)
-        {
-            PanelModality::DnaGel
-        } else if input.main_scene.panels.iter().any(|p| {
-            matches!(
-                p.kind,
-                FigurePanelKind::Micrograph
-                    | FigurePanelKind::SplitChannelGrid
-                    | FigurePanelKind::InsetZoom
-            )
-        }) {
-            PanelModality::FluorescenceMicroscopy
-        } else {
-            PanelModality::Assay
-        };
-        let normalization_summary = if inferred_modality == PanelModality::WesternBlot {
-            Some("Total Protein Normalization (TPN) default".into())
-        } else {
-            None
-        };
-        generate_methods_boilerplate(&MethodsBoilerplateInput {
-            journal_profile: map_journal_profile(preset),
-            modality: inferred_modality,
-            software_version: env!("CARGO_PKG_VERSION").into(),
-            instrument_name: "Calibrated 16-bit Bio-Imager".into(),
-            bit_depth: 16,
-            pixel_size_um: None,
-            raw_sha256_short: first_sha,
-            quant_summary: "Non-destructive linear physical-intensity quantification in Pixelogy"
-                .into(),
-            normalization_summary,
-            display_summary: "Uniform global linear windowing (gamma = 1.0)".into(),
-            splice_disclosure: input.main_scene.legend_draft.clone(),
-            saturated_pixels_in_quant_rois: input
-                .raw_membranes
-                .iter()
-                .map(|m| m.saturated_pixels)
-                .sum(),
-            cvd_verified: false,
-        })
+        build_minimal_methods_provenance(input, &sheets, &reconciled_hashes, preset)
     };
 
+    let mut seen_filenames = BTreeSet::new();
     let mut artifacts = vec![
-        ArtifactDigest {
-            filename: format!("{}.svg", input.main_scene.figure_id),
-            byte_len: main_svg.len(),
-            sha256: hash_bytes_sha256(main_svg.as_bytes()),
-            blake3: hash_bytes_blake3(main_svg.as_bytes()),
-        },
-        ArtifactDigest {
-            filename: format!("{}.pdf", input.main_scene.figure_id),
-            byte_len: main_pdf.len(),
-            sha256: hash_bytes_sha256(&main_pdf),
-            blake3: hash_bytes_blake3(&main_pdf),
-        },
-        ArtifactDigest {
-            filename: format!("{}_LZW.tif", input.main_scene.figure_id),
-            byte_len: main_tiff_lzw.len(),
-            sha256: hash_bytes_sha256(&main_tiff_lzw),
-            blake3: hash_bytes_blake3(&main_tiff_lzw),
-        },
+        digest_artifact(
+            format!("{}.svg", input.main_scene.figure_id),
+            main_svg.as_bytes(),
+        ),
+        digest_artifact(format!("{}.pdf", input.main_scene.figure_id), &main_pdf),
+        digest_artifact(
+            format!("{}_LZW.tif", input.main_scene.figure_id),
+            &main_tiff_lzw,
+        ),
     ];
-    if let Some(sd_pdf) = &source_data_pdf {
-        artifacts.push(ArtifactDigest {
-            filename: source_data_filename.clone(),
-            byte_len: sd_pdf.len(),
-            sha256: hash_bytes_sha256(sd_pdf),
-            blake3: hash_bytes_blake3(sd_pdf),
-        });
+    for a in &artifacts {
+        seen_filenames.insert(a.filename.clone());
     }
+
+    for (idx, (sheet, sd_svg)) in sheets.iter().zip(&source_data_svgs).enumerate() {
+        let base_name = if sheet.figure_id.trim().is_empty() {
+            format!(
+                "{}_source_sheet_{}.svg",
+                input.main_scene.figure_id,
+                idx + 1
+            )
+        } else {
+            format!("{}.svg", sheet.figure_id)
+        };
+        let filename = if seen_filenames.insert(base_name.clone()) {
+            base_name
+        } else {
+            let disambiguated = format!("{}_{}.svg", sheet.figure_id, idx + 1);
+            seen_filenames.insert(disambiguated.clone());
+            disambiguated
+        };
+        artifacts.push(digest_artifact(filename, sd_svg.as_bytes()));
+    }
+
+    if let Some(sd_pdf) = &source_data_pdf {
+        artifacts.push(digest_artifact(source_data_filename.clone(), sd_pdf));
+    }
+
+    artifacts.push(digest_artifact(
+        format!("{}_methods.md", input.main_scene.figure_id),
+        methods_boilerplate.as_bytes(),
+    ));
 
     let manifest = PublicationManifest {
         schema_version: "pixelogy-provenance-manifest-v1".into(),
@@ -448,7 +549,7 @@ pub fn assemble_publication_package(
         figure_id: input.main_scene.figure_id.clone(),
         journal_preset: preset,
         plos_excluded_lane_x_enforced: spec.requires_excluded_lane_x,
-        raw_asset_sha256: input.raw_provenance_hashes.clone(),
+        raw_asset_sha256: reconciled_hashes,
         artifacts,
     };
     let manifest_json = serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| "{}".into());

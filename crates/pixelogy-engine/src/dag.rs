@@ -9,7 +9,7 @@
 //!    Brush, Patch, Content-Aware Fill, Eraser, Generative Fill) are structurally absent
 //!    from the operator enums and rejected by `validate_pipeline`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -319,7 +319,11 @@ pub fn is_forbidden_retouch_op(op_name: &str) -> bool {
 /// - Rejects any `DisplayNode -> QuantNode` edge
 /// - Rejects any forbidden pixel-retouch / GenAI op
 /// - Rejects duplicate or colliding IDs across raw/quant/display namespaces
+/// - Rejects duplicate `DisplayGroup` ids (ambiguous contrast locks)
 /// - Rejects missing references and cycles
+///
+/// Execution orders are canonical: they depend only on node ids and edges, never on the order
+/// in which nodes or edges were declared.
 pub fn validate_pipeline(
     raw_asset_ids: &[RawAssetId],
     quant_dag: &QuantDag,
@@ -382,11 +386,15 @@ pub fn validate_pipeline(
     }
 
     let mut display_set: BTreeSet<&str> = BTreeSet::new();
-    let group_set: BTreeSet<&str> = display_dag
-        .display_groups
-        .iter()
-        .map(|g| g.group_id.as_str())
-        .collect();
+    let mut group_set: BTreeSet<&str> = BTreeSet::new();
+    for g in &display_dag.display_groups {
+        if !group_set.insert(g.group_id.as_str()) {
+            return Err(EngineError::DagFirewallViolation(format!(
+                "duplicate display group id '{}'",
+                g.group_id
+            )));
+        }
+    }
 
     for d in &display_dag.nodes {
         if is_forbidden_retouch_op(d.op.op_name()) {
@@ -557,27 +565,28 @@ pub fn validate_pipeline(
     })
 }
 
+/// Kahn's algorithm with an id-sorted ready set, so equivalent graphs share one execution order.
 fn topo_sort(
     adj: &BTreeMap<&str, Vec<&str>>,
     indeg_init: &BTreeMap<&str, usize>,
     dag_name: &str,
 ) -> EngineResult<Vec<String>> {
     let mut indeg = indeg_init.clone();
-    let mut queue: VecDeque<&str> = indeg
+    let mut ready: BTreeSet<&str> = indeg
         .iter()
         .filter(|(_, &deg)| deg == 0)
         .map(|(&id, _)| id)
         .collect();
     let mut order = Vec::with_capacity(indeg.len());
 
-    while let Some(u) = queue.pop_front() {
+    while let Some(u) = ready.pop_first() {
         order.push(u.to_string());
         if let Some(neighbors) = adj.get(u) {
             for &v in neighbors {
                 let d = indeg.get_mut(v).expect("exists");
                 *d -= 1;
                 if *d == 0 {
-                    queue.push_back(v);
+                    ready.insert(v);
                 }
             }
         }
@@ -671,5 +680,113 @@ mod tests {
         };
         let err = validate_pipeline(&raw, &qdag, &ddag, &[]).unwrap_err();
         assert!(matches!(err, EngineError::ForbiddenOperation(_)));
+    }
+
+    fn quant_node(id: &str, parents: &[&str]) -> QuantNode {
+        QuantNode {
+            id: QuantNodeId(id.into()),
+            op: QuantOp::ThresholdAuto,
+            inputs: parents
+                .iter()
+                .map(|p| QuantInputRef::QuantOutput {
+                    node_id: QuantNodeId((*p).into()),
+                })
+                .collect(),
+            params: serde_json::Value::Null,
+        }
+    }
+
+    fn display_node(id: &str, parents: &[&str]) -> DisplayNode {
+        DisplayNode {
+            id: DisplayNodeId(id.into()),
+            op: DisplayOp::LinearWindowLut,
+            inputs: parents
+                .iter()
+                .map(|p| DisplayInputRef::DisplayOutput {
+                    node_id: DisplayNodeId((*p).into()),
+                })
+                .collect(),
+            display_group: None,
+            params: serde_json::Value::Null,
+        }
+    }
+
+    #[test]
+    fn test_dag_execution_order_is_independent_of_declaration_order() {
+        // `root` unlocks `z` and `b`; `a` hangs off `z`. A FIFO queue leaks declaration order.
+        let quant = [
+            quant_node("root", &[]),
+            quant_node("z", &["root"]),
+            quant_node("b", &["root"]),
+            quant_node("a", &["z"]),
+            quant_node("sink", &["a", "b"]),
+        ];
+        let display = [
+            display_node("d_root", &[]),
+            display_node("d_z", &["d_root"]),
+            display_node("d_b", &["d_root"]),
+        ];
+        let edges = [
+            PipelineEdge {
+                from: "root".into(),
+                to: "sink".into(),
+            },
+            PipelineEdge {
+                from: "d_root".into(),
+                to: "d_z".into(),
+            },
+        ];
+        for rotation in 0..quant.len() {
+            for reversed in [false, true] {
+                let mut qnodes = quant.to_vec();
+                let mut dnodes = display.to_vec();
+                let mut extra = edges.to_vec();
+                qnodes.rotate_left(rotation);
+                dnodes.rotate_left(rotation % display.len());
+                if reversed {
+                    qnodes.reverse();
+                    dnodes.reverse();
+                    extra.reverse();
+                }
+                let rep = validate_pipeline(
+                    &[],
+                    &QuantDag { nodes: qnodes },
+                    &DisplayDag {
+                        display_groups: vec![],
+                        nodes: dnodes,
+                    },
+                    &extra,
+                )
+                .unwrap();
+                assert_eq!(
+                    rep.quant_execution_order,
+                    vec!["root", "b", "z", "a", "sink"]
+                );
+                assert_eq!(rep.display_execution_order, vec!["d_root", "d_b", "d_z"]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_dag_rejects_duplicate_display_group_ids() {
+        let group = |id: &str, locked: bool| DisplayGroup {
+            group_id: id.into(),
+            locked_contrast: locked,
+            channel_settings: BTreeMap::new(),
+        };
+        let with_groups = |display_groups: Vec<DisplayGroup>| DisplayDag {
+            display_groups,
+            nodes: vec![],
+        };
+        let quant = QuantDag::default();
+        let ok = with_groups(vec![group("g1", true), group("g2", false)]);
+        assert!(validate_pipeline(&[], &quant, &ok, &[]).is_ok());
+
+        let dup = with_groups(vec![group("g1", true), group("g1", false)]);
+        let err = validate_pipeline(&[], &quant, &dup, &[]).unwrap_err();
+        assert!(
+            matches!(&err, EngineError::DagFirewallViolation(m) if m.contains("duplicate display group id 'g1'")),
+            "{err}"
+        );
     }
 }

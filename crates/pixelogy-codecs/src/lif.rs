@@ -143,11 +143,22 @@ fn parse_lif_header_xml(bytes: &[u8]) -> Result<(String, usize), CodecError> {
     Ok((xml_str, next_pos))
 }
 
+struct LifElementFrame {
+    xml_depth: usize,
+    order: usize,
+    name: String,
+    memory_block_id: Option<String>,
+    memory_size: Option<u64>,
+    image: Option<LifImageElement>,
+    in_image_desc: bool,
+}
+
 struct LifXmlParserState {
     catalog: LifXmlCatalog,
-    elem_stack: Vec<(String, Option<String>, Option<u64>)>,
-    current_image: Option<LifImageElement>,
-    in_image_desc: bool,
+    tag_stack: Vec<String>,
+    elem_stack: Vec<LifElementFrame>,
+    ordered_images: Vec<(usize, LifImageElement)>,
+    next_order: usize,
 }
 
 fn parse_lif_xml(xml: &str) -> Result<LifXmlCatalog, CodecError> {
@@ -156,9 +167,10 @@ fn parse_lif_xml(xml: &str) -> Result<LifXmlCatalog, CodecError> {
             version: 2,
             images: Vec::new(),
         },
+        tag_stack: Vec::new(),
         elem_stack: Vec::new(),
-        current_image: None,
-        in_image_desc: false,
+        ordered_images: Vec::new(),
+        next_order: 0,
     };
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -175,6 +187,7 @@ fn parse_lif_xml(xml: &str) -> Result<LifXmlCatalog, CodecError> {
                     }
                 }
                 handle_lif_xml_tag(&local, &attrs, false, &mut state);
+                state.tag_stack.push(local);
             }
             Ok(Event::Empty(e)) => {
                 let local = e.local_name().into_inner().to_string();
@@ -189,24 +202,35 @@ fn parse_lif_xml(xml: &str) -> Result<LifXmlCatalog, CodecError> {
             }
             Ok(Event::End(e)) => {
                 let local = e.local_name().into_inner();
+                let closing_depth = state.tag_stack.len();
                 if local == "ImageDescription" {
-                    state.in_image_desc = false;
-                } else if local == "Element" {
-                    let popped = state.elem_stack.pop();
-                    if let Some(mut img) = state.current_image.take() {
-                        if let Some((_, mem_id, mem_sz)) = popped {
+                    if let Some(frame) = state.elem_stack.last_mut() {
+                        if closing_depth == frame.xml_depth + 3 {
+                            frame.in_image_desc = false;
+                        }
+                    }
+                } else if local == "Element"
+                    && state
+                        .elem_stack
+                        .last()
+                        .is_some_and(|f| f.xml_depth == closing_depth)
+                {
+                    if let Some(frame) = state.elem_stack.pop() {
+                        if let Some(mut img) = frame.image {
                             if img.memory_block_id.is_none() {
-                                img.memory_block_id = mem_id;
+                                img.memory_block_id = frame.memory_block_id;
                             }
                             if img.memory_size.is_none() {
-                                img.memory_size = mem_sz;
+                                img.memory_size = frame.memory_size;
                             }
-                        }
-                        if !img.dimensions.is_empty() && state.catalog.images.len() < MAX_SERIES {
-                            state.catalog.images.push(img);
+                            if !img.dimensions.is_empty() && state.ordered_images.len() < MAX_SERIES
+                            {
+                                state.ordered_images.push((frame.order, img));
+                            }
                         }
                     }
                 }
+                state.tag_stack.pop();
             }
             Ok(Event::Eof) => break,
             Err(err) => {
@@ -218,6 +242,12 @@ fn parse_lif_xml(xml: &str) -> Result<LifXmlCatalog, CodecError> {
         }
     }
 
+    state.ordered_images.sort_by_key(|(order, _)| *order);
+    state.catalog.images = state
+        .ordered_images
+        .into_iter()
+        .map(|(_, img)| img)
+        .collect();
     Ok(state.catalog)
 }
 
@@ -227,6 +257,7 @@ fn handle_lif_xml_tag(
     is_empty: bool,
     state: &mut LifXmlParserState,
 ) {
+    let cur_depth = state.tag_stack.len();
     match local {
         "LMSDataContainerHeader" => {
             if let Some(v) = attrs.get("Version").and_then(|s| s.parse::<u32>().ok()) {
@@ -234,106 +265,144 @@ fn handle_lif_xml_tag(
             }
         }
         "Element" => {
-            let name = attrs
-                .get("Name")
-                .cloned()
-                .unwrap_or_else(|| format!("Series_{}", state.catalog.images.len()));
             if !is_empty {
-                state.elem_stack.push((name, None, None));
+                let order = state.next_order;
+                state.next_order += 1;
+                let name = attrs
+                    .get("Name")
+                    .cloned()
+                    .unwrap_or_else(|| format!("Series_{order}"));
+                state.elem_stack.push(LifElementFrame {
+                    xml_depth: cur_depth + 1,
+                    order,
+                    name,
+                    memory_block_id: None,
+                    memory_size: None,
+                    image: None,
+                    in_image_desc: false,
+                });
             }
         }
         "Image" => {
-            if state.current_image.is_none() {
-                let (name, mem_id, mem_sz) =
-                    state.elem_stack.last().cloned().unwrap_or_else(|| {
-                        (format!("Series_{}", state.catalog.images.len()), None, None)
+            // Only bind <Image> that is a direct <Element>/<Data>/<Image> child.
+            if let Some(frame) = state.elem_stack.last_mut() {
+                let is_direct_data_image = cur_depth == frame.xml_depth + 1
+                    && state.tag_stack.last().map(String::as_str) == Some("Data");
+                if is_direct_data_image && frame.image.is_none() {
+                    frame.image = Some(LifImageElement {
+                        name: frame.name.clone(),
+                        memory_block_id: frame.memory_block_id.clone(),
+                        memory_size: frame.memory_size,
+                        ..LifImageElement::default()
                     });
-                state.current_image = Some(LifImageElement {
-                    name,
-                    memory_block_id: mem_id,
-                    memory_size: mem_sz,
-                    ..LifImageElement::default()
-                });
+                }
             }
         }
         "ImageDescription" => {
             if !is_empty {
-                state.in_image_desc = true;
-            }
-        }
-        "ChannelDescription" if state.in_image_desc => {
-            if let Some(img) = state.current_image.as_mut() {
-                if img.channels.len() < MAX_CHANNELS {
-                    let ch = LifChannelDesc {
-                        data_type: attrs
-                            .get("DataType")
-                            .and_then(|s| s.parse::<u32>().ok())
-                            .unwrap_or(0),
-                        channel_tag: attrs
-                            .get("ChannelTag")
-                            .and_then(|s| s.parse::<u32>().ok())
-                            .unwrap_or(0),
-                        resolution: attrs
-                            .get("Resolution")
-                            .and_then(|s| s.parse::<u8>().ok())
-                            .unwrap_or(8),
-                        name: attrs
-                            .get("NameOfMeasuredQuantity")
-                            .or_else(|| attrs.get("Name"))
-                            .cloned()
-                            .unwrap_or_default(),
-                        lut_name: attrs.get("LUTName").cloned().unwrap_or_default(),
-                        min: attrs.get("Min").and_then(|s| s.parse::<f64>().ok()),
-                        max: attrs.get("Max").and_then(|s| s.parse::<f64>().ok()),
-                        bytes_inc: attrs.get("BytesInc").and_then(|s| s.parse::<usize>().ok()),
-                    };
-                    img.channels.push(ch);
+                if let Some(frame) = state.elem_stack.last_mut() {
+                    let is_direct_img_desc = frame.image.is_some()
+                        && cur_depth == frame.xml_depth + 2
+                        && state.tag_stack.last().map(String::as_str) == Some("Image");
+                    if is_direct_img_desc {
+                        frame.in_image_desc = true;
+                    }
                 }
             }
         }
-        "DimensionDescription" if state.in_image_desc => {
-            if let Some(img) = state.current_image.as_mut() {
-                let dim = LifDimDesc {
-                    dim_id: attrs
-                        .get("DimID")
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .unwrap_or(0),
-                    num_elements: attrs
-                        .get("NumberOfElements")
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or(0),
-                    length: attrs
-                        .get("Length")
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or(0.0),
-                    unit: attrs.get("Unit").cloned().unwrap_or_default(),
-                    bytes_inc: attrs.get("BytesInc").and_then(|s| s.parse::<usize>().ok()),
-                };
-                img.dimensions.push(dim);
+        "ChannelDescription" => {
+            if let Some(frame) = state.elem_stack.last_mut() {
+                if frame.in_image_desc {
+                    if let Some(img) = frame.image.as_mut() {
+                        if img.channels.len() < MAX_CHANNELS {
+                            let ch = LifChannelDesc {
+                                data_type: attrs
+                                    .get("DataType")
+                                    .and_then(|s| s.parse::<u32>().ok())
+                                    .unwrap_or(0),
+                                channel_tag: attrs
+                                    .get("ChannelTag")
+                                    .and_then(|s| s.parse::<u32>().ok())
+                                    .unwrap_or(0),
+                                resolution: attrs
+                                    .get("Resolution")
+                                    .and_then(|s| s.parse::<u8>().ok())
+                                    .unwrap_or(8),
+                                name: attrs
+                                    .get("NameOfMeasuredQuantity")
+                                    .or_else(|| attrs.get("Name"))
+                                    .cloned()
+                                    .unwrap_or_default(),
+                                lut_name: attrs.get("LUTName").cloned().unwrap_or_default(),
+                                min: attrs.get("Min").and_then(|s| s.parse::<f64>().ok()),
+                                max: attrs.get("Max").and_then(|s| s.parse::<f64>().ok()),
+                                bytes_inc: attrs
+                                    .get("BytesInc")
+                                    .and_then(|s| s.parse::<usize>().ok()),
+                            };
+                            img.channels.push(ch);
+                        }
+                    }
+                }
+            }
+        }
+        "DimensionDescription" => {
+            if let Some(frame) = state.elem_stack.last_mut() {
+                if frame.in_image_desc {
+                    if let Some(img) = frame.image.as_mut() {
+                        let dim = LifDimDesc {
+                            dim_id: attrs
+                                .get("DimID")
+                                .and_then(|s| s.parse::<u32>().ok())
+                                .unwrap_or(0),
+                            num_elements: attrs
+                                .get("NumberOfElements")
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(0),
+                            length: attrs
+                                .get("Length")
+                                .and_then(|s| s.parse::<f64>().ok())
+                                .unwrap_or(0.0),
+                            unit: attrs.get("Unit").cloned().unwrap_or_default(),
+                            bytes_inc: attrs.get("BytesInc").and_then(|s| s.parse::<usize>().ok()),
+                        };
+                        img.dimensions.push(dim);
+                    }
+                }
             }
         }
         "Memory" => {
-            let mem_id = attrs.get("MemoryBlockID").cloned();
-            let mem_sz = attrs.get("Size").and_then(|s| s.parse::<u64>().ok());
-            if let Some(img) = state.current_image.as_mut() {
-                if let Some(id) = mem_id.clone() {
-                    img.memory_block_id = Some(id);
-                }
-                if let Some(sz) = mem_sz {
-                    img.memory_size = Some(sz);
-                }
-            }
+            // Only bind <Memory> that is a direct child of the current <Element>, so nested
+            // <Data>/<Image>/<Attachment>/<Element>/<Memory> or <Children>/<Element>/<Memory>
+            // elements never overwrite the parent image's MemoryBlockID.
             if let Some(frame) = state.elem_stack.last_mut() {
-                if mem_id.is_some() {
-                    frame.1 = mem_id;
-                }
-                if mem_sz.is_some() {
-                    frame.2 = mem_sz;
+                let is_direct_elem_memory = cur_depth == frame.xml_depth
+                    && state.tag_stack.last().map(String::as_str) == Some("Element");
+                if is_direct_elem_memory {
+                    let mem_id = attrs.get("MemoryBlockID").cloned();
+                    let mem_sz = attrs.get("Size").and_then(|s| s.parse::<u64>().ok());
+                    if let Some(id) = mem_id {
+                        frame.memory_block_id = Some(id.clone());
+                        if let Some(img) = frame.image.as_mut() {
+                            img.memory_block_id = Some(id);
+                        }
+                    }
+                    if let Some(sz) = mem_sz {
+                        frame.memory_size = Some(sz);
+                        if let Some(img) = frame.image.as_mut() {
+                            img.memory_size = Some(sz);
+                        }
+                    }
                 }
             }
         }
         "ATLConfocalSettingDefinition" => {
-            if let Some(img) = state.current_image.as_mut() {
+            if let Some(img) = state
+                .elem_stack
+                .iter_mut()
+                .rev()
+                .find_map(|f| f.image.as_mut())
+            {
                 for key in ["ObjectiveName", "NumericalAperture", "Magnification"] {
                     if let Some(v) = attrs.get(key) {
                         img.metadata.insert(format!("lif.{key}"), v.clone());
@@ -479,6 +548,48 @@ fn lif_channel_color(ch: &LifChannelDesc) -> Option<String> {
     }
 }
 
+/// Find the memory block holding a series' pixels, never borrowing another series' block.
+///
+/// A declared `MemoryBlockID` must match exactly one block and belong to exactly one series.
+/// Without a declared id the pairing is only unambiguous for one series and one block.
+fn resolve_series_block<'a>(
+    catalog: &LifXmlCatalog,
+    img: &LifImageElement,
+    blocks: &'a [LifMemoryBlock],
+    block_map: &BTreeMap<&str, &'a LifMemoryBlock>,
+) -> Result<&'a LifMemoryBlock, CodecError> {
+    let Some(id) = img.memory_block_id.as_deref().filter(|id| !id.is_empty()) else {
+        return match blocks {
+            [] => Err(CodecError::ExternalBridgeRequired {
+                format: DetectedFormat::LeicaLif,
+                recommendation: bridge_recommendation_for(DetectedFormat::LeicaLif),
+            }),
+            [only] if catalog.images.len() == 1 => Ok(only),
+            _ => Err(CodecError::MalformedHeader(format!(
+                "LIF series '{}' declares no MemoryBlockID and cannot be paired with one of {} memory blocks",
+                img.name,
+                blocks.len()
+            ))),
+        };
+    };
+    let claims = catalog
+        .images
+        .iter()
+        .filter(|other| other.memory_block_id.as_deref() == Some(id))
+        .count();
+    if claims > 1 {
+        return Err(CodecError::MalformedHeader(format!(
+            "LIF memory block id '{id}' is declared by {claims} series"
+        )));
+    }
+    block_map.get(id).copied().ok_or_else(|| {
+        CodecError::MalformedHeader(format!(
+            "LIF series '{}' declares memory block '{id}', which is not present in the file",
+            img.name
+        ))
+    })
+}
+
 /// Decode a specific series index from a Leica `.lif` container.
 pub fn decode_lif_series(
     bytes: &[u8],
@@ -489,9 +600,15 @@ pub fn decode_lif_series(
     let catalog = parse_lif_xml(&xml_str)?;
     let blocks = parse_memory_blocks(bytes, mem_start, catalog.version)?;
 
+    // Block ids are the only link between a series and its pixels, so a repeated id is ambiguous.
     let mut block_map: BTreeMap<&str, &LifMemoryBlock> = BTreeMap::new();
-    for blk in &blocks {
-        block_map.insert(blk.id.as_str(), blk);
+    for blk in blocks.iter().filter(|b| !b.id.is_empty()) {
+        if block_map.insert(blk.id.as_str(), blk).is_some() {
+            return Err(CodecError::MalformedHeader(format!(
+                "Duplicate LIF memory block id '{}'",
+                blk.id
+            )));
+        }
     }
 
     if catalog.images.is_empty() {
@@ -506,16 +623,7 @@ pub fn decode_lif_series(
         .get(series_index)
         .ok_or(CodecError::OutOfBounds)?;
 
-    let block = img
-        .memory_block_id
-        .as_deref()
-        .and_then(|id| block_map.get(id).copied())
-        .or_else(|| blocks.get(series_index))
-        .or_else(|| blocks.first())
-        .ok_or_else(|| CodecError::ExternalBridgeRequired {
-            format: DetectedFormat::LeicaLif,
-            recommendation: bridge_recommendation_for(DetectedFormat::LeicaLif),
-        })?;
+    let block = resolve_series_block(&catalog, img, &blocks, &block_map)?;
 
     let block_end = block
         .data_start
@@ -575,6 +683,7 @@ pub fn decode_lif_series(
             (0, 1..=8) => (PixelType::U8, 1usize, primary_ch.resolution),
             (0, 12) => (PixelType::U12, 2usize, 12u8),
             (0, 9..=16) => (PixelType::U16, 2usize, primary_ch.resolution),
+            (1, 16) => (PixelType::F16, 2usize, 16u8),
             (1, 32) => (PixelType::F32, 4usize, 32u8),
             _ => {
                 return Err(CodecError::ExternalBridgeRequired {
@@ -720,6 +829,17 @@ pub fn decode_lif_series(
                             }
                         }
                         PixelBuffer::U16(out)
+                    }
+                    PixelType::F16 => {
+                        let mut out = Vec::with_capacity(pixel_count);
+                        for y in 0..(height as usize) {
+                            let row_base = base_off + y * stride_y;
+                            for x in 0..(width as usize) {
+                                let bits = le_u16(mem, row_base + x * stride_x)?;
+                                out.push(half::f16::from_bits(bits).to_f32());
+                            }
+                        }
+                        PixelBuffer::F32(out)
                     }
                     PixelType::F32 => {
                         let mut out = Vec::with_capacity(pixel_count);

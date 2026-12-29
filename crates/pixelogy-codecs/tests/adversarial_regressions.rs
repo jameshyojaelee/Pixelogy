@@ -538,7 +538,7 @@ fn test_adv6_nd2_stride_amplification_and_nested_clx_compress_bounded() {
         "uiBpcInMemory": 16,
         "uiBpcSignificant": 16,
         "uiWidthBytes": 10_000_000,
-        "eCompression": 1
+        "eCompression": 0
     })
     .to_string();
     push_nd2_chunk(&mut nd2, "ImageAttributesLV!", attrs_json.as_bytes());

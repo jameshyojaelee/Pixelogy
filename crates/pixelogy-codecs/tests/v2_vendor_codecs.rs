@@ -776,7 +776,8 @@ fn test_nd2_clx_xml_json_uncompressed_zlib_zstd_and_lossy_fallback() {
     assert!((dec.calibration.size_x.unwrap() - 0.325).abs() < 1e-9);
     assert!((dec.calibration.size_z.unwrap() - 1.5).abs() < 1e-9);
     assert_eq!(dec.calibration.unit, "µm");
-    assert!((dec.calibration.time_increment_s.unwrap() - 0.25).abs() < 1e-9);
+    // Single-timepoint Z-stack (size_t == 1) must not report adjacent Z-slice delay as time_increment_s.
+    assert_eq!(dec.calibration.time_increment_s, None);
     assert_eq!(dec.channels[0].name, "GFP");
     assert_eq!(dec.channels[0].color_hex.as_deref(), Some("#00FF00"));
     assert_eq!(dec.channels[1].name, "mCherry");
@@ -794,7 +795,7 @@ fn test_nd2_clx_xml_json_uncompressed_zlib_zstd_and_lossy_fallback() {
         <uiComp value="1"/>
         <uiBpcInMemory value="16"/>
         <uiBpcSignificant value="16"/>
-        <eCompression value="1"/>
+        <eCompression value="0"/>
         <dCalibration value="0.5"/>
     </variant>"#;
     let px_zlib: Vec<u16> = vec![1024, 2048, 32768, 65535];
@@ -850,7 +851,7 @@ fn test_nd2_clx_xml_json_uncompressed_zlib_zstd_and_lossy_fallback() {
     assert_eq!(dec_zstd.channels[0].name, "Ratio340_380");
 
     // 1D: Lossy compression -> graceful ExternalBridgeRequired fallback
-    let lossy_json = r#"{"uiWidth":2,"uiHeight":2,"uiComp":1,"uiBpcInMemory":8,"eCompression":2}"#;
+    let lossy_json = r#"{"uiWidth":2,"uiHeight":2,"uiComp":1,"uiBpcInMemory":8,"eCompression":1}"#;
     let nd2_lossy = build_synthetic_nd2(
         &[
             ("ImageAttributes!", lossy_json.as_bytes().to_vec()),
