@@ -2504,6 +2504,7 @@
       "manders_tm1_strict": 0.4188171689663152,
       "manders_tm2_strict": 0.9739623267430113,
       "costes_status": "ok",
+      "costes_thresholds_valid": true,
       "costes_slope_a": 0.6005948905246031,
       "costes_intercept_b": -97.50398928158359,
       "costes_threshold_a": 521.9891039393842,
@@ -3968,19 +3969,21 @@
       "calibrated_texture_threshold": 15.852144813938084,
       "initial_wound_area_px": 88472,
       "final_pct_closure": 93.00795731983,
-      "front_velocity_px_per_h": 3.352189127604167,
-      "front_velocity_um_per_h": 3.352189127604167,
+      "front_velocity_px_per_h": 3.3785843175853016,
+      "front_velocity_um_per_h": 3.3785843175853016,
       "area_closure_rate_um2_per_h": 3432.641666666667,
       "linear_fit_r_squared": 0.9999796615786681,
+      "is_horizontal": false,
+      "wound_length_px": 508.0,
       "timepoints": [
         {
           "frame_index": 0,
           "time_hours": 0.0,
           "wound_area_px": 88472,
           "wound_area_um2": 88472.0,
-          "mean_width_px": 172.796875,
-          "mean_width_um": 172.796875,
-          "width_std_px": 15.597987413454774,
+          "mean_width_px": 174.15748031496062,
+          "mean_width_um": 174.15748031496062,
+          "width_std_px": 2.791011769209188,
           "pct_closure": 0.0
         },
         {
@@ -3988,9 +3991,9 @@
           "time_hours": 2.0,
           "wound_area_px": 81702,
           "wound_area_um2": 81702.0,
-          "mean_width_px": 159.57421875,
-          "mean_width_um": 159.57421875,
-          "width_std_px": 14.516821991027447,
+          "mean_width_px": 160.83070866141733,
+          "mean_width_um": 160.83070866141733,
+          "width_std_px": 3.1496034454629944,
           "pct_closure": 7.652138529704311
         },
         {
@@ -3998,9 +4001,9 @@
           "time_hours": 4.0,
           "wound_area_px": 74975,
           "wound_area_um2": 74975.0,
-          "mean_width_px": 146.435546875,
-          "mean_width_um": 146.435546875,
-          "width_std_px": 13.412897453408261,
+          "mean_width_px": 147.58858267716536,
+          "mean_width_um": 147.58858267716536,
+          "width_std_px": 3.288559386616707,
           "pct_closure": 15.255674111583328
         },
         {
@@ -4008,9 +4011,9 @@
           "time_hours": 6.0,
           "wound_area_px": 67961,
           "wound_area_um2": 67961.0,
-          "mean_width_px": 132.736328125,
-          "mean_width_um": 132.736328125,
-          "width_std_px": 12.15388965924368,
+          "mean_width_px": 133.78149606299212,
+          "mean_width_um": 133.78149606299212,
+          "width_std_px": 2.9635344798730956,
           "pct_closure": 23.18360611266842
         },
         {
@@ -4018,9 +4021,9 @@
           "time_hours": 8.0,
           "wound_area_px": 61093,
           "wound_area_um2": 61093.0,
-          "mean_width_px": 119.322265625,
-          "mean_width_um": 119.322265625,
-          "width_std_px": 10.96407817014664,
+          "mean_width_px": 120.26181102362204,
+          "mean_width_um": 120.26181102362204,
+          "width_std_px": 2.8187100767482045,
           "pct_closure": 30.946514151369932
         },
         {
@@ -4028,9 +4031,9 @@
           "time_hours": 10.0,
           "wound_area_px": 54245,
           "wound_area_um2": 54245.0,
-          "mean_width_px": 105.947265625,
-          "mean_width_um": 105.947265625,
-          "width_std_px": 9.909727195823596,
+          "mean_width_px": 106.78149606299213,
+          "mean_width_um": 106.78149606299213,
+          "width_std_px": 3.1179147886329077,
           "pct_closure": 38.68681616782711
         },
         {
@@ -4038,9 +4041,9 @@
           "time_hours": 12.0,
           "wound_area_px": 47504,
           "wound_area_um2": 47504.0,
-          "mean_width_px": 92.78125,
-          "mean_width_um": 92.78125,
-          "width_std_px": 8.725146419352454,
+          "mean_width_px": 93.51181102362204,
+          "mean_width_um": 93.51181102362204,
+          "width_std_px": 2.877145587808907,
           "pct_closure": 46.30617596527715
         },
         {
@@ -4048,9 +4051,9 @@
           "time_hours": 14.0,
           "wound_area_px": 40565,
           "wound_area_um2": 40565.0,
-          "mean_width_px": 79.228515625,
-          "mean_width_um": 79.228515625,
-          "width_std_px": 7.5707056794646475,
+          "mean_width_px": 79.85236220472441,
+          "mean_width_um": 79.85236220472441,
+          "width_std_px": 2.8024809962650394,
           "pct_closure": 54.14933538294602
         },
         {
@@ -4058,9 +4061,9 @@
           "time_hours": 16.0,
           "wound_area_px": 33574,
           "wound_area_um2": 33574.0,
-          "mean_width_px": 65.57421875,
-          "mean_width_um": 65.57421875,
-          "width_std_px": 6.3645267659121165,
+          "mean_width_px": 66.09055118110236,
+          "mean_width_um": 66.09055118110236,
+          "width_std_px": 2.5758071237183517,
           "pct_closure": 62.051270458450134
         },
         {
@@ -4068,9 +4071,9 @@
           "time_hours": 18.0,
           "wound_area_px": 26752,
           "wound_area_um2": 26752.0,
-          "mean_width_px": 52.25,
-          "mean_width_um": 52.25,
-          "width_std_px": 5.597735074543539,
+          "mean_width_px": 52.661417322834644,
+          "mean_width_um": 52.661417322834644,
+          "width_std_px": 3.142180984649204,
           "pct_closure": 69.76218464598969
         },
         {
@@ -4078,9 +4081,9 @@
           "time_hours": 20.0,
           "wound_area_px": 20082,
           "wound_area_um2": 20082.0,
-          "mean_width_px": 39.22265625,
-          "mean_width_um": 39.22265625,
-          "width_std_px": 4.577794012249896,
+          "mean_width_px": 39.531496062992126,
+          "mean_width_um": 39.531496062992126,
+          "width_std_px": 2.9813675373038797,
           "pct_closure": 77.30129306447238
         },
         {
@@ -4088,9 +4091,9 @@
           "time_hours": 22.0,
           "wound_area_px": 13024,
           "wound_area_um2": 13024.0,
-          "mean_width_px": 25.4375,
-          "mean_width_um": 25.4375,
-          "width_std_px": 3.7217297074956392,
+          "mean_width_px": 25.637795275590552,
+          "mean_width_um": 25.637795275590552,
+          "width_std_px": 2.9690561695405675,
           "pct_closure": 85.27895831449499
         },
         {
@@ -4098,9 +4101,9 @@
           "time_hours": 24.0,
           "wound_area_px": 6186,
           "wound_area_um2": 6186.0,
-          "mean_width_px": 12.08203125,
-          "mean_width_um": 12.08203125,
-          "width_std_px": 2.882077245923105,
+          "mean_width_px": 12.17716535433071,
+          "mean_width_um": 12.17716535433071,
+          "width_std_px": 2.6853592085813944,
           "pct_closure": 93.00795731983
         }
       ]

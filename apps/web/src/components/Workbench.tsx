@@ -1501,6 +1501,30 @@ function RoiManager({ v, q }: { v: Session; q: Results }) {
           ))}
         </div>
       </div>
+      <div className="row" style={{ flexWrap: 'wrap' }} aria-label="ROI import and export">
+        <button type="button" className="secondary" onClick={u.open}>
+          <Upload size={13} />
+          Import .roi/.zip/.geojson
+        </button>
+        <button
+          type="button"
+          className="secondary"
+          disabled={!s.rois.length}
+          onClick={() => void v.exportFijiRois()}
+        >
+          <Download size={13} />
+          Export Fiji (.roi/.zip)
+        </button>
+        <button
+          type="button"
+          className="secondary"
+          disabled={!s.rois.length}
+          onClick={v.exportQuPathGeoJson}
+        >
+          <Download size={13} />
+          Export QuPath (.geojson)
+        </button>
+      </div>
       {v.tool === 'Wand' && (
         <Slider
           name="Magic Wand tolerance %"

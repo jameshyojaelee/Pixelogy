@@ -287,7 +287,7 @@ describe('Wave V2-3 Track 3A — Local Manuscript Integrity Scanner & Blot Splic
     expect(rep1.summary.vertical_splice_seams).toBe(1);
     expect(rep1.splice_seams[0]!.coordinate).toBe(48);
     expect(rep1.provenance_sha256).toBe(
-      '9d00bf928d70e4ba8f5989cb742e973cb649f63ebaad42398da510f4f34ee1e6',
+      '02786f096141fbbe71daf29f4f3456916f9b947ca8073d05d38ebb545b9a8d48',
     );
   }, 120_000);
 });

@@ -352,6 +352,7 @@ export interface ColocalizationResult {
   manders_tm1_strict: number;
   manders_tm2_strict: number;
   costes_status: string;
+  costes_thresholds_valid?: boolean;
   costes_slope_a: number;
   costes_intercept_b: number;
   costes_threshold_a: number;
@@ -519,6 +520,8 @@ export interface ScratchWoundSeriesReport {
   front_velocity_um_per_h: number;
   area_closure_rate_um2_per_h: number;
   linear_fit_r_squared: number;
+  is_horizontal?: boolean;
+  wound_length_px?: number;
   timepoints: Array<{
     frame_index: number;
     time_hours: number;

@@ -514,7 +514,27 @@ describe('WASM Bridge End-to-End API Coverage', () => {
     expect(cells.length).toBe(1);
     expect(cells[0]?.intensities['DAPI']?.nucleus.mean).toBeGreaterThan(1000);
 
-    const nc = await runNcTranslocationWasm(nuc, seg.nucleiLabels, seg.cytoplasmRingLabels!, 0);
+    const ncZeroCyto = await runNcTranslocationWasm(
+      nuc,
+      seg.nucleiLabels,
+      seg.cytoplasmRingLabels!,
+      0,
+    );
+    expect(ncZeroCyto.length).toBe(1);
+    expect(ncZeroCyto[0]!.nc_ratio).toBeNull();
+
+    const reporter = new Float64Array(64 * 64).fill(200);
+    for (let y = 16; y < 32; y += 1) {
+      for (let x = 16; x < 32; x += 1) {
+        reporter[y * 64 + x] = 4000;
+      }
+    }
+    const nc = await runNcTranslocationWasm(
+      reporter,
+      seg.nucleiLabels,
+      seg.cytoplasmRingLabels!,
+      0,
+    );
     expect(nc.length).toBe(1);
     expect(nc[0]!.nc_ratio).toBeGreaterThan(1);
 
