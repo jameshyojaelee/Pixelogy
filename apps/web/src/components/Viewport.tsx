@@ -261,11 +261,14 @@ export async function previewWithMetadata(
           rh = roi.h * scale
         g.beginPath()
         if (isPolygonRoi(roi) && roi.points) {
-          g.moveTo(roi.points[0]![0] * scale, roi.points[0]![1] * scale)
-          for (let pi = 1; pi < roi.points.length; pi++) {
-            g.lineTo(roi.points[pi]![0] * scale, roi.points[pi]![1] * scale)
+          for (const ring of [roi.points, ...(roi.subtractPoints ?? [])]) {
+            if (ring.length < 3) continue
+            g.moveTo(ring[0]![0] * scale, ring[0]![1] * scale)
+            for (let pi = 1; pi < ring.length; pi++) {
+              g.lineTo(ring[pi]![0] * scale, ring[pi]![1] * scale)
+            }
+            g.closePath()
           }
-          g.closePath()
         } else if (roi.kind === 'Oval') g.ellipse(x + rw / 2, y + rh / 2, rw / 2, rh / 2, 0, 0, 2 * Math.PI)
         else if (roi.kind === 'Line') {
           g.moveTo(x, y)
@@ -1128,7 +1131,7 @@ export function Viewport({
           v.select(rs.length - 1)
           v.u.notify(`Magic Wand selected ${wandRoi.name}`)
         } else {
-          v.u.notify('Magic Wand found no contiguous region at this seed.')
+          v.u.notify('Magic Wand needs a finite seed and a region of at most 400,000 pixels.')
         }
         return
       }

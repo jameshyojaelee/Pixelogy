@@ -66,6 +66,10 @@ export function isPolygonRoi(r: Roi): boolean {
   return (r.kind === 'Polygon' || r.kind === 'Freehand' || r.kind === 'Wand') && (r.points?.length ?? 0) >= 3
 }
 
+function crossingX(py: number, xi: number, yi: number, xj: number, yj: number) {
+  return ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi
+}
+
 export function pointInPolygon(px: number, py: number, pts: readonly [number, number][]): boolean {
   let inside = false
   for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
@@ -73,7 +77,7 @@ export function pointInPolygon(px: number, py: number, pts: readonly [number, nu
       yi = pts[i]![1]
     const xj = pts[j]![0],
       yj = pts[j]![1]
-    const intersects = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi
+    const intersects = yi > py !== yj > py && px < crossingX(py, xi, yi, xj, yj)
     if (intersects) inside = !inside
   }
   return inside
@@ -222,6 +226,39 @@ function traceMaskContour(
   return simplified.length >= 3 ? simplified : boundary.slice(0, Math.min(boundary.length, 64))
 }
 
+// An 8-connected fill has one outer walk, plus a walk for each enclosed gap.
+// Follow pixel edges with the fill to the right. At a diagonal contact turn
+// left into the touching pixel. A ring can revisit a corner but never an edge.
+function wandContours(mask: Uint8Array, w: number, filled: Int32Array) {
+  const inside = (x: number, y: number) => x >= 0 && x < w && !!mask[y * w + x]
+  const dx = [1, 0, -1, 0]
+  const dy = [0, 1, 0, -1]
+  function trace(start: number) {
+    const ring: [number, number][] = []
+    let x = start % w, y = Math.floor(start / w), dir = 0
+    do {
+      if (dir === 0) mask[y * w + x] = 2 // east-going edge visited
+      x += dx[dir]!
+      y += dy[dir]!
+      const frontX = x - (dir >= 2 ? 1 : 0)
+      const frontY = y - (dir === 0 || dir === 3 ? 1 : 0)
+      const next = inside(frontX, frontY)
+        ? (dir + 3) % 4
+        : inside(frontX - dy[dir]!, frontY + dx[dir]!) ? dir : (dir + 1) % 4
+      if (next !== dir) ring.push([x, y])
+      dir = next
+    } while (dir !== 0 || y * w + x !== start)
+    return ring
+  }
+
+  const points = trace(filled.reduce((min, i) => Math.min(min, i)))
+  const subtractPoints: [number, number][][] = []
+  for (const i of filled) {
+    if (mask[i] === 1 && !mask[i - w]) subtractPoints.push(trace(i))
+  }
+  return { points, subtractPoints }
+}
+
 export function magicWandRegion(
   plane: Samples,
   w: number,
@@ -292,9 +329,7 @@ export function magicWandRegion(
     }
   }
 
-  if (count === 0) return null
-  const points = traceMaskContour(mask, w, h, minX, minY, maxX, maxY)
-  if (points.length < 3) return null
+  if (count === 0 || head < tail) return null
   return {
     kind: 'Wand',
     name: `Wand (${count} px)`,
@@ -302,7 +337,7 @@ export function magicWandRegion(
     y: minY,
     w: Math.max(1, maxX - minX + 1),
     h: Math.max(1, maxY - minY + 1),
-    points,
+    ...wandContours(mask, w, queue.subarray(0, count)),
   }
 }
 
@@ -337,6 +372,10 @@ export function combineRoisBoolean(
 ): Roi {
   const maskA = roiMask(a, w, h)
   const maskB = roiMask(b, w, h)
+  // A cut can overlap earlier holes while staying inside the outer ring.
+  const outerA = op === 'subtract' && a.subtractPoints?.length
+    ? roiMask({ ...a, subtractPoints: undefined }, w, h)
+    : maskA
   const combined = new Uint8Array(w * h)
   let minX = w,
     minY = h,
@@ -353,7 +392,7 @@ export function combineRoisBoolean(
       const inB = maskB[i] === 1
       if (inB) {
         bCount++
-        if (!inA) bStrictlyInsideA = false
+        if (!outerA[i]) bStrictlyInsideA = false
       }
       const keep = op === 'union' ? inA || inB : inA && !inB
       if (keep) {
@@ -420,6 +459,50 @@ export function hitRoi(r: Roi, x: number, y: number, tolerance: number): boolean
   return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
 }
 
+// Pair crossings within each ring. Holes can overlap or extend past an edited
+// outline, so clear them independently instead of toggling the combined path.
+function visitPolygon(r: Roi, width: number, height: number, visit: (index: number) => void) {
+  const y0 = clamp(Math.floor(r.y), 0, height - 1)
+  const y1 = clamp(Math.ceil(r.y + r.h), 0, height)
+  const x0 = clamp(Math.floor(r.x), 0, width - 1)
+  const x1 = clamp(Math.ceil(r.x + r.w), 0, width)
+  if (!r.points || x0 >= x1 || y0 >= y1) return
+
+  const rows = new Map<number, Map<number, number[]>>()
+  for (const [id, ring] of [r.points, ...(r.subtractPoints ?? [])].entries()) {
+    if (ring.length < 3) continue
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const [xi, yi] = ring[i]!
+      const [xj, yj] = ring[j]!
+      const start = Math.max(y0, Math.ceil(Math.min(yi, yj) - 0.5))
+      const end = Math.min(y1, Math.ceil(Math.max(yi, yj) - 0.5))
+      for (let y = start; y < end; y++) {
+        let row = rows.get(y)
+        if (!row) rows.set(y, row = new Map())
+        let xs = row.get(id)
+        if (!xs) row.set(id, xs = [])
+        xs.push(crossingX(y + 0.5, xi, yi, xj, yj))
+      }
+    }
+  }
+
+  const pixels = new Uint8Array(x1 - x0)
+  for (let y = y0; y < y1; y++) {
+    const row = rows.get(y)
+    if (!row?.has(0)) continue
+    pixels.fill(0)
+    for (const [id, xs] of row) {
+      xs.sort((a, b) => a - b)
+      for (let i = 0; i + 1 < xs.length; i += 2) {
+        const start = Math.max(x0, Math.ceil(xs[i]! - 0.5))
+        const end = Math.min(x1, Math.ceil(xs[i + 1]! - 0.5))
+        if (end > start) pixels.fill(id === 0 ? 1 : 0, start - x0, end - x0)
+      }
+    }
+    for (let x = x0; x < x1; x++) if (pixels[x - x0]) visit(y * width + x)
+  }
+}
+
 export function measure(a: Samples, w: number, r: Roi) {
   const h = Math.floor(a.length / w)
   let sum = 0,
@@ -441,16 +524,7 @@ export function measure(a: Samples, w: number, r: Roi) {
   }
   if (r.kind === 'Line') profile(a, w, r).forEach(add)
   else if (isPolygonRoi(r)) {
-    const y0 = clamp(Math.floor(r.y), 0, h - 1)
-    const y1 = clamp(Math.ceil(r.y + r.h), 0, h)
-    const x0 = clamp(Math.floor(r.x), 0, w - 1)
-    const x1 = clamp(Math.ceil(r.x + r.w), 0, w)
-    for (let y = y0; y < y1; y++) {
-      const row = y * w
-      for (let x = x0; x < x1; x++) {
-        if (pointInRoiPolygon(x + 0.5, y + 0.5, r)) add(a[row + x]!)
-      }
-    }
+    visitPolygon(r, w, h, i => add(a[i]!))
   } else {
     const y0 = clamp(Math.floor(r.y), 0, h - 1)
     const y1 = clamp(Math.ceil(r.y + r.h), 0, h)
@@ -479,16 +553,7 @@ export function roiMask(r: Roi, width: number, height: number) {
       mask[py * width + px] = 1
     }
   } else if (isPolygonRoi(r)) {
-    const y0 = clamp(Math.floor(r.y), 0, height - 1)
-    const y1 = clamp(Math.ceil(r.y + r.h), 0, height)
-    const x0 = clamp(Math.floor(r.x), 0, width - 1)
-    const x1 = clamp(Math.ceil(r.x + r.w), 0, width)
-    for (let y = y0; y < y1; y++) {
-      const row = y * width
-      for (let x = x0; x < x1; x++) {
-        if (pointInRoiPolygon(x + 0.5, y + 0.5, r)) mask[row + x] = 1
-      }
-    }
+    visitPolygon(r, width, height, i => { mask[i] = 1 })
   } else {
     const y0 = clamp(Math.floor(r.y), 0, height - 1)
     const y1 = clamp(Math.ceil(r.y + r.h), 0, height)
