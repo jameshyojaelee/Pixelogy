@@ -34,11 +34,28 @@ fn to_js_err(err: impl std::fmt::Display) -> JsValue {
 fn deep_merge_json(base: &mut serde_json::Value, overlay: serde_json::Value) {
     match (base, overlay) {
         (serde_json::Value::Object(base_map), serde_json::Value::Object(overlay_map)) => {
+            let overlay_has_um = overlay_map.contains_key("um_per_px");
+            let overlay_has_px = overlay_map.contains_key("pixel_size_um");
             for (k, v) in overlay_map {
-                match base_map.get_mut(&k) {
+                let target_key = if k == "pixel_size_um"
+                    && !overlay_has_um
+                    && base_map.contains_key("um_per_px")
+                    && !base_map.contains_key("pixel_size_um")
+                {
+                    "um_per_px".to_string()
+                } else if k == "um_per_px"
+                    && !overlay_has_px
+                    && base_map.contains_key("pixel_size_um")
+                    && !base_map.contains_key("um_per_px")
+                {
+                    "pixel_size_um".to_string()
+                } else {
+                    k
+                };
+                match base_map.get_mut(&target_key) {
                     Some(existing) => deep_merge_json(existing, v),
                     None => {
-                        base_map.insert(k, v);
+                        base_map.insert(target_key, v);
                     }
                 }
             }
@@ -303,4 +320,36 @@ pub fn run_stereology_fractionator_json(
     let params: FractionatorParams = parse_partial_params(params_json)?;
     let report = analyze_stereology_fractionator(&sections, &params).map_err(to_js_err)?;
     serde_json::to_string(&report).map_err(to_js_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_merge_json_resolves_calibration_aliases_without_duplicate_field_error() {
+        // IhcScoringParams uses `um_per_px` with serde alias `pixel_size_um`.
+        let mut ihc_base = serde_json::to_value(IhcScoringParams::default()).unwrap();
+        let ihc_overlay: serde_json::Value =
+            serde_json::from_str(r#"{"pixel_size_um": 0.42}"#).unwrap();
+        deep_merge_json(&mut ihc_base, ihc_overlay);
+        let ihc: IhcScoringParams = serde_json::from_value(ihc_base).unwrap();
+        assert_eq!(ihc.um_per_px, Some(0.42));
+
+        // BrightfieldStainParams uses `pixel_size_um` with serde alias `um_per_px`.
+        let mut bf_base = serde_json::to_value(BrightfieldStainParams::default()).unwrap();
+        let bf_overlay: serde_json::Value = serde_json::from_str(r#"{"um_per_px": 0.25}"#).unwrap();
+        deep_merge_json(&mut bf_base, bf_overlay);
+        let bf: BrightfieldStainParams = serde_json::from_value(bf_base).unwrap();
+        assert_eq!(bf.pixel_size_um, Some(0.25));
+
+        // CavalieriParams uses `pixel_size_um` with serde alias `um_per_px`.
+        let mut cav_base = serde_json::to_value(CavalieriParams::default()).unwrap();
+        let cav_overlay: serde_json::Value =
+            serde_json::from_str(r#"{"um_per_px": 1.25, "section_spacing_um": 40.0}"#).unwrap();
+        deep_merge_json(&mut cav_base, cav_overlay);
+        let cav: CavalieriParams = serde_json::from_value(cav_base).unwrap();
+        assert_eq!(cav.pixel_size_um, Some(1.25));
+        assert_eq!(cav.section_spacing_um, Some(40.0));
+    }
 }

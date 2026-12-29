@@ -585,6 +585,8 @@ pub(crate) fn nullify_uncalibrated_physical_fields(val: &mut serde_json::Value) 
                         || k.ends_with("_mm")
                         || k.ends_with("_mm2")
                         || k.ends_with("_mm3")
+                        || k.ends_with("_um_per_h")
+                        || k.ends_with("_um2_per_h")
                         || k.ends_with("_um_per_hr")
                         || k.ends_with("_um_per_s"))
                 {
@@ -760,7 +762,10 @@ pub fn run_quantification_with_options(
                 seg_params.h_maxima_h = h_max;
             }
             let (nuc_labels, nuc_count) = segment_nuclei_watershed(&gray, w, h, &seg_params)?;
-            let ring_scale = calibrated_um_per_px.unwrap_or(1.0);
+            let (ring_scale, ring_unit) = match calibrated_um_per_px {
+                Some(um) => (um, "um"),
+                None => (1.0, "px"),
+            };
             let (_whole, rings) =
                 voronoi_cytoplasmic_rings(&nuc_labels, w, h, ring_scale, 0.0, 3.0, None)?;
             let label_bytes: Vec<u8> = nuc_labels.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -789,9 +794,13 @@ pub fn run_quantification_with_options(
             serde_json::json!({
                 "width": w,
                 "height": h,
+                "calibrated": calibrated_um_per_px.is_some(),
+                "units": ring_unit,
                 "um_per_px": calibrated_um_per_px,
                 "calibration_source": calibration_source,
                 "nuclei_count": nuc_count,
+                "cytoplasm_ring_radius": 3.0,
+                "cytoplasm_ring_unit": ring_unit,
                 "cytoplasm_ring_pixels": ring_nonzero,
                 "nuclei_mask_sha256": hash_bytes_sha256(&label_bytes),
                 "physical_metrics": physical_metrics,
@@ -846,13 +855,16 @@ pub fn run_quantification_with_options(
             }
             let slice_refs: Vec<(&str, &[f64])> =
                 named_slices.iter().map(|(n, d)| (n.as_str(), *d)).collect();
-            let eff_scale = calibrated_um_per_px.unwrap_or(1.0);
+            let (cell_scale, spatial_unit) = match calibrated_um_per_px {
+                Some(um) => (um, "um"),
+                None => (1.0, "px"),
+            };
             let cells = extract_cell_table(
                 &nuc_labels,
                 None,
                 sw,
                 sh,
-                eff_scale,
+                cell_scale,
                 &slice_refs,
                 "hpc_exp",
                 "bio_rep_1",
@@ -885,6 +897,8 @@ pub fn run_quantification_with_options(
                 }),
             };
             serde_json::json!({
+                "calibrated": calibrated_um_per_px.is_some(),
+                "units": spatial_unit,
                 "um_per_px": calibrated_um_per_px,
                 "calibration_source": calibration_source,
                 "nuclei_count": nuc_count,
@@ -991,9 +1005,13 @@ pub fn run_quantification_with_options(
                 .size_x
                 .filter(|&um| um.is_finite() && um > 0.0)
                 .map(|um| um / 1000.0);
+            let (colony_scale_mm, colony_units) = match calibrated_mm {
+                Some(mm) => (mm, "mm"),
+                None => (1.0, "px"),
+            };
             let params = ColonyAssayParams {
                 polarity: Some(PolarityMode::Auto),
-                pixel_size_mm: calibrated_mm.unwrap_or(1.0),
+                pixel_size_mm: colony_scale_mm,
                 ..ColonyAssayParams::default()
             };
             let (report, _mask) =
@@ -1006,6 +1024,10 @@ pub fn run_quantification_with_options(
                 obj.insert(
                     "calibrated".to_string(),
                     serde_json::Value::Bool(calibrated_mm.is_some()),
+                );
+                obj.insert(
+                    "units".to_string(),
+                    serde_json::Value::String(colony_units.to_string()),
                 );
                 if calibrated_mm.is_none() {
                     obj.insert(
@@ -1023,13 +1045,35 @@ pub fn run_quantification_with_options(
         }
         QuantMode::Spheroid => {
             let gray = plane_to_grayscale_f64(&p0.pixels, w, h, p0.samples_per_pixel);
-            let report =
-                quantify_spheroid(&gray, None, None, w, h, calibrated_um_per_px.unwrap_or(1.0))?;
+            let (sph_scale, sph_units) = match calibrated_um_per_px {
+                Some(um) => (um, "um"),
+                None => (1.0, "px"),
+            };
+            let report = quantify_spheroid(&gray, None, None, w, h, sph_scale)?;
+            let equiv_diameter_px = if calibrated_um_per_px.is_none() {
+                Some(report.equiv_diameter_um)
+            } else {
+                calibrated_um_per_px.map(|um| report.equiv_diameter_um / um)
+            };
             let mut val = serde_json::to_value(report)?;
             if calibrated_um_per_px.is_none() {
                 nullify_uncalibrated_physical_fields(&mut val);
             }
             if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "calibrated".to_string(),
+                    serde_json::Value::Bool(calibrated_um_per_px.is_some()),
+                );
+                obj.insert(
+                    "units".to_string(),
+                    serde_json::Value::String(sph_units.to_string()),
+                );
+                if let Some(d_px) = equiv_diameter_px {
+                    obj.insert(
+                        "equiv_diameter_px".to_string(),
+                        serde_json::Value::from(d_px),
+                    );
+                }
                 obj.insert(
                     "um_per_px".to_string(),
                     calibrated_um_per_px
@@ -1095,9 +1139,51 @@ pub fn run_quantification_with_options(
                 .map(|pl| plane_to_grayscale_f64(&pl.pixels, fw, fh, pl.samples_per_pixel))
                 .collect();
             let slices: Vec<&[f64]> = frames.iter().map(Vec::as_slice).collect();
-            let report =
-                quantify_scratch_wound_series(&slices, fw, fh, &ScratchWoundParams::default())?;
-            serde_json::to_value(report)?
+            let wound_um_per_px = target_img
+                .calibration
+                .size_x
+                .filter(|&v| v.is_finite() && v > 0.0);
+            let (wound_scale, wound_units) = match wound_um_per_px {
+                Some(um) => (um, "um"),
+                None => (1.0, "px"),
+            };
+            let wound_params = ScratchWoundParams {
+                pixel_size_um: wound_scale,
+                ..ScratchWoundParams::default()
+            };
+            let report = quantify_scratch_wound_series(&slices, fw, fh, &wound_params)?;
+            let mut val = serde_json::to_value(report)?;
+            if wound_um_per_px.is_none() {
+                nullify_uncalibrated_physical_fields(&mut val);
+            }
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "calibrated".to_string(),
+                    serde_json::Value::Bool(wound_um_per_px.is_some()),
+                );
+                obj.insert(
+                    "units".to_string(),
+                    serde_json::Value::String(wound_units.to_string()),
+                );
+                obj.insert(
+                    "um_per_px".to_string(),
+                    wound_um_per_px
+                        .map(serde_json::Value::from)
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                if wound_um_per_px.is_none() {
+                    obj.insert(
+                        "physical_metrics".to_string(),
+                        serde_json::json!({
+                            "status": "refused",
+                            "reason": "uncalibrated_image",
+                            "um": null,
+                            "um2": null,
+                        }),
+                    );
+                }
+            }
+            val
         }
     };
 
@@ -1234,4 +1320,42 @@ pub fn run_audit_command(
         report,
     };
     Ok((out, exit_code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nullify_uncalibrated_physical_fields_clears_wound_and_spatial_physical_units() {
+        let mut val = serde_json::json!({
+            "um_per_px": null,
+            "area_px": 500,
+            "area_um2": 500.0,
+            "equiv_diameter_um": 25.2,
+            "front_velocity_px_per_h": 4.5,
+            "front_velocity_um_per_h": 4.5,
+            "area_closure_rate_um2_per_h": 120.0,
+            "pixel_size_mm": 1.0,
+            "timepoints": [
+                {
+                    "wound_area_px": 400,
+                    "wound_area_um2": 400.0,
+                    "mean_width_px": 20.0,
+                    "mean_width_um": 20.0
+                }
+            ]
+        });
+        nullify_uncalibrated_physical_fields(&mut val);
+        assert_eq!(val["area_px"], 500);
+        assert_eq!(val["front_velocity_px_per_h"], 4.5);
+        assert!(val["area_um2"].is_null());
+        assert!(val["equiv_diameter_um"].is_null());
+        assert!(val["front_velocity_um_per_h"].is_null());
+        assert!(val["area_closure_rate_um2_per_h"].is_null());
+        assert!(val["pixel_size_mm"].is_null());
+        assert_eq!(val["timepoints"][0]["wound_area_px"], 400);
+        assert!(val["timepoints"][0]["wound_area_um2"].is_null());
+        assert!(val["timepoints"][0]["mean_width_um"].is_null());
+    }
 }

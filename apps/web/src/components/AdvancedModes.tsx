@@ -26,7 +26,7 @@ import { assaysForMode, resolveAssayForMode } from '../lib/v2-assays'
 import { measure } from '../lib/measure'
 import { Slider } from './Range'
 import { PreprocessingControls } from './AnalysisControls'
-import { AssaySubPicker, DemoInputBadge, RuoBanner } from './V2AssayChrome'
+import { AssaySubPicker, DemoInputBadge } from './V2AssayChrome'
 import { ManuscriptScannerPanel } from './ManuscriptScannerPanel'
 import {
   ArenaBehaviorPanel,
@@ -318,7 +318,12 @@ function TrackingTab({ v }: { v: Session }) {
   const reqRef = useRef(0)
 
   const frames = d.timepoints ?? [d.planes]
-  const pxUm = effectivePixelSize(d, s) ?? 1.0
+  const effPx = effectivePixelSize(d, s)
+  const pxScale = effPx ?? 1.0
+  const distUnit = effPx != null ? 'µm' : 'px'
+  const speedUnit = effPx != null ? 'µm/h' : 'px/h'
+  const areaUnit = effPx != null ? 'µm²' : 'px²'
+  const colUnit = effPx != null ? 'um' : 'px'
 
   async function runTracking() {
     const ticket = ++reqRef.current
@@ -334,7 +339,7 @@ function TrackingTab({ v }: { v: Session }) {
         let frameDets: TrackedDetection[] = []
         try {
           const seg = await runSegmentationWasm(plane, d.width, d.height, {
-            pixel_size_um: pxUm,
+            pixel_size_um: pxScale,
             watershed: { min_area_px: 8, threshold_method: 'otsu' },
           })
           if (!mountedRef.current || reqRef.current !== ticket) return
@@ -343,14 +348,14 @@ function TrackingTab({ v }: { v: Session }) {
               nucLabels: seg.nucleiLabels,
               width: d.width,
               height: d.height,
-              pixelSizeUm: pxUm,
+              pixelSizeUm: pxScale,
               channels: [{ name: d.names[ch] ?? 'Ch1', data: plane }],
             })
             if (!mountedRef.current || reqRef.current !== ticket) return
             frameDets = cells.map((c) => ({
               x_px: c.centroid_x_px,
               y_px: c.centroid_y_px,
-              area_px: c.nucleus_area_um2 / Math.max(1e-6, pxUm * pxUm),
+              area_px: c.nucleus_area_um2 / Math.max(1e-6, pxScale * pxScale),
             }))
           }
         } catch {
@@ -367,7 +372,7 @@ function TrackingTab({ v }: { v: Session }) {
         max_link_dist_px: maxLinkPx,
         max_gap_frames: maxGap,
         dt_hours: s.dtHours ?? d.dtHours ?? 0.05,
-        pixel_size_um: pxUm,
+        pixel_size_um: pxScale,
         min_track_length: minLen,
       })
       if (!mountedRef.current || reqRef.current !== ticket) return
@@ -386,13 +391,14 @@ function TrackingTab({ v }: { v: Session }) {
 
   useEffect(() => {
     mountedRef.current = true
+    setReport(null)
     void runTracking()
     return () => {
       mountedRef.current = false
       reqRef.current++
       setAdvancedOverlay((prev) => ({ ...prev, tracks: undefined }))
     }
-  }, [d.width, d.height, frames, s.z, ch])
+  }, [d, s.z, s.t, ch, effPx])
 
   const maxMsd = report?.msd_curve.reduce((m, p) => Math.max(m, p.mean_msd_um2), 1e-6) ?? 1
   const maxRose = useMemo(() => {
@@ -411,6 +417,9 @@ function TrackingTab({ v }: { v: Session }) {
       <Slider name="Max link (px)" min={5} max={80} value={maxLinkPx} set={setMaxLinkPx} />
       <Slider name="Gap frames" min={0} max={5} value={maxGap} set={setMaxGap} />
       <Slider name="Min track len" min={2} max={Math.max(3, frames.length)} value={minLen} set={setMinLen} />
+      {effPx == null && (
+        <small className="amber">Uncalibrated image: distances and speeds are reported in pixels (set scale via Line ROI for µm).</small>
+      )}
       <button className="primary" disabled={busy} onClick={() => void runTracking()}>
         <Play size={13} /> {busy ? 'Tracking…' : 'Run LAP Tracking (WASM)'}
       </button>
@@ -424,11 +433,15 @@ function TrackingTab({ v }: { v: Session }) {
             </div>
             <div>
               <small>Median speed</small>
-              <strong>{fmt(report.median_speed_um_per_h, 2)} µm/h</strong>
+              <strong>
+                {fmt(report.median_speed_um_per_h, 2)} {speedUnit}
+              </strong>
             </div>
             <div>
               <small>Net disp.</small>
-              <strong>{fmt(report.median_net_displacement_um, 2)} µm</strong>
+              <strong>
+                {fmt(report.median_net_displacement_um, 2)} {distUnit}
+              </strong>
             </div>
             <div>
               <small>Straightness</small>
@@ -440,7 +453,9 @@ function TrackingTab({ v }: { v: Session }) {
             <div className="sci-chart">
               <div className="row">
                 <small>Mean Squared Displacement (MSD)</small>
-                <small className="mono">{fmt(maxMsd, 1)} µm²</small>
+                <small className="mono">
+                  {fmt(maxMsd, 1)} {areaUnit}
+                </small>
               </div>
               <svg viewBox="0 0 260 72" aria-label="MSD curve" className="spark" style={{ height: 72 }}>
                 <polyline
@@ -463,7 +478,9 @@ function TrackingTab({ v }: { v: Session }) {
             <div className="sci-chart">
               <div className="row">
                 <small>Chemotaxis Rose Plot (origin-aligned)</small>
-                <small className="mono">±{fmt(maxRose, 1)} µm</small>
+                <small className="mono">
+                  ±{fmt(maxRose, 1)} {distUnit}
+                </small>
               </div>
               <svg viewBox="0 0 120 120" aria-label="Chemotaxis rose plot" style={{ width: '100%', height: 112 }}>
                 <circle cx="60" cy="60" r="50" fill="none" stroke="var(--rim)" strokeDasharray="2 2" />
@@ -493,7 +510,7 @@ function TrackingTab({ v }: { v: Session }) {
               download(
                 'pixelogy-tracks.tsv',
                 [
-                  'TrackID\tFrames\tTotalDist_um\tNetDisp_um\tMeanSpeed_um_h\tStraightness',
+                  `TrackID\tFrames\tTotalDist_${colUnit}\tNetDisp_${colUnit}\tMeanSpeed_${colUnit}_h\tStraightness`,
                   ...report.tracks.map((tr) =>
                     [tr.track_id, tr.points.length, tr.total_distance_um, tr.net_displacement_um, tr.mean_speed_um_per_h, tr.straightness].join('\t'),
                   ),
@@ -516,16 +533,19 @@ function SkeletonShollTab({ v }: { v: Session }) {
   const [report, setReport] = useState<SkeletonAnalysisResult | null>(null)
   const [busy, setBusy] = useState(false)
 
-  const pxUm = effectivePixelSize(d, s) ?? 1.0
-  const unit = effectivePixelSize(d, s) ? 'µm' : 'px'
+  const effPx = effectivePixelSize(d, s)
+  const pxScale = effPx ?? 1.0
+  const unit = effPx != null ? 'µm' : 'px'
+  const colUnit = effPx != null ? 'um' : 'px'
 
   useEffect(() => {
     let active = true
+    setReport(null)
     setBusy(true)
     const plane = d.planes[s.z]?.[ch] ?? d.planes[0]![0]!
     void runSkeletonShollWasm(plane, d.width, d.height, {
       light_background: lightBg,
-      pixel_size_um: pxUm,
+      pixel_size_um: pxScale,
       sholl_step_px: stepPx,
     })
       .then((res) => {
@@ -544,7 +564,7 @@ function SkeletonShollTab({ v }: { v: Session }) {
       active = false
       setAdvancedOverlay((prev) => ({ ...prev, skeleton: undefined }))
     }
-  }, [d, s.z, ch, stepPx, lightBg, pxUm, setAdvancedOverlay])
+  }, [d, s.z, s.t, ch, stepPx, lightBg, pxScale, setAdvancedOverlay])
 
   const maxInter = report?.sholl_profile.reduce((m, b) => Math.max(m, b.intersections), 1) ?? 1
 
@@ -620,7 +640,7 @@ function SkeletonShollTab({ v }: { v: Session }) {
               download(
                 'pixelogy-sholl-profile.tsv',
                 [
-                  `Radius_px\tRadius_${unit}\tIntersections`,
+                  `Radius_px\tRadius_${colUnit}\tIntersections`,
                   ...report.sholl_profile.map((b) => [b.radius_px, b.radius_um, b.intersections].join('\t')),
                 ].join('\n'),
               )
@@ -639,23 +659,26 @@ function CellCycleTab({ v }: { v: Session }) {
   const [report, setReport] = useState<CellCycleReport | null>(null)
   const [rawData, setRawData] = useState<{ integrated: number[]; areas: number[] } | null>(null)
   const [busy, setBusy] = useState(false)
-  const pxUm = effectivePixelSize(d, s) ?? 1.0
+  const effPx = effectivePixelSize(d, s)
+  const pxScale = effPx ?? 1.0
 
   useEffect(() => {
     let active = true
+    setReport(null)
+    setRawData(null)
     setBusy(true)
     const plane = d.planes[s.z]?.[ch] ?? d.planes[0]![0]!
     void (async () => {
       try {
         const seg = await runSegmentationWasm(plane, d.width, d.height, {
-          pixel_size_um: pxUm,
+          pixel_size_um: pxScale,
           watershed: { min_area_px: 10, threshold_method: 'otsu' },
         })
         const cells = await runExtractCellTableWasm({
           nucLabels: seg.nucleiLabels,
           width: d.width,
           height: d.height,
-          pixelSizeUm: pxUm,
+          pixelSizeUm: pxScale,
           channels: [{ name: d.names[ch] ?? 'DAPI', data: plane }],
         })
         const chName = d.names[ch] ?? 'DAPI'
@@ -675,7 +698,7 @@ function CellCycleTab({ v }: { v: Session }) {
     return () => {
       active = false
     }
-  }, [d, s.z, ch, pxUm])
+  }, [d, s.z, s.t, ch, pxScale])
 
   const maxBin = report?.hist_counts.reduce((m, c) => Math.max(m, c), 1) ?? 1
   const minEdge = report?.hist_edges[0] ?? 0
@@ -1047,8 +1070,6 @@ export function AdvancedModes({ v }: { v: Session }) {
           Rust WASM
         </span>
       </div>
-
-      {!isLive && !isMorph && activeAssay.id !== 'ivis' && activeAssay.id !== 'microct' && <RuoBanner />}
 
       <AssaySubPicker
         assays={modeAssays}

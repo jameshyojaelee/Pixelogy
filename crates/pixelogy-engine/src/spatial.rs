@@ -914,8 +914,9 @@ fn edt_1d_sq(f: &[f64], out: &mut [f64], v: &mut [usize], z: &mut [f64]) {
         }
         loop {
             let vk = v[k];
-            let s = ((fq + (q * q) as f64) - (f[vk] + (vk * vk) as f64))
-                / (2.0 * ((q as f64) - (vk as f64)));
+            let qf = q as f64;
+            let vkf = vk as f64;
+            let s = ((fq + qf * qf) - (f[vk] + vkf * vkf)) / (2.0 * (qf - vkf));
             if s <= z[k] {
                 if k == 0 {
                     v[0] = q;
@@ -1543,5 +1544,23 @@ mod tests {
         assert_eq!(uncal.distance_units, "px");
         assert!(uncal.region_area_mm2.is_none());
         assert!(uncal.bands.iter().all(|b| b.cells_per_mm2.is_none()));
+    }
+
+    #[test]
+    fn test_edt_1d_sq_large_width_no_usize_overflow() {
+        // Width >= 65536 overflows 32-bit usize when computing (q * q) before casting to f64.
+        let n = 65_537usize;
+        let mut f = vec![1e30_f64; n];
+        f[0] = 0.0;
+        f[n - 1] = 0.0;
+        let mut out = vec![0.0_f64; n];
+        let mut v = vec![0usize; n];
+        let mut z = vec![0.0_f64; n + 1];
+        edt_1d_sq(&f, &mut out, &mut v, &mut z);
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[n - 1], 0.0);
+        let mid = n / 2;
+        assert!((out[mid] - ((mid as f64) * (mid as f64))).abs() < 1e-3);
+        assert!((out[n - 2] - 1.0).abs() < 1e-6);
     }
 }

@@ -53,7 +53,9 @@ import {
   buildDemoArenaStack,
   buildDemoDendriteMask,
   buildDemoMicroCtVolume,
+  buildIvisSigCurveHandoff,
   defaultArenaZones,
+  roiToIvisGeometry,
 } from '../lib/v2-assays'
 import { Slider } from './Range'
 import { Toggle } from './Shell'
@@ -83,6 +85,15 @@ export function MiniscopeCnmfPanel({ v }: { v: Session }) {
   const [error, setError] = useState('')
   const mountedRef = useRef(true)
   const reqRef = useRef(0)
+
+  useEffect(() => {
+    reqRef.current++
+    setResult(null)
+    setDemoLabel(null)
+    setError('')
+    setBusy(false)
+    setAdvancedOverlay((prev) => ({ ...prev, miniscope: undefined }))
+  }, [d, s.z, s.t, ch, setAdvancedOverlay])
 
   useEffect(() => {
     mountedRef.current = true
@@ -166,10 +177,22 @@ export function BeatKineticsPanel({ v }: { v: Session }) {
   const [waveMode, setWaveMode] = useState<BeatWaveformMode>('auto')
   const [report, setReport] = useState<BeatKineticsReport | null>(null)
   const [demoLabel, setDemoLabel] = useState<string | null>(null)
+  const [downsampleNote, setDownsampleNote] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const mountedRef = useRef(true)
   const reqRef = useRef(0)
+
+  const effPx = effectivePixelSize(d, s)
+
+  useEffect(() => {
+    reqRef.current++
+    setReport(null)
+    setDemoLabel(null)
+    setDownsampleNote(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   useEffect(() => {
     mountedRef.current = true
@@ -185,13 +208,19 @@ export function BeatKineticsPanel({ v }: { v: Session }) {
     setBusy(true)
     try {
       const stack = activeTimeStackF32(d, s.z, ch, 96, 64)
+      const xyScale = Math.sqrt(stack.scaleX * stack.scaleY)
       const rep = await runBeatKineticsWasm(stack.frames, stack.frameCount, stack.width, stack.height, {
         fps,
         waveform_mode: waveMode,
-        pixel_size_um: effectivePixelSize(d, s) ?? 1.0,
+        pixel_size_um: (effPx ?? 1.0) * xyScale,
       })
       if (!mountedRef.current || reqRef.current !== ticket) return
       setDemoLabel(stack.isDemo ? timeStackDemoLabel(stack.demoReason) : null)
+      setDownsampleNote(
+        stack.downsampled
+          ? `Downsampled ${stack.scaleX.toFixed(2)}x${stack.scaleY.toFixed(2)} (${stack.width}x${stack.height}); XY spacing scaled`
+          : null,
+      )
       setReport(rep)
     } catch (err) {
       if (mountedRef.current && reqRef.current === ticket) {
@@ -218,6 +247,7 @@ export function BeatKineticsPanel({ v }: { v: Session }) {
       <button type="button" className="primary" disabled={busy} onClick={() => void run()}>
         <Play size={13} /> {busy ? 'Computing Beat Kinetics…' : 'Run Beat & Contraction (WASM)'}
       </button>
+      {downsampleNote && <DemoInputBadge label={downsampleNote} />}
       {demoLabel && <DemoInputBadge label={demoLabel} />}
       {error && <small className="danger">{error}</small>}
       {report && (
@@ -261,10 +291,15 @@ export function ArenaBehaviorPanel({ v }: { v: Session }) {
   const mountedRef = useRef(true)
   const reqRef = useRef(0)
 
-  // Reset default arena zones when image size changes
+  // Reset arena zones and results when dataset/slice changes
   useEffect(() => {
+    reqRef.current++
     setZones(defaultArenaZones(d.width, d.height))
-  }, [d.width, d.height])
+    setResult(null)
+    setUsedDemo(false)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   // Render live Arena Zone Polygons + Occupancy Heatmap on the viewport!
   useEffect(() => {
@@ -306,25 +341,28 @@ export function ArenaBehaviorPanel({ v }: { v: Session }) {
     setZones((prev) => [...prev, nextZone])
   }
 
-  async function run() {
+  async function run(forceDemo = false) {
     const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
-      const stack = activeTimeStackF32(d, s.z, ch, 96, 60)
       let frames: Float32Array
       let fw: number
       let fh: number
       let fc: number
-      let demoFlag = false
-      if (stack.isDemo || stack.frameCount < 4) {
+      if (forceDemo) {
         const demo = buildDemoArenaStack(64, 64, 24)
         frames = demo.frames
         fw = demo.width
         fh = demo.height
         fc = demo.frameCount
-        demoFlag = true
       } else {
+        const stack = activeTimeStackF32(d, s.z, ch, 96, 60)
+        if (stack.isDemo || stack.frameCount < 4) {
+          throw Error(
+            'Arena tracking requires a multi-frame video or time-lapse (>= 4 frames). Open a video or click Run Synthetic Demo.',
+          )
+        }
         frames = stack.frames
         fw = stack.width
         fh = stack.height
@@ -342,14 +380,14 @@ export function ArenaBehaviorPanel({ v }: { v: Session }) {
         params: {
           fps,
           px_per_cm: pxPerCm * sx,
-          dark_animal: demoFlag ? true : false,
+          dark_animal: forceDemo,
           freezing_speed_threshold_cm_s: 1.5,
           freezing_min_duration_s: 0.2,
           heatmap_sigma_px: 3.0,
         },
       })
       if (!mountedRef.current || reqRef.current !== ticket) return
-      setUsedDemo(demoFlag)
+      setUsedDemo(forceDemo)
       setResult(res)
     } catch (err) {
       if (mountedRef.current && reqRef.current === ticket) {
@@ -399,11 +437,16 @@ export function ArenaBehaviorPanel({ v }: { v: Session }) {
           <input type="number" min={1} max={100} value={pxPerCm} onChange={(e) => setPxPerCm(Math.max(1, +e.target.value || 10))} />
         </label>
       </div>
-      <button type="button" className="primary" disabled={busy} onClick={() => void run()}>
-        <Play size={13} /> {busy ? 'Tracking Arena…' : 'Run Arena Behavior (WASM)'}
-      </button>
+      <div className="row">
+        <button type="button" className="primary grow" disabled={busy} onClick={() => void run(false)}>
+          <Play size={13} /> {busy ? 'Tracking Arena…' : 'Run Arena Behavior (WASM)'}
+        </button>
+        <button type="button" className="secondary" disabled={busy} onClick={() => void run(true)}>
+          Run Synthetic Demo
+        </button>
+      </div>
       {usedDemo && (
-        <DemoInputBadge label="Synthetic overhead open-field video (drop .mp4/.webm/.avi for real behavior)" />
+        <DemoInputBadge label="DEMO (Synthetic): overhead open-field video (not measured from active image)" />
       )}
       {error && <small className="danger">{error}</small>}
       {result && (
@@ -450,10 +493,23 @@ export function CasaMotilityPanel({ v }: { v: Session }) {
   }, [d.fps])
   const [report, setReport] = useState<CasaReport | null>(null)
   const [demoLabel, setDemoLabel] = useState<string | null>(null)
+  const [downsampleNote, setDownsampleNote] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const mountedRef = useRef(true)
   const reqRef = useRef(0)
+
+  const effPx = effectivePixelSize(d, s)
+  const velUnit = effPx != null ? 'µm/s' : 'px/s'
+
+  useEffect(() => {
+    reqRef.current++
+    setReport(null)
+    setDemoLabel(null)
+    setDownsampleNote(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   useEffect(() => {
     mountedRef.current = true
@@ -469,12 +525,18 @@ export function CasaMotilityPanel({ v }: { v: Session }) {
     setBusy(true)
     try {
       const stack = activeTimeStackF32(d, s.z, ch, 96, 40)
+      const xyScale = Math.sqrt(stack.scaleX * stack.scaleY)
       const rep = await runCasaMotilityStackWasm(stack.frames, stack.frameCount, stack.width, stack.height, {
-        casa: { fps, pixel_size_um: effectivePixelSize(d, s) ?? 1.0, min_track_points: 3 },
+        casa: { fps, pixel_size_um: (effPx ?? 1.0) * xyScale, min_track_points: 3 },
         dark_objects: false,
       })
       if (!mountedRef.current || reqRef.current !== ticket) return
       setDemoLabel(stack.isDemo ? timeStackDemoLabel(stack.demoReason) : null)
+      setDownsampleNote(
+        stack.downsampled
+          ? `Downsampled ${stack.scaleX.toFixed(2)}x${stack.scaleY.toFixed(2)} (${stack.width}x${stack.height}); XY spacing scaled`
+          : null,
+      )
       setReport(rep)
     } catch (err) {
       if (mountedRef.current && reqRef.current === ticket) {
@@ -490,9 +552,13 @@ export function CasaMotilityPanel({ v }: { v: Session }) {
   return (
     <div className="stack" data-testid="casa-panel">
       <Slider name="FPS" min={10} max={120} step={5} value={fps} set={setFps} />
+      {effPx == null && (
+        <small className="amber">Uncalibrated image: velocities are reported in px/s (set scale via Line ROI for µm/s).</small>
+      )}
       <button type="button" className="primary" disabled={busy} onClick={() => void run()}>
         <Play size={13} /> {busy ? 'Computing CASA…' : 'Run CASA Motility (WASM)'}
       </button>
+      {downsampleNote && <DemoInputBadge label={downsampleNote} />}
       {demoLabel && <DemoInputBadge label={demoLabel} />}
       {error && <small className="danger">{error}</small>}
       {report && (
@@ -500,7 +566,7 @@ export function CasaMotilityPanel({ v }: { v: Session }) {
           items={[
             ['Tracks', String(report.track_count)],
             ['Motile / Prog', `${fmt(report.pct_motile, 0)}% / ${fmt(report.pct_progressive, 0)}%`],
-            ['VCL (µm/s)', fmt(report.mean_vcl_um_s, 1)],
+            [`VCL (${velUnit})`, fmt(report.mean_vcl_um_s, 1)],
             ['VSL / VAP', `${fmt(report.mean_vsl_um_s, 1)} / ${fmt(report.mean_vap_um_s, 1)}`],
           ]}
         />
@@ -521,8 +587,17 @@ export function FrangiVesselnessPanel({ v }: { v: Session }) {
   const [result, setResult] = useState<{ res: VesselnessWasmResult; z: number; ch: number } | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  useEffect(() => {
+    reqRef.current++
+    setResult(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     const runZ = s.z
@@ -540,11 +615,16 @@ export function FrangiVesselnessPanel({ v }: { v: Session }) {
         const plane = activePlaneF64(d, runZ, runCh)
         res = await runFrangiVesselness2dWasm(plane, d.width, d.height, { sigmas, polarity })
       }
+      if (reqRef.current !== ticket) return
       setResult({ res, z: runZ, ch: runCh })
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -613,68 +693,100 @@ export function DendriticSpinesPanel({ v }: { v: Session }) {
   const [usedDemo, setUsedDemo] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  const effPx = effectivePixelSize(d, s)
+
+  useEffect(() => {
+    reqRef.current++
+    setReport(null)
+    setUsedDemo(false)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   async function run(forceDemo = false) {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
-      const pxUm = effectivePixelSize(d, s) ?? 0.2
-      if (!forceDemo) {
-        const plane = activePlaneF32(d, s.z, ch)
-        // Compute mean + 0.8*SD foreground mask from active raw plane
-        let sum = 0
-        for (let i = 0; i < plane.length; i++) sum += plane[i]!
-        const mean = sum / Math.max(1, plane.length)
-        let vsum = 0
-        for (let i = 0; i < plane.length; i++) vsum += (plane[i]! - mean) ** 2
-        const thr = mean + 0.8 * Math.sqrt(vsum / Math.max(1, plane.length))
-        const activeMask = new Uint8Array(plane.length)
-        for (let i = 0; i < plane.length; i++) activeMask[i] = plane[i]! >= thr ? 1 : 0
-        const rep = await runDendriticSpinesWasm(activeMask, d.width, d.height, {
-          params: { pixel_size_um: pxUm },
+      if (forceDemo) {
+        const demo = buildDemoDendriteMask()
+        const rep = await runDendriticSpinesWasm(demo.mask, demo.width, demo.height, {
+          params: { pixel_size_um: effPx ?? 0.2 },
         })
-        if (rep.spine_count > 0) {
-          setUsedDemo(false)
-          setReport(rep)
-          return
-        }
+        if (reqRef.current !== ticket) return
+        setUsedDemo(true)
+        setReport(rep)
+        return
       }
-      const demo = buildDemoDendriteMask()
-      const rep = await runDendriticSpinesWasm(demo.mask, demo.width, demo.height, {
-        params: { pixel_size_um: pxUm },
+      const plane = activePlaneF32(d, s.z, ch)
+      // Compute mean + 0.8*SD foreground mask from active raw plane; never swap for a synthetic phantom when 0 spines are detected.
+      let sum = 0
+      for (let i = 0; i < plane.length; i++) sum += plane[i]!
+      const mean = sum / Math.max(1, plane.length)
+      let vsum = 0
+      for (let i = 0; i < plane.length; i++) vsum += (plane[i]! - mean) ** 2
+      const thr = mean + 0.8 * Math.sqrt(vsum / Math.max(1, plane.length))
+      const activeMask = new Uint8Array(plane.length)
+      for (let i = 0; i < plane.length; i++) activeMask[i] = plane[i]! >= thr ? 1 : 0
+      const rep = await runDendriticSpinesWasm(activeMask, d.width, d.height, {
+        params: { pixel_size_um: effPx ?? 1.0 },
       })
-      setUsedDemo(true)
+      if (reqRef.current !== ticket) return
+      setUsedDemo(false)
       setReport(rep)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
   return (
     <div className="stack" data-testid="spines-panel">
+      {effPx == null && !usedDemo && (
+        <small className="amber">Uncalibrated image: spine density is reported per 10 px (set scale via Line ROI for per 10 µm).</small>
+      )}
       <div className="row">
         <button type="button" className="primary grow" disabled={busy} onClick={() => void run(false)}>
           <Play size={13} /> {busy ? 'Typing Spines…' : 'Run Spine Typing (WASM)'}
         </button>
         <button type="button" className="secondary" disabled={busy} onClick={() => void run(true)}>
-          Demo
+          Run Synthetic Demo
         </button>
       </div>
       {usedDemo && (
-        <DemoInputBadge label="Synthetic dendrite + 4 canonical spine types (mushroom/stubby/thin/filopodia)" />
+        <DemoInputBadge label="DEMO (Synthetic): dendrite + 4 canonical spine types (not measured from active image)" />
       )}
       {error && <small className="danger">{error}</small>}
       {report && (
-        <MetricGrid
-          items={[
-            ['Total Spines', String(report.spine_count)],
-            ['Density / 10µm', fmt(report.density_per_10um, 2)],
-            ['Mushroom / Stubby', `${report.mushroom_count} / ${report.stubby_count}`],
-            ['Thin / Filopodia', `${report.thin_count} / ${report.filopodia_count}`],
-          ]}
-        />
+        <>
+          <MetricGrid
+            items={[
+              ['Total Spines', String(report.spine_count)],
+              [effPx != null || usedDemo ? 'Density / 10µm' : 'Density / 10px', fmt(report.density_per_10um, 2)],
+              ['Mushroom / Stubby', `${report.mushroom_count} / ${report.stubby_count}`],
+              ['Thin / Filopodia', `${report.thin_count} / ${report.filopodia_count}`],
+            ]}
+          />
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => {
+              download(
+                usedDemo ? 'pixelogy-spines-demo.json' : 'pixelogy-spines-report.json',
+                JSON.stringify({ synthetic: usedDemo, report }, null, 2),
+              )
+            }}
+          >
+            <Download size={13} /> Export Spines JSON
+          </button>
+        </>
       )}
     </div>
   )
@@ -686,21 +798,38 @@ export function CometAssayPanel({ v }: { v: Session }) {
   const [result, setResult] = useState<CometAssayWasmResult | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  const effPx = effectivePixelSize(d, s)
+  const lenUnit = effPx != null ? 'µm' : 'px'
+
+  useEffect(() => {
+    reqRef.current++
+    setResult(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
       const plane = activePlaneF32(d, s.z, ch)
       const res = await runCometAssayWasm(plane, d.width, d.height, {
-        pixel_size_um: effectivePixelSize(d, s) ?? 0.5,
+        pixel_size_um: effPx ?? 1.0,
         tail_direction: dir,
       })
+      if (reqRef.current !== ticket) return
       setResult(res)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -714,6 +843,9 @@ export function CometAssayPanel({ v }: { v: Session }) {
           <option value="left">← Left</option>
         </select>
       </label>
+      {effPx == null && (
+        <small className="amber">Uncalibrated image: tail length reported in px (set scale via Line ROI for µm).</small>
+      )}
       <button type="button" className="primary" disabled={busy} onClick={() => void run()}>
         <Play size={13} /> {busy ? 'Scoring Comets…' : 'Run Comet Assay (WASM)'}
       </button>
@@ -724,7 +856,7 @@ export function CometAssayPanel({ v }: { v: Session }) {
             ['Comets', String(result.report.comet_count)],
             ['% Tail DNA', `${fmt(result.report.cohort_summary?.tail_dna_pct.mean, 1)}%`],
             ['Olive Moment', fmt(result.report.cohort_summary?.olive_tail_moment.mean, 2)],
-            ['Tail Len (µm)', fmt(result.report.cohort_summary?.tail_length_um.mean, 1)],
+            [`Tail Len (${lenUnit})`, fmt(result.report.cohort_summary?.tail_length_um.mean, 1)],
           ]}
         />
       )}
@@ -743,8 +875,21 @@ export function EmSuitePanel({ v }: { v: Session }) {
   const [usedDemo, setUsedDemo] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
 
-  async function run() {
+  useEffect(() => {
+    reqRef.current++
+    setVesicles(null)
+    setFftRes(null)
+    setMitoRes(null)
+    setMyelinRes(null)
+    setUsedDemo(false)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
+
+  async function run(forceDemo = false) {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     setUsedDemo(false)
@@ -755,23 +900,31 @@ export function EmSuitePanel({ v }: { v: Session }) {
           nm_per_px: nmPerPx,
           dark_particles: false,
         })
+        if (reqRef.current !== ticket) return
         setVesicles(res)
       } else if (tool === 'fft') {
         const res = await runFftDSpacingWasm(plane, d.width, d.height, {
           nm_per_px: nmPerPx,
           apply_hann_window: true,
         })
+        if (reqRef.current !== ticket) return
         setFftRes(res)
       } else if (tool === 'mito') {
         const seg = await runSegmentationWasm(d.planes[s.z]![ch]!, d.width, d.height, {
           watershed: { min_area_px: 12, threshold_method: 'otsu' },
         })
+        if (reqRef.current !== ticket) return
         const res = await runEmMitochondriaWasm(seg.nucleiLabels, d.width, d.height, {
           params: { nm_per_px: nmPerPx },
         })
+        if (reqRef.current !== ticket) return
         setMitoRes(res)
       } else {
-        // Myelin g-ratio requires paired axon + myelin ring masks; build deterministic cross-section phantom
+        if (!forceDemo) {
+          throw Error(
+            'Myelin g-ratio requires paired axon and myelin segmentation masks. Load segmented masks or click Run Synthetic Demo.',
+          )
+        }
         const w = 96
         const h = 96
         const axon = new Uint32Array(w * h)
@@ -791,13 +944,18 @@ export function EmSuitePanel({ v }: { v: Session }) {
           }
         })
         const res = await runMyelinGRatioWasm(axon, myelin, w, h, { nm_per_px: nmPerPx * 20 })
+        if (reqRef.current !== ticket) return
         setUsedDemo(true)
         setMyelinRes(res)
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -819,6 +977,7 @@ export function EmSuitePanel({ v }: { v: Session }) {
             onClick={() => {
               setTool(id)
               setUsedDemo(false)
+              setError('')
             }}
           >
             {lbl}
@@ -826,10 +985,19 @@ export function EmSuitePanel({ v }: { v: Session }) {
         ))}
       </div>
       <Slider name="nm / px" min={0.1} max={20} step={0.1} value={nmPerPx} set={setNmPerPx} />
-      <button type="button" className="primary" disabled={busy} onClick={() => void run()}>
-        <Play size={13} /> {busy ? 'Running EM Engine…' : 'Run TEM / SEM Analysis (WASM)'}
-      </button>
-      {usedDemo && <DemoInputBadge label="Synthetic 3-fiber axon/myelin sheath cross-section mask" />}
+      <div className="row">
+        <button type="button" className="primary grow" disabled={busy} onClick={() => void run(false)}>
+          <Play size={13} /> {busy ? 'Running EM Engine…' : 'Run TEM / SEM Analysis (WASM)'}
+        </button>
+        {tool === 'myelin' && (
+          <button type="button" className="secondary" disabled={busy} onClick={() => void run(true)}>
+            Run Synthetic Demo
+          </button>
+        )}
+      </div>
+      {usedDemo && (
+        <DemoInputBadge label="DEMO (Synthetic): 3-fiber axon/myelin cross-section mask (not measured from active image)" />
+      )}
       {error && <small className="danger">{error}</small>}
       {tool === 'vesicles' && vesicles && (
         <MetricGrid
@@ -873,14 +1041,28 @@ export function EmSuitePanel({ v }: { v: Session }) {
         />
       )}
       {tool === 'myelin' && myelinRes && (
-        <MetricGrid
-          items={[
-            ['Fibers', String(myelinRes.fiber_count)],
-            ['Mean g-Ratio', fmt(myelinRes.mean_g_ratio, 3)],
-            ['Axon Ø (µm)', fmt(myelinRes.mean_axon_diameter_um, 2)],
-            ['Myelin (nm)', fmt(myelinRes.mean_myelin_thickness_nm, 1)],
-          ]}
-        />
+        <>
+          <MetricGrid
+            items={[
+              ['Fibers', String(myelinRes.fiber_count)],
+              ['Mean g-Ratio', fmt(myelinRes.mean_g_ratio, 3)],
+              ['Axon Ø (µm)', fmt(myelinRes.mean_axon_diameter_um, 2)],
+              ['Myelin (nm)', fmt(myelinRes.mean_myelin_thickness_nm, 1)],
+            ]}
+          />
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => {
+              download(
+                usedDemo ? 'pixelogy-myelin-demo.json' : 'pixelogy-myelin-report.json',
+                JSON.stringify({ synthetic: usedDemo, report: myelinRes }, null, 2),
+              )
+            }}
+          >
+            <Download size={13} /> Export Myelin JSON
+          </button>
+        </>
       )}
     </div>
   )
@@ -892,8 +1074,17 @@ export function PlantMorphologyPanel({ v }: { v: Session }) {
   const [result, setResult] = useState<PlantMorphologyWasmResult | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  useEffect(() => {
+    reqRef.current++
+    setResult(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
@@ -917,11 +1108,16 @@ export function PlantMorphologyPanel({ v }: { v: Session }) {
         leafHeight: leafRgb ? d.height : 0,
         params: { pixel_size_mm: pxMm, dark_roots: false },
       })
+      if (reqRef.current !== ticket) return
       setResult(res)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -966,8 +1162,21 @@ export function MicrofluidicsPanel({ v }: { v: Session }) {
   const [contact, setContact] = useState<ContactAngleReport | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  const effPx = effectivePixelSize(d, s)
+  const lenUnit = effPx != null ? 'µm' : 'px'
+
+  useEffect(() => {
+    reqRef.current++
+    setDroplets(null)
+    setContact(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
@@ -975,17 +1184,23 @@ export function MicrofluidicsPanel({ v }: { v: Session }) {
       if (sub === 'droplets') {
         const res = await runMicrofluidicDropletsWasm(plane, d.width, d.height, {
           cellChannel: d.names.length > 1 ? activePlaneF32(d, s.z, 1) : undefined,
-          params: { pixel_size_um: effectivePixelSize(d, s) ?? 1.0, dark_droplets: false },
+          params: { pixel_size_um: effPx ?? 1.0, dark_droplets: false },
         })
+        if (reqRef.current !== ticket) return
         setDroplets(res)
       } else {
         const res = await runContactAngleWasm(plane, d.width, d.height, { dark_drop: false })
+        if (reqRef.current !== ticket) return
         setContact(res)
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -999,6 +1214,9 @@ export function MicrofluidicsPanel({ v }: { v: Session }) {
           Contact Angle
         </button>
       </div>
+      {sub === 'droplets' && effPx == null && (
+        <small className="amber">Uncalibrated image: diameter reported in px (set scale via Line ROI for µm and pL volume).</small>
+      )}
       <button type="button" className="primary" disabled={busy} onClick={() => void run()}>
         <Play size={13} /> {busy ? 'Computing…' : sub === 'droplets' ? 'Quantify Droplets (WASM)' : 'Measure Contact Angle (WASM)'}
       </button>
@@ -1007,9 +1225,9 @@ export function MicrofluidicsPanel({ v }: { v: Session }) {
         <MetricGrid
           items={[
             ['Droplets', String(droplets.report.droplet_count)],
-            ['Mean Ø (µm)', fmt(droplets.report.mean_diameter_um, 1)],
+            [`Mean Ø (${lenUnit})`, fmt(droplets.report.mean_diameter_um, 1)],
             ['Diam CV%', `${fmt(droplets.report.diameter_cv_pct, 1)}%`],
-            ['Mean Vol (pL)', fmt(droplets.report.mean_volume_pl, 2)],
+            ['Mean Vol (pL)', effPx != null ? fmt(droplets.report.mean_volume_pl, 2) : 'Uncalibrated'],
           ]}
         />
       )}
@@ -1039,8 +1257,17 @@ export function IvisFluxPanel({ v }: { v: Session }) {
   const [report, setReport] = useState<IvisFluxReport | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  useEffect(() => {
+    reqRef.current++
+    setReport(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
@@ -1052,7 +1279,7 @@ export function IvisFluxPanel({ v }: { v: Session }) {
               id: `roi_${idx + 1}`,
               label: r.name || `${r.kind} ${idx + 1}`,
               is_background: Boolean(r.background),
-              geometry: { shape: 'rect', x: r.x, y: r.y, width: r.w, height: r.h },
+              geometry: roiToIvisGeometry(r),
             }))
           : [
               {
@@ -1088,11 +1315,16 @@ export function IvisFluxPanel({ v }: { v: Session }) {
         emission_geometry: 'isotropic4_pi',
         rois,
       })
+      if (reqRef.current !== ticket) return
       setReport(rep)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -1130,8 +1362,9 @@ export function IvisFluxPanel({ v }: { v: Session }) {
             type="button"
             className="secondary"
             onClick={() => {
-              download('pixelogy-ivis-flux-ruo.json', JSON.stringify(report.sigcurve_table, null, 2))
-              u.notify('Exported IVIS flux cohort table (RUO)')
+              const payload = buildIvisSigCurveHandoff(`${d.name} IVIS Flux (RUO)`, report)
+              download('pixelogy-ivis-flux-ruo.json', JSON.stringify(payload, null, 2))
+              u.notify('Exported IVIS flux cohort table (sigcurve-handoff-v1, RUO)')
             }}
           >
             <Upload size={13} /> Export Flux → SigCurve (RUO)
@@ -1143,16 +1376,31 @@ export function IvisFluxPanel({ v }: { v: Session }) {
 }
 
 export function MicroCtTumorPanel({ v }: { v: Session }) {
-  const { d, ch } = v
+  const { d, s, ch } = v
   const [sub, setSub] = useState<'bone' | 'tumor'>('bone')
   const [voxelUm, setVoxelUm] = useState(18)
   const [bone, setBone] = useState<MicroCtBoneReport | null>(null)
   const [tumor, setTumor] = useState<TumorVolume3dReport | null>(null)
   const [demoLabel, setDemoLabel] = useState<string | null>(null)
+  const [downsampleNote, setDownsampleNote] = useState<string | null>(null)
+  const [usedDemo, setUsedDemo] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
 
-  async function run() {
+  useEffect(() => {
+    reqRef.current++
+    setBone(null)
+    setTumor(null)
+    setDemoLabel(null)
+    setDownsampleNote(null)
+    setUsedDemo(false)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
+
+  async function run(forceDemo = false) {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
@@ -1162,32 +1410,46 @@ export function MicroCtTumorPanel({ v }: { v: Session }) {
       let h: number
       let depth: number
       let mask: Uint8Array
-      if (has3d) {
-        const stack = activeZStackF64(d, ch, 64)
-        vol = stack.volume
-        w = stack.width
-        h = stack.height
-        depth = stack.depth
-        const mean = vol.reduce((a, b) => a + b, 0) / Math.max(1, vol.length)
-        mask = Uint8Array.from(vol, (x) => (x > mean ? 1 : 0))
-        setDemoLabel(
-          sub === 'bone'
-            ? 'Default phantom HU calibration (0/1000 HU -> 0/800 mg HA/cm3; calibrate against your scanner phantom)'
-            : 'Auto-mean 3D tumor mask (voxel > volume mean; supply a segmented lesion mask for quantitative RECIST)',
-        )
-      } else {
+      let scaleX = 1
+      let scaleY = 1
+      let downsampled = false
+      let nextDemoLabel: string | null = null
+      if (forceDemo) {
         const demo = buildDemoMicroCtVolume()
         vol = demo.volumeHu
         w = demo.width
         h = demo.height
         depth = demo.depth
         mask = demo.tumorMask
-        setDemoLabel('Synthetic 32x32x24 HU trabecular/lesion volume (drop DICOM/NIfTI 3D scan)')
+        nextDemoLabel = 'DEMO (Synthetic): 32x32x24 HU trabecular/lesion volume (not measured from active image)'
+      } else {
+        if (!has3d) {
+          throw Error(
+            'Micro-CT/3D Tumor analysis requires a 3D stack with >= 6 slices. Load a DICOM/NIfTI 3D scan or click Run Synthetic Demo.',
+          )
+        }
+        const stack = activeZStackF64(d, ch, 64)
+        vol = stack.volume
+        w = stack.width
+        h = stack.height
+        depth = stack.depth
+        scaleX = stack.scaleX
+        scaleY = stack.scaleY
+        downsampled = stack.downsampled
+        const mean = vol.reduce((a, b) => a + b, 0) / Math.max(1, vol.length)
+        mask = Uint8Array.from(vol, (x) => (x > mean ? 1 : 0))
+        nextDemoLabel =
+          sub === 'bone'
+            ? 'Default phantom HU calibration (0/1000 HU -> 0/800 mg HA/cm3; calibrate against your scanner phantom)'
+            : 'Auto-mean 3D tumor mask (voxel > volume mean; supply a segmented lesion mask for quantitative RECIST)'
       }
+      const vx = voxelUm * scaleX
+      const vy = voxelUm * scaleY
+      const vz = voxelUm
       if (sub === 'bone') {
         const rep = await runMicroCtBoneWasm(vol, w, h, depth, {
           params: {
-            voxel_size_um: [voxelUm, voxelUm, voxelUm],
+            voxel_size_um: [vx, vy, vz],
             threshold_method: 'otsu',
             bmd_phantom_points: [
               { hu: 0, density_mg_ha_cm3: 0 },
@@ -1195,18 +1457,31 @@ export function MicroCtTumorPanel({ v }: { v: Session }) {
             ],
           },
         })
+        if (reqRef.current !== ticket) return
         setBone(rep)
       } else {
         const rep = await runTumorVolume3dWasm(vol, mask, w, h, depth, {
-          voxel_size_mm: [voxelUm / 1000, voxelUm / 1000, voxelUm / 1000],
+          voxel_size_mm: [vx / 1000, vy / 1000, vz / 1000],
           relative_necrosis_fraction: 0.25,
         })
+        if (reqRef.current !== ticket) return
         setTumor(rep)
       }
+      setUsedDemo(forceDemo)
+      setDemoLabel(nextDemoLabel)
+      setDownsampleNote(
+        downsampled
+          ? `Downsampled ${scaleX.toFixed(2)}x${scaleY.toFixed(2)} (${w}x${h}); XY voxel spacing scaled`
+          : null,
+      )
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -1220,6 +1495,8 @@ export function MicroCtTumorPanel({ v }: { v: Session }) {
           onClick={() => {
             setSub('bone')
             setDemoLabel(null)
+            setDownsampleNote(null)
+            setUsedDemo(false)
           }}
         >
           Micro-CT Bone
@@ -1230,16 +1507,24 @@ export function MicroCtTumorPanel({ v }: { v: Session }) {
           onClick={() => {
             setSub('tumor')
             setDemoLabel(null)
+            setDownsampleNote(null)
+            setUsedDemo(false)
           }}
         >
           3D Tumor / RECIST
         </button>
       </div>
       <Slider name="Voxel µm" min={5} max={100} value={voxelUm} set={setVoxelUm} />
-      <button type="button" className="primary" disabled={busy} onClick={() => void run()}>
-        <Play size={13} />{' '}
-        {busy ? 'Computing 3D Morphometry…' : sub === 'bone' ? 'Run Micro-CT Bone (WASM)' : 'Run 3D Tumor Volume (WASM)'}
-      </button>
+      <div className="row">
+        <button type="button" className="primary grow" disabled={busy} onClick={() => void run(false)}>
+          <Play size={13} />{' '}
+          {busy ? 'Computing 3D Morphometry…' : sub === 'bone' ? 'Run Micro-CT Bone (WASM)' : 'Run 3D Tumor Volume (WASM)'}
+        </button>
+        <button type="button" className="secondary" disabled={busy} onClick={() => void run(true)}>
+          Run Synthetic Demo
+        </button>
+      </div>
+      {downsampleNote && <DemoInputBadge label={downsampleNote} />}
       {demoLabel && <DemoInputBadge label={demoLabel} />}
       {error && <small className="danger">{error}</small>}
       {sub === 'bone' && bone && (
@@ -1255,7 +1540,12 @@ export function MicroCtTumorPanel({ v }: { v: Session }) {
           <button
             type="button"
             className="secondary"
-            onClick={() => download('pixelogy-microct-bone-ruo.json', JSON.stringify(bone, null, 2))}
+            onClick={() =>
+              download(
+                usedDemo ? 'pixelogy-microct-bone-demo.json' : 'pixelogy-microct-bone-ruo.json',
+                JSON.stringify({ synthetic: usedDemo, report: bone }, null, 2),
+              )
+            }
           >
             <Download size={13} /> Export Bone Morphometry (RUO)
           </button>
@@ -1274,7 +1564,12 @@ export function MicroCtTumorPanel({ v }: { v: Session }) {
           <button
             type="button"
             className="secondary"
-            onClick={() => download('pixelogy-tumor-3d-ruo.json', JSON.stringify(tumor, null, 2))}
+            onClick={() =>
+              download(
+                usedDemo ? 'pixelogy-tumor-3d-demo.json' : 'pixelogy-tumor-3d-ruo.json',
+                JSON.stringify({ synthetic: usedDemo, report: tumor }, null, 2),
+              )
+            }
           >
             <Download size={13} /> Export 3D Tumor Report (RUO)
           </button>

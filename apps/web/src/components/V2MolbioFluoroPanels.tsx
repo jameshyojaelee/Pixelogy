@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   runAnalyze2dPageDigeWasm,
   runAnalyzeCytokineArrayWasm,
@@ -43,6 +43,9 @@ import {
   buildDemoFlimData,
   buildDemoFrapTraces,
   buildDemoSmlmCoords,
+  buildEmsaSigCurveHandoff,
+  buildFrapSigCurveHandoff,
+  rasterizeRoiMask,
 } from '../lib/v2-assays'
 import { Slider } from './Range'
 import { DemoInputBadge, MetricGrid, MiniSvgCurve, RuoBanner } from './V2AssayChrome'
@@ -61,8 +64,17 @@ export function EmsaPanel({ v }: { v: Session }) {
   const [result, setResult] = useState<EmsaResult | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  useEffect(() => {
+    reqRef.current++
+    setResult(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
@@ -77,12 +89,17 @@ export function EmsaPanel({ v }: { v: Session }) {
         polarity: 'auto',
         constrain_bounds: constrain,
       })
+      if (reqRef.current !== ticket) return
       setResult(res)
       u.notify(`EMSA Hill fit complete: Kd = ${fmt(res.fit.kd, 2)} nM (R² ${res.fit.r_squared.toFixed(3)})`)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -122,24 +139,9 @@ export function EmsaPanel({ v }: { v: Session }) {
             type="button"
             className="secondary"
             onClick={() => {
-              download(
-                'pixelogy-emsa-sigcurve.json',
-                JSON.stringify(
-                  {
-                    protocol: 'sigcurve-xy-v1',
-                    sourceApp: 'Pixelogy',
-                    assay: 'EMSA',
-                    kd_nM: result.fit.kd,
-                    hill_n: result.fit.hill_n,
-                    r_squared: result.fit.r_squared,
-                    dose_nM: result.sigcurve_dose_nm,
-                    bound_fraction: result.sigcurve_response,
-                  },
-                  null,
-                  2,
-                ),
-              )
-              u.notify('Exported EMSA dose–response table for SigCurve')
+              const payload = buildEmsaSigCurveHandoff(`${d.name} EMSA`, result)
+              download('pixelogy-emsa-sigcurve.json', JSON.stringify(payload, null, 2))
+              u.notify('Exported EMSA dose-response table (sigcurve-handoff-v1)')
             }}
           >
             <Upload size={13} /> Export Kd Table → SigCurve
@@ -159,6 +161,15 @@ export function DigePanel({ v }: { v: Session }) {
   const [usedSelfCompare, setUsedSelfCompare] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  useEffect(() => {
+    reqRef.current++
+    setResult(null)
+    setUsedSelfCompare(false)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   async function pickTestGel(file: File) {
     try {
@@ -174,20 +185,20 @@ export function DigePanel({ v }: { v: Session }) {
   }
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
       const refPixels = activePlaneF64(d, s.z, ch)
       let testPixels: Float64Array
+      let selfCompare = false
       if (testGel) {
         testPixels = testGel.pixels
-        setUsedSelfCompare(false)
       } else {
         // Use active Ch2 if multi-channel, else 2px shifted copy of active gel (clearly labeled)
         if (d.names.length >= 2) {
           const otherCh = ch === 0 ? 1 : 0
           testPixels = activePlaneF64(d, s.z, otherCh)
-          setUsedSelfCompare(false)
         } else {
           testPixels = new Float64Array(refPixels.length)
           for (let y = 0; y < d.height; y++) {
@@ -197,7 +208,7 @@ export function DigePanel({ v }: { v: Session }) {
               testPixels[y * d.width + x] = refPixels[sy * d.width + sx]! * 1.1
             }
           }
-          setUsedSelfCompare(true)
+          selfCompare = true
         }
       }
       const res = await runAnalyze2dPageDigeWasm(refPixels, testPixels, d.width, d.height, {
@@ -207,11 +218,17 @@ export function DigePanel({ v }: { v: Session }) {
           alignment_mode: 'auto_affine',
         },
       })
+      if (reqRef.current !== ticket) return
+      setUsedSelfCompare(selfCompare)
       setResult(res)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -266,8 +283,17 @@ export function CytokineArrayPanel({ v }: { v: Session }) {
   const [result, setResult] = useState<CytokineArrayResult | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  useEffect(() => {
+    reqRef.current++
+    setResult(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
@@ -283,11 +309,16 @@ export function CytokineArrayPanel({ v }: { v: Session }) {
         ],
         polarity: 'auto',
       })
+      if (reqRef.current !== ticket) return
       setResult(res)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -351,8 +382,17 @@ export function TlcPanel({ v }: { v: Session }) {
   const [result, setResult] = useState<TlcResult | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  useEffect(() => {
+    reqRef.current++
+    setResult(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
@@ -362,11 +402,16 @@ export function TlcPanel({ v }: { v: Session }) {
         min_snr: minSnr,
         polarity: 'auto',
       })
+      if (reqRef.current !== ticket) return
       setResult(res)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -433,20 +478,43 @@ export function DeconvPanel({ v }: { v: Session }) {
   const [sigmaPx, setSigmaPx] = useState(1.4)
   const [na, setNa] = useState(1.4)
   const [boundary, setBoundary] = useState<BoundaryMode>('reflective')
-  const [result, setResult] = useState<{ res: DeconvWasmResult; z: number; ch: number } | null>(null)
+  const [result, setResult] = useState<{
+    res: DeconvWasmResult
+    z: number
+    ch: number
+    downsampleNote?: string
+  } | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  useEffect(() => {
+    reqRef.current++
+    setResult(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     const runZ = s.z
     const runCh = ch
     try {
-      const pxUm = effectivePixelSize(d, s) ?? 0.1
+      const effPx = effectivePixelSize(d, s)
       let res: DeconvWasmResult
+      let downsampleNote: string | undefined
       if (is3d && psfKind !== 'gaussian2d') {
         const stack = activeZStackF64(d, runCh, 128)
+        if (stack.downsampled) {
+          downsampleNote = `Downsampled ${stack.scaleX.toFixed(2)}x${stack.scaleY.toFixed(2)} (${stack.width}x${stack.height}); XY spacing scaled`
+        }
+        if (psfKind === 'gibson_lanni3d' && effPx == null) {
+          throw Error(
+            'Gibson-Lanni 3D PSF requires calibrated pixel size (set scale via Line ROI) or switch to Gaussian PSF.',
+          )
+        }
         const psf: PsfSpec =
           psfKind === 'gibson_lanni3d'
             ? {
@@ -458,17 +526,17 @@ export function DeconvPanel({ v }: { v: Session }) {
                 wavelength_nm: 520,
                 ni: 1.515,
                 ns: 1.33,
-                dx_um: pxUm,
-                dy_um: pxUm,
-                dz_um: pxUm * 2.5,
+                dx_um: effPx! * stack.scaleX,
+                dy_um: effPx! * stack.scaleY,
+                dz_um: effPx! * 2.5,
               }
             : {
                 kind: 'gaussian3d',
                 size_x: 7,
                 size_y: 7,
                 size_z: 5,
-                sigma_x: sigmaPx,
-                sigma_y: sigmaPx,
+                sigma_x: Math.max(0.25, sigmaPx / stack.scaleX),
+                sigma_y: Math.max(0.25, sigmaPx / stack.scaleY),
                 sigma_z: 1.0,
               }
         res = await runDeconv3dWasm(stack.volume, stack.width, stack.height, stack.depth, psf, {
@@ -486,14 +554,19 @@ export function DeconvPanel({ v }: { v: Session }) {
           { iterations, tv_lambda: tvLambda, boundary },
         )
       }
-      setResult({ res, z: runZ, ch: runCh })
+      if (reqRef.current !== ticket) return
+      setResult({ res, z: runZ, ch: runCh, downsampleNote })
       u.notify(
         `RL Deconv complete (${res.report.iterations_run} iters · ${res.report.sharpening_ratio.toFixed(2)}× sharpening)`,
       )
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -545,6 +618,7 @@ export function DeconvPanel({ v }: { v: Session }) {
         <Play size={13} /> {busy ? 'Deconvolving WASM…' : 'Run RL Deconvolution (WASM)'}
       </button>
       {error && <small className="danger">{error}</small>}
+      {result?.downsampleNote && <DemoInputBadge label={result.downsampleNote} />}
       {result && (
         <>
           <MetricGrid
@@ -588,26 +662,53 @@ export function Objects3dPanel({ v }: { v: Session }) {
   const [watershed, setWatershed] = useState(true)
   const [minVoxels, setMinVoxels] = useState(12)
   const [result, setResult] = useState<Objects3dWasmResult | null>(null)
+  const [downsampleNote, setDownsampleNote] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  const effPx = effectivePixelSize(d, s)
+  const volUnit = effPx != null ? 'µm³' : 'px³'
+  const areaUnit = effPx != null ? 'µm²' : 'px²'
+  const colUnit = effPx != null ? 'um' : 'px'
+
+  useEffect(() => {
+    reqRef.current++
+    setResult(null)
+    setDownsampleNote(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch, effPx])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
       const stack = activeZStackF64(d, ch, 128)
-      const px = effectivePixelSize(d, s) ?? 1.0
+      const basePx = effPx ?? 1.0
+      const dz = effPx != null ? effPx * 2.0 : 1.0
       const res = await runSegmentObjects3dWasm(stack.volume, stack.width, stack.height, stack.depth, {
-        voxel_size_um: [px, px, px * 2.0],
+        voxel_size_um: [basePx * stack.scaleX, basePx * stack.scaleY, dz],
         threshold_method: method,
         use_watershed: watershed,
         min_voxel_count: minVoxels,
       })
+      if (reqRef.current !== ticket) return
+      setDownsampleNote(
+        stack.downsampled
+          ? `Downsampled ${stack.scaleX.toFixed(2)}x${stack.scaleY.toFixed(2)} (${stack.width}x${stack.height}); XY voxel spacing scaled`
+          : null,
+      )
       setResult(res)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -627,9 +728,13 @@ export function Objects3dPanel({ v }: { v: Session }) {
         3D Watershed split
         <input type="checkbox" checked={watershed} onChange={(e) => setWatershed(e.target.checked)} />
       </label>
+      {effPx == null && (
+        <small className="amber">Uncalibrated stack: volumes and areas are reported in pixel/voxel units (set scale via Line ROI for µm³).</small>
+      )}
       <button type="button" className="primary" disabled={busy} onClick={() => void run()}>
         <Play size={13} /> {busy ? 'Segmenting 3D Volume…' : 'Segment 3D Objects (WASM)'}
       </button>
+      {downsampleNote && <DemoInputBadge label={downsampleNote} />}
       {error && <small className="danger">{error}</small>}
       {result && (
         <>
@@ -638,7 +743,7 @@ export function Objects3dPanel({ v }: { v: Session }) {
               ['3D Objects', String(result.report.object_count)],
               ['Threshold', fmt(result.report.threshold_used, 1)],
               [
-                'Mean Vol (µm³)',
+                `Mean Vol (${volUnit})`,
                 fmt(
                   result.report.objects.length
                     ? result.report.objects.reduce((a, o) => a + o.volume_um3, 0) /
@@ -665,8 +770,8 @@ export function Objects3dPanel({ v }: { v: Session }) {
                 <thead>
                   <tr>
                     <th>ID</th>
-                    <th>Vol µm³</th>
-                    <th>Surf µm²</th>
+                    <th>Vol {volUnit}</th>
+                    <th>Surf {areaUnit}</th>
                     <th>Spher.</th>
                   </tr>
                 </thead>
@@ -688,7 +793,7 @@ export function Objects3dPanel({ v }: { v: Session }) {
                   download(
                     'pixelogy-3d-objects.tsv',
                     [
-                      'LabelID\tVoxels\tVolume_um3\tSurfaceArea_um2\tSphericity\tEquivDiam_um\tElongation',
+                      `LabelID\tVoxels\tVolume_${colUnit}3\tSurfaceArea_${colUnit}2\tSphericity\tEquivDiam_${colUnit}\tElongation`,
                       ...result.report.objects.map((o) =>
                         [
                           o.label_id,
@@ -721,65 +826,97 @@ export function FrapPanel({ v }: { v: Session }) {
   const [usedDemo, setUsedDemo] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
 
-  async function run() {
+  useEffect(() => {
+    reqRef.current++
+    setReport(null)
+    setUsedDemo(false)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
+
+  async function run(forceDemo = false) {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
-      const tps = d.timepoints
-      if (tps && tps.length >= 10) {
-        const nFrames = Math.min(tps.length, 60)
-        const w = d.width
-        const h = d.height
-        const flat = new Float32Array(nFrames * w * h)
-        const dtS = (d.dtHours ?? 1 / 3600) * 3600
-        const timeS = new Float64Array(nFrames)
-        for (let t = 0; t < nFrames; t++) {
-          timeS[t] = t * dtS
-          const plane = tps[t]![clamp(s.z, 0, tps[t]!.length - 1)]![ch]!
-          flat.set(plane, t * w * h)
-        }
-        const mask = new Uint8Array(w * h)
-        const cx = Math.floor(w / 2)
-        const cy = Math.floor(h / 2)
-        const rad = Math.max(4, Math.floor(Math.min(w, h) * 0.1))
-        for (let y = cy - rad; y <= cy + rad; y++) {
-          for (let x = cx - rad; x <= cx + rad; x++) {
-            if (y >= 0 && y < h && x >= 0 && x < w && (x - cx) ** 2 + (y - cy) ** 2 <= rad * rad) {
-              mask[y * w + x] = 1
-            }
-          }
-        }
-        const rep = await runFrapStackWasm(flat, nFrames, w, h, timeS, mask, {
-          params: { bleach_frame_idx: clamp(bleachIdx, 1, nFrames - 4) },
-        })
-        setUsedDemo(false)
-        setReport(rep)
-      } else {
+      if (forceDemo) {
         const demo = buildDemoFrapTraces()
         const rep = await runFrapTracesWasm(demo.timeS, demo.bleach, {
           reference: demo.reference,
           background: demo.background,
           params: { bleach_frame_idx: bleachIdx, full_scale_normalize: true },
         })
+        if (reqRef.current !== ticket) return
         setUsedDemo(true)
         setReport(rep)
+        return
       }
+      const tps = d.timepoints
+      if (!tps || tps.length < 10) {
+        throw Error(
+          'FRAP stack analysis requires a time-lapse with >= 10 frames. Load a FRAP time-lapse or click Run Synthetic Demo.',
+        )
+      }
+      const selectedRoi = s.rois[v.selected]
+      const bleachRoi =
+        selectedRoi && selectedRoi.kind !== 'Line' && !selectedRoi.background
+          ? selectedRoi
+          : s.rois.find((r) => r.kind !== 'Line' && !r.background)
+      if (!bleachRoi) {
+        throw Error(
+          'Draw or select a bleach ROI on the canvas first (no hardcoded center circle is substituted).',
+        )
+      }
+      const nFrames = Math.min(tps.length, 60)
+      const w = d.width
+      const h = d.height
+      const flat = new Float32Array(nFrames * w * h)
+      const dtS = (d.dtHours ?? 1 / 3600) * 3600
+      const timeS = new Float64Array(nFrames)
+      for (let t = 0; t < nFrames; t++) {
+        timeS[t] = t * dtS
+        const plane = tps[t]![clamp(s.z, 0, tps[t]!.length - 1)]![ch]!
+        flat.set(plane, t * w * h)
+      }
+      const bleachMask = rasterizeRoiMask(bleachRoi, w, h)
+      if (!bleachMask.some((px) => px > 0)) {
+        throw Error('Selected bleach ROI covers 0 pixels inside the image.')
+      }
+      const bgRoi = s.rois.find((r) => r.kind !== 'Line' && r.background)
+      const bgMask = bgRoi ? rasterizeRoiMask(bgRoi, w, h) : undefined
+      const rep = await runFrapStackWasm(flat, nFrames, w, h, timeS, bleachMask, {
+        backgroundMask: bgMask,
+        params: { bleach_frame_idx: clamp(bleachIdx, 1, nFrames - 4) },
+      })
+      if (reqRef.current !== ticket) return
+      setUsedDemo(false)
+      setReport(rep)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
   return (
     <div className="stack" data-testid="frap-panel">
       <Slider name="Bleach frame" min={1} max={12} value={bleachIdx} set={setBleachIdx} />
-      <button type="button" className="primary" disabled={busy} onClick={() => void run()}>
-        <Play size={13} /> {busy ? 'Fitting FRAP Recovery…' : 'Run FRAP Recovery Fit (WASM)'}
-      </button>
+      <div className="row">
+        <button type="button" className="primary grow" disabled={busy} onClick={() => void run(false)}>
+          <Play size={13} /> {busy ? 'Fitting FRAP Recovery…' : 'Run FRAP Recovery Fit (WASM)'}
+        </button>
+        <button type="button" className="secondary" disabled={busy} onClick={() => void run(true)}>
+          Run Synthetic Demo
+        </button>
+      </div>
       {usedDemo && (
-        <DemoInputBadge label="Deterministic Phair FRAP recovery trace (load ≥10-frame time-lapse for stack FRAP)" />
+        <DemoInputBadge label="DEMO (Synthetic): Phair FRAP recovery trace (not measured from active image)" />
       )}
       {error && <small className="danger">{error}</small>}
       {report && (
@@ -804,8 +941,11 @@ export function FrapPanel({ v }: { v: Session }) {
             type="button"
             className="secondary"
             onClick={() => {
-              download('pixelogy-frap-sigcurve.json', JSON.stringify(report.sigcurve_table, null, 2))
-              u.notify('Exported FRAP recovery curve to SigCurve JSON')
+              const title = usedDemo ? `${d.name} FRAP (Synthetic Demo)` : `${d.name} FRAP`
+              const envelope = buildFrapSigCurveHandoff(title, report)
+              const payload = usedDemo ? { ...envelope, synthetic: true } : envelope
+              download('pixelogy-frap-sigcurve.json', JSON.stringify(payload, null, 2))
+              u.notify('Exported FRAP recovery curve (sigcurve-handoff-v1)')
             }}
           >
             <Upload size={13} /> Export → SigCurve JSON
@@ -825,29 +965,46 @@ export function FishPanel({ v }: { v: Session }) {
   const [report, setReport] = useState<FishDotsReport | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  const effPx = effectivePixelSize(d, s)
+
+  useEffect(() => {
+    reqRef.current++
+    setReport(null)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, v.ch])
 
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
-      const pxUm = effectivePixelSize(d, s) ?? 0.325
+      const pxScale = effPx ?? 1.0
       const slice = d.planes[s.z] ?? d.planes[0]!
       const nucPlane = slice[clamp(nucCh, 0, slice.length - 1)]!
       const seg = await runSegmentationWasm(nucPlane, d.width, d.height, {
-        pixel_size_um: pxUm,
+        pixel_size_um: pxScale,
         watershed: { min_area_px: 10, threshold_method: 'otsu' },
       })
+      if (reqRef.current !== ticket) return
       const p1 = activePlaneF32(d, s.z, clamp(probe1Ch, 0, slice.length - 1))
       const p2 = probe2Ch >= 0 && probe2Ch < slice.length ? activePlaneF32(d, s.z, probe2Ch) : undefined
       const rep = await runFishDotsWasm(seg.nucleiLabels, p1, d.width, d.height, {
         secondaryProbe: p2,
-        params: { pixel_size_um: pxUm, min_snr: minSnr },
+        params: { pixel_size_um: pxScale, min_snr: minSnr },
       })
+      if (reqRef.current !== ticket) return
       setReport(rep)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -925,10 +1082,22 @@ export function FlimPanel() {
   const [freqMhz, setFreqMhz] = useState(80)
   const [phasor, setPhasor] = useState<FlimPhasorWasmResult | null>(null)
   const [decay, setDecay] = useState<FlimDecayReport | null>(null)
+  const [usedDemo, setUsedDemo] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
 
-  async function run() {
+  async function runReal() {
+    setError(
+      'No TCSPC FLIM time-bin decay stack loaded on the active image. Load a TCSPC lifetime stack or click Run Synthetic Demo.',
+    )
+    setPhasor(null)
+    setDecay(null)
+    setUsedDemo(false)
+  }
+
+  async function runSyntheticDemo() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
@@ -939,22 +1108,40 @@ export function FlimPanel() {
         }),
         runFlimDecayWasm(demo.timeNs, demo.counts, { weighting: 'poisson' }),
       ])
+      if (reqRef.current !== ticket) return
+      setUsedDemo(true)
       setPhasor(ph)
       setDecay(dec)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
   return (
     <div className="stack" data-testid="flim-panel">
       <Slider name="Laser MHz" min={20} max={120} step={10} value={freqMhz} set={setFreqMhz} />
-      <button type="button" className="primary" disabled={busy} onClick={() => void run()}>
-        <Play size={13} /> {busy ? 'Computing Phasor…' : 'Run FLIM Phasor & Decay (WASM)'}
-      </button>
-      {phasor && <DemoInputBadge label="Deterministic 2-component TCSPC stack (1.2 ns + 3.8 ns)" />}
+      <div className="row">
+        <button type="button" className="primary grow" disabled={busy} onClick={() => void runReal()}>
+          <Play size={13} /> Run FLIM Phasor &amp; Decay (WASM)
+        </button>
+        <button
+          type="button"
+          className="secondary"
+          disabled={busy}
+          onClick={() => void runSyntheticDemo()}
+        >
+          Run Synthetic Demo
+        </button>
+      </div>
+      {usedDemo && phasor && (
+        <DemoInputBadge label="DEMO (Synthetic): 2-component TCSPC stack (1.2 ns + 3.8 ns)" />
+      )}
       {error && <small className="danger">{error}</small>}
       {phasor && decay && (
         <>
@@ -1004,6 +1191,18 @@ export function FlimPanel() {
               </text>
             </svg>
           </div>
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => {
+              download(
+                usedDemo ? 'pixelogy-flim-demo.json' : 'pixelogy-flim-report.json',
+                JSON.stringify({ synthetic: usedDemo, phasor: phasor.report, decay }, null, 2),
+              )
+            }}
+          >
+            <Download size={13} /> Export FLIM JSON
+          </button>
         </>
       )}
     </div>
@@ -1019,44 +1218,67 @@ export function SmlmPanel({ v }: { v: Session }) {
   const [usedDemo, setUsedDemo] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
+
+  useEffect(() => {
+    reqRef.current++
+    setDbscan(null)
+    setFrc(null)
+    setUsedDemo(false)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, ch])
 
   async function run(forceDemo = false) {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
       let xNm: Float64Array
       let yNm: Float64Array
-      let demoFlag = forceDemo
-      if (!forceDemo) {
-        const pxNm = (effectivePixelSize(d, s) ?? 0.1) * 1000
-        const plane = activePlaneF32(d, s.z, ch)
-        const pts = await runDetectPunctaWasm(plane, d.width, d.height, { min_snr: 3.0 })
-        if (pts.length >= 40) {
-          xNm = Float64Array.from(pts.map((p) => p.x * pxNm))
-          yNm = Float64Array.from(pts.map((p) => p.y * pxNm))
-          demoFlag = false
-        } else {
-          const demo = buildDemoSmlmCoords()
-          xNm = demo.xNm
-          yNm = demo.yNm
-          demoFlag = true
-        }
-      } else {
+      if (forceDemo) {
         const demo = buildDemoSmlmCoords()
         xNm = demo.xNm
         yNm = demo.yNm
+      } else {
+        const effPx = effectivePixelSize(d, s)
+        if (effPx == null) {
+          throw Error(
+            'SMLM DBSCAN/FRC requires calibrated pixel size (set scale via Line ROI to convert px to nm) or click Run Synthetic Demo.',
+          )
+        }
+        const pxNm = effPx * 1000
+        const plane = activePlaneF32(d, s.z, ch)
+        const pts = await runDetectPunctaWasm(plane, d.width, d.height, { min_snr: 3.0 })
+        if (reqRef.current !== ticket) return
+        if (pts.length < minPts) {
+          setUsedDemo(false)
+          setDbscan(null)
+          setFrc(null)
+          setError(
+            `Detected ${pts.length} localizations on active image (minimum ${minPts} required for clustering; no synthetic fallback substituted).`,
+          )
+          return
+        }
+        xNm = Float64Array.from(pts.map((p) => p.x * pxNm))
+        yNm = Float64Array.from(pts.map((p) => p.y * pxNm))
       }
       const [db, fr] = await Promise.all([
         runSmlmDbscanWasm(xNm, yNm, { params: { eps_nm: epsNm, min_pts: minPts } }),
         runSmlmFrcWasm(xNm, yNm, { pixel_size_nm: 15, threshold: 1 / 7, seed: 42 }),
       ])
-      setUsedDemo(demoFlag)
+      if (reqRef.current !== ticket) return
+      setUsedDemo(forceDemo)
       setDbscan(db)
       setFrc(fr)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -1064,11 +1286,16 @@ export function SmlmPanel({ v }: { v: Session }) {
     <div className="stack" data-testid="smlm-panel">
       <Slider name="DBSCAN ε (nm)" min={15} max={250} step={5} value={epsNm} set={setEpsNm} />
       <Slider name="Min pts" min={3} max={30} value={minPts} set={setMinPts} />
-      <button type="button" className="primary" disabled={busy} onClick={() => void run(false)}>
-        <Play size={13} /> {busy ? 'Clustering SMLM…' : 'Run DBSCAN & FRC (WASM)'}
-      </button>
+      <div className="row">
+        <button type="button" className="primary grow" disabled={busy} onClick={() => void run(false)}>
+          <Play size={13} /> {busy ? 'Clustering SMLM…' : 'Run DBSCAN & FRC (WASM)'}
+        </button>
+        <button type="button" className="secondary" disabled={busy} onClick={() => void run(true)}>
+          Run Synthetic Demo
+        </button>
+      </div>
       {usedDemo && (
-        <DemoInputBadge label="Deterministic STORM/PALM nanocluster localizations (nm)" />
+        <DemoInputBadge label="DEMO (Synthetic): STORM/PALM nanocluster localizations (nm)" />
       )}
       {error && <small className="danger">{error}</small>}
       {dbscan && frc && (
@@ -1091,6 +1318,18 @@ export function SmlmPanel({ v }: { v: Session }) {
               ariaLabel="SMLM FRC resolution curve"
             />
           )}
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => {
+              download(
+                usedDemo ? 'pixelogy-smlm-demo.json' : 'pixelogy-smlm-report.json',
+                JSON.stringify({ synthetic: usedDemo, dbscan: dbscan.report, frc }, null, 2),
+              )
+            }}
+          >
+            <Download size={13} /> Export SMLM JSON
+          </button>
         </>
       )}
     </div>

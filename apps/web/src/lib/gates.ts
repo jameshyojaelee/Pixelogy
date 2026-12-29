@@ -225,15 +225,92 @@ export function useGates(d:Dataset,s:Stage,snap?:WasmAnalysisSnapshot){
   return {gate,gateTreeResults,activeGateNode,effectivePositive,ratios,selectedId,inspect,fluorescence,colonies,wasmSnap}
 }
 
-export function exportGated(d:Dataset,s:Stage,gate:Gate,fcs:boolean,overrideIds?:Set<number>,prefix='gated-cells'){
-  const effPx=effectivePixelSize(d,s)
-  const unit=effPx?'um':'px'
-  const ids=overrideIds ?? gate.positive
-  const columns=['CellID','X_'+unit,'Y_'+unit,'Area_'+unit+'2','NuclearArea_'+unit+'2','Circularity','Mean_C'+(s.signal+1),['Mean','Nucleus','Circularity','NC'][features.indexOf(s.gateFeature)]+'_GateValue','Threshold']
-  const rows=gate.rows.filter(r=>ids.has(r.cell.cell_id)).map(({cell:c,marker,value})=>[c.cell_id,c.centroid_x_um,c.centroid_y_um,c.area_um2,c.nucleus_area_um2,c.circularity,marker,value??0,gate.cut])
-  if(!rows.length) return
-  if(!fcs)return download(prefix+'.tsv',[columns,...rows].map(row=>row.join('\t')).join('\n'))
-  const {bytes}=writeFcsBinary({fcsVersion:'3.1',delimiter:'|',parameters:columns.map(shortName=>({shortName,displayName:shortName})),events:Float32Array.from(rows.flat()),
-    provenance:effPx&&d.sha256?{imageId:'source-'+d.sha256.slice(0,12),imageSha256:d.sha256,pixelSizeUm:effPx,widthUm:d.width*effPx,heightUm:d.height*effPx}:undefined})
-  download(prefix+'.fcs',new Blob([bytes.slice().buffer]))
+export function buildGatedExportTable(
+  d: Dataset,
+  s: Stage,
+  gate: Gate,
+  overrideIds?: Set<number>,
+  activeNode?: GateTreeNodeResult,
+  ratios?: Map<number, number>,
+): { columns: string[]; rows: number[][] } {
+  const effPx = effectivePixelSize(d, s)
+  const unit = effPx ? 'um' : 'px'
+  const ids = activeNode?.positive ?? overrideIds ?? gate.positive
+  const chIdx = activeNode
+    ? clamp(activeNode.node.channel, 0, Math.max(0, d.names.length - 1))
+    : clamp(s.signal, 0, Math.max(0, d.names.length - 1))
+  const chName = d.names[chIdx] ?? d.names[0] ?? ''
+  const feature = activeNode ? activeNode.node.feature : s.gateFeature
+  const cut = activeNode ? activeNode.cut : gate.cut
+  const featShort = ['Mean', 'Nucleus', 'Circularity', 'NC'][features.indexOf(feature)] ?? 'Gate'
+  const columns = [
+    'CellID',
+    'X_' + unit,
+    'Y_' + unit,
+    'Area_' + unit + '2',
+    'NuclearArea_' + unit + '2',
+    'Circularity',
+    'Mean_C' + (chIdx + 1),
+    featShort + '_GateValue',
+    'Threshold',
+  ]
+  const rows = gate.rows
+    .filter((r) => ids.has(r.cell.cell_id))
+    .map(({ cell: c, marker, value }) => {
+      const chMarker = activeNode ? c.intensities[chName]?.whole_cell.mean : marker
+      const gateValue = activeNode
+        ? feature === features[0]
+          ? chMarker
+          : feature === features[1]
+            ? c.nucleus_area_um2
+            : feature === features[2]
+              ? c.circularity
+              : ratios?.get(c.cell_id)
+        : value
+      return [
+        c.cell_id,
+        c.centroid_x_um,
+        c.centroid_y_um,
+        c.area_um2,
+        c.nucleus_area_um2,
+        c.circularity,
+        chMarker ?? 0,
+        gateValue ?? 0,
+        cut,
+      ]
+    })
+  return { columns, rows }
+}
+
+export function exportGated(
+  d: Dataset,
+  s: Stage,
+  gate: Gate,
+  fcs: boolean,
+  overrideIds?: Set<number>,
+  prefix = 'gated-cells',
+  activeNode?: GateTreeNodeResult,
+  ratios?: Map<number, number>,
+) {
+  const effPx = effectivePixelSize(d, s)
+  const { columns, rows } = buildGatedExportTable(d, s, gate, overrideIds, activeNode, ratios)
+  if (!rows.length) return
+  if (!fcs) return download(prefix + '.tsv', [columns, ...rows].map((row) => row.join('\t')).join('\n'))
+  const { bytes } = writeFcsBinary({
+    fcsVersion: '3.1',
+    delimiter: '|',
+    parameters: columns.map((shortName) => ({ shortName, displayName: shortName })),
+    events: Float32Array.from(rows.flat()),
+    provenance:
+      effPx && d.sha256
+        ? {
+            imageId: 'source-' + d.sha256.slice(0, 12),
+            imageSha256: d.sha256,
+            pixelSizeUm: effPx,
+            widthUm: d.width * effPx,
+            heightUm: d.height * effPx,
+          }
+        : undefined,
+  })
+  download(prefix + '.fcs', new Blob([bytes.slice().buffer]))
 }

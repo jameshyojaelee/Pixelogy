@@ -25,8 +25,8 @@ import {
 import { Download, Layers, Play, Search, SplitSquareHorizontal, Target, Upload } from 'lucide-react'
 import type { Session } from '../studio'
 import { download, effectivePixelSize, type Roi } from '../lib/model'
-import { activeRgb255 } from '../lib/v2-assays'
-import { MetricGrid, RuoBanner } from './V2AssayChrome'
+import { activeRgb255, rasterizeRoiMask } from '../lib/v2-assays'
+import { DemoInputBadge, MetricGrid, RuoBanner } from './V2AssayChrome'
 
 const fmt = (v: number | null | undefined, d = 2) =>
   v != null && Number.isFinite(v) ? v.toFixed(d) : 'N/A'
@@ -87,47 +87,68 @@ export function SimilarTissuePanel({ v }: { v: Session }) {
     Math.round(d.height * 0.5),
   ])
   const [grid, setGrid] = useState<PatchEmbeddingGrid | null>(null)
+  const [gridKey, setGridKey] = useState('')
   const [sim, setSim] = useState<SimilarTissueResult | null>(null)
   const [pca, setPca] = useState<EmbeddingPcaMap | null>(null)
   const [clusters, setClusters] = useState<TissueClusterResult | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const reqRef = useRef(0)
+
+  const cacheKey = `${d.name}:${d.width}x${d.height}:z${s.z}:t${s.t}:c${v.ch}:p${patchSize}`
 
   useEffect(() => {
+    reqRef.current++
     setGrid(null)
+    setGridKey('')
     setSim(null)
     setPca(null)
     setClusters(null)
+    setError('')
+    setBusy(false)
     setQueryPt([Math.round(d.width * 0.5), Math.round(d.height * 0.5)])
-  }, [d.name, d.width, d.height])
+  }, [d, s.z, s.t, v.ch])
 
   async function runSearch(point: [number, number] = queryPt) {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
       const { planes, width, height, isBrightfield } = activeChannelsF64(v)
       const g =
-        grid && grid.patch_size === patchSize && grid.image_width === width && grid.image_height === height
+        grid &&
+        gridKey === cacheKey &&
+        grid.patch_size === patchSize &&
+        grid.image_width === width &&
+        grid.image_height === height
           ? grid
           : await extractPatchEmbeddingsWasm(planes, width, height, patchSize, isBrightfield)
+      if (reqRef.current !== ticket) return
       setGrid(g)
+      setGridKey(cacheKey)
       const [simRes, pcaRes] = await Promise.all([
         findSimilarTissueWasm(g, [point], [], 24),
         computeEmbeddingPcaRgbWasm(g, 42),
       ])
+      if (reqRef.current !== ticket) return
       setSim(simRes)
       setPca(pcaRes)
       if (g.tissue_patch_count >= kClusters) {
         const clRes = await clusterPatchEmbeddingsWasm(g, kClusters, 42)
+        if (reqRef.current !== ticket) return
         setClusters(clRes)
       } else {
         setClusters(null)
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -299,15 +320,32 @@ export function TumorMarginBandsPanel({ v }: { v: Session }) {
   const { d, s } = v
   const [edgesText, setEdgesText] = useState('-100, -50, 0, 50, 150, 300')
   const [report, setReport] = useState<TumorMarginBandsReport | null>(null)
+  const [usedTissueMask, setUsedTissueMask] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
 
   const umPerPx = useMemo(() => {
     const eff = effectivePixelSize(d, s)
     return typeof eff === 'number' && Number.isFinite(eff) && eff > 0 ? eff : null
   }, [d, s])
 
+  const activeRoi = useMemo(() => {
+    const sel = s.rois[v.selected]
+    if (sel && sel.kind !== 'Line') return sel
+    return s.rois.find((r) => r.kind !== 'Line')
+  }, [s.rois, v.selected])
+
+  useEffect(() => {
+    reqRef.current++
+    setReport(null)
+    setUsedTissueMask(false)
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, v.ch])
+
   async function run() {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
@@ -316,28 +354,44 @@ export function TumorMarginBandsPanel({ v }: { v: Session }) {
         .map((x) => Number(x.trim()))
         .filter((x) => Number.isFinite(x))
       if (edges.length < 2) throw new Error('Enter at least 2 comma-separated increasing distance edges.')
-      const roi = s.rois[v.selected] ?? s.rois[0]
-      const poly: Array<[number, number]> = roi
-        ? roiToPolygon(roi)
-        : [
-            [d.width * 0.25, d.height * 0.25],
-            [d.width * 0.75, d.height * 0.25],
-            [d.width * 0.75, d.height * 0.75],
-            [d.width * 0.25, d.height * 0.75],
-          ]
+      if (!activeRoi) {
+        throw new Error(
+          'Draw or select a closed region ROI first. No silent fallback tumor box is invented.',
+        )
+      }
+      const poly = roiToPolygon(activeRoi)
       const mask = await rasterizePolygonMaskWasm(poly, d.width, d.height)
+      if (reqRef.current !== ticket) return
       const segCells = v.wasmSnap?.cellTable ?? []
+      // Never auto-label Nuclear-High/Stromal from an unverified N/C heuristic.
       const cells: LabeledCellPoint[] = segCells.map((c) => ({
         x_px: c.centroid_x_px,
         y_px: c.centroid_y_px,
-        phenotype: c.nc_area_ratio > 0.45 ? 'Nuclear-High' : 'Stromal',
+        phenotype: 'Segmented Cell (untyped)',
       }))
-      const rep = await computeTumorMarginBandsWasm(mask, d.width, d.height, umPerPx, edges, cells)
+      const histMask = v.wasmSnap?.histology?.tissueMask
+      const tissueMask =
+        histMask && histMask.length === d.width * d.height ? histMask : null
+      const rep = await computeTumorMarginBandsWasm(
+        mask,
+        d.width,
+        d.height,
+        umPerPx,
+        edges,
+        cells,
+        tissueMask,
+      )
+      if (reqRef.current !== ticket) return
+      setUsedTissueMask(tissueMask !== null)
       setReport(rep)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -347,9 +401,12 @@ export function TumorMarginBandsPanel({ v }: { v: Session }) {
       <small>
         Quantifies concentric signed distance bands inside (negative) and outside (positive) your selected ROI
         border. {umPerPx ? `Calibrated at ${umPerPx.toFixed(4)} um/px.` : 'Uncalibrated: reporting px bands only.'}{' '}
+        {activeRoi
+          ? `Active ROI: ${activeRoi.name || activeRoi.kind}.`
+          : 'No closed ROI selected: draw a region ROI on the canvas first.'}{' '}
         {(v.wasmSnap?.cellTable?.length ?? 0) === 0
           ? 'No segmented cells loaded yet: band areas will be computed with 0 cells until you run segmentation.'
-          : `${v.wasmSnap?.cellTable?.length ?? 0} segmented cells ready.`}
+          : `${v.wasmSnap?.cellTable?.length ?? 0} untyped segmented cells ready.`}
       </small>
       <label className="stack">
         <span>Band edges ({umPerPx ? 'um' : 'px'}, comma-separated)</span>
@@ -359,18 +416,28 @@ export function TumorMarginBandsPanel({ v }: { v: Session }) {
           onChange={(e) => setEdgesText(e.target.value)}
         />
       </label>
-      <button type="button" className="primary" disabled={busy} onClick={() => void run()}>
+      <button type="button" className="primary" disabled={busy || !activeRoi} onClick={() => void run()}>
         <Play size={13} /> {busy ? 'Computing bands…' : 'Compute Margin Distance Bands'}
       </button>
       {error && <small className="danger">{error}</small>}
       {report && (
         <>
+          {!usedTissueMask && (
+            <small className="amber">
+              No tissue mask supplied: band areas and densities use geometric image area (not glass-excluded tissue area).
+            </small>
+          )}
           <MetricGrid
             items={[
               ['Calibration', report.calibration_status],
-              ['Region Area', report.region_area_mm2 != null ? `${fmt(report.region_area_mm2, 4)} mm2` : `${report.region_area_px} px`],
+              [
+                'Region Area',
+                report.region_area_mm2 != null
+                  ? `${fmt(report.region_area_mm2, 4)} mm2`
+                  : `${report.region_area_px} px`,
+              ],
+              ['Area Basis', usedTissueMask ? 'Tissue mask' : 'Image area (unmasked)'],
               ['Bands', String(report.bands.length)],
-              ['Phenotypes', String(report.phenotype_summaries.length)],
             ]}
           />
           <table className="compact-table">
@@ -378,7 +445,13 @@ export function TumorMarginBandsPanel({ v }: { v: Session }) {
               <tr>
                 <th>Band</th>
                 <th>Cells</th>
-                <th>{report.um_per_px ? 'Cells/mm2' : 'Area px'}</th>
+                <th>
+                  {report.um_per_px
+                    ? usedTissueMask
+                      ? 'Cells/mm2 (tissue)'
+                      : 'Cells/mm2 (image area)'
+                    : 'Area px'}
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -397,7 +470,9 @@ export function TumorMarginBandsPanel({ v }: { v: Session }) {
             type="button"
             className="secondary"
             onClick={() => {
-              const header = 'band,compartment,min_dist,max_dist,units,area_px,area_mm2,total_cells,cells_per_mm2\n'
+              const areaBasis = usedTissueMask ? 'tissue_mask' : 'geometric_image_area_unmasked'
+              const header =
+                'band,compartment,min_dist,max_dist,units,area_basis,area_px,area_mm2,total_cells,cells_per_mm2\n'
               const rows = report.bands
                 .map((b) =>
                   [
@@ -406,6 +481,7 @@ export function TumorMarginBandsPanel({ v }: { v: Session }) {
                     b.min_distance,
                     b.max_distance,
                     b.units,
+                    areaBasis,
                     b.area_px,
                     b.area_mm2 ?? '',
                     b.total_cells,
@@ -430,57 +506,162 @@ export function TumorMarginBandsPanel({ v }: { v: Session }) {
 // ===========================================================================
 
 export function CellPhenotyperPanel({ v }: { v: Session }) {
-  const { d } = v
+  const { d, s } = v
   const [holdoutMode, setHoldoutMode] = useState<'spatial_block_gap' | 'leave_slide_out'>(
     'spatial_block_gap',
   )
   const [gapPx, setGapPx] = useState(24)
+  const [csvLabels, setCsvLabels] = useState<Map<number, string>>(new Map())
   const [report, setReport] = useState<CellPhenotyperReport | null>(null)
+  const [isSyntheticDemo, setIsSyntheticDemo] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const reqRef = useRef(0)
 
-  async function run() {
+  useEffect(() => {
+    reqRef.current++
+    setReport(null)
+    setIsSyntheticDemo(false)
+    setCsvLabels(new Map())
     setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, v.ch])
+
+  // Derive user-provided ground-truth labels from named area ROIs and/or imported CSV (cell_id,class).
+  const userAnnotations = useMemo(() => {
+    const segCells = v.wasmSnap?.cellTable ?? []
+    const labels = new Map<number, string>()
+    const namedRois = s.rois.filter((r) => r.kind !== 'Line' && r.name && r.name.trim().length > 0)
+    if (namedRois.length > 0 && segCells.length > 0) {
+      const masks = namedRois.map((r) => ({
+        name: r.name!.trim(),
+        mask: rasterizeRoiMask(r, d.width, d.height),
+      }))
+      for (const c of segCells) {
+        const ix = Math.max(0, Math.min(d.width - 1, Math.round(c.centroid_x_px)))
+        const iy = Math.max(0, Math.min(d.height - 1, Math.round(c.centroid_y_px)))
+        const idx = iy * d.width + ix
+        for (const m of masks) {
+          if (m.mask[idx] === 1) {
+            labels.set(c.cell_id, m.name)
+            break
+          }
+        }
+      }
+    }
+    for (const [id, lbl] of csvLabels) {
+      labels.set(id, lbl)
+    }
+    const classes = new Set(labels.values())
+    return { labels, classCount: classes.size, classNames: Array.from(classes) }
+  }, [v.wasmSnap?.cellTable, s.rois, d.width, d.height, csvLabels])
+
+  function importAnnotationCsv(file: File) {
+    void file
+      .text()
+      .then((text) => {
+        const next = new Map<number, string>()
+        for (const line of text.trim().split(/\r?\n/)) {
+          const parts = line.split(/[,\t]/).map((x) => x.trim())
+          if (parts.length < 2) continue
+          const id = Number(parts[0])
+          const cls = parts[1]!
+          if (Number.isInteger(id) && id > 0 && cls.length > 0 && cls.toLowerCase() !== 'class') {
+            next.set(id, cls)
+          }
+        }
+        if (next.size === 0) {
+          setError('CSV must contain rows of "cell_id,class_name" with positive integer cell IDs.')
+          return
+        }
+        setError('')
+        setCsvLabels(next)
+        v.u.notify(`Loaded ${next.size} cell annotations from ${file.name}`)
+      })
+      .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+  }
+
+  async function runReal() {
+    const ticket = ++reqRef.current
+    setError('')
+    setIsSyntheticDemo(false)
     setBusy(true)
     try {
-      const { planes, width, height } = activeChannelsF64(v)
       const segCells = v.wasmSnap?.cellTable ?? []
-      const seeds =
-        segCells.length >= 8
-          ? segCells.map((c, idx) => ({
-              cell_id: c.cell_id,
-              x_px: c.centroid_x_px,
-              y_px: c.centroid_y_px,
-              label:
-                idx < Math.min(40, Math.floor(segCells.length * 0.6))
-                  ? c.nc_area_ratio > 0.45
-                    ? 'Tumor'
-                    : 'Immune'
-                  : null,
-            }))
-          : Array.from({ length: 36 }, (_, idx) => {
-              const x = ((idx % 6) + 0.5) * (width / 6)
-              const y = (Math.floor(idx / 6) + 0.5) * (height / 6)
-              const labeled = idx < 24
-              return {
-                cell_id: idx + 1,
-                x_px: x,
-                y_px: y,
-                label: labeled ? (x < width * 0.5 ? 'Class_A' : 'Class_B') : null,
-              }
-            })
+      if (segCells.length === 0) {
+        throw new Error(
+          'No segmented cells available on the active image. Run nuclear/cell segmentation first.',
+        )
+      }
+      if (userAnnotations.classCount < 2) {
+        throw new Error(
+          `Found ${userAnnotations.classCount} user-annotated class(es). Draw at least 2 named ROIs covering cells or import a cell_id,class CSV before training.`,
+        )
+      }
+      const { planes, width, height } = activeChannelsF64(v)
+      const seeds = segCells.map((c) => ({
+        cell_id: c.cell_id,
+        x_px: c.centroid_x_px,
+        y_px: c.centroid_y_px,
+        label: userAnnotations.labels.get(c.cell_id) ?? null,
+      }))
       const samples = await extractCellFeaturesWasm(planes, width, height, seeds, d.name)
+      if (reqRef.current !== ticket) return
       const rep = await trainValidateCellPhenotyperWasm(samples, {
         holdout:
           holdoutMode === 'leave_slide_out'
             ? { mode: 'leave_slide_out' }
             : { mode: 'spatial_block_gap', val_fraction: 0.25, gap_px: gapPx },
       })
+      if (reqRef.current !== ticket) return
       setReport(rep)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
+    }
+  }
+
+  async function runSyntheticDemo() {
+    const ticket = ++reqRef.current
+    setError('')
+    setBusy(true)
+    try {
+      const { planes, width, height } = activeChannelsF64(v)
+      const seeds = Array.from({ length: 36 }, (_, idx) => {
+        const x = ((idx % 6) + 0.5) * (width / 6)
+        const y = (Math.floor(idx / 6) + 0.5) * (height / 6)
+        const labeled = idx < 24
+        return {
+          cell_id: idx + 1,
+          x_px: x,
+          y_px: y,
+          label: labeled ? (x < width * 0.5 ? 'Demo_Left' : 'Demo_Right') : null,
+        }
+      })
+      const samples = await extractCellFeaturesWasm(planes, width, height, seeds, `${d.name} (synthetic demo)`)
+      if (reqRef.current !== ticket) return
+      const rep = await trainValidateCellPhenotyperWasm(samples, {
+        holdout:
+          holdoutMode === 'leave_slide_out'
+            ? { mode: 'leave_slide_out' }
+            : { mode: 'spatial_block_gap', val_fraction: 0.25, gap_px: gapPx },
+      })
+      if (reqRef.current !== ticket) return
+      setIsSyntheticDemo(true)
+      setReport(rep)
+    } catch (err) {
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
+    } finally {
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
@@ -489,7 +670,8 @@ export function CellPhenotyperPanel({ v }: { v: Session }) {
       <RuoBanner notice={report?.ruo_notice} />
       <small>
         Trains a deterministic CPU cell phenotyper on core + ring microenvironment features with spatial-gap
-        buffer holdout to prevent adjacent-cell data leakage.
+        buffer holdout. Requires real user-provided annotations (&gt;= 2 classes via named ROIs or CSV).
+        {' '}Annotated: {userAnnotations.labels.size} cells across {userAnnotations.classCount} class(es).
       </small>
       <div className="row">
         <label className="grow">
@@ -515,9 +697,45 @@ export function CellPhenotyperPanel({ v }: { v: Session }) {
           </label>
         )}
       </div>
-      <button type="button" className="primary" disabled={busy} onClick={() => void run()}>
-        <Layers size={13} /> {busy ? 'Training & Validating…' : 'Train & Validate Phenotyper'}
-      </button>
+      <div className="row">
+        <button
+          type="button"
+          className="secondary grow"
+          onClick={() => {
+            const inp = document.createElement('input')
+            inp.type = 'file'
+            inp.accept = '.csv,.tsv,.txt'
+            inp.onchange = () => {
+              const f = inp.files?.[0]
+              if (f) importAnnotationCsv(f)
+            }
+            inp.click()
+          }}
+        >
+          <Upload size={12} /> Import Annotations CSV
+        </button>
+      </div>
+      <div className="row">
+        <button
+          type="button"
+          className="primary grow"
+          disabled={busy}
+          onClick={() => void runReal()}
+        >
+          <Layers size={13} /> {busy ? 'Training & Validating…' : 'Train & Validate Phenotyper'}
+        </button>
+        <button
+          type="button"
+          className="secondary"
+          disabled={busy}
+          onClick={() => void runSyntheticDemo()}
+        >
+          Run Synthetic Demo
+        </button>
+      </div>
+      {isSyntheticDemo && (
+        <DemoInputBadge label="DEMO (Synthetic): 36-point spatial grid demo, not real cell annotations" />
+      )}
       {error && <small className="danger">{error}</small>}
       {report && (
         <>
@@ -548,6 +766,19 @@ export function CellPhenotyperPanel({ v }: { v: Session }) {
               ))}
             </tbody>
           </table>
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => {
+              download(
+                isSyntheticDemo ? 'pixelogy-phenotyper-demo.json' : 'pixelogy-phenotyper-report.json',
+                JSON.stringify({ synthetic: isSyntheticDemo, report }, null, 2),
+              )
+              v.u.notify('Exported Cell Phenotyper report JSON')
+            }}
+          >
+            <Download size={13} /> Export Report JSON
+          </button>
         </>
       )}
     </div>
@@ -574,13 +805,25 @@ export function SerialAlignmentPanel({ v }: { v: Session }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const curtainRef = useRef<HTMLCanvasElement>(null)
+  const reqRef = useRef(0)
+
+  useEffect(() => {
+    reqRef.current++
+    setTransform(null)
+    setWarpedGray(null)
+    setTransferred([])
+    setError('')
+    setBusy(false)
+  }, [d, s.z, s.t, v.ch])
 
   async function loadMovingFile(file: File) {
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
       const bytes = new Uint8Array(await file.arrayBuffer())
       const dec = await decodeBytesWasm(bytes, file.name)
+      if (reqRef.current !== ticket) return
       const p0 = dec.planes[0]
       if (!p0) throw new Error('No decodable plane in moving slide.')
       const n = dec.summary.size_x * dec.summary.size_y
@@ -597,14 +840,19 @@ export function SerialAlignmentPanel({ v }: { v: Session }) {
       setWarpedGray(null)
       setTransferred([])
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 
   async function runRegistration() {
     if (!movingPlanes) return
+    const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
@@ -618,8 +866,10 @@ export function SerialAlignmentPanel({ v }: { v: Session }) {
         movingPlanes.height,
         { max_rotation_deg: 15, enable_nonrigid: enableNonrigid },
       )
+      if (reqRef.current !== ticket) return
       setTransform(tr)
       const warped = await warpPlaneToFixedWasm(movingPlanes.planes[0]!, tr)
+      if (reqRef.current !== ticket) return
       setWarpedGray(warped)
       if (s.rois.length > 0) {
         const polys: TransferredPolygon[] = s.rois.map((r, idx) => ({
@@ -627,12 +877,17 @@ export function SerialAlignmentPanel({ v }: { v: Session }) {
           vertices: roiToPolygon(r),
         }))
         const moved = await transferPolygonsWasm(tr, polys, true)
+        if (reqRef.current !== ticket) return
         setTransferred(moved)
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (reqRef.current === ticket) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusy(false)
+      if (reqRef.current === ticket) {
+        setBusy(false)
+      }
     }
   }
 

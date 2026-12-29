@@ -164,8 +164,9 @@ function emitPythonStep(step: RecipeStep, seed: number): StepEmission {
           `    raw_img = tif.asarray()`,
           `    ome_xml = tif.ome_metadata`,
           `work_img = raw_img.astype(np.float64, copy=True)`,
-          `binary_mask = np.zeros(raw_img.shape[-2:], dtype=bool)`,
-          `labels = np.zeros(raw_img.shape[-2:], dtype=np.int32)`,
+          `_plane0 = _select_2d_plane(raw_img, 0, 0)`,
+          `binary_mask = np.zeros(_plane0.shape, dtype=bool)`,
+          `labels = np.zeros(_plane0.shape, dtype=np.int32)`,
         ],
       };
 
@@ -316,13 +317,15 @@ function emitPythonStep(step: RecipeStep, seed: number): StepEmission {
 
     case 'blot.detectLanes': {
       const laneCount = Math.max(1, Math.round(numParam(p, ['expectedLaneCount', 'laneCount'], 6)));
+      const ch = Math.max(0, Math.round(numParam(p, ['channel', 'ch'], 0)));
+      const z = Math.max(0, Math.round(numParam(p, ['z', 'slice'], 0)));
       return {
         badge: 'approximate',
         note: 'Vertical projection profile lane detection (Viterbi curved-lane tracking approximated by column slicing).',
         deps: ['numpy', 'scipy'],
         lines: [
           `# [${sid}] blot.detectLanes (parity: approximate)`,
-          `_blot_2d = work_img[0] if work_img.ndim > 2 else work_img`,
+          `_blot_2d = _select_2d_plane(work_img, ${ch}, ${z})`,
           `_lane_w = _blot_2d.shape[1] / ${laneCount}`,
           `lanes = [{"lane": i + 1, "x0": int(i * _lane_w), "x1": int((i + 1) * _lane_w)} for i in range(${laneCount})]`,
           `results[${pyStr(step.stepId)}] = {"lanes": lanes}`,
@@ -346,16 +349,32 @@ function emitPythonStep(step: RecipeStep, seed: number): StepEmission {
     case 'blot.quantifyBands': {
       const baseline = strParam(p, ['baselineMethod', 'baseline_method'], 'local_valley_linear');
       const safeBaseline = pyCommentSafe(baseline);
+      const ch = Math.max(0, Math.round(numParam(p, ['channel', 'ch'], 0)));
+      const z = Math.max(0, Math.round(numParam(p, ['z', 'slice'], 0)));
+      const fallbackLanes = Math.max(1, Math.round(numParam(p, ['expectedLaneCount', 'laneCount'], 6)));
       return {
         badge: 'exact',
         note: 'Linear float64 integrated band densitometry on unmodified background-subtracted intensities.',
-        deps: ['numpy', 'pandas'],
+        deps: ['numpy', 'pandas', 'scipy'],
         lines: [
           `# [${sid}] blot.quantifyBands (baseline=${safeBaseline}, parity: exact)`,
-          `_blot_2d = work_img[0] if work_img.ndim > 2 else work_img`,
+          `_blot_2d = _select_2d_plane(work_img, ${ch}, ${z})`,
+          `if not lanes:`,
+          `    _col_prof = _blot_2d.mean(axis=0)`,
+          `    _p_min, _p_max = float(np.min(_col_prof)), float(np.max(_col_prof))`,
+          `    _norm_prof = (_col_prof - _p_min) / max(_p_max - _p_min, 1e-12)`,
+          `    _lane_peaks, _ = signal.find_peaks(_norm_prof, distance=max(4, _blot_2d.shape[1] // 24), prominence=0.15)`,
+          `    if len(_lane_peaks) > 0:`,
+          `        _half_w = max(2, int(np.median(np.diff(_lane_peaks)) * 0.45)) if len(_lane_peaks) > 1 else max(2, _blot_2d.shape[1] // 12)`,
+          `        lanes = [{"lane": i + 1, "x0": max(0, int(pk) - _half_w), "x1": min(_blot_2d.shape[1], int(pk) + _half_w)} for i, pk in enumerate(_lane_peaks)]`,
+          `    else:`,
+          `        _lw = _blot_2d.shape[1] / ${fallbackLanes}`,
+          `        lanes = [{"lane": i + 1, "x0": int(i * _lw), "x1": int((i + 1) * _lw)} for i in range(${fallbackLanes})]`,
           `_band_rows = []`,
           `for _ln in lanes:`,
           `    _strip = _blot_2d[:, _ln["x0"]:_ln["x1"]]`,
+          `    if _strip.size == 0:`,
+          `        continue`,
           `    _profile = _strip.mean(axis=1)`,
           `    _bg_floor = float(np.percentile(_profile, 10))`,
           `    _net = float(np.sum(_strip - _bg_floor, dtype=np.float64))`,
@@ -384,6 +403,8 @@ function emitPythonStep(step: RecipeStep, seed: number): StepEmission {
     case 'segment.threshold': {
       const method = strParam(p, ['method'], 'otsu').toLowerCase();
       const safeMethod = pyCommentSafe(method);
+      const ch = Math.max(0, Math.round(numParam(p, ['channel', 'ch'], 0)));
+      const z = Math.max(0, Math.round(numParam(p, ['z', 'slice'], 0)));
       const fn =
         method === 'li'
           ? 'filters.threshold_li'
@@ -401,7 +422,7 @@ function emitPythonStep(step: RecipeStep, seed: number): StepEmission {
         deps: ['scikit-image'],
         lines: [
           `# [${sid}] segment.threshold (${safeMethod}, parity: exact)`,
-          `_seg_src = work_img[0] if work_img.ndim > 2 else work_img`,
+          `_seg_src = _select_2d_plane(work_img, ${ch}, ${z})`,
           fn ? `_thresh = ${fn}(_seg_src)` : `_thresh = float(${manualVal})`,
           `binary_mask = _seg_src > _thresh`,
           `labels = measure.label(binary_mask)`,
@@ -495,6 +516,7 @@ function emitPythonStep(step: RecipeStep, seed: number): StepEmission {
     case 'quant.colocalization': {
       const ch1 = Math.max(0, Math.round(numParam(p, ['channel1', 'ch1'], 0)));
       const ch2 = Math.max(0, Math.round(numParam(p, ['channel2', 'ch2'], 1)));
+      const z = Math.max(0, Math.round(numParam(p, ['z', 'slice'], 0)));
       const psfPx = Math.max(1, Math.round(numParam(p, ['psfPx', 'psf'], 3)));
       const nRand = Math.max(10, Math.round(numParam(p, ['costesRandomizations', 'randomizations'], 200)));
       return {
@@ -504,8 +526,8 @@ function emitPythonStep(step: RecipeStep, seed: number): StepEmission {
         lines: [
           `# [${sid}] quant.colocalization (parity: approximate, median-thresholded M1/M2 + seeded Costes PSF=${psfPx}, n=${nRand})`,
           `_rng = np.random.default_rng(${seed})`,
-          `_c1 = raw_img[${ch1}].astype(np.float64) if raw_img.ndim >= 3 else raw_img.astype(np.float64)`,
-          `_c2 = raw_img[${ch2}].astype(np.float64) if raw_img.ndim >= 3 else raw_img.astype(np.float64)`,
+          `_c1 = _select_2d_plane(raw_img, ${ch1}, ${z}).astype(np.float64)`,
+          `_c2 = _select_2d_plane(raw_img, ${ch2}, ${z}).astype(np.float64)`,
           `_r, _p_pearson = stats.pearsonr(_c1.ravel(), _c2.ravel())`,
           `_t1, _t2 = float(np.median(_c1)), float(np.median(_c2))`,
           `_m1 = float(_c1[_c2 > _t2].sum() / max(_c1.sum(), 1e-12))`,
@@ -525,31 +547,36 @@ function emitPythonStep(step: RecipeStep, seed: number): StepEmission {
       };
     }
 
-    case 'quant.singleCellTable':
+    case 'quant.singleCellTable': {
+      const ch = Math.max(0, Math.round(numParam(p, ['channel', 'ch'], 0)));
+      const z = Math.max(0, Math.round(numParam(p, ['z', 'slice'], 0)));
       return {
         badge: 'exact',
         note: 'Per-cell morphology and raw-intensity table via skimage.measure.regionprops_table.',
         deps: ['scikit-image', 'pandas'],
         lines: [
           `# [${sid}] quant.singleCellTable (parity: exact)`,
-          `_int_img = raw_img[0] if raw_img.ndim > 2 else raw_img`,
+          `_int_img = _select_2d_plane(raw_img, ${ch}, ${z})`,
           `_props = measure.regionprops_table(labels, intensity_image=_int_img, properties=("label", "area", "centroid", "perimeter", "mean_intensity", "max_intensity"))`,
           `pd.DataFrame(_props).to_csv(output_dir / "single_cell_table.csv", index=False)`,
           `results[${pyStr(step.stepId)}] = {"cell_count": int(len(_props["label"]))}`,
         ],
       };
+    }
 
     case 'quant.puncta': {
       const minSigma = Math.max(0.1, numParam(p, ['minSigma', 'min_sigma'], 1.0));
       const maxSigma = Math.max(minSigma, numParam(p, ['maxSigma', 'max_sigma'], 4.0));
       const threshold = Math.max(0, numParam(p, ['threshold'], 0.05));
+      const ch = Math.max(0, Math.round(numParam(p, ['channel', 'ch'], 0)));
+      const z = Math.max(0, Math.round(numParam(p, ['z', 'slice'], 0)));
       return {
         badge: 'exact',
         note: 'Laplacian-of-Gaussian puncta/foci detection via skimage.feature.blob_log.',
         deps: ['scikit-image'],
         lines: [
           `# [${sid}] quant.puncta (parity: exact)`,
-          `_puncta_src = work_img[0] if work_img.ndim > 2 else work_img`,
+          `_puncta_src = _select_2d_plane(work_img, ${ch}, ${z})`,
           `_blobs = feature.blob_log(_puncta_src, min_sigma=${minSigma}, max_sigma=${maxSigma}, threshold=${threshold})`,
           `results[${pyStr(step.stepId)}] = {"puncta_count": int(len(_blobs))}`,
         ],
@@ -673,8 +700,9 @@ export function transpileRecipeToPython(
     : [
         `    raw_img = tifffile.imread(input_path)`,
         `    work_img = raw_img.astype(np.float64, copy=True)`,
-        `    binary_mask = np.zeros(raw_img.shape[-2:], dtype=bool)`,
-        `    labels = np.zeros(raw_img.shape[-2:], dtype=np.int32)`,
+        `    _plane0 = _select_2d_plane(raw_img, 0, 0)`,
+        `    binary_mask = np.zeros(_plane0.shape, dtype=bool)`,
+        `    labels = np.zeros(_plane0.shape, dtype=np.int32)`,
       ];
 
   const code = [
@@ -699,8 +727,26 @@ export function transpileRecipeToPython(
     `import numpy as np`,
     `import pandas as pd`,
     `import tifffile`,
-    `from scipy import interpolate, ndimage as ndi, optimize, stats`,
+    `from scipy import interpolate, ndimage as ndi, optimize, signal, stats`,
     `from skimage import feature, filters, measure, morphology, registration, restoration, segmentation`,
+    ``,
+    ``,
+    `def _select_2d_plane(arr: np.ndarray, ch: int = 0, z: int = 0) -> np.ndarray:`,
+    `    """Extract a 2D (H, W) plane from (H, W), (C, H, W), (H, W, C), or (Z, C, H, W) stacks."""`,
+    `    a = np.asarray(arr)`,
+    `    if a.ndim <= 2:`,
+    `        return a`,
+    `    if a.ndim == 3:`,
+    `        if a.shape[-1] in (3, 4) and a.shape[0] > 4 and a.shape[1] > 4:`,
+    `            return a[:, :, min(max(int(ch), 0), a.shape[-1] - 1)]`,
+    `        return a[min(max(int(ch), 0), a.shape[0] - 1)]`,
+    `    if a.ndim == 4:`,
+    `        zi = min(max(int(z), 0), a.shape[0] - 1)`,
+    `        ci = min(max(int(ch), 0), a.shape[1] - 1)`,
+    `        return a[zi, ci]`,
+    `    while a.ndim > 2:`,
+    `        a = a[0]`,
+    `    return a`,
     ``,
     ``,
     `def run_recipe(input_path: Path, output_dir: Path, launch_napari: bool = False) -> dict:`,
@@ -774,6 +820,7 @@ function emitIjmStep(step: RecipeStep): StepEmission {
           `// [${sid}] io.open (parity: exact)`,
           `open(inputPath);`,
           `rawTitle = getTitle();`,
+          `maskTitle = rawTitle;`,
         ],
       };
 
@@ -848,20 +895,24 @@ function emitIjmStep(step: RecipeStep): StepEmission {
         const manualVal = numParam(p, ['threshold', 'value'], 1000);
         return {
           badge: 'exact',
-          note: `Exact Fiji manual threshold (>= ${manualVal}).`,
+          note: `Exact Fiji manual threshold (>= ${manualVal}) on duplicated mask window preserving rawTitle.`,
           deps: ['ImageJ/Fiji'],
           lines: [
             `// [${sid}] segment.threshold (manual=${manualVal}, parity: exact)`,
+            `selectWindow(rawTitle);`,
+            `run("Duplicate...", "title=pixelogy_mask");`,
+            `maskTitle = getTitle();`,
             `getStatistics(area, mean, min, max);`,
             `if (${manualVal} <= max) {`,
             `    setThreshold(${manualVal}, max);`,
             `    run("Convert to Mask");`,
             `} else {`,
+            `    // Threshold exceeds image max: produce an empty 8-bit zero mask without Convert to Mask auto-thresholding`,
+            `    run("8-bit");`,
             `    run("Select All");`,
             `    setBackgroundColor(0, 0, 0);`,
             `    run("Clear", "slice");`,
             `    run("Select None");`,
-            `    run("Convert to Mask");`,
             `}`,
           ],
         };
@@ -880,7 +931,10 @@ function emitIjmStep(step: RecipeStep): StepEmission {
           note: `PARITY_WARNING: Threshold method "${safeMethod}" has no exact Fiji AutoThreshold mapping; defaulted to Otsu for manual verification.`,
           deps: ['ImageJ/Fiji'],
           lines: [
-            `// [${sid}] segment.threshold (unsupported method "${safeMethod}", parity: manual — PARITY_WARNING)`,
+            `// [${sid}] segment.threshold (unsupported method "${safeMethod}", parity: manual - PARITY_WARNING)`,
+            `selectWindow(rawTitle);`,
+            `run("Duplicate...", "title=pixelogy_mask");`,
+            `maskTitle = getTitle();`,
             `setAutoThreshold("Otsu dark");`,
             `run("Convert to Mask");`,
           ],
@@ -888,10 +942,13 @@ function emitIjmStep(step: RecipeStep): StepEmission {
       }
       return {
         badge: 'exact',
-        note: `Exact Fiji AutoThreshold (${fijiMethod}) on 8/16-bit histograms.`,
+        note: `Exact Fiji AutoThreshold (${fijiMethod}) on duplicated mask window preserving rawTitle.`,
         deps: ['ImageJ/Fiji'],
         lines: [
           `// [${sid}] segment.threshold (parity: exact)`,
+          `selectWindow(rawTitle);`,
+          `run("Duplicate...", "title=pixelogy_mask");`,
+          `maskTitle = getTitle();`,
           `setAutoThreshold("${fijiMethod} dark");`,
           `run("Convert to Mask");`,
         ],
@@ -905,6 +962,7 @@ function emitIjmStep(step: RecipeStep): StepEmission {
         deps: ['ImageJ/Fiji'],
         lines: [
           `// [${sid}] segment.watershed (parity: approximate)`,
+          `selectWindow(maskTitle);`,
           `run("Watershed");`,
         ],
       };
@@ -974,10 +1032,12 @@ function emitIjmStep(step: RecipeStep): StepEmission {
       const minSize = Math.max(0, numParam(p, ['minAreaPx', 'minSize'], 10));
       return {
         badge: 'exact',
-        note: 'Headless Analyze Particles with explicit roiManager("reset") and Results export.',
+        note: 'Headless Analyze Particles on maskTitle redirected to unmodified rawTitle intensity window.',
         deps: ['ImageJ/Fiji'],
         lines: [
           `// [${sid}] quant.singleCellTable (parity: exact)`,
+          `selectWindow(maskTitle);`,
+          `run("Set Measurements...", "area mean standard min integrated centroid perimeter shape redirect=[" + rawTitle + "] decimal=4");`,
           `roiManager("reset");`,
           `run("Analyze Particles...", "size=${minSize}-Infinity display clear add");`,
           `saveAs("Results", outputDir + "/single_cell_table.csv");`,
@@ -1141,7 +1201,9 @@ export function transpileRecipeToIjm(
     `run("Clear Results");`,
     `run("Set Measurements...", "area mean standard min integrated centroid perimeter shape redirect=None decimal=4");`,
     ``,
-    ...(recipe.steps.some((s) => s.op === 'io.open') ? [] : [`open(inputPath);`, `rawTitle = getTitle();`, ``]),
+    ...(recipe.steps.some((s) => s.op === 'io.open')
+      ? []
+      : [`open(inputPath);`, `rawTitle = getTitle();`, `maskTitle = rawTitle;`, ``]),
     ...(stepBlocks.length > 0 ? stepBlocks : [`// No recipe steps defined`]),
     ``,
     `// Clean exit state`,

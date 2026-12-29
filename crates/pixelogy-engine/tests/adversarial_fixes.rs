@@ -821,14 +821,241 @@ fn adv_pathology_her2_validation_and_empty_slide_zero() {
     };
     assert!(analyze_ihc_scoring(&blank, &blank, &blank, 16, 16, None, None, &bad_mem_od).is_err());
 
-    // Empty 0-cell slide must score Her2Score::Zero
+    // Empty 0-cell slide must return NonEvaluable status rather than a false HER2 0 call
     let valid_her2 = IhcScoringParams {
         mode: IhcAssayMode::Her2,
         ..IhcScoringParams::default()
     };
     let rep = analyze_ihc_scoring(&blank, &blank, &blank, 16, 16, None, None, &valid_her2).unwrap();
     assert_eq!(rep.total_cells, 0);
-    assert_eq!(rep.her2.unwrap().score, Her2Score::Zero);
+    assert!(!rep.evaluable);
+    assert_eq!(rep.evaluation_status, "non_evaluable_no_cells");
+    assert_eq!(rep.h_score, None);
+    assert_eq!(rep.positive_cell_pct, None);
+    let her2 = rep.her2.unwrap();
+    assert!(!her2.evaluable);
+    assert_eq!(her2.score, Her2Score::NonEvaluable);
+    assert_eq!(her2.pct_3plus_complete_intense, None);
+
+    // Incompatible stain presets (HE, FastRedFastBlueDab) must be rejected cleanly
+    let bad_he = IhcScoringParams {
+        mode: IhcAssayMode::Ki67,
+        stain_preset: pixelogy_engine::histology::StainPreset::HE,
+        ..IhcScoringParams::default()
+    };
+    assert!(analyze_ihc_scoring(&blank, &blank, &blank, 16, 16, None, None, &bad_he).is_err());
+
+    let bad_fr = IhcScoringParams {
+        mode: IhcAssayMode::Her2,
+        stain_preset: pixelogy_engine::histology::StainPreset::FastRedFastBlueDab,
+        ..IhcScoringParams::default()
+    };
+    assert!(analyze_ihc_scoring(&blank, &blank, &blank, 16, 16, None, None, &bad_fr).is_err());
+
+    // Empty 0-cell Ki-67 and Allred return None scores and evaluable=false
+    let rep_ki67 = analyze_ihc_scoring(
+        &blank,
+        &blank,
+        &blank,
+        16,
+        16,
+        None,
+        None,
+        &IhcScoringParams {
+            mode: IhcAssayMode::Ki67,
+            ..IhcScoringParams::default()
+        },
+    )
+    .unwrap();
+    assert!(!rep_ki67.evaluable);
+    assert_eq!(rep_ki67.ki67_positive_pct, None);
+
+    let rep_allred = analyze_ihc_scoring(
+        &blank,
+        &blank,
+        &blank,
+        16,
+        16,
+        None,
+        None,
+        &IhcScoringParams {
+            mode: IhcAssayMode::ErPrAllred,
+            ..IhcScoringParams::default()
+        },
+    )
+    .unwrap();
+    assert!(!rep_allred.evaluable);
+    let allred = rep_allred.allred.unwrap();
+    assert!(!allred.evaluable);
+    assert_eq!(allred.total_score, None);
+
+    // PD-L1 with immune cells only (0 tumor cells) must be non-evaluable with null TPS/CPS
+    let mut labels = vec![0u32; 16 * 16];
+    let mut cls = vec![0u8; 16 * 16];
+    for y in 4..10 {
+        for x in 4..10 {
+            labels[y * 16 + x] = 1;
+            cls[y * 16 + x] = 2; // Immune only
+        }
+    }
+    let rep_pdl1 = analyze_ihc_scoring(
+        &blank,
+        &blank,
+        &blank,
+        16,
+        16,
+        Some(&labels),
+        Some(&cls),
+        &IhcScoringParams {
+            mode: IhcAssayMode::PdL1,
+            ..IhcScoringParams::default()
+        },
+    )
+    .unwrap();
+    assert!(!rep_pdl1.evaluable);
+    assert_eq!(rep_pdl1.evaluation_status, "non_evaluable_no_tumor_cells");
+    let pdl1 = rep_pdl1.pdl1.unwrap();
+    assert!(!pdl1.evaluable);
+    assert_eq!(pdl1.total_tumor_cells, 0);
+    assert_eq!(pdl1.tps_pct, None);
+    assert_eq!(pdl1.cps, None);
+}
+
+#[test]
+fn adv_pathology_her2_sparse_sector_coverage_cannot_call_complete_3plus() {
+    use pixelogy_engine::histology::{stain_vectors, StainPreset};
+    use pixelogy_engine::math::det_pow;
+
+    // Place a single nucleus right against the left image border (cx=3, cy=16, r=3)
+    // with strong DAB only in the few observed right-hand sectors (< 80% of 12 sectors).
+    let w = 32usize;
+    let h = 32usize;
+    let (cols, _) = stain_vectors(StainPreset::HDab);
+    let wp = [248.0, 248.0, 248.0];
+    let mut r = vec![wp[0] as f32; w * h];
+    let mut g = vec![wp[1] as f32; w * h];
+    let mut b = vec![wp[2] as f32; w * h];
+    let mut nuc_labels = vec![0u32; w * h];
+
+    // Tissue only exists for x in [0..7] and y in [10..22], leaving >50% of ring sectors unobserved.
+    for y in 12..20 {
+        for x in 0..8 {
+            let dx = (x as f64) - 1.5;
+            let dy = (y as f64) - 16.0;
+            let dist = det_hypot(dx, dy);
+            let (h_od, dab_od) = if dist <= 2.5 {
+                nuc_labels[y * w + x] = 1;
+                (0.65, 0.01)
+            } else if x >= 3 && dist <= 6.0 {
+                (0.08, 0.90)
+            } else {
+                continue;
+            };
+            let od_r = cols[0][0] * h_od + cols[1][0] * dab_od;
+            let od_g = cols[0][1] * h_od + cols[1][1] * dab_od;
+            let od_b = cols[0][2] * h_od + cols[1][2] * dab_od;
+            r[y * w + x] = (wp[0] * det_pow(10.0, -od_r)) as f32;
+            g[y * w + x] = (wp[1] * det_pow(10.0, -od_g)) as f32;
+            b[y * w + x] = (wp[2] * det_pow(10.0, -od_b)) as f32;
+        }
+    }
+
+    let rep = analyze_ihc_scoring(
+        &r,
+        &g,
+        &b,
+        w,
+        h,
+        Some(&nuc_labels),
+        None,
+        &IhcScoringParams {
+            mode: IhcAssayMode::Her2,
+            membrane_ring_px: 4,
+            ..IhcScoringParams::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep.total_cells, 1);
+    let cell = &rep.cells[0];
+    assert!(
+        cell.observed_sector_fraction < 0.80,
+        "expected sparse observed sectors < 0.80, got {}",
+        cell.observed_sector_fraction
+    );
+    assert!(
+        cell.tier < 2,
+        "sparse edge-clipped cell must not be called complete 2+/3+, got tier {}",
+        cell.tier
+    );
+    let her2 = rep.her2.unwrap();
+    assert_ne!(her2.score, Her2Score::ThreePlus);
+    assert_ne!(her2.score, Her2Score::TwoPlus);
+}
+
+#[test]
+fn adv_pathology_uncalibrated_brightfield_and_cavalieri_require_explicit_geometry() {
+    use pixelogy_engine::pathology::{
+        analyze_brightfield_stain, analyze_stereology_cavalieri,
+        analyze_stereology_cavalieri_masks, BrightfieldStainParams, CavalieriParams,
+        CavalieriSectionInput,
+    };
+
+    // Uncalibrated BrightfieldStainParams defaults to None physical outputs (never fabricates 0.5 um/px)
+    let w = 24usize;
+    let h = 24usize;
+    let mut r = vec![248.0_f32; w * h];
+    let mut g = vec![248.0_f32; w * h];
+    let mut b = vec![248.0_f32; w * h];
+    for y in 4..20 {
+        for x in 4..20 {
+            r[y * w + x] = 75.0;
+            g[y * w + x] = 102.0;
+            b[y * w + x] = 212.0;
+        }
+    }
+    let uncal =
+        analyze_brightfield_stain(&r, &g, &b, w, h, &BrightfieldStainParams::default()).unwrap();
+    assert_eq!(uncal.pixel_size_um, None);
+    assert_eq!(uncal.calibration_source, "uncalibrated");
+    assert_eq!(uncal.positive_area_um2, None);
+    assert_eq!(uncal.integrated_od_per_mm2, None);
+    assert_eq!(uncal.mean_object_area_um2, None);
+    assert!(uncal.positive_area_pct > 50.0);
+
+    let cal = analyze_brightfield_stain(
+        &r,
+        &g,
+        &b,
+        w,
+        h,
+        &BrightfieldStainParams {
+            pixel_size_um: Some(0.5),
+            ..BrightfieldStainParams::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cal.pixel_size_um, Some(0.5));
+    assert_eq!(cal.calibration_source, "calibrated");
+    assert!(cal.positive_area_um2.unwrap() > 0.0);
+    assert!(cal.integrated_od_per_mm2.unwrap() > 0.0);
+
+    // CavalieriParams::default() has no silent physical geometry -> must reject cleanly
+    let secs = vec![
+        CavalieriSectionInput {
+            section_index: 0,
+            point_count: 10,
+        },
+        CavalieriSectionInput {
+            section_index: 1,
+            point_count: 15,
+        },
+    ];
+    assert!(analyze_stereology_cavalieri(&secs, &CavalieriParams::default()).is_err());
+
+    let masks = vec![1u8; 2 * 16 * 16];
+    assert!(
+        analyze_stereology_cavalieri_masks(&masks, 2, 16, 16, &CavalieriParams::default()).is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -3,12 +3,13 @@ import { ports } from '../components/Shell'
 import { isOsiMobileHost } from './desktop-bridge'
 
 export function useBridges(enabled: boolean) {
-  const [status, setStatus] = useState(() => ports.map(() => 'unknown'))
+  const [status, setStatus] = useState<string[]>(() => ports.map((p) => (p == null ? 'file' : 'unknown')))
   useEffect(() => {
     if (!enabled || isOsiMobileHost()) return
     const pending = new Set<() => void>()
     function check() {
       ports.forEach((port, i) => {
+        if (port == null) return
         const update = (value: string) => setStatus((a) => a.map((old, j) => (j === i ? value : old)))
         let socket: WebSocket
         try {
