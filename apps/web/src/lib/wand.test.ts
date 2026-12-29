@@ -1,5 +1,14 @@
+import { runSmartTissueWandWasm } from '@pixelogy/data'
 import { expect, it } from 'vitest'
-import { combineRoisBoolean, hitRoi, magicWandRegion, measure, polygonBounds, roiMask } from './measure'
+import {
+  combineRoisBoolean,
+  hitRoi,
+  magicWandRegion,
+  measure,
+  polygonBounds,
+  roiMask,
+  wandOutlineFromRuns,
+} from './measure'
 import type { Roi } from './model'
 
 it.each<[string, string[]]>([
@@ -96,4 +105,37 @@ it('subtracts every covered pixel when the cut contains an existing wand hole', 
   expect(measure(plane, 12, result)).toMatchObject({ n: 135, sum: 945 })
   expect(roiMask(result, 12, 12)).toEqual(expected)
   expect(hitRoi(result, 5.5, 5.5, 0)).toBe(false)
+})
+
+it.each<[string, (x: number, y: number) => boolean, [number, number]]>([
+  ['band', (x, y) => x >= 20 && x < 60 && y >= 30 && y < 38, [40, 34]],
+  ['disk', (x, y) => (x - 40) ** 2 + (y - 40) ** 2 <= 400, [40, 40]],
+  ['background', (x, y) => (x - 40) ** 2 + (y - 40) ** 2 > 400, [2, 2]],
+])('measures the pixels selected by the WASM tissue wand (%s)', async (_, bright, seed) => {
+  const w = 96, h = 72
+  const plane = Uint16Array.from({ length: w * h }, (_, i) => bright(i % w, Math.floor(i / w)) ? 20000 : 2000)
+  const res = await runSmartTissueWandWasm([plane], w, h, [seed], { tolerance: 1.81, edge_weight: 0.65, fill_holes: true })
+  const expected = new Uint8Array(w * h)
+  for (let r = 0; r < res.mask_rle.length; r += 2) {
+    expected.fill(1, res.mask_rle[r]!, res.mask_rle[r]! + res.mask_rle[r + 1]!)
+  }
+  const roi: Roi = {
+    kind: 'Polygon', x: res.bbox_x, y: res.bbox_y, w: res.bbox_w, h: res.bbox_h,
+    ...wandOutlineFromRuns(res.mask_rle, w, h),
+  }
+  expect(measure(plane, w, roi).n).toBe(res.area_px)
+  expect(roiMask(roi, w, h)).toEqual(expected)
+})
+
+it('keeps what lies in the holes of a wand when that wand is subtracted', () => {
+  const plane = new Uint16Array(144).fill(7)
+  for (const i of [2 * 12 + 3, 5 * 12 + 5, 5 * 12 + 6, 6 * 12 + 6, 9 * 12 + 9]) plane[i] = 999
+  const wand = magicWandRegion(plane, 12, 12, 0, 0, 1)!
+  const frame: Roi = { kind: 'Rectangle', x: 0, y: 0, w: 12, h: 12 }
+  const result = combineRoisBoolean(frame, wand, 'subtract', 12, 12)
+  expect(roiMask(result, 12, 12)).toEqual(Uint8Array.from(plane, value => value === 999 ? 1 : 0))
+  expect(measure(plane, 12, result)).toMatchObject({ n: 5, sum: 5 * 999 })
+  for (let i = 0; i < 144; i++) {
+    expect(hitRoi(result, i % 12 + 0.5, Math.floor(i / 12) + 0.5, 0)).toBe(plane[i] === 999)
+  }
 })

@@ -33,6 +33,7 @@ import {
   magicWandRegion,
   polygonBounds,
   simplifyPolylineRdp,
+  wandOutlineFromRuns,
 } from '../lib/measure'
 import type { Session, Tool } from '../studio'
 import { ScientificOverlay } from './ScientificOverlay'
@@ -1133,7 +1134,7 @@ export function Viewport({
           fill_holes: true,
         })
           .then((res) => {
-            if (res.area_px > 0 && res.polygon.length >= 3) {
+            if (res.area_px > 0) {
               const wandRoi: Roi = {
                 name: `Tissue Wand ${s.rois.length + 1}`,
                 kind: 'Polygon',
@@ -1141,7 +1142,8 @@ export function Viewport({
                 y: res.bbox_y,
                 w: Math.max(1, res.bbox_w),
                 h: Math.max(1, res.bbox_h),
-                points: res.polygon,
+                // res.polygon is simplified through pixel centers and measures short.
+                ...wandOutlineFromRuns(res.mask_rle, d.width, d.height),
               }
               const rs = [...v.s.rois, wandRoi]
               v.rois(rs)

@@ -259,6 +259,21 @@ function wandContours(mask: Uint8Array, w: number, filled: Int32Array) {
   return { points, subtractPoints }
 }
 
+// Exact pixel-edge outline of one connected mask given as [start, length, ...] runs.
+export function wandOutlineFromRuns(runs: readonly number[], w: number, h: number) {
+  const mask = new Uint8Array(w * h)
+  let count = 0
+  for (let r = 0; r + 1 < runs.length; r += 2) count += runs[r + 1]!
+  const filled = new Int32Array(count)
+  let n = 0
+  for (let r = 0; r + 1 < runs.length; r += 2) {
+    const end = runs[r]! + runs[r + 1]!
+    mask.fill(1, runs[r]!, end)
+    for (let i = runs[r]!; i < end; i++) filled[n++] = i
+  }
+  return wandContours(mask, w, filled)
+}
+
 export function magicWandRegion(
   plane: Samples,
   w: number,
@@ -363,6 +378,19 @@ function roiToOuterPoints(r: Roi): [number, number][] {
   ]
 }
 
+// Join an outline and its holes into one ring, so cutting it out leaves the holes in place.
+// The joins run along x or y and are walked twice, so they cancel exactly in the crossing test.
+function roiToSingleRing(r: Roi): [number, number][] {
+  const ring = roiToOuterPoints(r)
+  const [x0, y0] = ring[0]!
+  for (const hole of r.subtractPoints ?? []) {
+    if (hole.length < 3) continue
+    const [x, y] = hole[0]!
+    ring.push([x0, y0], [x0, y], ...hole.map(([hx, hy]): [number, number] => [hx, hy]), [x, y], [x0, y])
+  }
+  return ring
+}
+
 export function combineRoisBoolean(
   a: Roi,
   b: Roi,
@@ -412,7 +440,7 @@ export function combineRoisBoolean(
   // Exact hole preservation when B sits cleanly inside A during Boolean Subtract
   if (op === 'subtract' && bStrictlyInsideA && bCount > 0) {
     const outer = roiToOuterPoints(a)
-    const hole = roiToOuterPoints(b)
+    const hole = roiToSingleRing(b)
     const bounds = polygonBounds(outer, w, h)
     return {
       kind: 'Polygon',
