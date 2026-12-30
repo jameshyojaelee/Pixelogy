@@ -1168,17 +1168,8 @@ def stage_c_expanded_domain_benchmarks(
     zarr_stores.sort(key=lambda p: (0 if "mip" in p.name.lower() else 1, str(p)))
     zarr_target: Path | None = None
     if zarr_stores:
-        plate_root = zarr_stores[0]
-        # For OME-NGFF HCS plates, resolve the first well/field multiscale image group (e.g. B/03/0)
-        zarr_target = plate_root
-        for za in sorted(plate_root.rglob(".zattrs")):
-            try:
-                attrs = json.loads(za.read_text(encoding="utf-8"))
-                if "multiscales" in attrs:
-                    zarr_target = za.parent
-                    break
-            except Exception:
-                continue
+        # Test the OME-NGFF HCS plate root .zarr directly (native plate/well resolution in zarr.rs)
+        zarr_target = zarr_stores[0]
     if zarr_target is not None:
         sn = run_cli(cli, ["sniff", str(zarr_target), "--json"], timeout_s=60)
         q = run_cli(cli, ["quantify", str(zarr_target), "--mode", "segment", "--json"], timeout_s=120)

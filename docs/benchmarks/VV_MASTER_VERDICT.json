@@ -1,0 +1,596 @@
+{
+  "suite": "Pixelogy Comprehensive V&V Suite",
+  "version": "v0.2.4",
+  "cli_binary": "/scratch/jameslee/projects/Pixelogy-vv/target/release/pixelogy-hpc",
+  "cli_version": "pixelogy-hpc 0.2.4",
+  "timestamp_utc": "2026-12-30T05:25:21.009639+00:00",
+  "quick_mode": false,
+  "pillars_requested": [
+    4,
+    5,
+    6
+  ],
+  "elapsed_s": 279.45,
+  "status": "FAIL",
+  "totals": {
+    "pillars_executed": 6,
+    "pillars_passed": 5,
+    "pillars_failed": 1,
+    "checks_total": 149,
+    "checks_passed": 143,
+    "checks_failed": 1,
+    "checks_skipped": 5,
+    "domains_covered": 33,
+    "codecs_covered": 22
+  },
+  "pillars": {
+    "pillar4_adversarial_forensics": {
+      "pillar_number": 4,
+      "status": "PASS",
+      "passed": true,
+      "counts": {
+        "total": 39,
+        "executed": 39,
+        "passed": 39,
+        "failed": 0,
+        "skipped": 0
+      },
+      "elapsed_s": 106.85,
+      "verdict_file": "/scratch/jameslee/vv-pixelogy/verdicts/pillar4_adversarial_forensics.json"
+    },
+    "pillar5_cross_platform": {
+      "pillar_number": 5,
+      "status": "PASS",
+      "passed": true,
+      "counts": {
+        "total": 4,
+        "executed": 4,
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      },
+      "elapsed_s": 105.2,
+      "verdict_file": "/scratch/jameslee/vv-pixelogy/verdicts/pillar5_cross_platform.json"
+    },
+    "pillar6_performance": {
+      "pillar_number": 6,
+      "status": "PASS",
+      "passed": true,
+      "counts": {
+        "total": 6,
+        "executed": 6,
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      },
+      "elapsed_s": 67.27,
+      "verdict_file": "/scratch/jameslee/vv-pixelogy/verdicts/pillar6_performance.json"
+    },
+    "pillar1_phantoms": {
+      "pillar_number": null,
+      "status": "PASS",
+      "passed": true,
+      "counts": {
+        "total": 53,
+        "executed": 53,
+        "passed": 53,
+        "failed": 0,
+        "skipped": 0
+      },
+      "elapsed_s": 5.74,
+      "verdict_file": "/scratch/jameslee/vv-pixelogy/verdicts/pillar1_phantoms.json",
+      "loaded_from_existing": true
+    },
+    "pillar2_oracles": {
+      "pillar_number": null,
+      "status": "PASS",
+      "passed": true,
+      "counts": {
+        "total": 43,
+        "executed": 38,
+        "passed": 38,
+        "failed": 0,
+        "skipped": 5
+      },
+      "elapsed_s": 71.35,
+      "verdict_file": "/scratch/jameslee/vv-pixelogy/verdicts/pillar2_oracles.json",
+      "loaded_from_existing": true
+    },
+    "pillar3_real_datasets": {
+      "pillar_number": null,
+      "status": "FAIL",
+      "passed": false,
+      "counts": {
+        "total": 4,
+        "executed": 4,
+        "passed": 3,
+        "failed": 1,
+        "skipped": 0
+      },
+      "elapsed_s": 2882.04,
+      "verdict_file": "/scratch/jameslee/vv-pixelogy/verdicts/pillar3_real_datasets.json",
+      "loaded_from_existing": true
+    }
+  },
+  "domain_rollup": {
+    "A": {
+      "passed": 5,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar1_phantoms"
+      ]
+    },
+    "A_molbio": {
+      "passed": 3,
+      "failed": 0,
+      "skipped": 2,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "B": {
+      "passed": 3,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar1_phantoms"
+      ]
+    },
+    "B_fluorescence_cell": {
+      "passed": 6,
+      "failed": 0,
+      "skipped": 2,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "C": {
+      "passed": 3,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar1_phantoms"
+      ]
+    },
+    "C_3d_volumetric": {
+      "passed": 8,
+      "failed": 0,
+      "skipped": 2,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "D": {
+      "passed": 5,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar1_phantoms"
+      ]
+    },
+    "D_pathology": {
+      "passed": 6,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "E": {
+      "passed": 4,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar1_phantoms"
+      ]
+    },
+    "E_pathology_ai": {
+      "passed": 1,
+      "failed": 0,
+      "skipped": 1,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "F": {
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar1_phantoms"
+      ]
+    },
+    "G": {
+      "passed": 6,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar1_phantoms"
+      ]
+    },
+    "G_cell_assays": {
+      "passed": 8,
+      "failed": 0,
+      "skipped": 2,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "H": {
+      "passed": 7,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar1_phantoms"
+      ]
+    },
+    "H_microbio": {
+      "passed": 8,
+      "failed": 0,
+      "skipped": 2,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "I": {
+      "passed": 4,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar1_phantoms"
+      ]
+    },
+    "I_em": {
+      "passed": 4,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "J": {
+      "passed": 8,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar1_phantoms"
+      ]
+    },
+    "J_physio_bioeng": {
+      "passed": 7,
+      "failed": 0,
+      "skipped": 5,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "K": {
+      "passed": 3,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar1_phantoms"
+      ]
+    },
+    "K_preclinical": {
+      "passed": 2,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "L": {
+      "passed": 4,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar1_phantoms"
+      ]
+    },
+    "L_biophysics": {
+      "passed": 3,
+      "failed": 0,
+      "skipped": 1,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "codecs_io": {
+      "passed": 13,
+      "failed": 1,
+      "skipped": 4,
+      "pass_rate_executed_pct": 92.86,
+      "pillars": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "cross_platform": {
+      "passed": 2,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar5_cross_platform"
+      ]
+    },
+    "export_metrology": {
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar5_cross_platform"
+      ]
+    },
+    "governance": {
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "mcp_security": {
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar5_cross_platform"
+      ]
+    },
+    "multi_domain": {
+      "passed": 0,
+      "failed": 1,
+      "skipped": 0,
+      "pass_rate_executed_pct": 0.0,
+      "pillars": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "onnx_inference": {
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "pillar2_oracles": {
+      "passed": 38,
+      "failed": 0,
+      "skipped": 5,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar2_oracles"
+      ]
+    },
+    "pillar4_adversarial_forensics": {
+      "passed": 39,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar4_adversarial_forensics"
+      ]
+    },
+    "pillar6_performance": {
+      "passed": 6,
+      "failed": 0,
+      "skipped": 0,
+      "pass_rate_executed_pct": 100.0,
+      "pillars": [
+        "pillar6_performance"
+      ]
+    }
+  },
+  "codec_rollup": {
+    "czi": {
+      "files_verified": 14,
+      "oracles_passed": 5,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "czifile": {
+      "files_verified": 0,
+      "oracles_passed": 3,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar2_oracles"
+      ]
+    },
+    "dicom": {
+      "files_verified": 3,
+      "oracles_passed": 1,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "gif": {
+      "files_verified": 4,
+      "oracles_passed": 0,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "image_j_tiff": {
+      "files_verified": 13,
+      "oracles_passed": 0,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "jpeg": {
+      "files_verified": 14,
+      "oracles_passed": 0,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "lsm": {
+      "files_verified": 3,
+      "oracles_passed": 1,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "nd2": {
+      "files_verified": 6,
+      "oracles_passed": 5,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar2_oracles",
+        "pillar3_real_datasets"
+      ]
+    },
+    "nibabel": {
+      "files_verified": 3,
+      "oracles_passed": 5,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar2_oracles",
+        "pillar3_real_datasets"
+      ]
+    },
+    "oir": {
+      "files_verified": 2,
+      "oracles_passed": 0,
+      "oracles_failed": 1,
+      "sources": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "omezarr": {
+      "files_verified": 1,
+      "oracles_passed": 1,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "openslide": {
+      "files_verified": 0,
+      "oracles_passed": 1,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar2_oracles"
+      ]
+    },
+    "png": {
+      "files_verified": 736,
+      "oracles_passed": 0,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "pydicom": {
+      "files_verified": 0,
+      "oracles_passed": 3,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar2_oracles"
+      ]
+    },
+    "readlif": {
+      "files_verified": 0,
+      "oracles_passed": 0,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar2_oracles"
+      ]
+    },
+    "roifile": {
+      "files_verified": 0,
+      "oracles_passed": 1,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar2_oracles"
+      ]
+    },
+    "shapely": {
+      "files_verified": 0,
+      "oracles_passed": 1,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar2_oracles"
+      ]
+    },
+    "tiff": {
+      "files_verified": 226,
+      "oracles_passed": 0,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "tifffile": {
+      "files_verified": 0,
+      "oracles_passed": 3,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar2_oracles"
+      ]
+    },
+    "vectra": {
+      "files_verified": 3,
+      "oracles_passed": 1,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "vsi": {
+      "files_verified": 1,
+      "oracles_passed": 1,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar3_real_datasets"
+      ]
+    },
+    "zarr": {
+      "files_verified": 0,
+      "oracles_passed": 4,
+      "oracles_failed": 0,
+      "sources": [
+        "pillar2_oracles"
+      ]
+    }
+  },
+  "verdicts_dir": "/scratch/jameslee/vv-pixelogy/verdicts",
+  "generated_at_utc": "2026-12-30T05:25:21.009825+00:00"
+}

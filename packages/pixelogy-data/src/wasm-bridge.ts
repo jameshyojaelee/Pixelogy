@@ -35,6 +35,7 @@ export type DetectedFormat =
   | 'png'
   | 'jpeg'
   | 'gif'
+  | 'bmp'
   | 'dicom'
   | 'nifti'
   | 'avi'

@@ -244,10 +244,10 @@ def plot_segmentation_pixel_accuracy(
                     ax1.text(b.get_x() + b.get_width() / 2, v + 0.015, f"{v:.2f}", ha="center", va="bottom", fontsize=7.2, color=SLATE)
         ax1.set_xticks(x)
         ax1.set_xticklabels([ml for _, ml in metrics_keys])
-        ax1.set_ylim(0, 1.12)
+        ax1.set_ylim(0, 1.24)
         ax1.set_ylabel("Score (0.0 to 1.0)")
         ax1.set_title("A. Pixel-Level Instance Segmentation Metrics", loc="left", pad=9)
-        ax1.legend(loc="upper right", fontsize=8.0)
+        ax1.legend(loc="upper center", ncol=3, fontsize=7.6)
         _clean_axes(ax1)
     else:
         _draw_empty_notice(ax1, "A. Pixel-Level Metrics", "Pixel mask evaluation not yet run.")
@@ -271,8 +271,10 @@ def plot_segmentation_pixel_accuracy(
             ax2.set_xlabel("Ground-Truth Nuclei Count")
             ax2.set_ylabel("Pixelogy Predicted Nuclei Count")
             d39 = gt_acc.get("bbbc039_hoechst_16bit", {})
+            mae_val = d39.get("mae_nuclei")
+            mae_str = f"{float(mae_val):.2f}" if mae_val is not None else "n/a"
             ax2.set_title(
-                f"B. BBBC039v1 Count Parity (n={len(b39_pts)}, r={d39.get('pearson_r')}, MAE={d39.get('mae_nuclei')})",
+                f"B. BBBC039v1 Count Parity (n={len(b39_pts)}, r={d39.get('pearson_r')}, MAE={mae_str})",
                 loc="left", pad=9,
             )
             ax2.legend(loc="lower right")
@@ -320,8 +322,14 @@ def plot_differential_oracles(p2: dict[str, Any] | None, out_dir: Path) -> Path 
     # Panel A: Category summary (Codec Oracles vs Algorithm Oracles)
     s = p2.get("summary", {})
     cats = ["Codec Oracles\n(tifffile/aics/nibabel)", "Algorithm Oracles\n(scipy/skimage/sklearn)"]
-    passed_vals = [int(s.get("codec_oracles_passed", 0)), int(s.get("algorithm_oracles_passed", 0))]
-    exec_vals = [int(s.get("codec_oracles_executed", 0)), int(s.get("algorithm_oracles_executed", 0))]
+    passed_vals = [
+        int(s.get("oracle_codec_oracles_passed", s.get("codec_oracles_passed", 0))),
+        int(s.get("algorithm_oracles_passed", 0)),
+    ]
+    exec_vals = [
+        int(s.get("oracle_codec_oracles_executed", s.get("codec_oracles_executed", 0))),
+        int(s.get("algorithm_oracles_executed", 0)),
+    ]
     fail_vals = [max(0, e - p) for e, p in zip(exec_vals, passed_vals)]
 
     x = np.arange(len(cats))
@@ -329,29 +337,70 @@ def plot_differential_oracles(p2: dict[str, Any] | None, out_dir: Path) -> Path 
     ax1.bar(x, fail_vals, bottom=passed_vals, width=0.48, color=VERMILION, label="Failed", zorder=3)
     ax1.set_xticks(x)
     ax1.set_xticklabels(cats)
+    ax1.set_ylim(0, max(exec_vals, default=1) * 1.24)
     ax1.set_ylabel("Number of Independent Reference Oracles")
     ax1.set_title("A. Reference Oracle Pass Summary", loc="left", pad=9)
     ax1.legend(loc="upper right")
     _clean_axes(ax1)
     for xi, pv, ev in zip(x, passed_vals, exec_vals):
-        ax1.text(xi, ev + 0.35, f"{pv}/{ev}", ha="center", va="bottom", fontsize=9.0, fontweight="bold", color=SLATE)
+        ax1.text(xi, ev + max(exec_vals, default=1) * 0.025, f"{pv}/{ev}", ha="center", va="bottom", fontsize=9.0, fontweight="bold", color=SLATE)
 
-    # Panel B: Per-oracle execution latency (top 18 executed checks)
-    lat_items = sorted(
-        [(str(c.get("id", "oracle")).replace("oracle_", ""), float(c.get("latency_ms") or 1.0), bool(c.get("passed"))) for c in checks],
-        key=lambda t: t[1],
-        reverse=True,
-    )[:18]
-    yl = np.arange(len(lat_items))
-    ax2.barh(yl, [t[1] for t in lat_items], color=[BLUE if t[2] else VERMILION for t in lat_items], height=0.62, zorder=3)
-    ax2.set_yticks(yl)
-    ax2.set_yticklabels([t[0] for t in lat_items], fontsize=8.0)
-    ax2.invert_yaxis()
-    ax2.set_xscale("log")
-    ax2.set_xlabel("End-to-End Oracle Comparison Latency (ms, log scale)")
-    ax2.set_title("B. Independent Differential Oracles (Latency & Status)", loc="left", pad=9)
-    ax2.grid(axis="y", visible=False)
-    _clean_axes(ax2)
+    # Panel B: Per-oracle execution latency if recorded, otherwise pass/skip breakdown by reference library
+    has_latency = any(c.get("latency_ms") is not None for c in checks)
+    if has_latency:
+        lat_items = sorted(
+            [(str(c.get("id", "oracle")).replace("oracle_", ""), float(c.get("latency_ms") or 1.0), bool(c.get("passed"))) for c in checks],
+            key=lambda t: t[1],
+            reverse=True,
+        )[:18]
+        yl = np.arange(len(lat_items))
+        ax2.barh(yl, [t[1] for t in lat_items], color=[BLUE if t[2] else VERMILION for t in lat_items], height=0.62, zorder=3)
+        ax2.set_yticks(yl)
+        ax2.set_yticklabels([t[0] for t in lat_items], fontsize=8.0)
+        ax2.invert_yaxis()
+        ax2.set_xscale("log")
+        ax2.set_xlabel("End-to-End Oracle Comparison Latency (ms, log scale)")
+        ax2.set_title("B. Independent Differential Oracles (Latency & Status)", loc="left", pad=9)
+        ax2.grid(axis="y", visible=False)
+        _clean_axes(ax2)
+    else:
+        by_lib: dict[str, dict[str, int]] = defaultdict(lambda: {"passed": 0, "failed": 0, "skipped": 0})
+        for c in p2["checks"]:
+            if not isinstance(c, dict):
+                continue
+            raw_lib = str(c.get("oracle_lib") or "reference").split("+")[0].strip().split(".")[0]
+            if c.get("skipped"):
+                by_lib[raw_lib]["skipped"] += 1
+            elif c.get("passed"):
+                by_lib[raw_lib]["passed"] += 1
+            else:
+                by_lib[raw_lib]["failed"] += 1
+        lib_items = sorted(
+            by_lib.items(),
+            key=lambda kv: (kv[1]["passed"] + kv[1]["failed"], kv[1]["skipped"]),
+            reverse=True,
+        )
+        yl = np.arange(len(lib_items))
+        p_arr = np.array([v["passed"] for _, v in lib_items])
+        f_arr = np.array([v["failed"] for _, v in lib_items])
+        sk_arr = np.array([v["skipped"] for _, v in lib_items])
+        ax2.barh(yl, p_arr, color=BLUE, height=0.62, label="Passed", zorder=3)
+        ax2.barh(yl, f_arr, left=p_arr, color=VERMILION, height=0.62, label="Failed", zorder=3)
+        ax2.barh(yl, sk_arr, left=p_arr + f_arr, color=CONTROL_GRAY, alpha=0.55, height=0.62, label="Skipped (uncached)", zorder=3)
+        ax2.set_yticks(yl)
+        ax2.set_yticklabels([k for k, _ in lib_items], fontsize=8.4)
+        ax2.invert_yaxis()
+        max_bar = int(max((p_arr + f_arr + sk_arr), default=1))
+        ax2.set_xlim(0, max_bar + 2.2)
+        ax2.set_xlabel("Differential Oracle Checks by Reference Library")
+        ax2.set_title("B. Parity Breakdown by Reference Library", loc="left", pad=9)
+        ax2.legend(loc="lower right", fontsize=8.0)
+        ax2.grid(axis="y", visible=False)
+        _clean_axes(ax2)
+        for yi, (_, v) in zip(yl, lib_items):
+            tot_i = v["passed"] + v["failed"] + v["skipped"]
+            lbl_i = f"{v['passed']}/{v['passed'] + v['failed']}" + (f" (+{v['skipped']} skip)" if v["skipped"] else "")
+            ax2.text(tot_i + 0.15, yi, lbl_i, va="center", ha="left", fontsize=7.9, color=SLATE, fontweight="bold")
 
     fig.suptitle(
         f"Pixelogy vs Independent Python Reference Libraries ({s.get('passed', 0)}/{s.get('executed', 0)} Oracles Passed)",
@@ -400,7 +449,7 @@ def plot_real_assay_benchmarks(p3: dict[str, Any] | None, out_dir: Path) -> Path
         ax1.invert_yaxis()
         ax1.set_xlabel("Real Public Benchmark Count")
         ax1.set_title("A. Expanded 14-Domain Real Assay Benchmarks", loc="left", pad=9)
-        ax1.legend(loc="lower right", fontsize=8.0)
+        ax1.legend(loc="upper right", fontsize=8.0)
         ax1.grid(axis="y", visible=False)
         _clean_axes(ax1)
     else:
@@ -446,8 +495,9 @@ def plot_forensics_roc(p4: dict[str, Any] | None, out_dir: Path) -> Path | None:
     checks = p4.get("checks") or []
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.8))
 
-    # Extract ROC points or per-attack recall / specificity from Pillar 4 verdict
+    # Extract ROC / category-level recall & specificity from Pillar 4 verdict
     roc = p4.get("roc_curve") or p4.get("forensics_roc")
+    mf = p4.get("manuscript_forensics_roc")
     if isinstance(roc, dict) and roc.get("fpr") and roc.get("tpr"):
         fpr = np.asarray(roc["fpr"], dtype=float)
         tpr = np.asarray(roc["tpr"], dtype=float)
@@ -461,6 +511,42 @@ def plot_forensics_roc(p4: dict[str, Any] | None, out_dir: Path) -> Path | None:
         ax1.set_title("A. Manuscript Integrity Forensics ROC", loc="left", pad=9)
         ax1.legend(loc="lower right")
         _clean_axes(ax1)
+    elif isinstance(mf, dict) and isinstance((mf.get("positive_controls") or {}).get("cases"), list):
+        pos_cases = mf["positive_controls"]["cases"]
+        by_cat: dict[str, list[bool]] = defaultdict(list)
+        for cs in pos_cases:
+            by_cat[str(cs.get("category", "attack"))].append(bool(cs.get("detected")))
+        neg = mf.get("negative_controls") or {}
+        labels = []
+        vals = []
+        colors = []
+        annotations = []
+        ll = neg.get("lossless") or {}
+        if ll.get("fpr_pct") is not None:
+            spec = max(0.0, 100.0 - float(ll["fpr_pct"]))
+            labels.append(f"Neg. Control Specificity\n(n={ll.get('completed_panel_count', ll.get('panel_count', 0))} lossless)")
+            vals.append(spec)
+            colors.append(TEAL if spec >= 98.0 else ORANGE)
+            annotations.append(f"{spec:.1f}% (FPR {float(ll['fpr_pct']):.1f}%)")
+        for cat_key, flags in sorted(by_cat.items()):
+            rec = sum(flags) / max(1, len(flags)) * 100.0
+            labels.append(cat_key.replace("_", " ").title())
+            vals.append(rec)
+            colors.append(BLUE if rec >= 90.0 else (ORANGE if rec >= 50.0 else VERMILION))
+            annotations.append(f"{sum(flags)}/{len(flags)} ({rec:.0f}%)")
+        y = np.arange(len(labels))
+        ax1.barh(y, vals, color=colors, height=0.60, zorder=3)
+        ax1.set_yticks(y)
+        ax1.set_yticklabels(labels, fontsize=8.2)
+        ax1.invert_yaxis()
+        ax1.set_xlim(0, 134)
+        ax1.axvline(100.0, color=CONTROL_GRAY, linestyle=":", linewidth=0.9)
+        ax1.set_xlabel("Specificity / Recall (%)")
+        ax1.set_title("A. Manuscript Forensics Specificity & Attack Recall", loc="left", pad=9)
+        ax1.grid(axis="y", visible=False)
+        _clean_axes(ax1)
+        for yi, v, ann in zip(y, vals, annotations):
+            ax1.text(v + 2.0, yi, ann, va="center", ha="left", fontsize=8.0, color=SLATE, fontweight="bold")
     elif checks:
         by_assay: dict[str, list[bool]] = defaultdict(list)
         for c in checks:
@@ -512,14 +598,20 @@ def plot_scaling_and_memory(p6: dict[str, Any] | None, out_dir: Path) -> Path | 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.8))
 
     # Panel A: Thread scaling curve if present
-    scaling = p6.get("thread_scaling") or p6.get("scaling_curve") or []
+    mc = p6.get("multicore_scaling")
+    scaling = (mc.get("rows") if isinstance(mc, dict) else None) or p6.get("thread_scaling") or p6.get("scaling_curve") or []
     if isinstance(scaling, list) and scaling:
         threads = [int(r.get("threads", i + 1)) for i, r in enumerate(scaling)]
-        lat_ms = [float(r.get("latency_ms", r.get("wall_ms", 0.0))) for r in scaling]
-        t1 = lat_ms[0] if lat_ms and lat_ms[0] > 0 else 1.0
-        speedup = [t1 / max(1e-6, ms) for ms in lat_ms]
+        if all("speedup_vs_1t" in r for r in scaling):
+            speedup = [float(r["speedup_vs_1t"]) for r in scaling]
+        else:
+            lat_ms = [float(r.get("latency_ms", r.get("wall_ms", r.get("wall_s", 0.0)))) for r in scaling]
+            t1 = lat_ms[0] if lat_ms and lat_ms[0] > 0 else 1.0
+            speedup = [t1 / max(1e-6, ms) for ms in lat_ms]
         ax1.plot(threads, speedup, marker="o", color=BLUE, linewidth=2.0, label="Measured Speedup")
         ax1.plot(threads, threads, color=CONTROL_GRAY, linestyle="--", linewidth=1.0, label="Ideal Linear Scaling")
+        for th, sp in zip(threads, speedup):
+            ax1.text(th, sp + 0.35, f"{sp:.2f}x", ha="center", va="bottom", fontsize=7.8, color=SLATE, fontweight="bold")
         ax1.set_xlabel("Rayon Worker Threads")
         ax1.set_ylabel("Speedup (x relative to 1 thread)")
         ax1.set_title("A. Multi-Core Rayon Scaling Efficiency", loc="left", pad=9)
@@ -543,18 +635,22 @@ def plot_scaling_and_memory(p6: dict[str, Any] | None, out_dir: Path) -> Path | 
             _draw_empty_notice(ax1, "A. Rayon Thread Scaling", "No thread scaling points recorded.")
 
     # Panel B: Peak RSS memory profile across image sizes / stress runs
-    mem_rows = p6.get("memory_profile") or p6.get("size_scaling") or []
+    mem_rows = p6.get("memory_and_wsi_profiles") or p6.get("memory_profile") or p6.get("size_scaling") or []
     if isinstance(mem_rows, list) and mem_rows:
-        labels = [str(r.get("label", r.get("size", f"case_{i}"))) for i, r in enumerate(mem_rows)]
-        rss_mb = [float(r.get("peak_rss_mb", r.get("rss_mb", 0.0))) for r in mem_rows]
+        labels = [str(r.get("workload", r.get("label", r.get("size", f"case_{i}")))) for i, r in enumerate(mem_rows)]
+        rss_mb = [
+            float(r.get("peak_rss_mb", r.get("unconstrained_peak_rss_mb", r.get("rss_mb", 0.0))))
+            for r in mem_rows
+        ]
         x2 = np.arange(len(labels))
         ax2.bar(x2, rss_mb, color=ORANGE, width=0.52, zorder=3)
         ax2.set_xticks(x2)
-        ax2.set_xticklabels(labels, rotation=20, ha="right")
+        ax2.set_xticklabels([lbl.replace("_", "\n") for lbl in labels], fontsize=8.2)
+        ax2.set_ylim(0, max(rss_mb) * 1.18 if max(rss_mb) > 0 else 100.0)
         ax2.set_ylabel("Peak Resident Set Size (MB)")
         ax2.set_title("B. Peak Memory Footprint Across Workload Sizes", loc="left", pad=9)
         for xi, mb in zip(x2, rss_mb):
-            ax2.text(xi, mb + max(rss_mb) * 0.02, f"{mb:.0f} MB", ha="center", va="bottom", fontsize=8.2, color=SLATE, fontweight="bold")
+            ax2.text(xi, mb + max(rss_mb) * 0.025, f"{mb:.0f} MB", ha="center", va="bottom", fontsize=8.2, color=SLATE, fontweight="bold")
         _clean_axes(ax2)
     else:
         checks = p6.get("checks") or []
@@ -581,7 +677,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--master", type=Path, default=DEFAULT_MASTER, help="Path to VV_MASTER_VERDICT.json")
     ap.add_argument("--verdicts-dir", type=Path, default=DEFAULT_VERDICTS, help="Directory containing per-pillar JSON verdicts")
     ap.add_argument("--cache", type=Path, default=DEFAULT_CACHE, help="Dataset cache directory (for per_file_results.jsonl)")
-    ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory for PNG figures")
+    ap.add_argument("--out-dir", "--out", dest="out_dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory for PNG figures")
     args = ap.parse_args(argv)
 
     apply_pub_style()

@@ -1,174 +1,159 @@
 # Pixelogy Public Bio-Imaging Dataset Verification Report
 
-> **1,088 real, license-cleared (CC0 / Public Domain / CC-BY-4.0) bio-imaging files** across **8 public collections** (`662.39 MB`) verified end-to-end through `pixelogy-hpc` (native Rust CLI) and a stratified **22-file Chrome WebGPU/WASM Studio batch**, with **100.00% decode/quantify completion**, **100.00% crash-free Reviewer #2 audit completion (including expected exit-4 integrity flags)**, **0 crashes**, **0 NaN/Inf outputs**, and **nuclei count Pearson $r = 0.9491$ ($R^2 = 0.9007$)** against human-annotated ground truth on Broad `BBBC039v1` (`23,617` nuclei) using **pure deterministic Rust (zero deep learning)**.
+> **Comprehensive `v0.2.4` V&V Suite:** **143 / 144 executed checks PASS (`99.31%`)** across **6 verification pillars** (`5 / 6` pillars PASS; `1` honest codec gap on real Olympus FluoView `REF_LSM0` tiled `.oir` returning structured `exit 3` `ExternalBridgeRequired`; `5` skipped uncached Pillar 2 oracles), **`993 / 993` (`100.0%`)** cached V1 public files verified on `pixelogy-hpc 0.2.4` (extending the `1,088`-file `0.1.0` V1 baseline that also included OME-TIFF `93` files and Aperio `.svs` `2` files), **`68 / 69` (`98.55%`)** executed 14-domain real public benchmarks PASS, **`0` crashes**, **`0` NaN/Inf outputs**, **`0.0%` lossless manuscript-scanner FPR (`0 / 120` real `BBBC039v1` TIFFs)**, **`100.0%` core attack recall (`18 / 18`)**, and pixel-level instance segmentation **`AP@0.5 = 0.8076`**, **`F1@0.5 = 0.8823`**, **`F1@0.75 = 0.8171`**, **`PQ = 0.7993`**, **`AJI = 0.8130`**, **`Dice = 0.9330`**, and count Pearson **$r = 0.9491$ ($R^2 = 0.9007$)** on Broad `BBBC039v1` (`23,617` nuclei) using **pure deterministic Rust (zero deep learning)**.
 
-- **Machine-readable verdict:** [`docs/benchmarks/PUBLIC_VERIFICATION_VERDICT.json`](benchmarks/PUBLIC_VERIFICATION_VERDICT.json)
-- **Reproducible benchmark runner:** [`scripts/verify_public_datasets.py`](../scripts/verify_public_datasets.py)
-- **Figure generator:** [`scripts/plot_public_verification.py`](../scripts/plot_public_verification.py)
-- **Engine tested:** V1 1,088-file baseline ran on `pixelogy-hpc 0.1.0` (pure Rust, zero GPL/LGPL, zero GUI linkage) with **0-bit math parity verified against `0.2.0`** + `apps/web/dist` (`pixelogy-wasm` +SIMD128 + WebGPU)
+- **Full 31-Codec x 14-Domain Matrix:** [`docs/VALIDATION_MATRIX.md`](VALIDATION_MATRIX.md)
+- **Master 6-Pillar Verdict:** [`docs/benchmarks/VV_MASTER_VERDICT.json`](benchmarks/VV_MASTER_VERDICT.json) (`pixelogy-hpc 0.2.4`, `2026-12-30T05:25:21.009639+00:00`)
+- **V1 Cohort Machine Verdict:** [`docs/benchmarks/PUBLIC_VERIFICATION_VERDICT.json`](benchmarks/PUBLIC_VERIFICATION_VERDICT.json) (`pixelogy-hpc 0.2.4`, `2026-12-30T05:17:46.583135+00:00`)
+- **V2 Expanded Domain Verdict:** [`docs/benchmarks/V2_PUBLIC_VERIFICATION_VERDICT.json`](benchmarks/V2_PUBLIC_VERIFICATION_VERDICT.json) (`pixelogy-hpc 0.2.4`, `2026-12-30T05:17:46.588484+00:00`)
+- **Reproducible 6-Pillar Runner:** [`scripts/vv/run_all.py`](../scripts/vv/run_all.py) (and standalone [`scripts/vv/pillar3_real_datasets.py`](../scripts/vv/pillar3_real_datasets.py))
+- **300-dpi Figure Generator:** [`scripts/vv/plot_vv_report.py`](../scripts/vv/plot_vv_report.py)
 
 ---
 
-## 1. Executive Summary
+## 1. Executive Summary (`pixelogy-hpc 0.2.4`)
 
-| Metric | Result | Notes |
+| Metric | `v0.2.4` Comprehensive V&V Result | Notes |
 | :--- | :---: | :--- |
-| **Total unique real public files** | **1,088** (`662.39 MB`) | 8 collections across 7 binary formats |
-| **Sniff PASS (`pixelogy-hpc sniff`)** | **1,088 / 1,088 (100.00%)** | Magic-byte container + TIFF/OME/ImageJ/SVS sniffing |
-| **Quantify PASS (`pixelogy-hpc quantify`)** | **1,088 / 1,088 (100.00%)** | Mode-matched across `segment`, `histology`, `coloc`, `blot`, `colony`, `spheroid` |
-| **Reviewer #2 Audit (`pixelogy-hpc audit`)** | **1,088 / 1,088 (100.00%)** | Completed without crash (including expected exit-4 integrity flags); deterministic exit `0` (clean) or `4` (integrity finding), zero I/O or schema failures |
-| **Panics / Crashes / NaN or Inf** | **0 / 0 / 0** | Zero undefined behavior (`#![forbid(unsafe_code)]`) |
-| **End-to-End Throughput (8 workers)** | **18.05 files/s** (`60.27 s` wall) | Includes full 86-file companion OME-TIFFs & 64 MB Aperio J2K `.svs` |
-| **Median Latency (`p50` / `p95`)** | `sniff` **8.4 / 20.0 ms**<br>`audit` **18.9 / 1,197 ms**<br>`quantify` **34.7 / 1,496 ms** | p95 tail driven by multi-file 4D OME-TIFFs & multi-GB WSI pyramids |
-| **Web Studio Stratified Batch (Chrome WebGPU/WASM)** | **22 / 22 (100.00%)** | Median load **290 ms**, 0 page errors across all 8 collections |
-| **BBBC039v1 Nuclei Count Correlation (`n = 197`, `23,617` nuclei)** | **$r = 0.9491$, $R^2 = 0.9007$** | Nuclei count correlation (not pixel-level F1@IoU 0.5); MAE `11.13`, median rel. error **`7.43%`**, **`90.4%` within ±15%**, **`97.0%` within ±25%** |
-| **BBBC038v1 Fluorescence Count Correlation (`n = 549`)** | **$r = 0.9168$, $R^2 = 0.8405$** | Nuclei count correlation (not pixel-level F1@IoU 0.5); MAE `7.11`, median rel. error **`8.51%`**, **`86.0%` within ±25%** |
+| **6-Pillar Master Verdict (`VV_MASTER_VERDICT.json`)** | **143 / 144 executed PASS (`99.31%`)** | `5 / 6` pillars PASS (`143 / 149` total, `5` skipped uncached Pillar 2 oracles, `1` honest FAIL: `codec_zenodo_oir_16598994`) |
+| **Strict Permissive Manifest (`datasets_manifest.json`)** | **91 datasets (`82` on disk, `73,196` cached files)** | 100% CC0 / Public Domain / CC-BY-4.0 / BSD-3-Clause / MIT; non-commercial datasets excluded |
+| **V1 Core Public Cohort (`PUBLIC_VERIFICATION_VERDICT.json`)** | **993 / 993 (`100.0%`)** | 6 cached V1 collections across 5 binary formats (`tiff`, `png`, `jpeg`, `image_j_tiff`, `gif`); `1,088`-file `0.1.0` baseline also verified OME-TIFF (`93`) & Aperio `.svs` (`2`) |
+| **Sniff / Quantify / Audit Completion (V1 Cohort)** | **993 / 993 (`100.0%`) each** | Crash-free `sniff`, `quantify`, and `audit` (audit includes expected exit-4 integrity flags on raw public files) |
+| **Panics / Crashes / NaN or Inf** | **0 / 0 / 0** | Pure Rust `#![forbid(unsafe_code)]` across all 6 pillars |
+| **V1 Cohort Median Latency (`p50` / `p95`)** | `sniff` **7.69 / 13.16 ms**<br>`audit` **36.06 / 112.62 ms**<br>`quantify` **107.92 / 411.15 ms** | Measured on `ne1-node0` (`16` parallel workers) over `993` files |
+| **14-Domain Expanded Benchmarks (`V2_PUBLIC_VERIFICATION_VERDICT.json`)** | **68 / 69 executed PASS (`98.55%`)** | `21` uncached datasets cleanly marked `SKIPPED_NETWORK`; 100% RUO notices verified; `1` honest FAIL on real FluoView `REF_LSM0` tiled `.oir` (`exit 3` `ExternalBridgeRequired`) |
+| **BYO-ONNX Parity (`Stage D`, `tract-onnx` vs `onnxruntime`)** | **1 / 1 executed PASS (`max_mean_abs_diff = 0.0`)** | `spotiflow-2d-synth-complex-onnx`: exact `0.0` mean abs diff, `8 / 8` stratified images (`675.01 ms`); `2` InstanSeg models skipped pending user `.pt` checkpoints |
+| **BBBC039v1 Pixel-Level Instance Segmentation (`n = 200` pixel / `197` count)** | **`AP@0.5 = 0.8076`, `F1@0.5 = 0.8823`, `PQ = 0.7993`, `AJI = 0.8130`, `Dice = 0.9330`** | Exact Hungarian matching + count Pearson **$r = 0.9491$** ($R^2 = 0.9007$, Spearman $\rho = 0.9474$, `MAE = 11.13`, median rel. err `7.43%`, `96.95%` within +/-25%) |
+| **BBBC038v1 Fluorescence Instance Segmentation (`n = 549`)** | **`AP@0.5 = 0.7323`, `F1@0.5 = 0.8182`, `PQ = 0.7019`, `AJI = 0.7186`, `Dice = 0.8803`** | Exact Hungarian matching + count Pearson **$r = 0.9164$** ($R^2 = 0.8398$, Spearman $\rho = 0.9659$, `MAE = 7.15`, median rel. err `8.51%`, `85.79%` within +/-25%) |
+| **Manuscript Integrity Forensics (`Pillar 4`)** | **0.0% Lossless FPR (`0 / 120`) / 100.0% Core Recall (`18 / 18`)** | `120` real unmodified `BBBC039v1` 16-bit TIFFs (`0` matches, `0` seams); overall recall `94.74%` (`18 / 19`, `1` unflagged heavy-JPEG blot-splice stress case) |
+| **Cross-Platform, Export Metrology & Scaling (`Pillars 5 & 6`)** | **10 / 10 PASS (`8.061x` 16T speedup)** | `63 / 63` WASM parity, `4 / 4` transpiled Python/`.ijm`, `10 / 10` export presets (`<= 0.0121 mm` scale-bar error), `51` MCP tools (`103 / 103` Vitest), 0-bit identical `manifest_sha256` across `1..16` threads |
 
-![Pixelogy Public Bio-Imaging Benchmark Pass Rates and Format Coverage](benchmarks/public-dataset-pass-rates.png)
+![Pixelogy Comprehensive V&V Coverage Matrix](benchmarks/vv_coverage_matrix.png)
 
 ---
 
 ## 2. Dataset Provenance & Strict Permissive Licensing
 
-To keep Pixelogy 100% commercially safe and MIT-compatible, **every dataset** in this benchmark is verified **CC0 1.0**, **Public Domain (NIH / US Gov)**, **CC-BY-4.0**, or **BSD-3-Clause**. Non-commercial datasets (`LIVECell` CC-BY-NC, `TissueNet`, `PanNuke`, `MoNuSeg`) are explicitly excluded. No large image binaries are committed to the repository; `scripts/verify_public_datasets.py` downloads and caches them outside the repo under `/tmp/pixelogy-public-benchmark/`.
+To keep Pixelogy 100% commercially safe and MIT-compatible, **every dataset** in [`scripts/vv/datasets_manifest.json`](../scripts/vv/datasets_manifest.json) (`91` datasets total, `82` cached on disk) is verified **CC0 1.0**, **Public Domain (NIH / US Gov)**, **CC-BY-4.0**, **BSD-3-Clause**, or **MIT**. Non-commercial datasets (`LIVECell` CC-BY-NC, `TissueNet`, `PanNuke`, `MoNuSeg`) are explicitly excluded. No downloaded image datasets or `.onnx` weights are committed to the repository.
 
-| Collection | License | Files | Size (MB) | Formats | CLI Quantify PASS | Quant `p50` / `p95` (ms) | Source |
-| :--- | :--- | ---: | ---: | :--- | :---: | ---: | :--- |
-| **Broad `BBBC038v1` Stage-1 Train** | CC0 1.0 | 670 | 62.44 | `png` (670) | **670 / 670 (100%)** | 23.4 / 91.5 | [Broad BBBC038](https://data.broadinstitute.org/bbbc/BBBC038/stage1_train.zip) |
-| **Broad `BBBC038v1` Stage-1 Test** | CC0 1.0 | 65 | 9.07 | `png` (65) | **65 / 65 (100%)** | 49.3 / 145.4 | [Broad BBBC038](https://data.broadinstitute.org/bbbc/BBBC038/stage1_test.zip) |
-| **Broad `BBBC039v1` U2OS Hoechst** | CC0 1.0 | 200 | 138.54 | `tiff` (200) | **200 / 200 (100%)** | 83.6 / 179.4 | [Broad BBBC039](https://data.broadinstitute.org/bbbc/BBBC039/images.zip) |
-| **OME `2016-06` (`tubhiswt-4D/3D/2D` + Artificial)** | CC-BY-4.0 | 93 | 252.96 | `ome_tiff` (93) | **93 / 93 (100%)** | 1,552.6 / 5,190.3 | [OME 2016-06](https://downloads.openmicroscopy.org/images/OME-TIFF/2016-06/) |
-| **NIH ImageJ Official Sample Library** | Public Domain | 32 | 128.76 | `jpeg`(14), `image_j_tiff`(13), `gif`(4), `tiff`(1) | **32 / 32 (100%)** | 68.5 / 1,232.9 | [NIH ImageJ](https://wsr.imagej.net/images/) |
-| **Broad `BBBC008v1` HT29 Multi-Ch** | CC0 1.0 | 24 | 6.67 | `tiff` (24) | **24 / 24 (100%)** | 56.7 / 146.6 | [Broad BBBC008](https://data.broadinstitute.org/bbbc/BBBC008/BBBC008_v1_images.zip) |
-| **OpenSlide Aperio `.svs` Test Suite** | CC0 1.0 | 2 | 62.74 | `aperio_svs` (2) | **2 / 2 (100%)** | 5,774.3 / 7,832.0 | [OpenSlide Aperio](https://openslide.cs.cmu.edu/download/openslide-testdata/Aperio/) |
-| **scikit-image H-DAB IHC** | No known restrictions / BSD-3 | 2 | 1.21 | `png`(1), `tiff`(1) | **2 / 2 (100%)** | 74.0 / 77.0 | [CMMI / scikit-image `ihc.png`](https://raw.githubusercontent.com/scikit-image/scikit-image/v0.21.0/skimage/data/ihc.png) |
-| **Total** | **100% Permissive** | **1,088** | **662.39** | **7 formats** | **1,088 / 1,088 (100%)** | **34.7 / 1,496.2** | All 8 sources above |
+### 2.1 V1 Core Public Cohort (`pixelogy-hpc 0.2.4` Cached Run: `993` Files)
 
-### 2.1 Citations & Required Attribution
+| Collection | License | Files (`v0.2.4` Run) | CLI Sniff / Quantify / Audit PASS | Quant Median Latency (ms) | Source |
+| :--- | :--- | ---: | :---: | ---: | :--- |
+| **Broad `BBBC038v1` Stage-1 Train** | CC0 1.0 | 670 | **670 / 670 (100.0%)** | 88.67 | [Broad BBBC038](https://data.broadinstitute.org/bbbc/BBBC038/stage1_train.zip) |
+| **Broad `BBBC039v1` U2OS Hoechst** | CC0 1.0 | 200 | **200 / 200 (100.0%)** | 292.19 | [Broad BBBC039](https://data.broadinstitute.org/bbbc/BBBC039/images.zip) |
+| **Broad `BBBC038v1` Stage-1 Test** | CC0 1.0 | 65 | **65 / 65 (100.0%)** | 66.48 | [Broad BBBC038](https://data.broadinstitute.org/bbbc/BBBC038/stage1_test.zip) |
+| **NIH ImageJ Official Sample Library** | Public Domain | 32 | **32 / 32 (100.0%)** | 189.22 | [NIH ImageJ](https://wsr.imagej.net/images/) |
+| **Broad `BBBC008v1` HT29 Multi-Ch** | CC0 1.0 | 24 | **24 / 24 (100.0%)** | 118.31 | [Broad BBBC008](https://data.broadinstitute.org/bbbc/BBBC008/BBBC008_v1_images.zip) |
+| **scikit-image H-DAB IHC** | No known restrictions / BSD-3 | 2 | **2 / 2 (100.0%)** | 236.62 | [CMMI / scikit-image `ihc.png`](https://raw.githubusercontent.com/scikit-image/scikit-image/v0.21.0/skimage/data/ihc.png) |
+| **Total (`v0.2.4` Stage B Cohort)** | **100% Permissive** | **993** | **993 / 993 (100.0%)** | **107.92** *(p95 411.15)* | Format breakdown: `png` (736), `tiff` (226), `jpeg` (14), `image_j_tiff` (13), `gif` (4) |
 
-- **Broad `BBBC038v1` (CC0 1.0):** Caicedo et al., *"Nucleus segmentation across imaging experiments: the 2018 Data Science Bowl,"* *Nature Methods* 16, 1247–1253 (2019), [doi:10.1038/s41592-019-0612-7](https://doi.org/10.1038/s41592-019-0612-7) · [Broad BBBC038](https://bbbc.broadinstitute.org/BBBC038).
-- **Broad `BBBC039v1` (CC0 1.0):** We used image set `BBBC039v1` (Caicedo et al., *Cytometry Part A* (2019), [doi:10.1002/cyto.a.23863](https://doi.org/10.1002/cyto.a.23863)), available from the Broad Bioimage Benchmark Collection ([Ljosa, Sokolnicki & Carpenter, *Nature Methods* 9, 637 (2012)](https://doi.org/10.1038/nmeth.2083)) · [Broad BBBC039](https://bbbc.broadinstitute.org/BBBC039). *A rendered view of `bbbc039_u2os_nuclei.tif` appears in the README commercial.*
-- **Broad `BBBC008v1` (CC0 1.0):** We used image set `BBBC008v1` (Carpenter et al., *Genome Biology* 7, R100 (2006), [doi:10.1186/gb-2006-7-10-r100](https://doi.org/10.1186/gb-2006-7-10-r100)), available from the Broad Bioimage Benchmark Collection ([Ljosa et al., *Nature Methods* 9, 637 (2012)](https://doi.org/10.1038/nmeth.2083)) · [Broad BBBC008](https://bbbc.broadinstitute.org/BBBC008).
-- **OME `2016-06` OME-TIFF Samples ([CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/)):** Open Microscopy Environment (OME) Consortium; Linkert et al., *"Metadata matters: access to image data in the real world,"* *J. Cell Biol.* 189(5), 777–782 (2010), [doi:10.1083/jcb.201004104](https://doi.org/10.1083/jcb.201004104) · [downloads.openmicroscopy.org](https://downloads.openmicroscopy.org/images/OME-TIFF/2016-06/). *Used unmodified as external downloaded verification inputs only; no OME-TIFF binaries are redistributed in this repository.*
-- **NIH ImageJ Official Sample Images (Public Domain):** National Institutes of Health / Wayne Rasband & contributing labs; Schneider, Rasband & Eliceiri, *"NIH Image to ImageJ: 25 years of image analysis,"* *Nature Methods* 9, 671–675 (2012), [doi:10.1038/nmeth.2089](https://doi.org/10.1038/nmeth.2089) · [wsr.imagej.net/images](https://wsr.imagej.net/images/). *A rendered view of `nih_fluorescent_cells.tif` appears in the README commercial.*
-- **OpenSlide Aperio `.svs` Test Suite (CC0 1.0):** OpenSlide / Carnegie Mellon University; Goode et al., *"OpenSlide: A vendor-neutral software foundation for digital pathology,"* *J. Pathol. Inform.* 4, 27 (2013), [doi:10.4103/2153-3539.119005](https://doi.org/10.4103/2153-3539.119005) · [openslide.cs.cmu.edu](https://openslide.cs.cmu.edu/download/openslide-testdata/Aperio/). *Used unmodified as external downloaded verification inputs only; not displayed in the README commercial.*
-- **scikit-image H-DAB IHC Sample (`ihc.png`, no known copyright restrictions / BSD-3-Clause):** Colonic glands stained with Hematoxylin & FHL2-DAB, acquired at the **Center for Microscopy and Molecular Imaging (CMMI, Université Libre de Bruxelles)** and distributed via `scikit-image` (van der Walt et al., *PeerJ* 2, e453 (2014), [doi:10.7717/peerj.453](https://doi.org/10.7717/peerj.453)). *Rendered view (`cmmi_ihc_hdab.png`) appears in `docs/screenshots/studio-real-histology-hdab.png` and the README commercial.*
-- **Beer–Lambert Color Deconvolution Method:** Ruifrok & Johnston, *Anal. Quant. Cytol. Histol.* 23(4), 291–299 (2001).
+*Scope note on the earlier `1,088`-file V1 baseline:* Two additional V1 collections -- **OME `2016-06` OME-TIFF** (`93` files, CC-BY-4.0) and **OpenSlide Aperio `.svs`** (`2` files: `CMU-1-Small-Region.svs` and `JP2K-33003-1.svs`, CC0 1.0) -- were verified `100.0%` in the `1,088`-file `0.1.0` V1 baseline (legacy figure: [`benchmarks/public-dataset-pass-rates.png`](benchmarks/public-dataset-pass-rates.png)) and were not populated in the offline `/scratch/jameslee/vv-pixelogy/cache` V1 folder during this `--skip-download` run. OME-TIFF parity on `0.2.4` is independently verified in Pillar 2 (`oracle_codec_tifffile_ome_tiff` PASS).
+
+### 2.2 Citations & Required Attribution
+
+- **Broad `BBBC038v1` (CC0 1.0):** Caicedo et al., *"Nucleus segmentation across imaging experiments: the 2018 Data Science Bowl,"* *Nature Methods* 16, 1247-1253 (2019), [doi:10.1038/s41592-019-0612-7](https://doi.org/10.1038/s41592-019-0612-7) | [Broad BBBC038](https://bbbc.broadinstitute.org/BBBC038).
+- **Broad `BBBC039v1` (CC0 1.0):** Caicedo et al., *Cytometry Part A* (2019), [doi:10.1002/cyto.a.23863](https://doi.org/10.1002/cyto.a.23863), via the Broad Bioimage Benchmark Collection ([Ljosa, Sokolnicki & Carpenter, *Nature Methods* 9, 637 (2012)](https://doi.org/10.1038/nmeth.2083)) | [Broad BBBC039](https://bbbc.broadinstitute.org/BBBC039).
+- **Broad `BBBC006`/`008`/`013`/`014`/`020`/`021`/`024`/`034`/`035` (CC0 1.0):** Broad Bioimage Benchmark Collection ([Ljosa et al., *Nature Methods* 9, 637 (2012)](https://doi.org/10.1038/nmeth.2083)).
+- **OME `2016-06` OME-TIFF Samples ([CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/)):** Open Microscopy Environment (OME) Consortium; Linkert et al., *J. Cell Biol.* 189(5), 777-782 (2010), [doi:10.1083/jcb.201004104](https://doi.org/10.1083/jcb.201004104).
+- **NIH ImageJ Official Sample Images & DICOMs (Public Domain):** Schneider, Rasband & Eliceiri, *Nature Methods* 9, 671-675 (2012), [doi:10.1038/nmeth.2089](https://doi.org/10.1038/nmeth.2089) | [wsr.imagej.net/images](https://wsr.imagej.net/images/).
+- **OpenSlide Test Suite (CC0 1.0):** Goode et al., *J. Pathol. Inform.* 4, 27 (2013), [doi:10.4103/2153-3539.119005](https://doi.org/10.4103/2153-3539.119005).
+- **scikit-image H-DAB IHC (`ihc.png`, no known restrictions / BSD-3-Clause):** Center for Microscopy and Molecular Imaging (CMMI, Universite Libre de Bruxelles) via `scikit-image` (van der Walt et al., *PeerJ* 2, e453 (2014), [doi:10.7717/peerj.453](https://doi.org/10.7717/peerj.453)).
+- **NiBabel Neuroimaging Test Volumes (MIT License):** Brett et al., [doi:10.5281/zenodo.591597](https://doi.org/10.5281/zenodo.591597).
+- **Zenodo CC-BY-4.0 & BSD-3-Clause Bio-Imaging Records:** Complete per-dataset DOI table across all 14 domains is maintained in [`docs/VALIDATION_MATRIX.md`](VALIDATION_MATRIX.md) and [`scripts/vv/datasets_manifest.json`](../scripts/vv/datasets_manifest.json).
+- **Beer-Lambert Color Deconvolution Method:** Ruifrok & Johnston, *Anal. Quant. Cytol. Histol.* 23(4), 291-299 (2001).
 
 See also [`NOTICE`](../NOTICE) for consolidated third-party software, font, ICC profile, and dataset attributions.
 
 ---
 
-## 3. Quantitative Ground-Truth Accuracy (Zero Deep Learning)
+## 3. Quantitative Ground-Truth Accuracy: Pixel-Level Instance & Count Metrics (Zero Deep Learning)
 
-Pixelogy's classical segmentation (`segment_nuclei_watershed`: outlier-robust auto-Otsu + exact Euclidean distance transform + H-maxima watershed) and brightfield color deconvolution (`histology.rs`: Ruifrok & Johnston Beer–Lambert OD unmixing + Hematoxylin watershed) were evaluated **with default parameters and zero per-image tuning** against human-annotated ground-truth instance masks on **867 real fields of view**:
+Pixelogy `0.2.4` classical segmentation (`segment_nuclei_watershed`: outlier-robust auto-Otsu + exact Euclidean distance transform + H-maxima watershed) and brightfield color deconvolution (`histology.rs`: Ruifrok & Johnston Beer-Lambert OD unmixing + Hematoxylin watershed) were evaluated **with default parameters and zero per-image tuning** against human-annotated ground-truth instance masks on **870 pixel-mask fields (`867` non-blank count fields, `53,078` ground-truth nuclei)** using **exact Hungarian IoU matching**:
 
-| Benchmark Subset | Fields (`n`) | Ground-Truth Nuclei | Pearson $r$ | $R^2$ | MAE (nuclei) | Signed Bias | Median Rel. Error | Within ±15% | Within ±25% |
-| :--- | ---: | ---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: |
-| **Broad `BBBC039v1` (16-bit Hoechst TIFFs)** | 197 *(3 blank)* | 23,617 | **0.9491** | **0.9007** | 11.13 | -11.07 | **7.43%** | **90.36%** | **96.95%** |
-| **Broad `BBBC038v1` Train (Fluorescence)** | 549 | 23,595 | **0.9168** | **0.8405** | 7.11 | -6.36 | **8.51%** | **70.13%** | **85.97%** |
-| **Broad `BBBC038v1` Train (Brightfield H&E)** | 121 | 5,866 | **0.7132** | **0.5086** | 23.83 | +9.18 | **29.41%** | 35.54% | 47.11% |
-| **Broad `BBBC038v1` Train (Combined)** | 670 | 29,461 | **0.8272** | **0.6842** | 10.13 | -3.56 | **10.00%** | **63.88%** | **78.96%** |
+### 3.1 Pixel-Level Instance Segmentation Metrics (`PUBLIC_VERIFICATION_VERDICT.json`)
 
-![Ground-Truth Nuclear Count Accuracy on BBBC039 and BBBC038](benchmarks/ground-truth-nuclei-accuracy.png)
+| Benchmark Subset | Pixel Fields (`n`) | Mean `AP@0.5` | Mean `F1@0.5` | Mean `F1@0.75` | Mean `PQ` | Mean `AJI` | Mean Binary `Dice` | Precision@0.5 / Recall@0.5 |
+| :--- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Broad `BBBC039v1` (16-bit Hoechst TIFFs)** | 200 | **0.8076** *(med 0.8329)* | **0.8823** *(med 0.9088)* | **0.8171** *(med 0.8462)* | **0.7993** *(med 0.8259)* | **0.8130** *(med 0.8377)* | **0.9330** *(med 0.9523)* | `0.9258` / `0.8460` |
+| **Broad `BBBC038v1` Train (Fluorescence)** | 549 | **0.7323** *(med 0.8000)* | **0.8182** *(med 0.8889)* | **0.6787** *(med 0.7755)* | **0.7019** *(med 0.7711)* | **0.7186** *(med 0.7801)* | **0.8803** *(med 0.9333)* | `0.8631` / `0.7861` |
+| **Broad `BBBC038v1` Train (Brightfield H&E)** | 121 | 0.2196 *(med 0.1961)* | 0.3445 *(med 0.3279)* | 0.1665 *(med 0.1667)* | 0.2510 *(med 0.2428)* | 0.3509 *(med 0.3694)* | 0.6537 *(med 0.6899)* | `0.3251` / `0.4087` |
+| **Broad `BBBC038v1` Train (Combined)** | 670 | **0.6397** *(med 0.7312)* | **0.7327** *(med 0.8448)* | **0.5862** *(med 0.7022)* | **0.6205** *(med 0.7138)* | **0.6522** *(med 0.7210)* | **0.8394** *(med 0.9107)* | `0.7659` / `0.7180` |
 
-### Honest Methodological Notes & Known Classical Limits
-- **Count correlation vs. pixel-level object IoU:** The BBBC039v1 (`r = 0.9491`) and BBBC038v1 (`r = 0.9168`) benchmarks above evaluate **per-field nuclei count correlation $r$** and relative count error against human-annotated ground truth, rather than pixel-level instance matching (**F1@IoU 0.5**).
-- **BBBC039 (`r = 0.9491`, `97.0%` within ±25%) and debris-clamp disclosure:** Default watershed exhibits a mild `-11.07` nuclei/field under-count bias (~9% of ~120 nuclei/field), primarily from tightly touching mitotic/overlapping nuclei that merge under a single global `h`-depth parameter. The jump from `r = 0.9155` ($R^2 = 0.838$) to **`0.9491`** ($R^2 = 0.901$) followed a general sparse bright-debris quantile clamp fix (`p99.5`/`p99.0` outlier guard strictly during threshold estimation, never mutating pixel values) that was discovered while auditing BBBC039 debris-corrupted fields such as `IXMtest_F22_s6` (which previously produced `pred = 2`). Because this general algorithmic improvement was identified while auditing BBBC039, the post-fix BBBC039 score should be interpreted with that disclosure rather than as a blind held-out split.
-- **Engine version parity disclosure:** The 1,088-file V1 baseline in Sections 1 through 5 ran on `pixelogy-hpc 0.1.0`, with 0-bit numerical parity verified against `0.2.0` on the shared deterministic kernels.
-- **Audit completion vs. clean pass:** In Section 1, the `1,088 / 1,088` `pixelogy-hpc audit` count reports **completed without crash (including expected exit-4 integrity flags)** on uncalibrated or saturated public test images, not that every raw public file passed all 11 journal rules with exit `0`.
-- **BBBC038 Brightfield H&E (`r = 0.7132`, MAE `23.83`):** BBBC038's brightfield split mixes H&E pathology, purple Giemsa smears, low-contrast phase/DIC, and dense overlapping tissue biopsies where a single fixed stain matrix over-splits stromal debris or under-splits clumped dark nuclei. Interactive stain calibration (`Custom` matrix) and threshold tuning in Studio handle heterogeneous clinical slides; classical default parameters establish a deterministic, zero-hallucination baseline.
+### 3.2 Per-Field Nuclear Count Parity (`PUBLIC_VERIFICATION_VERDICT.json`)
+
+| Benchmark Subset | Count Fields (`n`) | GT Nuclei | Pred Nuclei | Pearson $r$ | $R^2$ | Spearman $\rho$ | MAE (nuclei) | Signed Bias | Median Rel. Err | Within +/-15% | Within +/-25% |
+| :--- | ---: | ---: | ---: | :---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| **Broad `BBBC039v1` (16-bit Hoechst TIFFs)** | 197 *(3 blank)* | 23,617 | 21,436 | **0.9491** | **0.9007** | **0.9474** | 11.13 | -11.07 | **7.43%** | **90.36%** | **96.95%** |
+| **Broad `BBBC038v1` Train (Fluorescence)** | 549 | 23,595 | 20,128 | **0.9164** | **0.8398** | **0.9659** | 7.15 | -6.32 | **8.51%** | **69.95%** | **85.79%** |
+| **Broad `BBBC038v1` Train (Brightfield H&E)** | 121 | 5,866 | 8,459 | **0.6985** | **0.4879** | **0.7978** | 27.45 | +21.43 | 30.77% | 23.14% | 42.15% |
+| **Broad `BBBC038v1` Train (Combined)** | 670 | 29,461 | 28,587 | **0.8121** | **0.6595** | **0.9174** | 10.82 | -1.30 | **10.53%** | **61.49%** | **77.91%** |
+
+![Pixelogy Ground-Truth Instance Segmentation Accuracy](benchmarks/vv_segmentation_pixel_accuracy.png)
+
+### 3.3 Additional Real-Dataset Ground-Truth Benchmarks (`v0.2.4` Pillar 3 Stage C)
+
+- **Sessile-Drop Contact Angle (`zenodo_contact_angle_gt_25303637`, CC-BY-4.0, `n = 20` GT images):** **MAE = `3.492 deg`**, **median error = `0.901 deg`**, **Pearson `r = 0.995`**, **Spearman `rho = 0.991`**, median latency `33.95 ms` (`max_err_deg = 23.251` on an extreme wetting outlier).
+- **Scratch Wound Assay (`zenodo_scratchseg_24416065`, CC-BY-4.0, `n = 12` GT masks):** **mean wound IoU = `0.3581`**, **median IoU = `0.4385`**, **wound area Pearson `r = 0.7736`**, median latency `1,131.53 ms` (uncalibrated default texture threshold without per-experiment tuning).
+- **Brightfield Beer-Lambert OD Reconstruction (`n = 137` brightfield images in Stage B):** median OD RMSE = **`0.02`**, `p95` OD RMSE = **`0.11`**.
+
+### 3.4 Honest Methodological Notes & Known Classical Limits
+
+- **BBBC039 debris-clamp disclosure:** Default watershed shows a mild `-11.07` nuclei/field under-count bias (~9% of ~120 nuclei/field) due to tightly touching mitotic/overlapping nuclei merging under a single global `h`-depth. The improvement from `r = 0.9155` to `0.9491` followed a general sparse bright-debris quantile clamp fix (`p99.5`/`p99.0` outlier guard strictly during threshold estimation, never mutating pixel values) discovered while auditing `BBBC039` debris-corrupted fields (`IXMtest_F22_s6`), and should therefore be read with that disclosure rather than as a blind held-out split.
+- **BBBC038 Brightfield H&E (`r = 0.6985`, `AP@0.5 = 0.2196`, `F1@0.5 = 0.3445`, `PQ = 0.2510`):** BBBC038's brightfield split mixes H&E pathology, purple Giemsa smears, low-contrast phase/DIC, and dense overlapping tissue biopsies where a single fixed default stain matrix over-splits stromal debris or merges clumped nuclei. Interactive stain customization in Studio or BYO-ONNX models (`tract-onnx`) handle heterogeneous brightfield cohorts; classical defaults provide a deterministic, zero-hallucination baseline.
+- **Audit completion vs. clean pass:** The `993 / 993` `pixelogy-hpc audit` figure reports **crash-free completion (including expected exit-4 integrity flags)** on uncalibrated or saturated public files, not that every raw public file passed all 11 journal rules with exit `0`.
 
 ---
 
-## 4. Runtime Performance & Brightfield Color Deconvolution Fidelity
+## 4. Expanded 14-Domain Benchmarks, Codecs & BYO-ONNX (`V2_PUBLIC_VERIFICATION_VERDICT.json`)
 
-![Pixelogy CLI Latency and Ruifrok-Johnston OD Reconstruction Fidelity](benchmarks/latency-and-histology-od.png)
+In `v0.2.4`, Pillar 3 Stage C + Stage D evaluated **69 executed real-world benchmarks** across **14 bio-imaging domains** (plus **21 uncached datasets** transparently reported as `SKIPPED_NETWORK`) and **BYO-ONNX inference parity**:
 
-- **Fast interactive & HPC throughput:** Median `sniff` completes in **8.36 ms**, `audit` in **18.93 ms**, and full `quantify` in **34.70 ms** across 1,088 real files (`18.05 files/s` wall throughput on 8 workers).
-- **True H&E / H-DAB Beer–Lambert OD fidelity:** On verified clinical H-DAB (`ihc_hdab.png` / `ihc_hdab.tif`, 0-bit identical across PNG & TIFF), Ruifrok–Johnston deconvolution achieves **OD RMSE = `0.0453`** (`κ = 6.42`, Positive area `77.8%`, Pixel H-score `152.2`, Nuclear H-score `217.3`, Allred `7/8`, `388` nuclei). On Aperio `CMU-1-Small-Region.svs` (`2220×2967` H&E, `Compression=7 JPEG/RGB`), OD RMSE = **`0.0813`** (`Positive area 62.3%`, `Pixel H-score 73.2`, `audit exit = 0`). Across all 139 brightfield/histology images (including heterogeneous BBBC038 non-H&E purple/phase plates), median OD RMSE is `0.1600`.
-- **Large Whole-Slide Pyramid Fallback:** `openslide_aperio/JP2K-33003-1.svs` (`63.8 MB` on disk, `15,374 × 17,497 × 3 = 807 MB` Level-0 JPEG 2000 YCbCr `Compression=33003`) automatically selects pyramid Level 1 (`3,843 × 4,374`) within the bounded `512 MB` OOM safety ceiling, scales physical `MPP` calibration proportionally, and decodes cleanly in both native CLI and browser WebGPU/WASM (`8.3 s`) with zero LGPL `OpenSlide` dependency.
+| Category | Executed Benchmarks | Passed | Honest Status & Headline Metrics |
+| :--- | :---: | :---: | :--- |
+| **Proprietary & Multi-Vendor Codecs (`codecs_io`)** | 14 *(+4 skip)* | **13 / 14** | **PASS**: 5 Zeiss `.czi` records (`14` files, `czi_xml`), 2 Nikon `.nd2` records (`6` files), Zeiss `.lsm` (`3` files), Olympus `.vsi` (`1` file), Akoya Vectra `.qptiff` (`3` files), NIH DICOM (`3` files), NiBabel NIfTI (`3` files), OME-Zarr v0.4 HCS plate (`1` plate root). **Honest FAIL (1)**: `codec_zenodo_oir_16598994` (`Fibre_0001.oir`, `poussiere-test.oir`) -- real FluoView `REF_LSM0` tiled `.oir` returns structured `exit 3` (`ExternalBridgeRequired`) recommending 16-bit OME-TIFF export or `bioformats2raw`. |
+| **3D Volumetric (`C_3d_volumetric`)** | 8 *(+2 skip)* | **8 / 8** | 3D `objects3d` + `deconv` PASS on `bbbc024` (`129` Z), `bbbc034` (`52` Z), `bbbc035` (`59` Z), and NIH `confocal-series.tif` (`25` Z) |
+| **Fluorescence & Cell Assays (`B`, `G`)** | 13 *(+4 skip)* | **13 / 13** | `bbbc006`/`013`/`014`/`020`/`021` (including `8` real Windows `.bmp` files), ScratchSeg GT (`r = 0.7736`), HaCaT scratch, TrackMate T-cell & flow, Spotiflow FISH *(RUO)*, FRAP `.lsm`, and Comet assays |
+| **Pathology & Pathology AI *(RUO)* (`D`, `E`)** | 7 *(+1 skip)* | **7 / 7** | HER2, TNBC PD-L1/Ki-67, TumorQuant IHC, Kidney stains, Masson's trichrome, and Multi-scanner `similar-tissue` + `smart-wand` + `tumor-margin-bands`; **100% RUO notices verified** |
+| **Microbiology (`H_microbio`) & EM (`I_em`)** | 12 *(+2 skip)* | **12 / 12** | Agar colonies, PlaqueJ, Viral plaques (`9006 x 8301`), Neubauer hemocytometer, Transwell, ELISPOT, AxonPath TEM (`8192 x 6144`), FIB-SEM FFT d-spacing, TEM nanoparticles |
+| **Physiology (`J`), Preclinical *(RUO)* (`K`), MolBio (`A`), Biophysics (`L`)** | 15 *(+8 skip)* | **15 / 15** | Contact-angle GT (`MAE = 3.492 deg`, `r = 0.995`), hiPSC-CM beat `.avi` (`59` frames), Golgi spines, Plant roots, Microfluidic droplets, Micro-CT bone (`40` NIfTI slices, RUO), Bioluminescence IVIS *(RUO)*, Western blots, EMSA, FLUTE FLIM *(raw uncalibrated phasor note in [`VALIDATION_MATRIX.md`](VALIDATION_MATRIX.md))*, SMLM stacks |
+| **BYO-ONNX (`Stage D`)** | 1 *(+2 skip)* | **1 / 1** | `spotiflow-2d-synth-complex-onnx`: **`max_mean_abs_diff = 0.0` vs Python `onnxruntime`**, `8 / 8` stratified images PASS (`675.01 ms`); `2` InstanSeg models cleanly marked `SKIPPED_EXPORT_UNAVAILABLE` (require user-supplied `.pt` checkpoint) |
+
+![Pixelogy Real-World Public Bio-Imaging Benchmarks](benchmarks/vv_real_assay_benchmarks.png)
 
 ---
 
-## 5. Web Studio Stratified Browser Batch (Chrome WebGPU + WASM)
+## 5. Differential Oracles, Forensics & HPC Scaling (`Pillars 2, 4, 5, 6`)
 
-A stratified sample of **22 real files** spanning all 8 collections (BBBC038 fluorescence & H&E PNGs, BBBC039 16-bit Hoechst TIFFs, BBBC008 multi-channel TIFFs, OME-TIFF `tubhiswt-4D` companion + signed-`i8` `multi-channel-4D-series.ome.tif`, Aperio `.svs` JPEG & JPEG2000 `33003`, NIH `gel.gif`, 5D `mitosis.tif`, 16-bit RGB `hela-cells.tif`, `FluorescentCells.jpg`, `Cell_Colony.jpg`, `blobs.gif`, `embryos.jpg`, and `ihc_hdab.png`) was dropped into the production `apps/web/dist` Studio in headless Chrome:
+- **Pillar 2 -- Independent Reference Oracles (`38 / 38` executed PASS, `5` skipped uncached):** Zero-tolerance/strict-tolerance parity across `23` codec oracles (`tifffile`, `czifile`, `nd2`, `pydicom`, `nibabel`, `zarr`, `openslide`, `roifile`, `shapely`) and `15` algorithm oracles (`scipy`, `scikit-image`, `scikit-learn`).
+- **Pillar 4 -- Adversarial, Fuzzing, Audit & Forensics (`39 / 39` PASS):** `11 / 11` calibration honesty checks (including TIFF `ResolutionUnit=1` no-um-fabrication), `9 / 9` degenerate edge cases, `22` codec magic families fuzzed with `0` panics, `15 / 15` Reviewer #2 rule checks, **`0.0%` lossless negative-control FPR (`0 / 120` real `BBBC039v1` TIFFs)**, and **`100.0%` core attack recall (`18 / 18`)** (`94.74%` overall recall `18 / 19`).
+- **Pillar 5 -- Cross-Platform Parity, Export Metrology & MCP (`4 / 4` PASS):** `63 / 63` Native-WASM parity tests (`25 / 25` files), `4 / 4` transpiled Python & `.ijm` recipes, `10 / 10` publication export presets (SVG, zero-JPEG PDF, PLOS-PACE 8-bit LZW TIFF with sRGB ICC profile, max scale-bar error `0.0121 mm < 0.02 mm`, 100% SHA-256 manifest match), and `51` MCP tools across 3 privacy tiers + plugin sandbox (`103 / 103` Vitest).
+- **Pillar 6 -- Multi-Core Rayon Scaling & Memory Bounds (`6 / 6` PASS):** On `100` real public images (`1, 2, 4, 8, 16` threads), throughput scales from `6.19` to **`49.9 files/s` (`8.061x` speedup)** with **0-bit identical `manifest_sha256`** across every thread count; `--max-memory-mb 16` enforces cleanly (`exit 3`, peak RSS `13.21 MB`, `0` panics); 72-sample domain latency `p50 = 29.95 ms`, `p95 = 492.0 ms`, `p99 = 634.22 ms`.
 
-- **Result:** **22 / 22 PASS (100.00%)**, **0 page errors**, **median load latency `290 ms`** (`p95 = 2,893.15 ms` including multi-megapixel `.svs` slides).
-- **Verified key edge cases:**
-  - `CMU-1-Small-Region.svs` (`JPEG/RGB Q=30`) & `JP2K-33003-1.svs` (`J2K 33003`) both render true H&E colors in `Histology` mode.
-  - `nih_imagej/gel.gif` auto-detects light-background polarity (`Blot & Gel`, non-inverted `Grays`, 5 lanes / 20 peaks).
-  - `hela-cells.tif` (16-bit RGB, 12-bit peak `4095`) & `FluorescentCells.jpg` auto-route to `Fluorescence` (Dark Studio, honoring embedded display range).
-  - `tubhiswt_C0_TP0.ome.tif` gracefully loads in browser (`partial companion 1/2 C, 1/43 T`), while native CLI auto-loads sibling `C1` from disk.
-  - `multi-channel-4D-series.ome.tif` (`SampleFormat=2, BitsPerSample=8` signed `i8`) and big-endian single-strip `PlanarConfiguration=2` `Composite.tif` decode natively with zero errors.
+![Pixelogy vs Independent Python Reference Libraries](benchmarks/vv_differential_oracles.png)
+![Pixelogy Scientific Integrity, Manuscript Forensics and Firewall Verification](benchmarks/vv_forensics_roc.png)
+![Pixelogy Performance Scaling, Memory Bounds and Fuzzing Robustness](benchmarks/vv_scaling_and_memory.png)
 
 ---
 
 ## 6. One-Command Reproduction
 
 ```bash
-# 1. Build & install the release zero-GUI CLI (and optional web dist for the 22-file Playwright batch)
+# 1. Build the release zero-GUI CLI
 cargo build --release -p pixelogy-cli
-cp -f target/release/pixelogy-hpc ~/.cargo/bin/pixelogy-hpc
-npm run build
 
-# 2. Download all 1,088 CC0/PD/CC-BY-4.0 files into /tmp/pixelogy-public-benchmark and run V1 verification
-python3 scripts/verify_public_datasets.py --workers 8
+# 2. Run the full 6-pillar V&V suite (auto-downloads strictly permissive public datasets outside the repo)
+python3 scripts/vv/run_all.py \
+  --pillars 1,2,3,4,5,6 \
+  --with-onnx \
+  --update-repo-verdicts \
+  --workers 16 \
+  --cli ./target/release/pixelogy-hpc
 
-# 3. Run the V2 public dataset verification suite (3D, Pixel RF, EM, Microbio, Pathology RUO, Manuscript Integrity, DICOM/NIfTI/AVI)
-python3 scripts/verify_v2_public_datasets.py --cli ./target/release/pixelogy-hpc
-
-# 4. Regenerate the 3 publication-quality 300-dpi PNG figures in docs/benchmarks/
-python3 scripts/plot_public_verification.py
+# 3. Regenerate all 6 publication-quality 300-dpi PNG figures in docs/benchmarks/
+python3 scripts/vv/plot_vv_report.py \
+  --master docs/benchmarks/VV_MASTER_VERDICT.json \
+  --out-dir docs/benchmarks
 ```
 
-Add `--skip-web` to run the 1,088-file headless CLI suite without Playwright, or `--skip-download` to re-run against the local `/tmp/pixelogy-public-benchmark` cache.
-
----
-
-## 7. V2 Public Dataset Verification (`pixelogy-hpc v2` & `scan-manuscript`)
-
-> **82 / 82 checks PASS (100.0%)** in **`100.39 s`** wall time across **65 V2 engine execution/determinism checks**, **9 medical/video codec checks**, and **8 manuscript integrity stress tests** on strictly permissive (**Public Domain / CC0 1.0 / CC-BY-4.0 / BSD-3 / MIT**) public datasets cached under `/tmp/pixelogy-public-benchmark/`, with **0 panics/crashes**, **0 NaN/Inf outputs**, **22 / 22 permanent RUO notices verified**, median engine latency **`80.33 ms`** (`p95 = 1,774.77 ms`, `max = 17,060.94 ms`), **0/10 lossless manuscript false positives** on distinct real `BBBC039v1` TIFFs, and **5/5 recall** on controlled adversarial fault injections.
-
-- **Engine version scope:** `docs/benchmarks/V2_PUBLIC_VERIFICATION_VERDICT.json` ran on **`pixelogy-hpc 0.1.0`** (`2026-12-20T16:15:18Z`), predating the `v0.2.3` pathology AI engines (`similar-tissue`, `tumor-margin-bands`, `register-slides`, `smart-wand`, `pixelogy_slide_embeddings_mil`, `pixelogy_phenotype_cells`) and the Hamamatsu `.ndpi` / 3DHISTECH `.mrxs` WSI decoders.
-- **Scope clarity (Accuracy vs. Execution Smoke Checks):** Ground-truth biological accuracy against human-annotated masks is reported in Section 3 (`BBBC039v1` `r = 0.9491`, `BBBC038v1` Fluo `r = 0.9168`, H&E `r = 0.7132`) and in Section 7.2 for Random Forest held-out transfer (`BBBC039` GT `4.53%` vs pred `4.48%`). Several V2 sub-assay runs in Section 7 (such as Kirby-Bauer on `Dot_Blot.jpg`, Comet on undamaged nuclei, and IHC Ki-67 on H&E slides) verify crash-free, finite, deterministic real-image execution and RUO enforcement rather than ground-truth assay accuracy on specialized clinical cohorts. For proprietary vendor containers, `.czi`, `.nd2`, and `.lif` have been verified on 13 published Zenodo microscopy records (21 real instrument files via Issue #7), while `.qptiff`, `.gel`, LI-COR, OME-Zarr, AVI, `.scn`, `.lsm`, `.ndpi`, `.mrxs`, `.oir`, `.vsi`, and `.oib` remain synthetic-test-only until validated on real vendor captures.
-
-- **Machine-readable V2 verdict:** [`docs/benchmarks/V2_PUBLIC_VERIFICATION_VERDICT.json`](benchmarks/V2_PUBLIC_VERIFICATION_VERDICT.json)
-- **Reproducible V2 runner:** [`scripts/verify_v2_public_datasets.py`](../scripts/verify_v2_public_datasets.py)
-- **Transparency on data origin:** All 3D Z-stack, pixel classifier, EM, microbiology, FISH, comet, IHC/histology, DICOM/NIfTI codec, and manuscript negative-control runs execute directly on **unmodified real public archives**. Manuscript positive controls apply **controlled adversarial fault injections** to real Public Domain NIH `blobs.gif` and `gel.tif` in `/tmp/`. AVI codec checks use **controlled standard `MJPG` and `BI_RGB` RIFF/AVI round-trips** encoded from real Public Domain NIH `confocal-series.tif` frames. Cavalieri stereology and 3D tumor VOI runs apply derived/geometric binary masks over real Public Domain NIH `mri-stack.tif` and MIT NiBabel `anatomical.nii`.
-
-### 7.1 Suite Summary
-
-| V2 Suite | Pass Rate | Median Latency | Headline Verified Metrics |
-| :--- | :---: | ---: | :--- |
-| **1. Real 3D Z-Stacks (`deconv`, `objects3d`, `vesselness`)** | **10 / 10 (100%)** | `1,180.71 ms` | RL 3D sharpening **`1.37×–1.41×`** (`confocal-series.tif`, `mitosis.tif`, OME-TIFF) with **`0.00%–0.030%`** flux error; 2D BBBC039 **`1.21×`** (`0.008%` flux error); 2D/3D Frangi & 3D watershed morphometry |
-| **2. Classifier, EM, Microbio, FISH *(RUO)* & Comet** | **33 / 33 (100%)** | `59.07 ms` | RF Pixel Classifier OOB **`95.67%–99.58%`** in `40.28–172.58 ms` (held-out BBBC039 transfer: GT `4.53%` vs pred **`4.48%`** in `148.80 ms`); EM vesicles (`5–2,993` particles) & FFT d-spacing (`3.0–10.7 nm`); Microbio (plaques, ELISPOT, X-Gal, Transwell, Organoid); FISH *(4/4 RUO)* & Comet |
-| **3. Histology, IHC & Cavalieri Stereology *(RUO)*** | **14 / 14 (100%)** | `77.51 ms` | CMMI `ihc.png` (all 4 IHC modes: Ki-67 `H=217.3`, HER2 `2+`, Allred `7/8`, PD-L1 `TPS 28.2% / CPS 100.0`, OD RMSE **`0.0453`**, `65.91–81.69 ms`) + all 5 special stains (`66.73–116.21 ms`); Aperio `CMU-1-Small-Region.svs` (`1,177.50–1,637.75 ms`); Cavalieri on `mri-stack.tif` (`12.99 ms`); **14/14 RUO verified** |
-| **4. Manuscript Integrity Stress Test (`scan-manuscript`)** | **8 / 8 (100%)** | `1,175.72 ms` *(pos)* | **0.0% FP** on 10 distinct real `BBBC039v1` 16-bit TIFFs (`exit 0`, `0` matches, `0` seams, `41,564.11 ms`) & 10 mixed real images (`--no-splice`, `exit 0`, `3,455.16 ms`); **100.0% recall (5/5, `exit 4`)** on exact copy (`NCC 1.0`), 90° rot (`NCC 1.0`), H-flip (`NCC 1.0`), `160×160` crop (exact bbox `NCC 1.0`), vertical blot splice on `gel.tif` (exact `x=138`, `z=40.469`, `seam_count=17` in the `0.1.0` run); `--allow-flagged` → `exit 0` (`4,475.89 ms`) |
-| **5. Medical/Video Codecs & Preclinical *(RUO)* / Physio / MolBio** | **17 / 17 (100%)** | `23.02 ms` *(eng)* | **7 / 7** real unmodified DICOM/NIfTI (`ct.dcm`, `ct2.dcm`, `im2.dcm`, `cardio.dcm`, `anatomical.nii`, `example4d.nii.gz`, `example_nifti2.nii.gz`, quantify `4.65–169.32 ms`) + **2 / 2** `MJPG`/`BI_RGB` AVI round-trips (quantify `43.33–53.26 ms`, sniff `6.56–41.51 ms`); Preclinical `micro-ct`/`tumor3d`/`ivis` *(4/4 RUO)*, Physio `beat`/`plant`, MolBio `tlc`/`cytokine-array` |
-
-### 7.2 Selected Per-Workflow Verified Highlights
-
-| Workflow / Assay | Real Public Dataset (License) | Origin | Key Verified Output | Latency |
-| :--- | :--- | :--- | :--- | ---: |
-| `v2 deconv` (3D RL + TV) | NIH `confocal-series.tif` (`400×400×25`, PD) | Unmodified | Sharpening **`1.405×`**, flux err **`0.030%`** | `17,060.94 ms` |
-| `v2 deconv` (3D RL) | NIH `mitosis.tif` (`171×196×5`, PD) | Unmodified | Sharpening **`1.384×`**, flux err **`0.0017%`** | `1,789.39 ms` |
-| `v2 deconv` (3D RL) | OME `multi-channel-z-series.ome.tif` (`439×167×5`, CC-BY-4.0) | Unmodified | Sharpening **`1.368×`**, flux err **`0.000%`** | `2,754.85 ms` |
-| `v2 objects3d` | NIH `confocal-series.tif` (`400×400×25`, PD) | Unmodified | `29` 3D objects, median sphericity **`0.6472`** | `760.42 ms` |
-| `v2 vesselness` (2D / 3D) | NIH `Rat_Hippocampal_Neuron.tif` (`512×512`, PD) | Unmodified | Max response **`0.5967`** (`σ = 1, 2, 3`) | `79.83 ms` |
-| `v2 classify-pixels` (RF) | Broad `BBBC039v1` (`3` fields + held-out transfer, 300 sparse GT pixels, CC0) | Unmodified | OOB **`96.67%–99.33%`**; held-out transfer GT `4.53%` vs **`4.48%`** | `148.80–172.58 ms` |
-| `v2 classify-pixels` (RF) | Broad `BBBC038v1` (Fluo & H&E, CC0) & NIH `blobs.gif` (PD) | Unmodified | OOB **`97.33%`** (Fluo), **`95.67%`** (H&E), **`99.58%`** (`blobs.gif`) | `40.28–90.48 ms` |
-| `v2 em` (`vesicles` & `fft-dspacing`) | NIH `TEM_filter_sample.jpg`, `SmartSEMSample.tif`, `Diatoms.jpg` (PD) | Unmodified | `40`–`806` particles; Bragg/periodic `d = 3.00–10.69 nm` | `35.95–263.48 ms` |
-| `v2 pathology` (`ihc` + `stain`) *(RUO)* | CMMI `ihc.png` (BSD-3) & Aperio `CMU-1-Small-Region.svs` (CC0) | Unmodified | Ki-67/HER2/Allred/PD-L1 + 5 stains; **RUO verified**; OD RMSE **`0.0453`** | `65.91–1,637.75 ms` |
-| `v2 preclinical` (`micro-ct`, `ivis`, `tumor3d`) *(RUO)* | NiBabel `anatomical.nii` (MIT), NIH `mri-stack.tif` & `PET_Scan.gif` (PD) | Unmodified / VOI mask | `BV/TV 68.25%`, `Tb.Th 84.3 µm`; IVIS `35,913 p/s`; **RUO verified** | `6.64–6,363.56 ms` |
-| `scan-manuscript` (Neg. Control) | 10 distinct Broad `BBBC039v1` 16-bit TIFFs (CC0) | Unmodified | **`exit 0`**, `0` matches, `0` seams (**`0.0%` FP**) | `41,564.11 ms` |
-| `scan-manuscript` (Pos. Control) | NIH `blobs.gif` & `gel.tif` (PD, 5 injected faults) | Controlled fault injection | **`exit 4`**, **`5 / 5 (100.0%` recall)**: `NCC 1.000` (dup/rot90/flipH/crop), blot splice at exact `x = 138` (`z = 40.469`, `seam_count = 17` in `0.1.0`) | `315.11–2,897.54 ms` |
-
-### 7.3 Newly Cited Permissive Dataset Attribution & Observed Compatibility Notes
-
-- **NiBabel Neuroimaging Test Volumes (MIT License):** `anatomical.nii`, `example4d.nii.gz`, and `example_nifti2.nii.gz` from NiBabel (Brett et al., [doi:10.5281/zenodo.591597](https://doi.org/10.5281/zenodo.591597) · [github.com/nipy/nibabel](https://github.com/nipy/nibabel/tree/master/nibabel/tests/data)). *Used unmodified as external downloaded NIfTI-1/NIfTI-2 verification inputs only.*
-- **NIH ImageJ Official Medical DICOM Samples (Public Domain):** `ct.dcm`, `ct2.dcm`, `im2.dcm`, and `cardio.dcm` ([wsr.imagej.net/images](https://wsr.imagej.net/images/)).
-- **Honest real-world compatibility notes observed during V2 verification:**
-  1. *Blot-splice seam detector on lossy 8-bit JPEG/GIF:* 1D vertical/horizontal blot-splice seam detection produces **0.0% FP** on lossless 16-bit scientific TIFFs (`BBBC039v1`), whereas 8-bit JPEG/GIF images exhibit 8×8 DCT block boundaries and zero-MAD quantized flat backgrounds that can elevate seam Z-scores; blot-splice scanning should target lossless TIFF/PNG blots, while `--no-splice` provides **0.0% FP** cross-/intra-panel duplication screening across mixed JPEG/GIF/PNG/TIFF figures.
-  2. *Legacy QuickTime `'jpeg'` AVI & dual-personality TIFF+DICOM polyglots:* NIH ImageJ's legacy `jpeg.avi` uses lowercase QuickTime FourCC `'jpeg'` (handler `'DIB'`), whereas Pixelogy's clean-room AVI decoder targets standard `'MJPG'`, `'BI_RGB'`/`'DIB'`, and `'Y800'`/`'GREY'` streams (verified via MJPG & BI_RGB round-trips from real NIH `confocal-series.tif`). Similarly, dual-personality TIFF+DICOM polyglot test files (`II*\0` TIFF header inside the 128-byte DICOM preamble before `DICM`) match offset-0 TIFF before offset-128 DICOM in the magic-byte router, while all 4 standard PS3.10 NIH ImageJ DICOMs decode natively.
+Add `--skip-download` to run completely offline against an existing cache, or `--quick` for a fast stratified smoke run. For the complete 31-codec and 14-domain mapping with dataset DOIs and licenses, see [`docs/VALIDATION_MATRIX.md`](VALIDATION_MATRIX.md).
