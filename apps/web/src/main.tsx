@@ -16,6 +16,28 @@ import './panels.css'
 
 initOsiMobileDocument('pixelogy')
 
+// Cookie-free Web Studio session ping (strictly browser-only on deployed OSI HTTPS origins)
+try {
+  const isTauri = '__TAURI_INTERNALS__' in window || '__TAURI__' in window
+  const host = window.location.hostname
+  const isDeployedWeb =
+    window.location.protocol === 'https:' &&
+    (host === 'jameshyojaelee.github.io' ||
+      host === 'openscienceinfra.com' ||
+      host === 'app.openscienceinfra.com')
+  if (!isTauri && isDeployedWeb && !window.sessionStorage.getItem('osi:studio_open:pixelogy')) {
+    window.sessionStorage.setItem('osi:studio_open:pixelogy', '1')
+    void fetch('https://openscienceinfra.com/api/event', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ app: 'pixelogy', event: 'studio_open', surface: 'web-studio', detail: 'web' }),
+      keepalive: true,
+    }).catch(() => {})
+  }
+} catch {
+  /* ignore storage/network errors */
+}
+
 if (
   typeof window !== 'undefined' &&
   '__TAURI_INTERNALS__' in window &&

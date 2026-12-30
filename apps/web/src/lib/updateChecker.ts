@@ -495,3 +495,29 @@ export async function checkForUpdates(
     }
   }
 }
+
+export function isPixelogyTauriDesktop(): boolean {
+  if (typeof window === 'undefined') return false
+  return '__TAURI__' in window || '__TAURI_INTERNALS__' in window
+}
+
+export async function installSignedDesktopUpdate(): Promise<
+  'installed' | 'fallback' | 'up-to-date'
+> {
+  if (typeof window === 'undefined') return 'fallback'
+  const w = window as unknown as {
+    __TAURI__?: { core?: { invoke?: <T>(cmd: string) => Promise<T> } }
+    __TAURI_INTERNALS__?: { invoke?: <T>(cmd: string) => Promise<T> }
+  }
+  const invoke = w.__TAURI__?.core?.invoke ?? w.__TAURI_INTERNALS__?.invoke
+  if (!invoke) return 'fallback'
+  try {
+    await invoke<void>('install_signed_update')
+    return 'installed'
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    if (msg.includes('NO_SIGNED_MANIFEST:')) return 'fallback'
+    if (msg.includes('UP_TO_DATE:')) return 'up-to-date'
+    throw err instanceof Error ? err : new Error(msg)
+  }
+}

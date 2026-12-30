@@ -233,6 +233,92 @@ pub mod commands {
         .map_err(|e| DesktopError::ToolError(format!("Release check join error: {e}")))?
     }
 
+    #[derive(Debug, Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct SignedUpdateProgress {
+        pub phase: &'static str,
+        pub downloaded_bytes: u64,
+        pub total_bytes: Option<u64>,
+    }
+
+    /// 1-click Ed25519-signed in-app updater via `tauri-plugin-updater` + `tauri-plugin-process`.
+    /// Strictly gated by Privacy Shield (`AirgappedLocalOnly` blocks before any socket opens).
+    /// Returns `NO_SIGNED_MANIFEST:` on 404 so the UI falls back cleanly to browser download.
+    #[tauri::command]
+    pub async fn install_signed_update(
+        app: tauri::AppHandle,
+        privacy: State<'_, PrivacyState>,
+    ) -> Result<(), DesktopError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tauri::Emitter;
+        use tauri_plugin_updater::UpdaterExt;
+
+        let live_tier = privacy.get()?;
+        enforce_update_check_privacy(live_tier)?;
+
+        let updater = app
+            .updater()
+            .map_err(|e| DesktopError::ToolError(format!("Updater unavailable: {e}")))?;
+        let maybe_update = updater.check().await.map_err(|e| {
+            let msg = e.to_string();
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("404")
+                || lower.contains("not found")
+                || lower.contains("could not fetch a valid release json")
+            {
+                DesktopError::ToolError(format!("NO_SIGNED_MANIFEST: {msg}"))
+            } else {
+                DesktopError::ToolError(format!("Signed update check failed: {msg}"))
+            }
+        })?;
+        let Some(update) = maybe_update else {
+            return Err(DesktopError::ToolError(
+                "UP_TO_DATE: Already running the latest signed release.".to_string(),
+            ));
+        };
+
+        let _ = app.emit(
+            "pixelogy:update-progress",
+            SignedUpdateProgress {
+                phase: "started",
+                downloaded_bytes: 0,
+                total_bytes: None,
+            },
+        );
+        let downloaded = AtomicU64::new(0);
+        let app_chunk = app.clone();
+        let app_finish = app.clone();
+        update
+            .download_and_install(
+                move |chunk_len, content_len| {
+                    let total_so_far =
+                        downloaded.fetch_add(chunk_len as u64, Ordering::Relaxed) + chunk_len as u64;
+                    let _ = app_chunk.emit(
+                        "pixelogy:update-progress",
+                        SignedUpdateProgress {
+                            phase: "progress",
+                            downloaded_bytes: total_so_far,
+                            total_bytes: content_len,
+                        },
+                    );
+                },
+                move || {
+                    let _ = app_finish.emit(
+                        "pixelogy:update-progress",
+                        SignedUpdateProgress {
+                            phase: "finished",
+                            downloaded_bytes: 0,
+                            total_bytes: None,
+                        },
+                    );
+                },
+            )
+            .await
+            .map_err(|e| DesktopError::ToolError(format!("Signed update install failed: {e}")))?;
+
+        app.restart();
+    }
+
     #[tauri::command]
     pub async fn open_image_path(
         store: State<'_, AssetStore>,
@@ -662,6 +748,8 @@ pub fn run() {
     let protocol_limiter = BioimgConcurrencyLimiter::default();
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(store)
         .manage(privacy)
         .manage(runtime_info)
@@ -727,6 +815,7 @@ pub fn run() {
             commands::run_onnx_segmentation,
             commands::open_guide_window,
             commands::check_latest_release,
+            commands::install_signed_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Pixelogy desktop application");
