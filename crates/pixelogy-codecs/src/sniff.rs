@@ -19,6 +19,26 @@ fn has_tiff_magic(bytes: &[u8]) -> bool {
         )
 }
 
+fn has_ome_xml_root(desc: &str) -> bool {
+    if desc.contains("openmicroscopy.org/Schemas/OME") {
+        return true;
+    }
+    let bytes = desc.as_bytes();
+    for tag in [b"<OME".as_slice(), b"<ome:OME".as_slice()] {
+        let mut start = 0usize;
+        while let Some(rel) = desc[start..].find(std::str::from_utf8(tag).unwrap_or("<OME")) {
+            let after = start + rel + tag.len();
+            if let Some(&next) = bytes.get(after) {
+                if next.is_ascii_whitespace() || next == b'>' || next == b':' {
+                    return true;
+                }
+            }
+            start = after;
+        }
+    }
+    false
+}
+
 fn classify_tiff_info(info: &TiffIfd0Info, ext: &str) -> SniffResult {
     let desc = info.image_description.as_deref().unwrap_or("");
     let desc_lower = desc.to_ascii_lowercase();
@@ -79,7 +99,7 @@ fn classify_tiff_info(info: &TiffIfd0Info, ext: &str) -> SniffResult {
             true,
         );
     }
-    if desc.contains("openmicroscopy.org/Schemas/OME") || desc.contains("<OME") {
+    if has_ome_xml_root(desc) {
         return make_result(
             DetectedFormat::OmeTiff,
             "OME-TIFF (2016-06 XML hyperstack)",
@@ -265,6 +285,13 @@ pub fn sniff_format(bytes: &[u8], filename_hint: Option<&str>) -> SniffResult {
         return make_result(
             DetectedFormat::Gif,
             "GIF raster/indexed image (8-bit)",
+            false,
+        );
+    }
+    if crate::raster::is_bmp_magic(bytes) {
+        return make_result(
+            DetectedFormat::Bmp,
+            "Windows BMP raster image (8/24/32-bit uncompressed)",
             false,
         );
     }

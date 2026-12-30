@@ -357,20 +357,25 @@ fn decode_avi_uncompressed_frame(
         }
         24 => {
             let row_bytes = width.checked_mul(3).ok_or(CodecError::OutOfBounds)?;
-            let row_stride = row_bytes.checked_add(3).ok_or(CodecError::OutOfBounds)? & !3;
-            let required = row_stride
+            let padded_stride = row_bytes.checked_add(3).ok_or(CodecError::OutOfBounds)? & !3;
+            let padded_required = padded_stride
                 .checked_mul(height)
                 .ok_or(CodecError::OutOfBounds)?;
-            if frame.len() < required {
+            let tight_required = row_bytes
+                .checked_mul(height)
+                .ok_or(CodecError::OutOfBounds)?;
+            let row_stride = if frame.len() >= padded_required {
+                padded_stride
+            } else if frame.len() >= tight_required {
+                row_bytes
+            } else {
                 return Err(CodecError::MalformedHeader(format!(
                     "Truncated 24-bit AVI frame: got {} bytes, need {}",
                     frame.len(),
-                    required
+                    padded_required
                 )));
-            }
-            let out_len = row_bytes
-                .checked_mul(height)
-                .ok_or(CodecError::OutOfBounds)?;
+            };
+            let out_len = tight_required;
             if out_len > MAX_DECODED_IMAGE_BYTES {
                 return Err(CodecError::OutOfBounds);
             }
@@ -422,7 +427,10 @@ fn decode_avi_uncompressed_frame(
     }
 }
 
-fn decode_avi_mjpeg_frame(frame: &[u8]) -> Result<(u32, u32, u16, Vec<u8>), CodecError> {
+fn decode_avi_mjpeg_frame(
+    frame: &[u8],
+    force_luma: bool,
+) -> Result<(u32, u32, u16, Vec<u8>), CodecError> {
     let mut probe = zune_jpeg::JpegDecoder::new(Cursor::new(frame));
     probe
         .decode_headers()
@@ -439,8 +447,8 @@ fn decode_avi_mjpeg_frame(frame: &[u8]) -> Result<(u32, u32, u16, Vec<u8>), Code
         ));
     }
 
-    let is_luma =
-        probe.input_colorspace() == Some(zune_jpeg::zune_core::colorspace::ColorSpace::Luma);
+    let is_luma = force_luma
+        || probe.input_colorspace() == Some(zune_jpeg::zune_core::colorspace::ColorSpace::Luma);
     let spp: u16 = if is_luma { 1 } else { 3 };
     let expected = w
         .checked_mul(h)
@@ -582,15 +590,17 @@ pub fn decode_avi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         24
     };
 
-    let mut planes = Vec::with_capacity(raw_frames.len());
+    let total_frames = raw_frames.len();
+    let mut planes = Vec::with_capacity(total_frames);
     let mut final_width = header_width;
     let mut final_height = header_height;
     let mut final_spp: Option<u16> = None;
     let mut cumulative_bytes = 0usize;
+    let mut collapse_monochrome_mjpeg = false;
 
     for (t, raw_frame) in raw_frames.into_iter().enumerate() {
-        let (fw, fh, spp, pixels_u8) = match codec {
-            AviPixelCodec::Mjpeg => decode_avi_mjpeg_frame(raw_frame)?,
+        let (fw, fh, mut spp, mut pixels_u8) = match codec {
+            AviPixelCodec::Mjpeg => decode_avi_mjpeg_frame(raw_frame, collapse_monochrome_mjpeg)?,
             AviPixelCodec::UncompressedRgbOrGray | AviPixelCodec::UncompressedY800 => {
                 if header_width == 0 || header_height == 0 {
                     return Err(CodecError::MalformedHeader(
@@ -609,6 +619,32 @@ pub fn decode_avi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
                 (header_width, header_height, spp, data)
             }
         };
+
+        // Widefield microscopy MJPEG streams frequently encode monochrome grayscale frames as
+        // 3-channel YCbCr with flat neutral chroma (R == G == B). When the full RGB stack would
+        // exceed MAX_DECODED_IMAGE_BYTES but the lossless 1-channel luma stack fits within budget,
+        // collapse to 1-channel grayscale cleanly instead of tripping OutOfBounds.
+        if t == 0 && codec == AviPixelCodec::Mjpeg && spp == 3 {
+            let projected_rgb = (fw as usize)
+                .checked_mul(fh as usize)
+                .and_then(|px| px.checked_mul(3))
+                .and_then(|b| b.checked_mul(total_frames));
+            let projected_luma = (fw as usize)
+                .checked_mul(fh as usize)
+                .and_then(|b| b.checked_mul(total_frames));
+            let exceeds_rgb = projected_rgb.is_none_or(|b| b > MAX_DECODED_IMAGE_BYTES);
+            let fits_luma = projected_luma.is_some_and(|b| b <= MAX_DECODED_IMAGE_BYTES);
+            if exceeds_rgb
+                && fits_luma
+                && pixels_u8
+                    .chunks_exact(3)
+                    .all(|px| px[0] == px[1] && px[1] == px[2])
+            {
+                pixels_u8 = pixels_u8.chunks_exact(3).map(|px| px[0]).collect();
+                spp = 1;
+                collapse_monochrome_mjpeg = true;
+            }
+        }
 
         if final_width == 0 || final_height == 0 {
             final_width = fw;
@@ -669,6 +705,12 @@ pub fn decode_avi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
     metadata.insert("avi.codec_fourcc".to_string(), codec_fourcc);
     metadata.insert("avi.frame_count".to_string(), size_t.to_string());
     metadata.insert("avi.bit_count".to_string(), bit_count.to_string());
+    if collapse_monochrome_mjpeg {
+        metadata.insert(
+            "avi.monochrome_luma_collapsed".to_string(),
+            "true".to_string(),
+        );
+    }
     if let Some(f) = fps {
         metadata.insert("avi.fps".to_string(), format!("{f:.6}"));
     }

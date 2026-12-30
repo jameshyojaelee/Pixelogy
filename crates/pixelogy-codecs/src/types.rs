@@ -24,6 +24,7 @@ pub enum DetectedFormat {
     Png,
     Jpeg,
     Gif,
+    Bmp,
     Dicom,
     Nifti,
     Avi,
@@ -58,6 +59,7 @@ impl DetectedFormat {
             | Self::Png
             | Self::Jpeg
             | Self::Gif
+            | Self::Bmp
             | Self::Dicom
             | Self::Nifti
             | Self::Avi => "tier1_native",
