@@ -1446,41 +1446,53 @@ fn compute_region_dhash(pixels: &[f64], img_w: usize, bbox: BBox2D, op: Dihedral
     compute_dihedral_dhashes(&grid9)[op.code() as usize]
 }
 
-/// Extract 4 balanced 8-bit bands over low/mid-frequency DCT bits:
-/// Bands 0 & 1 interleave even/odd bits strictly inside `0..16` (100% immune to shift-sensitive
-/// `16..23` flips while avoiding contiguous low-bit bucket collapse on smooth gradients),
-/// and Bands 2 & 3 interleave across `0..24` for high discrimination on textured microscopy tiles.
+/// Extract 4 balanced 12-bit bands (4,096 buckets each) over low-frequency DCT bits `0..24`:
+/// - Band 0: bits `0..12`
+/// - Band 1: bits `12..24`
+/// - Band 2: even bits `0, 2, ..., 22`
+/// - Band 3: odd bits `1, 3, ..., 23`
 #[inline]
-fn extract_low24_bands(phash: u64) -> [usize; 4] {
-    let mut b0 = 0usize;
-    let mut b1 = 0usize;
+fn extract_low24_bands_12(phash: u64) -> [usize; 4] {
+    let b0 = (phash & 0x0FFF) as usize;
+    let b1 = ((phash >> 12) & 0x0FFF) as usize;
     let mut b2 = 0usize;
     let mut b3 = 0usize;
-    for k in 0..8 {
+    for k in 0..12 {
         if ((phash >> (k * 2)) & 1) != 0 {
-            b0 |= 1 << k;
-        }
-        if ((phash >> (k * 2 + 1)) & 1) != 0 {
-            b1 |= 1 << k;
-        }
-        if ((phash >> (k * 3)) & 1) != 0 {
             b2 |= 1 << k;
         }
-        if ((phash >> (k * 3 + 1)) & 1) != 0 {
+        if ((phash >> (k * 2 + 1)) & 1) != 0 {
             b3 |= 1 << k;
         }
     }
     [b0, b1, b2, b3]
 }
 
-/// Extract 4 interleaved 8-bit bands from a 64-bit dHash (32 well-spaced bits).
+/// Extract 4 high-selectivity 16-bit bands (65,536 buckets each) over DCT bits `0..32`
+/// for very large tile indices (> 6,000 tiles), preventing bucket saturation.
 #[inline]
-fn extract_dhash_bands(dhash: u64) -> [usize; 4] {
+fn extract_low24_bands_16(phash: u64) -> [usize; 4] {
+    let b0 = (phash & 0xFFFF) as usize;
+    let b1 = ((phash >> 8) & 0xFFFF) as usize;
+    let b2 = (((phash & 0x00FF) | ((phash >> 8) & 0xFF00)) & 0xFFFF) as usize;
+    let mut b3 = 0usize;
+    for k in 0..16 {
+        if ((phash >> (k * 2)) & 1) != 0 {
+            b3 |= 1 << k;
+        }
+    }
+    [b0, b1, b2, b3]
+}
+
+/// Extract 4 disjoint interleaved 16-bit bands (65,536 buckets each) covering all 64 bits
+/// of a dHash. By pigeonhole, any pair with Hamming distance <= 3 collides in >= 1 band.
+#[inline]
+fn extract_dhash_bands_16(dhash: u64) -> [usize; 4] {
     let mut bands = [0usize; 4];
     for (b, slot) in bands.iter_mut().enumerate() {
         let mut code = 0usize;
-        for k in 0..8 {
-            let bit_pos = k * 8 + b * 2;
+        for k in 0..16 {
+            let bit_pos = k * 4 + b;
             if ((dhash >> bit_pos) & 1) != 0 {
                 code |= 1 << k;
             }
@@ -1488,6 +1500,117 @@ fn extract_dhash_bands(dhash: u64) -> [usize; 4] {
         *slot = code;
     }
     bands
+}
+
+/// Compact flat CSR (Compressed Sparse Row) LSH table for 4 bands with zero per-bucket
+/// heap allocations and strictly deterministic tile ordering.
+struct Csr4BandIndex {
+    offsets: [Vec<u32>; 4],
+    entries: [Vec<u32>; 4],
+}
+
+impl Csr4BandIndex {
+    fn build<F>(num_buckets: usize, n_items: usize, mut band_fn: F) -> Self
+    where
+        F: FnMut(usize) -> [usize; 4],
+    {
+        let mut offsets = [
+            vec![0u32; num_buckets + 1],
+            vec![0u32; num_buckets + 1],
+            vec![0u32; num_buckets + 1],
+            vec![0u32; num_buckets + 1],
+        ];
+        for i in 0..n_items {
+            let bands = band_fn(i);
+            for b in 0..4 {
+                offsets[b][bands[b] + 1] += 1;
+            }
+        }
+        for band_offsets in &mut offsets {
+            for k in 1..=num_buckets {
+                band_offsets[k] += band_offsets[k - 1];
+            }
+        }
+        let mut cursors = [
+            offsets[0][..num_buckets].to_vec(),
+            offsets[1][..num_buckets].to_vec(),
+            offsets[2][..num_buckets].to_vec(),
+            offsets[3][..num_buckets].to_vec(),
+        ];
+        let mut entries = [
+            vec![0u32; n_items],
+            vec![0u32; n_items],
+            vec![0u32; n_items],
+            vec![0u32; n_items],
+        ];
+        for i in 0..n_items {
+            let bands = band_fn(i);
+            let idx_u32 = i as u32;
+            for b in 0..4 {
+                let pos = cursors[b][bands[b]] as usize;
+                entries[b][pos] = idx_u32;
+                cursors[b][bands[b]] += 1;
+            }
+        }
+        Self { offsets, entries }
+    }
+
+    #[inline]
+    fn bucket(&self, band: usize, code: usize) -> &[u32] {
+        let start = self.offsets[band][code] as usize;
+        let end = self.offsets[band][code + 1] as usize;
+        &self.entries[band][start..end]
+    }
+}
+
+/// Exact linear-time deterministic median over finite values using a reusable scratch buffer.
+fn fast_median_finite_buf(values: &[f64], scratch: &mut Vec<f64>) -> Option<f64> {
+    scratch.clear();
+    scratch.extend(values.iter().copied().filter(|v| v.is_finite()));
+    let n = scratch.len();
+    if n == 0 {
+        return None;
+    }
+    let mid = n / 2;
+    scratch.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    let hi = scratch[mid];
+    if n % 2 == 1 {
+        Some(hi)
+    } else {
+        let lo = scratch[..mid]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        Some(0.5 * (lo + hi))
+    }
+}
+
+/// Exact linear-time deterministic normal-consistent MAD sigma (`1.4826 * MAD`)
+/// using reusable scratch buffers, bit-identical to `mad_sigma_f64`.
+fn fast_mad_sigma_buf(
+    values: &[f64],
+    scratch_a: &mut Vec<f64>,
+    scratch_b: &mut Vec<f64>,
+) -> Option<f64> {
+    let med = fast_median_finite_buf(values, scratch_a)?;
+    scratch_b.clear();
+    for &v in scratch_a.iter() {
+        scratch_b.push(det_fabs(v - med));
+    }
+    let n = scratch_b.len();
+    let mid = n / 2;
+    scratch_b.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    let hi = scratch_b[mid];
+    let mad = if n % 2 == 1 {
+        hi
+    } else {
+        let lo = scratch_b[..mid]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        0.5 * (lo + hi)
+    };
+    Some(1.4826 * mad)
 }
 
 // ---------------------------------------------------------------------------
@@ -1677,9 +1800,16 @@ fn refine_tile_alignment(
     let cell = ((s / 8).max(2)) as i64;
     let cx_hint = (hint_dx8 * cell).clamp(-max_shift, max_shift);
     let cy_hint = (hint_dy8 * cell).clamp(-max_shift, max_shift);
-    let mut coarse_offsets: Vec<(i64, i64)> = Vec::with_capacity(26);
-    coarse_offsets.push((0, 0));
-    let span: &[i64] = if max_shift > cell + 2 {
+    let mut coarse_offsets = [(0i64, 0i64); 26];
+    let mut n_coarse = 0usize;
+    let push_unique = |arr: &mut [(i64, i64)], len: &mut usize, pt: (i64, i64)| {
+        if !arr[..*len].contains(&pt) && *len < arr.len() {
+            arr[*len] = pt;
+            *len += 1;
+        }
+    };
+    push_unique(&mut coarse_offsets, &mut n_coarse, (0, 0));
+    let span: &[i64] = if max_shift > cell + 2 && s < 32 {
         &[-4, -2, 0, 2, 4]
     } else {
         &[-2, 0, 2]
@@ -1688,14 +1818,13 @@ fn refine_tile_alignment(
         for &odx in span {
             let dx = (cx_hint + odx).clamp(-max_shift, max_shift);
             let dy = (cy_hint + ody).clamp(-max_shift, max_shift);
-            coarse_offsets.push((dx, dy));
+            push_unique(&mut coarse_offsets, &mut n_coarse, (dx, dy));
         }
     }
-    coarse_offsets.sort_unstable();
-    coarse_offsets.dedup();
 
-    let mut coarse_candidates: Vec<(f64, i64, i64)> = Vec::with_capacity(coarse_offsets.len());
-    for (dx, dy) in coarse_offsets {
+    let mut coarse_candidates = [(f64::NEG_INFINITY, 0i64, 0i64); 26];
+    let mut n_cands = 0usize;
+    for &(dx, dy) in &coarse_offsets[..n_coarse] {
         let bx = (tile_b.x as i64) + dx;
         let by = (tile_b.y as i64) + dy;
         if bx >= 0 && by >= 0 && bx <= max_xb && by <= max_yb {
@@ -1720,28 +1849,31 @@ fn refine_tile_alignment(
                     } else {
                         c_ncc
                     };
-                    coarse_candidates.push((score, dx, dy));
+                    coarse_candidates[n_cands] = (score, dx, dy);
+                    n_cands += 1;
                 }
             }
         }
     }
 
-    coarse_candidates.sort_by(|a, b| {
+    let coarse_slice = &mut coarse_candidates[..n_cands];
+    coarse_slice.sort_by(|a, b| {
         b.0.total_cmp(&a.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
     });
 
     let coarse_gate = (params.min_ncc - 0.28).clamp(0.55, 0.74);
-    let best_coarse = coarse_candidates.first().map(|c| c.0).unwrap_or(-1.0);
+    let best_coarse = coarse_slice.first().map(|c| c.0).unwrap_or(-1.0);
     if best_coarse < coarse_gate {
         return None;
     }
 
-    // Collect fine search offsets around top-2 coarse candidates + (0, 0)
-    let mut fine_offsets: BTreeSet<(i64, i64)> = BTreeSet::new();
-    fine_offsets.insert((0, 0));
-    for &(cncc, cdx, cdy) in coarse_candidates.iter().take(2) {
+    // Collect fine search offsets around top-2 coarse candidates + (0, 0) on stack (zero heap alloc)
+    let mut fine_offsets = [(0i64, 0i64); 19];
+    let mut n_fine = 0usize;
+    push_unique(&mut fine_offsets, &mut n_fine, (0, 0));
+    for &(cncc, cdx, cdy) in coarse_slice.iter().take(2) {
         if cncc < coarse_gate {
             break;
         }
@@ -1749,14 +1881,15 @@ fn refine_tile_alignment(
             for ox in -1..=1 {
                 let ndx = (cdx + ox).clamp(-max_shift, max_shift);
                 let ndy = (cdy + oy).clamp(-max_shift, max_shift);
-                fine_offsets.insert((ndx, ndy));
+                push_unique(&mut fine_offsets, &mut n_fine, (ndx, ndy));
             }
         }
     }
+    fine_offsets[..n_fine].sort_unstable();
 
     // Stage 2: exact full-resolution |NCC| refinement (catches both normal and LUT-inverted duplicates)
     let mut best: Option<(f64, usize, usize, i64, i64)> = None;
-    for (dx, dy) in fine_offsets {
+    for &(dx, dy) in &fine_offsets[..n_fine] {
         let bx = (tile_b.x as i64) + dx;
         let by = (tile_b.y as i64) + dy;
         if bx < 0 || by < 0 || bx > max_xb || by > max_yb {
@@ -2306,7 +2439,16 @@ fn extract_pair_matches(
         }
     }
 
-    let min_side = params.min_match_size_px.max(8);
+    let large_pair = panel_a
+        .width
+        .max(panel_a.height)
+        .max(panel_b.width.max(panel_b.height))
+        >= 256;
+    let min_side = if large_pair {
+        params.min_match_size_px.max(40)
+    } else {
+        params.min_match_size_px.max(8)
+    };
     let min_block_ncc = (params.min_ncc - 0.06).max(0.80);
     let mut candidates: Vec<ManuscriptMatch> = Vec::new();
 
@@ -2517,6 +2659,14 @@ fn extract_pair_matches(
                 if !corr_passes_thresholds(&corr, params) {
                     continue;
                 }
+                // On large microscopy panels (>256px), reject isolated small single-nucleus
+                // coincidences (<64x64) unless both high-pass detail and detrended structure match tightly.
+                if large_pair
+                    && refined_bbox.area() < 64 * 64
+                    && (det_fabs(corr.high_pass_ncc) < 0.65 || det_fabs(corr.detrended_ncc) < 0.90)
+                {
+                    continue;
+                }
 
                 let Some(target_bbox) = map_bbox_forward(
                     refined_bbox,
@@ -2699,12 +2849,70 @@ pub fn scan_manuscript_panels(
     let mut grid32 = [0.0_f64; DCT_N * DCT_N];
     let mut grid9 = [0.0_f64; 81];
 
+    let max_panel_dim = prepared
+        .iter()
+        .map(|p| p.width.max(p.height))
+        .max()
+        .unwrap_or(0);
+    let min_panel_dim = prepared
+        .iter()
+        .map(|p| p.width.min(p.height))
+        .min()
+        .unwrap_or(0);
+    let is_large_scan = max_panel_dim >= 256;
+    // On large images, skip small sub-cell scales when larger configured scales are available
+    // so single round nuclei do not cause O(tiles^2) false collisions across batches.
+    if params.stride_px.is_none() && scale_set.len() > 1 {
+        let min_keep = if min_panel_dim >= 480 && scale_set.contains(&48) {
+            48
+        } else if min_panel_dim >= 384 {
+            32
+        } else {
+            0
+        };
+        if min_keep > 0 {
+            let filtered_scales: BTreeSet<usize> = scale_set
+                .iter()
+                .copied()
+                .filter(|&s| s >= min_keep)
+                .collect();
+            if !filtered_scales.is_empty() {
+                scale_set = filtered_scales;
+            }
+        }
+    }
+    let panel_ranges: Vec<f64> = prepared
+        .iter()
+        .map(|p| {
+            let mut mn = f64::INFINITY;
+            let mut mx = f64::NEG_INFINITY;
+            for &v in &p.pixels {
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+            }
+            if mx > mn {
+                mx - mn
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
     // Process each tile scale independently (scale S tiles match scale S tiles)
     for &tile_size in &scale_set {
-        let stride = params
-            .stride_px
-            .unwrap_or_else(|| (tile_size / 4).max(4))
-            .clamp(2, tile_size);
+        let base_stride = (tile_size / 4).max(4);
+        let stride = match params.stride_px {
+            Some(s) => s.clamp(2, tile_size),
+            None if is_large_scan => {
+                // Adaptive stride guard for large panels (>256px) while keeping <=256px fixtures exact
+                (tile_size / 2).max(base_stride)
+            }
+            None => base_stride.clamp(2, tile_size),
+        };
         let max_shift = ((stride / 2) + 1) as i64;
 
         let mut tiles: Vec<IndexedTile> = Vec::new();
@@ -2714,12 +2922,17 @@ pub fn scan_manuscript_panels(
             }
             let xs = tile_positions(p.width, tile_size, stride);
             let ys = tile_positions(p.height, tile_size, stride);
+            let eff_min_std = if is_large_scan {
+                params.min_tile_std.max(0.008 * panel_ranges[p_idx])
+            } else {
+                params.min_tile_std
+            };
 
             for &y in &ys {
                 for &x in &xs {
                     let (_, std_dev, det_ratio) =
                         tile_variance_and_texture(&p.pixels, p.width, x, y, tile_size);
-                    if std_dev < params.min_tile_std || det_ratio < params.min_texture_ratio {
+                    if std_dev < eff_min_std || det_ratio < params.min_texture_ratio {
                         uniform_tiles_filtered += 1;
                         continue;
                     }
@@ -2819,10 +3032,32 @@ pub fn scan_manuscript_panels(
                     return;
                 }
 
+                // Skip redundant alignment and thumb8 if this approximate (op, tx, ty) is already verified
+                let (approx_tx, approx_ty) =
+                    tile_pair_translation(src_t.x, src_t.y, dst_t.x, dst_t.y, tile_size, eff_op);
+                let skip_tol = (stride as i64) + 2;
+                if let Some(existing) = pair_seeds.get(&pair_key) {
+                    if existing.iter().any(|s| {
+                        s.op == eff_op
+                            && (s.tx - approx_tx).abs() <= skip_tol
+                            && (s.ty - approx_ty).abs() <= skip_tol
+                    }) {
+                        return;
+                    }
+                }
+
                 // Ultra-fast 8x8 shift-tolerant pre-screen (~200 ns) before full local alignment
-                let thumb8_gate = (params.min_ncc - 0.35).clamp(0.45, 0.62);
+                let thumb8_gate = if is_large_scan {
+                    (params.min_ncc - 0.18).clamp(0.70, 0.78)
+                } else {
+                    (params.min_ncc - 0.35).clamp(0.45, 0.62)
+                };
                 let cell_px = ((tile_size / 8).max(2)) as i64;
-                let max_cell_shift = ((max_shift + cell_px / 2) / cell_px).clamp(1, 2) as i32;
+                let max_cell_shift = if is_large_scan {
+                    1
+                } else {
+                    ((max_shift + cell_px / 2) / cell_px).clamp(1, 2) as i32
+                };
                 let check_inv = !pos_pass && inv_pass;
                 let (t8_ncc, hint_dx8, hint_dy8) = thumb8_max_shifted_ncc(
                     &src_t.thumb8,
@@ -2849,20 +3084,6 @@ pub fn scan_manuscript_panels(
                     return;
                 };
 
-                // Skip redundant local alignment if this approximate (op, tx, ty) is already verified
-                let (approx_tx, approx_ty) =
-                    tile_pair_translation(src_t.x, src_t.y, dst_t.x, dst_t.y, tile_size, eff_op);
-                let skip_tol = (stride as i64) + 2;
-                if let Some(existing) = pair_seeds.get(&pair_key) {
-                    if existing.iter().any(|s| {
-                        s.op == eff_op
-                            && (s.tx - approx_tx).abs() <= skip_tol
-                            && (s.ty - approx_ty).abs() <= skip_tol
-                    }) {
-                        return;
-                    }
-                }
-
                 if let Some(seed) = refine_tile_alignment(
                     &prepared[src_t.panel_idx],
                     &prepared[dst_t.panel_idx],
@@ -2880,7 +3101,8 @@ pub fn scan_manuscript_panels(
                 }
             };
 
-        if tiles.len() <= 1500 {
+        let exact_limit = if is_large_scan { 250usize } else { 1500usize };
+        if tiles.len() <= exact_limit {
             // Exact all-pairs bit-parallel screening (guaranteed 0% LSH misses)
             let max_ph = params.max_phash_hamming;
             let max_dh = params.max_dhash_hamming;
@@ -2935,61 +3157,127 @@ pub fn scan_manuscript_panels(
                 }
             }
         } else {
-            // Scalable multi-band LSH index (4 × 8-bit disjoint contiguous pHash bands + 4 × 8-bit dHash bands)
-            let mut ph_buckets: [Vec<Vec<usize>>; 4] = [
-                vec![Vec::new(); 256],
-                vec![Vec::new(); 256],
-                vec![Vec::new(); 256],
-                vec![Vec::new(); 256],
-            ];
-            let mut dh_buckets: [Vec<Vec<usize>>; 4] = [
-                vec![Vec::new(); 256],
-                vec![Vec::new(); 256],
-                vec![Vec::new(); 256],
-                vec![Vec::new(); 256],
-            ];
+            // High-selectivity flat CSR multi-band LSH index:
+            // - 4 x 16-bit pHash bands (65,536 buckets) for large scans (>256px) or >2,500 tiles,
+            //   4 x 12-bit pHash bands (4,096 buckets) for medium <=256px scans
+            // - 4 x 16-bit disjoint dHash bands (65,536 buckets) covering all 64 bits
+            // - Overcrowded low-information bucket cap prevents O(tiles^2) collision blowup
+            let use_16bit_ph = is_large_scan || tiles.len() > 2500;
+            let ph_index = if use_16bit_ph {
+                Csr4BandIndex::build(65_536, tiles.len(), |idx| {
+                    extract_low24_bands_16(tiles[idx].phash[0])
+                })
+            } else {
+                Csr4BandIndex::build(4_096, tiles.len(), |idx| {
+                    extract_low24_bands_12(tiles[idx].phash[0])
+                })
+            };
+            let dh_index = Csr4BandIndex::build(65_536, tiles.len(), |idx| {
+                extract_dhash_bands_16(tiles[idx].dhash[0])
+            });
 
-            for (idx, t) in tiles.iter().enumerate() {
-                let pb = extract_low24_bands(t.phash[0]);
-                for b in 0..4 {
-                    ph_buckets[b][pb[b]].push(idx);
-                }
-                let db = extract_dhash_bands(t.dhash[0]);
-                for b in 0..4 {
-                    dh_buckets[b][db[b]].push(idx);
-                }
-            }
-
+            let max_bucket_len = if is_large_scan {
+                (n_panels.saturating_mul(2)).clamp(12, 24)
+            } else if use_16bit_ph {
+                (n_panels.saturating_mul(4)).clamp(16, 64)
+            } else {
+                (n_panels.saturating_mul(6)).clamp(48, 128)
+            };
+            let max_ph = params.max_phash_hamming;
+            let max_dh = params.max_dhash_hamming;
             let mut seen_stamp = vec![0u64; tiles.len()];
             let mut cur_stamp = 0u64;
 
             for (i, tile_i) in tiles.iter().enumerate() {
+                let pa_idx = tile_i.panel_idx;
+                let pa_row = pa_idx * n_panels;
                 for op in DihedralTransform::ALL {
                     cur_stamp += 1;
-                    let ph_q = tile_i.phash[op.code() as usize];
-                    let dh_q = tile_i.dhash[op.code() as usize];
-                    let ph_queries = [ph_q, (!ph_q) & PHASH_MASK];
-                    let dh_queries = [dh_q, !dh_q];
+                    let c = op.code() as usize;
+                    let ph_q = tile_i.phash[c];
+                    let dh_q = tile_i.dhash[c];
+                    let ph_inv = (!ph_q) & PHASH_MASK;
+                    let dh_inv = !dh_q;
+                    let ph_queries = [ph_q, ph_inv];
+                    let dh_queries = [dh_q, dh_inv];
+
+                    let check_j = |j: usize,
+                                   seen_stamp: &mut [u64],
+                                   pair_seeds: &mut BTreeMap<(usize, usize), Vec<VerifiedSeed>>| {
+                        if j <= i || seen_stamp[j] == cur_stamp {
+                            return;
+                        }
+                        seen_stamp[j] = cur_stamp;
+                        let tb = &tiles[j];
+                        let pb_idx = tb.panel_idx;
+                        let intra = pa_idx == pb_idx;
+                        if intra {
+                            if !params.detect_intra_panel {
+                                return;
+                            }
+                            if tile_i.x < tb.x + tile_size
+                                && tb.x < tile_i.x + tile_size
+                                && tile_i.y < tb.y + tile_size
+                                && tb.y < tile_i.y + tile_size
+                            {
+                                return;
+                            }
+                        } else if excluded_matrix[pa_row + pb_idx] {
+                            return;
+                        }
+                        // Fast inline Hamming screen before calling eval_candidate
+                        let ph_dst = tb.phash[0];
+                        let dh_dst = tb.dhash[0];
+                        let ph_xor_pos = ph_q ^ ph_dst;
+                        let low24_pos = (ph_xor_pos & 0x00FF_FFFF).count_ones();
+                        let ph_ham_pos = ph_xor_pos.count_ones();
+                        let dh_ham_pos = (dh_q ^ dh_dst).count_ones();
+                        let pos_pass = if is_large_scan {
+                            (low24_pos <= 6 && ph_ham_pos <= max_ph + 2 && dh_ham_pos <= max_dh + 4)
+                                || (ph_ham_pos <= max_ph && dh_ham_pos <= max_dh && low24_pos <= 8)
+                        } else if low24_pos <= 6 {
+                            ph_ham_pos <= max_ph + 8 || dh_ham_pos <= max_dh + 8
+                        } else if low24_pos <= 8 {
+                            ph_ham_pos <= max_ph || (low24_pos <= 7 && dh_ham_pos <= max_dh)
+                        } else {
+                            false
+                        };
+                        let inv_pass = if pos_pass {
+                            false
+                        } else {
+                            let low24_inv = ((ph_inv ^ ph_dst) & 0x00FF_FFFF).count_ones();
+                            low24_inv <= 5 && (dh_inv ^ dh_dst).count_ones() <= max_dh
+                        };
+                        if pos_pass || inv_pass {
+                            eval_candidate(i, j, op, pair_seeds);
+                        }
+                    };
 
                     for pq in ph_queries {
-                        let pb = extract_low24_bands(pq);
-                        for b in 0..4 {
-                            for &j in &ph_buckets[b][pb[b]] {
-                                if j > i && seen_stamp[j] != cur_stamp {
-                                    seen_stamp[j] = cur_stamp;
-                                    eval_candidate(i, j, op, &mut pair_seeds);
-                                }
+                        let pb = if use_16bit_ph {
+                            extract_low24_bands_16(pq)
+                        } else {
+                            extract_low24_bands_12(pq)
+                        };
+                        for (b, &code) in pb.iter().enumerate() {
+                            let bucket = ph_index.bucket(b, code);
+                            if bucket.len() > max_bucket_len {
+                                continue;
+                            }
+                            for &j_u32 in bucket {
+                                check_j(j_u32 as usize, &mut seen_stamp, &mut pair_seeds);
                             }
                         }
                     }
                     for dq in dh_queries {
-                        let db = extract_dhash_bands(dq);
-                        for b in 0..4 {
-                            for &j in &dh_buckets[b][db[b]] {
-                                if j > i && seen_stamp[j] != cur_stamp {
-                                    seen_stamp[j] = cur_stamp;
-                                    eval_candidate(i, j, op, &mut pair_seeds);
-                                }
+                        let db = extract_dhash_bands_16(dq);
+                        for (b, &code) in db.iter().enumerate() {
+                            let bucket = dh_index.bucket(b, code);
+                            if bucket.len() > max_bucket_len {
+                                continue;
+                            }
+                            for &j_u32 in bucket {
+                                check_j(j_u32 as usize, &mut seen_stamp, &mut pair_seeds);
                             }
                         }
                     }
@@ -3203,6 +3491,27 @@ fn detect_resized_cross_panel_matches(
     let mut grid32 = [0.0_f64; DCT_N * DCT_N];
     let mut grid9 = [0.0_f64; 81];
 
+    let panel_ranges: Vec<f64> = prepared
+        .iter()
+        .map(|p| {
+            let mut mn = f64::INFINITY;
+            let mut mx = f64::NEG_INFINITY;
+            for &v in &p.pixels {
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+            }
+            if mx > mn {
+                mx - mn
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
     // Precompute coarse reference tiles ONCE per panel for O(1) lookup across pairs
     let mut extract_coarse_tiles =
         |p_idx: usize, tile_sz: usize, stride: usize| -> Vec<IndexedTile> {
@@ -3212,11 +3521,16 @@ fn detect_resized_cross_panel_matches(
             }
             let xs = tile_positions(p.width, tile_sz, stride);
             let ys = tile_positions(p.height, tile_sz, stride);
+            let eff_min_std = if p.width.max(p.height) >= 256 {
+                params.min_tile_std.max(0.008 * panel_ranges[p_idx])
+            } else {
+                params.min_tile_std
+            };
             let mut tiles = Vec::with_capacity(xs.len() * ys.len());
             for &y in &ys {
                 for &x in &xs {
                     let (_, sd, dr) = tile_variance_and_texture(&p.pixels, p.width, x, y, tile_sz);
-                    if sd < params.min_tile_std || dr < params.min_texture_ratio {
+                    if sd < eff_min_std || dr < params.min_texture_ratio {
                         continue;
                     }
                     resample_region_bilinear(
@@ -3250,16 +3564,27 @@ fn detect_resized_cross_panel_matches(
             tiles
         };
 
-    // Precompute Stage 2 reference tiles (size s_a) and scaled target tiles per panel ONCE
+    // Precompute Stage 2 reference tiles (size s_a) and scaled target tiles + CSR LSH index per panel ONCE
     let mut ref_tiles_by_panel: Vec<(usize, Vec<IndexedTile>)> = Vec::with_capacity(prepared.len());
-    let mut scaled_tiles_cache: BTreeMap<(usize, usize), Vec<IndexedTile>> = BTreeMap::new();
+    type ResizedTileCacheEntry = (Vec<IndexedTile>, Option<(Csr4BandIndex, bool)>);
+    let mut scaled_tiles_cache: BTreeMap<(usize, usize), ResizedTileCacheEntry> = BTreeMap::new();
     for (idx, p) in prepared.iter().enumerate() {
         if p.width < 16 || p.height < 16 {
             ref_tiles_by_panel.push((0, Vec::new()));
             continue;
         }
-        let s_a = 32usize.min(p.width).min(p.height).max(16);
-        let stride_a = (s_a / 2).max(12);
+        let max_dim = p.width.max(p.height);
+        let s_a = if max_dim >= 256 && p.width >= 48 && p.height >= 48 {
+            48usize
+        } else {
+            32usize.min(p.width).min(p.height).max(16)
+        };
+        let base_stride_a = (s_a / 2).max(12);
+        let stride_a = if max_dim >= 256 {
+            ((s_a * 3) / 4).max(base_stride_a)
+        } else {
+            base_stride_a
+        };
         let tiles = extract_coarse_tiles(idx, s_a, stride_a);
         ref_tiles_by_panel.push((s_a, tiles));
     }
@@ -3361,37 +3686,52 @@ fn detect_resized_cross_panel_matches(
             let mut buf_b = vec![0.0_f64; s_a * s_a];
             let thumb8_gate = (params.min_ncc - 0.16).clamp(0.70, 0.80);
 
+            let large_resized_pair = pa.width.max(pa.height).max(pb.width.max(pb.height)) >= 256;
             for &scale in &RESIZE_SCALES {
                 let s_b = ((s_a as f64) * scale + 0.5) as usize;
                 if s_b < 14 || s_b == s_a || s_b > pb.width || s_b > pb.height {
                     continue;
                 }
-                let stride_b = (s_b / 2).max(10);
-                let tiles_b = scaled_tiles_cache
-                    .entry((j, s_b))
-                    .or_insert_with(|| extract_coarse_tiles(j, s_b, stride_b));
+                let base_stride_b = (s_b / 2).max(10);
+                let pb_max_dim = pb.width.max(pb.height);
+                let stride_b = if pb_max_dim >= 256 {
+                    ((s_b * 3) / 4).max(base_stride_b)
+                } else {
+                    base_stride_b
+                };
+                let (ref tiles_b, ref lsh_opt) =
+                    *scaled_tiles_cache.entry((j, s_b)).or_insert_with(|| {
+                        let tb = extract_coarse_tiles(j, s_b, stride_b);
+                        let idx = if tb.len() >= 24 {
+                            if pb_max_dim >= 256 {
+                                Some((
+                                    Csr4BandIndex::build(65_536, tb.len(), |k| {
+                                        extract_low24_bands_16(tb[k].phash[0])
+                                    }),
+                                    true,
+                                ))
+                            } else {
+                                Some((
+                                    Csr4BandIndex::build(4_096, tb.len(), |k| {
+                                        extract_low24_bands_12(tb[k].phash[0])
+                                    }),
+                                    false,
+                                ))
+                            }
+                        } else {
+                            None
+                        };
+                        (tb, idx)
+                    });
                 if tiles_b.is_empty() {
                     continue;
                 }
 
-                // Build compact 4-band LSH index on tiles_b (identity pHash) for O(1) candidate lookup
-                let mut ph_buckets: [Vec<Vec<usize>>; 4] = [
-                    vec![Vec::new(); 256],
-                    vec![Vec::new(); 256],
-                    vec![Vec::new(); 256],
-                    vec![Vec::new(); 256],
-                ];
-                let use_lsh = tiles_a.len().saturating_mul(tiles_b.len()) > 600;
-                if use_lsh {
-                    for (b_idx, tb) in tiles_b.iter().enumerate() {
-                        let bands = extract_low24_bands(tb.phash[0]);
-                        for b in 0..4 {
-                            ph_buckets[b][bands[b]].push(b_idx);
-                        }
-                    }
-                }
+                let use_lsh =
+                    tiles_a.len().saturating_mul(tiles_b.len()) > 600 && lsh_opt.is_some();
                 let mut seen_b = vec![0u64; tiles_b.len()];
                 let mut stamp = 0u64;
+                let max_resized_bucket = if large_resized_pair { 12usize } else { 48usize };
 
                 let max_shift_b = ((stride_b / 2) + 1) as i64;
                 let max_xb = (pb.width - s_b) as i64;
@@ -3533,13 +3873,22 @@ fn detect_resized_cross_panel_matches(
 
                 'scale_search: for ta in tiles_a {
                     for op in DihedralTransform::ALL {
-                        if use_lsh {
+                        if let Some((ph_index, is_16bit)) = lsh_opt.as_ref().filter(|_| use_lsh) {
                             stamp += 1;
                             let ph_q = ta.phash[op.code() as usize];
                             for pq in [ph_q, (!ph_q) & PHASH_MASK] {
-                                let bands = extract_low24_bands(pq);
-                                for b in 0..4 {
-                                    for &b_idx in &ph_buckets[b][bands[b]] {
+                                let bands = if *is_16bit {
+                                    extract_low24_bands_16(pq)
+                                } else {
+                                    extract_low24_bands_12(pq)
+                                };
+                                for (b, &code) in bands.iter().enumerate() {
+                                    let bucket = ph_index.bucket(b, code);
+                                    if bucket.len() > max_resized_bucket {
+                                        continue;
+                                    }
+                                    for &b_u32 in bucket {
+                                        let b_idx = b_u32 as usize;
                                         if seen_b[b_idx] != stamp {
                                             seen_b[b_idx] = stamp;
                                             if eval_resized_pair(ta, &tiles_b[b_idx], op) {
@@ -3565,9 +3914,15 @@ fn detect_resized_cross_panel_matches(
 
             if let Some((src_bb, dst_bb, op, corr)) = best_crop {
                 let m = build_match_record(pa, pb, src_bb, dst_bb, op, &corr, false, hasher);
-                if m.phash_hamming <= params.max_phash_hamming
-                    && m.dhash_hamming <= params.max_dhash_hamming
-                {
+                let hash_ok = if large_resized_pair {
+                    m.phash_hamming <= params.max_phash_hamming.min(12)
+                        && m.dhash_hamming <= params.max_dhash_hamming.min(14)
+                        && det_fabs(corr.high_pass_ncc) >= 0.62
+                } else {
+                    m.phash_hamming <= params.max_phash_hamming
+                        && m.dhash_hamming <= params.max_dhash_hamming
+                };
+                if hash_ok {
                     out.push(m);
                 }
             }
@@ -3903,12 +4258,21 @@ fn detect_vertical_seams_1d(
     let mut mad_ratio_arr = vec![1.0_f64; w];
     let mut ln_mad_ratio_arr = vec![0.0_f64; w];
     let mut q_mad_ratio_ok = vec![0.0_f64; w];
+    let mut hf_mad_diff_arr = vec![0.0_f64; w];
 
     let mut l_row_med = vec![0.0_f64; h];
     let mut r_row_med = vec![0.0_f64; h];
     let mut row_buf = Vec::with_capacity(strip_w);
     let mut bg_l_vals = Vec::with_capacity(h * strip_w);
     let mut bg_r_vals = Vec::with_capacity(h * strip_w);
+    let mut diff_l = Vec::with_capacity(h * strip_w);
+    let mut diff_r = Vec::with_capacity(h * strip_w);
+    let mut scratch_a = Vec::with_capacity(h * strip_w);
+    let mut scratch_b = Vec::with_capacity(h * strip_w);
+    let mut clean_rows = Vec::with_capacity(h);
+    let mut ql = Vec::with_capacity((h / 4 + 2) * strip_w);
+    let mut qr = Vec::with_capacity((h / 4 + 2) * strip_w);
+    let hf_quant_floor = (0.008 * panel_range).max(1e-6 * panel_range);
 
     for x in x_lo..=x_hi {
         let l0 = x.saturating_sub(strip_w);
@@ -3920,24 +4284,26 @@ fn detect_vertical_seams_1d(
             let rbase = y * w;
             row_buf.clear();
             row_buf.extend_from_slice(&img[rbase + l0..rbase + l1]);
-            l_row_med[y] = median_f64(&row_buf).unwrap_or(0.0);
+            l_row_med[y] = fast_median_finite_buf(&row_buf, &mut scratch_a).unwrap_or(0.0);
 
             row_buf.clear();
             row_buf.extend_from_slice(&img[rbase + r0..rbase + r1]);
-            r_row_med[y] = median_f64(&row_buf).unwrap_or(0.0);
+            r_row_med[y] = fast_median_finite_buf(&row_buf, &mut scratch_a).unwrap_or(0.0);
         }
 
         // Outlier rejection of band/object rows so real blot bands do not skew membrane background
-        let med_l_rows = median_f64(&l_row_med).unwrap_or(0.0);
-        let mad_l_rows = mad_sigma_f64(&l_row_med).unwrap_or(0.0);
-        let med_r_rows = median_f64(&r_row_med).unwrap_or(0.0);
-        let mad_r_rows = mad_sigma_f64(&r_row_med).unwrap_or(0.0);
+        let med_l_rows = fast_median_finite_buf(&l_row_med, &mut scratch_a).unwrap_or(0.0);
+        let mad_l_rows =
+            fast_mad_sigma_buf(&l_row_med, &mut scratch_a, &mut scratch_b).unwrap_or(0.0);
+        let med_r_rows = fast_median_finite_buf(&r_row_med, &mut scratch_a).unwrap_or(0.0);
+        let mad_r_rows =
+            fast_mad_sigma_buf(&r_row_med, &mut scratch_a, &mut scratch_b).unwrap_or(0.0);
         let thr_l = (3.0 * mad_l_rows).max(1e-6 * panel_range);
         let thr_r = (3.0 * mad_r_rows).max(1e-6 * panel_range);
 
         bg_l_vals.clear();
         bg_r_vals.clear();
-        let mut clean_rows = Vec::with_capacity(h);
+        clean_rows.clear();
         for y in 0..h {
             let ok_l = det_fabs(l_row_med[y] - med_l_rows) <= thr_l;
             let ok_r = det_fabs(r_row_med[y] - med_r_rows) <= thr_r;
@@ -3957,15 +4323,17 @@ fn detect_vertical_seams_1d(
             bg_r_vals.extend_from_slice(&img[rbase + r0..rbase + r1]);
         }
 
-        let med_l = median_f64(&bg_l_vals).unwrap_or(0.0);
-        let med_r = median_f64(&bg_r_vals).unwrap_or(0.0);
-        let raw_mad_l = mad_sigma_f64(&bg_l_vals).unwrap_or(0.0);
-        let raw_mad_r = mad_sigma_f64(&bg_r_vals).unwrap_or(0.0);
+        let med_l = fast_median_finite_buf(&bg_l_vals, &mut scratch_a).unwrap_or(0.0);
+        let med_r = fast_median_finite_buf(&bg_r_vals, &mut scratch_a).unwrap_or(0.0);
+        let raw_mad_l =
+            fast_mad_sigma_buf(&bg_l_vals, &mut scratch_a, &mut scratch_b).unwrap_or(0.0);
+        let raw_mad_r =
+            fast_mad_sigma_buf(&bg_r_vals, &mut scratch_a, &mut scratch_b).unwrap_or(0.0);
 
         // Estimate true high-frequency background noise floor via parallel-axis first differences
         // (`I[y, x] - I[y-1, x]`) so smooth macro-scale bands across lanes do not inflate MAD!
-        let mut diff_l = Vec::with_capacity(clean_rows.len() * strip_w);
-        let mut diff_r = Vec::with_capacity(clean_rows.len() * strip_w);
+        diff_l.clear();
+        diff_r.clear();
         for &y in &clean_rows {
             if y == 0 {
                 continue;
@@ -3979,18 +4347,27 @@ fn detect_vertical_seams_1d(
                 diff_r.push(img[r_cur + cx] - img[r_prev + cx]);
             }
         }
-        let hf_mad_l = mad_sigma_f64(&diff_l).unwrap_or(0.0) / SQRT_2;
-        let hf_mad_r = mad_sigma_f64(&diff_r).unwrap_or(0.0) / SQRT_2;
+        let hf_mad_l =
+            fast_mad_sigma_buf(&diff_l, &mut scratch_a, &mut scratch_b).unwrap_or(0.0) / SQRT_2;
+        let hf_mad_r =
+            fast_mad_sigma_buf(&diff_r, &mut scratch_a, &mut scratch_b).unwrap_or(0.0) / SQRT_2;
 
         bg_jump[x] = med_r - med_l;
         // Use actual clean strip spread for median-jump normalization so textured microscopy
         // panels and macro-scale blot bands do not produce spurious level-step sigma values.
         pooled_bg_sigma[x] = det_sqrt(0.5 * (raw_mad_l * raw_mad_l + raw_mad_r * raw_mad_r));
 
-        let m_ratio = if hf_mad_l > 1e-9 && hf_mad_r > 1e-9 {
+        let hf_diff = det_fabs(hf_mad_r - hf_mad_l);
+        let hf_max = hf_mad_l.max(hf_mad_r);
+        hf_mad_diff_arr[x] = hf_diff;
+
+        // Guard against 8-bit flat-background quantization collapse (where MAD jumps 0 -> 1 gray level)
+        let m_ratio = if hf_mad_l >= hf_quant_floor && hf_mad_r >= hf_quant_floor {
             (hf_mad_r / hf_mad_l).max(hf_mad_l / hf_mad_r)
-        } else if (hf_mad_l > 1e-5 * panel_range) != (hf_mad_r > 1e-5 * panel_range) {
-            10.0
+        } else if hf_max >= 0.02 * panel_range && hf_diff >= 0.015 * panel_range {
+            let eff_l = hf_mad_l.max(hf_quant_floor);
+            let eff_r = hf_mad_r.max(hf_quant_floor);
+            (eff_r / eff_l).max(eff_l / eff_r).clamp(1.0, 10.0)
         } else {
             1.0
         };
@@ -4001,8 +4378,6 @@ fn detect_vertical_seams_1d(
         if m_ratio >= 1.5 {
             let mut q_agree = 0usize;
             let right_noisier = hf_mad_r > hf_mad_l;
-            let mut ql = Vec::new();
-            let mut qr = Vec::new();
             for q in 0..4 {
                 let q0 = (q * clean_rows.len()) / 4;
                 let q1 = (((q + 1) * clean_rows.len()) / 4)
@@ -4023,8 +4398,10 @@ fn detect_vertical_seams_1d(
                         qr.push(img[r_cur + cx] - img[r_prev + cx]);
                     }
                 }
-                let qml = mad_sigma_f64(&ql).unwrap_or(0.0) / SQRT_2;
-                let qmr = mad_sigma_f64(&qr).unwrap_or(0.0) / SQRT_2;
+                let qml =
+                    fast_mad_sigma_buf(&ql, &mut scratch_a, &mut scratch_b).unwrap_or(0.0) / SQRT_2;
+                let qmr =
+                    fast_mad_sigma_buf(&qr, &mut scratch_a, &mut scratch_b).unwrap_or(0.0) / SQRT_2;
                 let ok = if right_noisier {
                     qmr > qml * 1.35 + 1e-9
                 } else {
@@ -4190,14 +4567,28 @@ fn detect_vertical_seams_1d(
             continue;
         }
 
+        // Guard against quantized flat-background columns where scale_abs collapses to 1e-6 * range
+        let step_mag = raw_abs_res[x].max(det_fabs(raw_signed_res[x]));
+        let has_physical_step = step_mag >= 0.02 * panel_range;
+        let has_physical_bg = detrended_jump >= 0.02 * panel_range;
+        let has_physical_noise_step = hf_mad_diff_arr[x] >= 0.015 * panel_range;
+
         let sobel_triggered = is_sharp_impulse
+            && has_physical_step
             && z_sobel >= params.min_z_score
             && (bg_step_sigma >= params.min_bg_step_sigma
-                || (z_sobel >= params.min_z_score * 1.65 && q_abs_agree >= 3));
+                || (z_sobel >= params.min_z_score * 1.65
+                    && q_abs_agree >= 3
+                    && (bg_step_sigma >= 0.30 * params.min_bg_step_sigma
+                        || (step_mag >= 0.05 * panel_range
+                            && detrended_jump >= 0.03 * panel_range))));
         let bg_triggered = is_sharp_impulse
+            && has_physical_step
+            && has_physical_bg
             && bg_level_sigma >= params.min_bg_step_sigma * 2.0
             && z_sobel >= params.min_z_score * 0.65;
         let mad_noise_triggered = (is_sharp_impulse || is_sharp_noise_impulse)
+            && has_physical_noise_step
             && mad_ratio_arr[x] >= 1.75
             && bg_mad_z >= params.min_z_score
             && q_mad_ratio_ok[x] >= params.min_coherence;

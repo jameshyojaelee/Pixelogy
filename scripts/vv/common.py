@@ -233,7 +233,7 @@ def run_cli(
         }
 
 
-def curl_download(url: str, dest: Path, timeout_s: int = 180) -> bool:
+def curl_download(url: str, dest: Path, timeout_s: int = 180, connect_timeout_s: int = 45) -> bool:
     """Download a URL to dest with caching and atomic rename."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists() and dest.stat().st_size > 0:
@@ -242,12 +242,14 @@ def curl_download(url: str, dest: Path, timeout_s: int = 180) -> bool:
     cmd = [
         "curl",
         "-fsSL",
+        "-A",
+        "Pixelogy-VV/1.0",
         "--retry",
-        "2",
+        "3",
         "--retry-delay",
-        "2",
+        "3",
         "--connect-timeout",
-        "15",
+        str(connect_timeout_s),
         "--max-time",
         str(timeout_s),
         "-o",
@@ -433,6 +435,10 @@ def download_zenodo_record(
         for pat in filename_patterns:
             pat_low = pat.lower()
             if fnmatch.fnmatch(low, pat_low) or pat_low in low:
+                return True
+            if pat_low == "*.jpg" and low.endswith(".jpeg"):
+                return True
+            if pat_low == "*.zip" and (low.endswith(".tar.gz") or low.endswith(".tgz")):
                 return True
         return False
 

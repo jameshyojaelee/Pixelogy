@@ -1373,7 +1373,7 @@ pub fn compute_tumor_margin_distance_bands(
         tissue_area_mm2,
         bands,
         phenotype_summaries,
-        ruo_notice: "Research Use Only (Not for Clinical Diagnosis)".to_string(),
+        ruo_notice: crate::pathology::RUO_NOTICE.to_string(),
     })
 }
 

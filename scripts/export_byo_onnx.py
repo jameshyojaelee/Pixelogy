@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import sys
 from dataclasses import dataclass
@@ -347,6 +348,13 @@ def _require_torch() -> Any:
     return torch
 
 
+def _torch_onnx_export(torch: Any, *args: Any, **kwargs: Any) -> None:
+    """Invoke torch.onnx.export with dynamo=False on PyTorch >= 2.9 for single-file tract-onnx compatibility."""
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        kwargs.setdefault("dynamo", False)
+    torch.onnx.export(*args, **kwargs)
+
+
 def _export_spotiflow(
     template: ModelTemplate,
     out_path: Path,
@@ -377,7 +385,7 @@ def _export_spotiflow(
 
         def forward(self, x: Any) -> tuple[Any, Any]:
             out = self.net(x)
-            prob = torch.sigmoid(out["heatmaps"][-1])
+            prob = torch.sigmoid(out["heatmaps"][0])
             flow = out["flow"]
             return prob, flow
 
@@ -400,7 +408,8 @@ def _export_spotiflow(
             "flow": {2: "height", 3: "width"},
         }
     )
-    torch.onnx.export(
+    _torch_onnx_export(
+        torch,
         SpotiflowWrapper(model).eval(),
         dummy,
         str(out_path),
@@ -432,7 +441,8 @@ def _export_careamics(
     careamist = CAREamist(checkpoint)
     unet = careamist.model.model.eval().cpu()
     dummy = torch.zeros(1, 1, 256, 256, dtype=torch.float32)
-    torch.onnx.export(
+    _torch_onnx_export(
+        torch,
         unet,
         dummy,
         str(out_path),
@@ -493,7 +503,8 @@ def _export_instanseg(
             return torch.cat([nuc, cell], dim=1)
 
     dummy = torch.zeros(1, in_channels, 256, 256, dtype=torch.float32)
-    torch.onnx.export(
+    _torch_onnx_export(
+        torch,
         InstanSegWrapper(loaded, dual_head).eval(),
         dummy,
         str(out_path),
@@ -564,7 +575,8 @@ def _export_sam2(
     if fp16:
         enc = enc.half()
     dummy = torch.zeros(1, 3, 1024, 1024, dtype=dtype)
-    torch.onnx.export(
+    _torch_onnx_export(
+        torch,
         enc,
         dummy,
         str(out_path),
@@ -605,7 +617,8 @@ def _export_torch_checkpoint_generic(
         if is_3d
         else {"input": {2: "height", 3: "width"}, "output": {2: "height", 3: "width"}}
     )
-    torch.onnx.export(
+    _torch_onnx_export(
+        torch,
         model,
         dummy,
         str(out_path),

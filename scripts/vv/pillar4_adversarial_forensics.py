@@ -19,6 +19,7 @@ Sections:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import math
@@ -1402,16 +1403,10 @@ def _run_manuscript_forensics_roc(cli: Path, cache: Path, work_dir: Path, quick:
                 shutil.copy2(src, dst)
         lossless_paths = sorted(lossless_neg_dir.iterdir())
 
-    # Run DEFAULT scan-manuscript in manuscript-sized batches of up to 10 panels
+    # Run DEFAULT scan-manuscript in manuscript-sized batches of up to 10 panels in parallel
     # (NO --no-splice or --no-intra-panel suppression on lossless!)
     batch_size = 10
-    ll_n = 0
-    ll_matches = 0
-    ll_seams = 0
-    ll_ms = 0.0
-    ll_any_panic = False
-    ll_any_nan = False
-    ll_last_exit = 0
+    ll_batches: list[tuple[int, Path, list[Path]]] = []
     for b_idx in range(0, len(lossless_paths), batch_size):
         chunk = lossless_paths[b_idx : b_idx + batch_size]
         if len(chunk) < 2 and b_idx > 0:
@@ -1420,42 +1415,105 @@ def _run_manuscript_forensics_roc(cli: Path, cache: Path, work_dir: Path, quick:
         b_dir.mkdir(exist_ok=True)
         for fp in chunk:
             shutil.copy2(fp, b_dir / fp.name)
-        r_b = run_cli(cli, ["scan-manuscript", "--json", str(b_dir)], timeout_s=180)
-        ll_ms += r_b["ms"]
-        ll_any_panic = ll_any_panic or r_b["panic"]
-        ll_any_nan = ll_any_nan or r_b["nan_or_inf"]
-        if r_b["exit"] != 0:
-            ll_last_exit = r_b["exit"]
+        ll_batches.append((b_idx // batch_size, b_dir, chunk))
+
+    lossy_batches: list[tuple[int, Path, list[Path]]] = []
+    if len(nih_lossy) >= 2:
+        lossy_root = ms_dir / "neg_lossy"
+        lossy_root.mkdir()
+        lossy_copied: list[Path] = []
+        for idx, src in enumerate(nih_lossy):
+            dst = lossy_root / f"ly_{idx:03d}_{src.name}"
+            shutil.copy2(src, dst)
+            lossy_copied.append(dst)
+        for b_idx in range(0, len(lossy_copied), batch_size):
+            chunk = lossy_copied[b_idx : b_idx + batch_size]
+            if len(chunk) < 2 and b_idx > 0:
+                chunk = lossy_copied[max(0, b_idx - 1) : b_idx + batch_size]
+            b_dir = ms_dir / f"neg_ly_batch_{b_idx // batch_size:02d}"
+            b_dir.mkdir(exist_ok=True)
+            for fp in chunk:
+                shutil.copy2(fp, b_dir / fp.name)
+            lossy_batches.append((b_idx // batch_size, b_dir, chunk))
+
+    def _run_neg_batch(kind: str, b_num: int, b_dir: Path, chunk: list[Path], extra_args: list[str]) -> dict[str, Any]:
+        r_b = run_cli(cli, ["scan-manuscript", "--json"] + extra_args + [str(b_dir)], timeout_s=180)
         b_sum = ((r_b["json"] or {}).get("report") or {}).get("summary", {})
-        ll_n += len(chunk)
-        ll_matches += int(b_sum.get("total_matches", 0))
-        ll_seams += int(b_sum.get("total_splice_seams", 0))
+        return {
+            "kind": kind,
+            "batch": b_num,
+            "panel_count": len(chunk),
+            "sample_files": [fp.name for fp in chunk[:3]],
+            "exit_code": r_b["exit"],
+            "timed_out": r_b["exit"] == -1,
+            "panic": r_b["panic"],
+            "nan_or_inf": r_b["nan_or_inf"],
+            "latency_ms": r_b["ms"],
+            "total_matches": int(b_sum.get("total_matches", 0)),
+            "total_splice_seams": int(b_sum.get("total_splice_seams", 0)),
+        }
+
+    neg_workers = min(16, max(1, os.cpu_count() or 8))
+    t_neg0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=neg_workers) as ex:
+        ll_futs = [ex.submit(_run_neg_batch, "lossless", bn, bd, ch, []) for bn, bd, ch in ll_batches]
+        ly_def_futs = [ex.submit(_run_neg_batch, "lossy_default", bn, bd, ch, []) for bn, bd, ch in lossy_batches]
+        ly_ns_futs = [ex.submit(_run_neg_batch, "lossy_no_splice", bn, bd, ch, ["--no-splice"]) for bn, bd, ch in lossy_batches]
+        ll_results = [f.result() for f in ll_futs]
+        ly_def_results = [f.result() for f in ly_def_futs]
+        ly_ns_results = [f.result() for f in ly_ns_futs]
+    neg_wall_ms = round((time.perf_counter() - t_neg0) * 1000.0, 2)
+
+    ll_n = sum(r["panel_count"] for r in ll_results)
+    ll_completed_n = sum(r["panel_count"] for r in ll_results if not r["timed_out"])
+    ll_timed_out = sum(1 for r in ll_results if r["timed_out"])
+    ll_matches = sum(r["total_matches"] for r in ll_results if not r["timed_out"])
+    ll_seams = sum(r["total_splice_seams"] for r in ll_results if not r["timed_out"])
+    ll_ms = sum(r["latency_ms"] for r in ll_results)
+    ll_any_panic = any(r["panic"] for r in ll_results)
+    ll_any_nan = any(r["nan_or_inf"] for r in ll_results)
+    ll_non_zero_exits = [r["exit_code"] for r in ll_results if r["exit_code"] != 0]
+    ll_last_exit = ll_non_zero_exits[-1] if ll_non_zero_exits else 0
     ll_n = max(ll_n, 1)
-    ll_fpr_pct = round(((ll_matches + ll_seams) / ll_n) * 100.0, 3)
-    ll_neg_pass = ll_last_exit == 0 and not ll_any_panic and not ll_any_nan and ll_matches == 0 and ll_seams == 0
-    r_neg_ll = {"exit": ll_last_exit, "ms": round(ll_ms, 2)}
+    ll_fpr_pct = round(((ll_matches + ll_seams) / ll_completed_n) * 100.0, 3) if ll_completed_n > 0 else None
+    ll_neg_pass = (
+        ll_last_exit == 0
+        and ll_timed_out == 0
+        and not ll_any_panic
+        and not ll_any_nan
+        and ll_matches == 0
+        and ll_seams == 0
+    )
+    r_neg_ll = {"exit": ll_last_exit, "ms": round(ll_ms, 2), "wall_ms": neg_wall_ms}
 
     # Lossy JPEG/GIF negative control (measure BOTH default and --no-splice transparently)
     lossy_summary: dict[str, Any] = {"panel_count": 0, "skipped": True}
-    if len(nih_lossy) >= 2:
-        lossy_dir = ms_dir / "neg_lossy"
-        lossy_dir.mkdir()
-        for idx, src in enumerate(nih_lossy):
-            shutil.copy2(src, lossy_dir / f"ly_{idx:03d}_{src.name}")
-        r_ly_def = run_cli(cli, ["scan-manuscript", "--json", str(lossy_dir)], timeout_s=180)
-        r_ly_nospl = run_cli(cli, ["scan-manuscript", "--json", "--no-splice", str(lossy_dir)], timeout_s=180)
-        ld_sum = ((r_ly_def["json"] or {}).get("report") or {}).get("summary", {})
-        ln_sum = ((r_ly_nospl["json"] or {}).get("report") or {}).get("summary", {})
-        n_ly = max(len(nih_lossy), 1)
+    if lossy_batches:
+        ld_completed_n = sum(r["panel_count"] for r in ly_def_results if not r["timed_out"])
+        ld_timed_out = sum(1 for r in ly_def_results if r["timed_out"])
+        ld_matches = sum(r["total_matches"] for r in ly_def_results if not r["timed_out"])
+        ld_seams = sum(r["total_splice_seams"] for r in ly_def_results if not r["timed_out"])
+        ln_completed_n = sum(r["panel_count"] for r in ly_ns_results if not r["timed_out"])
+        ln_timed_out = sum(1 for r in ly_ns_results if r["timed_out"])
+        ln_matches = sum(r["total_matches"] for r in ly_ns_results if not r["timed_out"])
+        ln_non_zero = [r["exit_code"] for r in ly_ns_results if r["exit_code"] != 0]
         lossy_summary = {
             "panel_count": len(nih_lossy),
+            "batch_size": batch_size,
+            "batches_total": len(lossy_batches),
             "skipped": False,
-            "default_matches": ld_sum.get("total_matches"),
-            "default_seams": ld_sum.get("total_splice_seams"),
-            "default_fpr_pct": round(((int(ld_sum.get("total_matches", 0)) + int(ld_sum.get("total_splice_seams", 0))) / n_ly) * 100.0, 3),
-            "no_splice_matches": ln_sum.get("total_matches"),
-            "no_splice_fpr_pct": round((int(ln_sum.get("total_matches", 0)) / n_ly) * 100.0, 3),
-            "no_splice_exit": r_ly_nospl["exit"],
+            "default_completed_panels": ld_completed_n,
+            "default_batches_timed_out": ld_timed_out,
+            "default_matches": ld_matches if ld_completed_n > 0 else None,
+            "default_seams": ld_seams if ld_completed_n > 0 else None,
+            "default_fpr_pct": round(((ld_matches + ld_seams) / ld_completed_n) * 100.0, 3) if ld_completed_n > 0 else None,
+            "no_splice_completed_panels": ln_completed_n,
+            "no_splice_batches_timed_out": ln_timed_out,
+            "no_splice_matches": ln_matches if ln_completed_n > 0 else None,
+            "no_splice_fpr_pct": round((ln_matches / ln_completed_n) * 100.0, 3) if ln_completed_n > 0 else None,
+            "no_splice_exit": ln_non_zero[-1] if ln_non_zero else 0,
+            "default_batch_details": ly_def_results,
+            "no_splice_batch_details": ly_ns_results,
         }
 
     # --- 5B. 17-Perturbation Positive-Control Matrix ---
@@ -1699,12 +1757,18 @@ def _run_manuscript_forensics_roc(cli: Path, cache: Path, work_dir: Path, quick:
             "lossless": {
                 "data_origin": lossless_origin,
                 "panel_count": ll_n,
+                "completed_panel_count": ll_completed_n,
+                "batch_size": batch_size,
+                "batches_total": len(ll_results),
+                "batches_timed_out": ll_timed_out,
                 "exit_code": r_neg_ll["exit"],
                 "latency_ms": r_neg_ll["ms"],
+                "wall_ms": r_neg_ll["wall_ms"],
                 "total_matches": ll_matches,
                 "total_splice_seams": ll_seams,
                 "fpr_pct": ll_fpr_pct,
                 "passed": ll_neg_pass,
+                "batch_details": ll_results,
             },
             "lossy_jpeg_gif": lossy_summary,
         },

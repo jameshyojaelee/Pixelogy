@@ -4971,9 +4971,123 @@ pub struct ContactAngleReport {
     pub report_sha256: String,
 }
 
-/// Fit a geometric circle `(cx, cy, r, rmse)` to 2D points via centered Kåsa initialization
-/// followed by damped Gauss–Newton / Levenberg–Marquardt radial residual minimization.
-fn fit_circle_geometric(points: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
+/// 3-point circumcircle fallback initializer when centered Kasa algebraic matrix is ill-conditioned
+/// (e.g., very shallow low-curvature hydrophilic arcs).
+fn init_circle_3pt(points: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
+    let n = points.len();
+    if n < 3 {
+        return None;
+    }
+    let mut left_pt = points[0];
+    let mut right_pt = points[0];
+    let mut top_pt = points[0];
+    for &p in points {
+        if p.0 < left_pt.0 {
+            left_pt = p;
+        }
+        if p.0 > right_pt.0 {
+            right_pt = p;
+        }
+        if p.1 < top_pt.1 {
+            top_pt = p;
+        }
+    }
+    let (x1, y1) = left_pt;
+    let (x2, y2) = top_pt;
+    let (x3, y3) = right_pt;
+    let d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2));
+    if !d.is_finite() || det_fabs(d) < 1e-9 {
+        return None;
+    }
+    let s1 = x1 * x1 + y1 * y1;
+    let s2 = x2 * x2 + y2 * y2;
+    let s3 = x3 * x3 + y3 * y3;
+    let cx = (s1 * (y2 - y3) + s2 * (y3 - y1) + s3 * (y1 - y2)) / d;
+    let cy = (s1 * (x3 - x2) + s2 * (x1 - x3) + s3 * (x2 - x1)) / d;
+    let r = det_hypot(x1 - cx, y1 - cy);
+    if cx.is_finite() && cy.is_finite() && r.is_finite() && r > 1.0 {
+        Some((cx, cy, r))
+    } else {
+        None
+    }
+}
+
+/// Taubin algebraic circle fit initializer (unbiased on short low-curvature hydrophilic arcs).
+fn init_circle_taubin(points: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
+    let n = points.len();
+    if n < 5 {
+        return None;
+    }
+    let mut mx = NeumaierSum::new();
+    let mut my = NeumaierSum::new();
+    for &(x, y) in points {
+        mx.add(x);
+        my.add(y);
+    }
+    let xbar = mx.total() / (n as f64);
+    let ybar = my.total() / (n as f64);
+    let nf = n as f64;
+    let (mut mxx, mut myy, mut mxy, mut mxz, mut myz, mut mzz) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for &(x, y) in points {
+        let xi = x - xbar;
+        let yi = y - ybar;
+        let zi = xi * xi + yi * yi;
+        mxy += xi * yi;
+        mxx += xi * xi;
+        myy += yi * yi;
+        mxz += xi * zi;
+        myz += yi * zi;
+        mzz += zi * zi;
+    }
+    mxx /= nf;
+    myy /= nf;
+    mxy /= nf;
+    mxz /= nf;
+    myz /= nf;
+    mzz /= nf;
+    let mz = mxx + myy;
+    let cov_xy = mxx * myy - mxy * mxy;
+    let var_z = mzz - mz * mz;
+    let a3 = 4.0 * mz;
+    let a2 = -3.0 * mz * mz - mzz;
+    let a1 = var_z * mz + 4.0 * cov_xy * mz - mxz * mxz - myz * myz;
+    let a0 = mxz * (mxz * myy - myz * mxy) + myz * (myz * mxx - mxz * mxy) - var_z * cov_xy;
+    let a22 = a2 + a2;
+    let a33 = a3 + a3 + a3;
+    let mut x = 0.0_f64;
+    let mut y = a0;
+    for _ in 0..20 {
+        let dy = a1 + x * (a22 + a33 * x);
+        if det_fabs(dy) < 1e-18 {
+            break;
+        }
+        let xnew = x - y / dy;
+        if !xnew.is_finite() || det_fabs(xnew - x) < 1e-12 {
+            x = xnew;
+            break;
+        }
+        let ynew = a0 + xnew * (a1 + xnew * (a2 + xnew * a3));
+        if det_fabs(ynew) >= det_fabs(y) {
+            break;
+        }
+        x = xnew;
+        y = ynew;
+    }
+    let det = x * x - x * mz + cov_xy;
+    if !det.is_finite() || det_fabs(det) < 1e-12 {
+        return None;
+    }
+    let xcenter = (mxz * (myy - x) - myz * mxy) / (2.0 * det);
+    let ycenter = (myz * (mxx - x) - mxz * mxy) / (2.0 * det);
+    let r2 = xcenter * xcenter + ycenter * ycenter + mz;
+    if !xcenter.is_finite() || !ycenter.is_finite() || !r2.is_finite() || r2 <= 1.0 {
+        return None;
+    }
+    Some((xbar + xcenter, ybar + ycenter, det_sqrt(r2)))
+}
+
+/// Core geometric circle fit via Kasa/Taubin/3-point initialization + damped LM refinement.
+fn fit_circle_geometric_once(points: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
     let n = points.len();
     if n < 5 {
         return None;
@@ -4987,7 +5101,7 @@ fn fit_circle_geometric(points: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
     let xbar = mx.total() / (n as f64);
     let ybar = my.total() / (n as f64);
 
-    // Centered Kåsa algebraic circle fit
+    // Centered Kasa algebraic circle fit, with Taubin and 3-point circumcircle fallback
     let mut suu = NeumaierSum::new();
     let mut suv = NeumaierSum::new();
     let mut svv = NeumaierSum::new();
@@ -5021,17 +5135,18 @@ fn fit_circle_geometric(points: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
         n as f64,
     ];
     let b = [-suz.total(), -svz.total(), -sz.total()];
-    let sol = solve_linear_system(&a, &b, 3)?;
-    let uc = -0.5 * sol[0];
-    let vc = -0.5 * sol[1];
-    let r2 = uc * uc + vc * vc - sol[2];
-    if !r2.is_finite() || r2 <= 1e-6 {
-        return None;
-    }
-
-    let mut cx = xbar + uc;
-    let mut cy = ybar + vc;
-    let mut rad = det_sqrt(r2);
+    let (mut cx, mut cy, mut rad) = if let Some(sol) = solve_linear_system(&a, &b, 3) {
+        let uc = -0.5 * sol[0];
+        let vc = -0.5 * sol[1];
+        let r2 = uc * uc + vc * vc - sol[2];
+        if r2.is_finite() && r2 > 1e-6 {
+            (xbar + uc, ybar + vc, det_sqrt(r2))
+        } else {
+            init_circle_taubin(points).or_else(|| init_circle_3pt(points))?
+        }
+    } else {
+        init_circle_taubin(points).or_else(|| init_circle_3pt(points))?
+    };
 
     let eval_cost = |cx_v: f64, cy_v: f64, r_v: f64| -> f64 {
         let mut s = NeumaierSum::new();
@@ -5042,7 +5157,7 @@ fn fit_circle_geometric(points: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
         s.total()
     };
 
-    // Damped Levenberg–Marquardt geometric circle refinement
+    // Damped Levenberg-Marquardt geometric circle refinement
     let mut cost = eval_cost(cx, cy, rad);
     let mut lambda = 1e-4_f64;
 
@@ -5101,6 +5216,99 @@ fn fit_circle_geometric(points: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
     Some((cx, cy, rad, rmse))
 }
 
+/// Fit a geometric circle `(cx, cy, r, rmse)` to 2D points via centered Kasa/Taubin initialization
+/// followed by damped Levenberg-Marquardt radial residual minimization and outlier-trimmed refit
+/// when initial RMSE indicates contour contamination (> 2.0 px).
+fn fit_circle_geometric(points: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
+    let first = fit_circle_geometric_once(points)?;
+    let (cx, cy, rad, rmse) = first;
+    // Keep clean sub-pixel fits bit-identical (zero perturbation for rmse <= 2.0 px)
+    if rmse <= 2.0 || points.len() < 16 {
+        return Some(first);
+    }
+    let abs_res: Vec<f64> = points
+        .iter()
+        .map(|&(x, y)| det_fabs(det_hypot(x - cx, y - cy) - rad))
+        .collect();
+    let med_res = median_f64(&abs_res).unwrap_or(rmse);
+    let cut = (2.5 * med_res).max(2.0);
+    let inliers: Vec<(f64, f64)> = points
+        .iter()
+        .zip(abs_res.iter())
+        .filter(|(_, &e)| e <= cut)
+        .map(|(&p, _)| p)
+        .collect();
+    if inliers.len() * 2 >= points.len() && inliers.len() >= 8 {
+        if let Some(refined) = fit_circle_geometric_once(&inliers) {
+            if refined.3 < rmse {
+                return Some(refined);
+            }
+        }
+    }
+    Some(first)
+}
+
+/// Spherical-cap fallback `(cx, cy, r, rmse)` in baseline-aligned `(u, v)` coordinates
+/// (where `v = 0` is the baseline and `v > 0` points into the drop) when geometric circle
+/// fitting fails or produces an upside-down circle (`v_c >= v_max`).
+fn spherical_cap_fallback_uv(points_uv: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
+    if points_uv.len() < 3 {
+        return None;
+    }
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    let mut v_max = 0.0_f64;
+    for &(u, v) in points_uv {
+        if u < u_min {
+            u_min = u;
+        }
+        if u > u_max {
+            u_max = u;
+        }
+        if v > v_max {
+            v_max = v;
+        }
+    }
+    if v_max <= 1.0 || (u_max - u_min) <= 2.0 {
+        return None;
+    }
+    // Find contact width near baseline (lowest 15% of drop height) vs widest horizontal equator
+    let low_band = (0.15 * v_max).max(3.0);
+    let mut base_u_min = f64::INFINITY;
+    let mut base_u_max = f64::NEG_INFINITY;
+    for &(u, v) in points_uv {
+        if v <= low_band {
+            base_u_min = base_u_min.min(u);
+            base_u_max = base_u_max.max(u);
+        }
+    }
+    let w_max = u_max - u_min;
+    let w_base = if base_u_max > base_u_min {
+        base_u_max - base_u_min
+    } else {
+        w_max
+    };
+    let u_c = 0.5 * (u_min + u_max);
+    // Determine acute (widest at base) vs obtuse (widest strictly above base)
+    let (r, v_c) = if w_max > w_base + 4.0 && v_max > 0.5 * w_max {
+        // Obtuse drop: equator diameter == 2R, apex height H == v_c + R => v_c == H - R > 0
+        let rad = (0.5 * w_max).max(1.5);
+        (rad, v_max - rad)
+    } else {
+        // Acute or near-90 spherical cap: R = (H^2 + (W/2)^2) / (2H), v_c = H - R
+        let half_w = 0.5 * w_base.max(2.0);
+        let rad = ((v_max * v_max + half_w * half_w) / (2.0 * v_max)).max(1.5);
+        (rad, v_max - rad)
+    };
+    let mut cost = NeumaierSum::new();
+    for &(u, v) in points_uv {
+        let e = det_hypot(u - u_c, v - v_c) - r;
+        cost.add(e * e);
+    }
+    let rmse = det_sqrt((cost.total() / (points_uv.len() as f64)).max(0.0));
+    Some((u_c, v_c, r, rmse))
+}
+
 /// Detect the sessile-drop substrate baseline and fit the sub-pixel drop contour to compute
 /// left, right, and mean contact angles (`deg`) across both acute (`< 90°`) and obtuse (`> 90°`) drops.
 pub fn analyze_contact_angle(
@@ -5134,7 +5342,7 @@ pub fn analyze_contact_angle(
         None => threshold_otsu(&clean)?,
     };
 
-    let fg: Vec<bool> = clean
+    let mut fg: Vec<bool> = clean
         .iter()
         .map(|&v| {
             if params.dark_drop {
@@ -5145,7 +5353,19 @@ pub fn analyze_contact_angle(
         })
         .collect();
 
-    // Step 1: Detect solid horizontal substrate baseline (if present) or drop bottom baseline
+    // Auto-detect dark-background / bright-drop polarity (e.g., dark-field or fluorescence shadowgraphy)
+    // when top border rows are overwhelmingly marked as foreground under dark_drop=true.
+    if params.manual_threshold.is_none() && params.manual_baseline_y.is_none() && params.dark_drop {
+        let top_rows = (height / 10).clamp(3, 24).min(height);
+        let top_fg = fg[0..top_rows * width].iter().filter(|&&b| b).count();
+        if (top_fg as f64) / ((top_rows * width) as f64) >= 0.80 {
+            for b in &mut fg {
+                *b = !*b;
+            }
+        }
+    }
+
+    // Step 1: Detect solid horizontal (or slightly tilted) substrate baseline, or drop bottom baseline
     let cov_thresh = params.substrate_row_coverage.clamp(0.5, 0.99);
     let mut detected_sub_row: Option<usize> = None;
     for y in 2..height {
@@ -5160,7 +5380,12 @@ pub fn analyze_contact_angle(
         }
     }
 
-    let (baseline_y_px, substrate_detected, drop_max_y) = if let Some(mb) = params.manual_baseline_y
+    // Baseline line model: y_base(x) = base_slope * (x - base_x_ref) + base_y_ref
+    let base_x_ref = 0.5 * (width as f64);
+    let mut base_slope = 0.0_f64;
+
+    let (mut baseline_y_px, substrate_detected, drop_max_y) = if let Some(mb) =
+        params.manual_baseline_y
     {
         if !mb.is_finite() || mb <= 1.0 || mb >= (height as f64) {
             return Err(EngineError::InvalidInput(
@@ -5187,8 +5412,89 @@ pub fn analyze_contact_angle(
                 sub_ys.push(((y_sub - 1) as f64) + frac);
             }
         }
-        let yb = median_f64(&sub_ys).unwrap_or((y_sub as f64) - 0.5);
-        (yb, true, y_sub.saturating_sub(1))
+        let yb_level = median_f64(&sub_ys).unwrap_or((y_sub as f64) - 0.5);
+
+        // Check left vs right image flanks for a tilted substrate (|tilt| <= ~10 deg)
+        let flank_w = (width / 6).clamp(8, 120).min(width / 3);
+        let search_up = (height / 8).clamp(8, 64);
+        let search_dn = (height / 12).clamp(6, 48);
+        let y_lo = y_sub.saturating_sub(search_up).max(2);
+        let y_hi = (y_sub + search_dn).min(height - 1);
+
+        let mut col_edges: Vec<(f64, f64)> = Vec::with_capacity(width);
+        let mut left_ys = Vec::new();
+        let mut right_ys = Vec::new();
+        for x in 0..width {
+            // Find the lowest sky->substrate transition in [y_lo..=y_hi]
+            let mut found_y: Option<f64> = None;
+            for y in (y_lo..=y_hi).rev() {
+                if fg[y * width + x] && !fg[(y - 1) * width + x] {
+                    let v0 = clean[(y - 1) * width + x];
+                    let v1 = clean[y * width + x];
+                    let frac = if det_fabs(v1 - v0) > 1e-12 {
+                        ((thresh - v0) / (v1 - v0)).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    found_y = Some(((y - 1) as f64) + frac);
+                    break;
+                }
+            }
+            if let Some(ye) = found_y {
+                col_edges.push((x as f64, ye));
+                if x < flank_w {
+                    left_ys.push(ye);
+                } else if x >= width - flank_w {
+                    right_ys.push(ye);
+                }
+            }
+        }
+
+        let mut yb_final = yb_level;
+        let mut max_y_final = y_sub.saturating_sub(1);
+        if left_ys.len() >= 4 && right_ys.len() >= 4 {
+            if let (Some(yl), Some(yr)) = (median_f64(&left_ys), median_f64(&right_ys)) {
+                if det_fabs(yr - yl) >= 1.5 {
+                    let xl = 0.5 * (flank_w as f64);
+                    let xr = (width as f64) - 0.5 * (flank_w as f64);
+                    let init_slope = (yr - yl) / (xr - xl).max(1.0);
+                    let init_y_ref = yl + init_slope * (base_x_ref - xl);
+                    // Refine tilted baseline via least-squares over all non-drop flank inliers
+                    let mut sx = NeumaierSum::new();
+                    let mut sy = NeumaierSum::new();
+                    let mut sxx = NeumaierSum::new();
+                    let mut sxy = NeumaierSum::new();
+                    let mut cnt = 0usize;
+                    for &(ex, ey) in &col_edges {
+                        let pred = init_y_ref + init_slope * (ex - base_x_ref);
+                        if det_fabs(ey - pred) <= 3.0 {
+                            let dx = ex - base_x_ref;
+                            sx.add(dx);
+                            sy.add(ey);
+                            sxx.add(dx * dx);
+                            sxy.add(dx * ey);
+                            cnt += 1;
+                        }
+                    }
+                    if cnt >= 12 {
+                        let nf = cnt as f64;
+                        let denom = nf * sxx.total() - sx.total() * sx.total();
+                        if det_fabs(denom) > 1e-9 {
+                            let slope = (nf * sxy.total() - sx.total() * sy.total()) / denom;
+                            let y_ref = (sy.total() - slope * sx.total()) / nf;
+                            if slope.is_finite() && y_ref.is_finite() && det_fabs(slope) <= 0.20 {
+                                base_slope = slope;
+                                yb_final = y_ref;
+                                let max_base_y = (y_ref + det_fabs(slope) * (0.5 * (width as f64)))
+                                    .min((height - 1) as f64);
+                                max_y_final = (det_floor(max_base_y) as usize).min(height - 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (yb_final, true, max_y_final)
     } else {
         // No solid substrate bar: baseline is the flat bottom edge of the largest drop component
         let (cc, cc_cnt) = connected_components_2d(&fg, width, height);
@@ -5232,12 +5538,16 @@ pub fn analyze_contact_angle(
         (yb, false, y_bot)
     };
 
-    // Step 2: Isolate largest drop component strictly above baseline
+    let y_base_at = |x: f64| -> f64 { baseline_y_px + base_slope * (x - base_x_ref) };
+    let is_tilted = det_fabs(base_slope) > 1e-9;
+
+    // Step 2: Isolate largest drop component strictly above baseline (preferring components touching substrate)
     let mut above_fg = vec![false; n];
     for y in 0..=drop_max_y {
         let row = y * width;
+        let yf = y as f64;
         for x in 0..width {
-            if fg[row + x] {
+            if fg[row + x] && (!is_tilted || yf < y_base_at(x as f64) - 1.5) {
                 above_fg[row + x] = true;
             }
         }
@@ -5249,21 +5559,100 @@ pub fn analyze_contact_angle(
         ));
     }
     let mut d_counts = vec![0usize; (drop_cc_cnt as usize) + 1];
-    for &c in &drop_cc {
+    let mut touches_sub = vec![false; (drop_cc_cnt as usize) + 1];
+    for (idx, &c_raw) in drop_cc.iter().enumerate() {
+        let c = c_raw as usize;
         if c > 0 {
-            d_counts[c as usize] += 1;
+            d_counts[c] += 1;
+            if substrate_detected {
+                let y = idx / width;
+                let x = idx % width;
+                if (y as f64) >= y_base_at(x as f64) - 4.0 {
+                    touches_sub[c] = true;
+                }
+            }
         }
     }
-    let drop_cid = (1..=(drop_cc_cnt as usize))
-        .max_by_key(|&c| d_counts[c])
-        .unwrap_or(1) as u32;
+    let drop_cid = if substrate_detected && touches_sub.iter().any(|&t| t) {
+        (1..=(drop_cc_cnt as usize))
+            .filter(|&c| touches_sub[c])
+            .max_by_key(|&c| d_counts[c])
+            .unwrap_or(1) as u32
+    } else {
+        (1..=(drop_cc_cnt as usize))
+            .max_by_key(|&c| d_counts[c])
+            .unwrap_or(1) as u32
+    };
+
+    // Detect and exclude a vertical dispensing needle entering from top border (y = 0)
+    let mut needle_y_cut: Option<usize> = None;
+    let mut needle_x_range: Option<(usize, usize)> = None;
+    {
+        let row_span = |y: usize| -> Option<(usize, usize)> {
+            let row = y * width;
+            let mut xl = None;
+            let mut xr = None;
+            for x in 0..width {
+                if drop_cc[row + x] == drop_cid {
+                    if xl.is_none() {
+                        xl = Some(x);
+                    }
+                    xr = Some(x);
+                }
+            }
+            xl.zip(xr)
+        };
+        if let Some((xl0, xr0)) = row_span(0) {
+            let w0 = xr0.saturating_sub(xl0);
+            let probe_h = (height / 12).clamp(6, 16).min(drop_max_y);
+            if w0 >= 3 && (w0 as f64) <= 0.35 * (width as f64) && probe_h >= 6 {
+                let mut is_shaft = true;
+                for y in 1..probe_h {
+                    match row_span(y) {
+                        Some((xl, xr))
+                            if xr.saturating_sub(xl) <= w0 + 6
+                                && xl.abs_diff(xl0) <= 6
+                                && xr.abs_diff(xr0) <= 6 => {}
+                        _ => {
+                            is_shaft = false;
+                            break;
+                        }
+                    }
+                }
+                if is_shaft {
+                    let mut y_end = probe_h - 1;
+                    for y in probe_h..=drop_max_y {
+                        match row_span(y) {
+                            Some((xl, xr))
+                                if xr.saturating_sub(xl) <= w0 + 8
+                                    && xl + 6 >= xl0
+                                    && xr <= xr0 + 6 =>
+                            {
+                                y_end = y;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if y_end + 6 < drop_max_y {
+                        needle_y_cut = Some(y_end + 3);
+                        needle_x_range = Some((xl0.saturating_sub(4), (xr0 + 4).min(width - 1)));
+                    }
+                }
+            }
+        }
+    }
 
     // Step 3: Dense sub-pixel contour extraction (row left/right edges + column top edges)
     let mut contour_pts: Vec<(f64, f64)> = Vec::new();
-    let row_end = drop_max_y.saturating_sub(if substrate_detected { 1 } else { 0 });
+    let row_start_y = needle_y_cut.map(|yc| yc.max(1)).unwrap_or(1);
+    let row_end = drop_max_y.saturating_sub(if substrate_detected && !is_tilted {
+        1
+    } else {
+        0
+    });
 
     // 3a. Horizontal left & right edges per row
-    for y in 1..=row_end {
+    for y in row_start_y..=row_end {
         let row = y * width;
         let mut x_left: Option<usize> = None;
         let mut x_right: Option<usize> = None;
@@ -5285,7 +5674,10 @@ pub fn analyze_contact_angle(
                 } else {
                     0.5
                 };
-                contour_pts.push((((xl - 1) as f64) + fl, y as f64));
+                let px_l = ((xl - 1) as f64) + fl;
+                if !is_tilted || (y as f64) < y_base_at(px_l) - 2.0 {
+                    contour_pts.push((px_l, y as f64));
+                }
 
                 // Sub-pixel right edge between xr and (xr + 1)
                 let vr0 = clean[row + xr];
@@ -5295,14 +5687,22 @@ pub fn analyze_contact_angle(
                 } else {
                     0.5
                 };
-                contour_pts.push(((xr as f64) + fr, y as f64));
+                let px_r = (xr as f64) + fr;
+                if !is_tilted || (y as f64) < y_base_at(px_r) - 2.0 {
+                    contour_pts.push((px_r, y as f64));
+                }
             }
         }
     }
 
     // 3b. Vertical top edge per column (critical for shallow acute drops!)
     for x in 1..(width - 1) {
-        for y in 1..=row_end {
+        if let Some((nxl, nxr)) = needle_x_range {
+            if x >= nxl && x <= nxr {
+                continue;
+            }
+        }
+        for y in row_start_y..=row_end {
             if drop_cc[y * width + x] == drop_cid {
                 if drop_cc[(y - 1) * width + x] != drop_cid {
                     let v0 = clean[(y - 1) * width + x];
@@ -5312,60 +5712,201 @@ pub fn analyze_contact_angle(
                     } else {
                         0.5
                     };
-                    contour_pts.push((x as f64, ((y - 1) as f64) + ft));
+                    let py = ((y - 1) as f64) + ft;
+                    if !is_tilted || py < y_base_at(x as f64) - 2.0 {
+                        contour_pts.push((x as f64, py));
+                    }
                 }
                 break;
             }
         }
     }
 
-    // Step 4: Global geometric circle fit -> exact contact angle across (0°, 180°)
-    let (cx, cy, radius_px, fit_rmse_px) = fit_circle_geometric(&contour_pts).ok_or_else(|| {
-        EngineError::NumericalError("failed to fit circle to sessile-drop contour".into())
-    })?;
+    if contour_pts.len() < 5 {
+        return Err(EngineError::NumericalError(
+            "failed to fit circle to sessile-drop contour".into(),
+        ));
+    }
 
+    // Step 4: Global geometric circle fit -> exact contact angle across (0 deg, 180 deg).
+    // When substrate is tilted, evaluate in baseline-aligned (u, v) coordinates where v=0 is the
+    // substrate line and v>0 points upward into the drop; when level (base_slope == 0), evaluate
+    // directly in image (x, y) coordinates to preserve exact 0-bit parity on level fixtures.
+    let cos_a = 1.0 / det_hypot(1.0, base_slope);
+    let sin_a = base_slope * cos_a;
+    let to_uv = |(x, y): (f64, f64)| -> (f64, f64) {
+        let dx = x - base_x_ref;
+        let dy = y - baseline_y_px;
+        let u = dx * cos_a + dy * sin_a;
+        let v = dx * sin_a - dy * cos_a;
+        (u, v)
+    };
+    let uv_to_xy = |(u, v): (f64, f64)| -> (f64, f64) {
+        let dx = u * cos_a + v * sin_a;
+        let dy = u * sin_a - v * cos_a;
+        (base_x_ref + dx, baseline_y_px + dy)
+    };
+
+    let contour_uv: Vec<(f64, f64)> = contour_pts.iter().copied().map(to_uv).collect();
+    let v_max = contour_uv.iter().map(|&(_, v)| v).fold(0.0_f64, f64::max);
+
+    let (cx, cy, radius_px, fit_rmse_px, uc_center, vc_center) = if !is_tilted {
+        let y_apex = baseline_y_px - v_max;
+        match fit_circle_geometric(&contour_pts) {
+            Some((fx, fy, fr, ferr))
+                if fy > y_apex + 0.1 * v_max.max(1.0)
+                    && fr <= 50.0 * (width as f64)
+                    && ferr <= (0.45 * v_max).max(6.0) =>
+            {
+                (fx, fy, fr, ferr, fx - base_x_ref, baseline_y_px - fy)
+            }
+            _ => {
+                let (fu, fv, fr, ferr) =
+                    spherical_cap_fallback_uv(&contour_uv).ok_or_else(|| {
+                        EngineError::NumericalError(
+                            "failed to fit circle to sessile-drop contour".into(),
+                        )
+                    })?;
+                let (fx, fy) = uv_to_xy((fu, fv));
+                (fx, fy, fr, ferr, fu, fv)
+            }
+        }
+    } else {
+        match fit_circle_geometric(&contour_uv) {
+            Some((fu, fv, fr, ferr))
+                if fv < v_max - 0.1 * v_max.max(1.0)
+                    && fr <= 50.0 * (width as f64)
+                    && ferr <= (0.45 * v_max).max(6.0) =>
+            {
+                let (fx, fy) = uv_to_xy((fu, fv));
+                (fx, fy, fr, ferr, fu, fv)
+            }
+            _ => {
+                let (fu, fv, fr, ferr) =
+                    spherical_cap_fallback_uv(&contour_uv).ok_or_else(|| {
+                        EngineError::NumericalError(
+                            "failed to fit circle to sessile-drop contour".into(),
+                        )
+                    })?;
+                let (fx, fy) = uv_to_xy((fu, fv));
+                (fx, fy, fr, ferr, fu, fv)
+            }
+        }
+    };
+
+    // Report baseline_y_px at the drop horizontal center cx
+    if is_tilted {
+        baseline_y_px = y_base_at(cx);
+    }
+
+    let angle_from_vc = |vc: f64, r: f64| -> f64 {
+        // vc < 0 => center below substrate => acute (< 90 deg)
+        // vc > 0 => center above substrate => obtuse (> 90 deg)
+        let cos_t = (-vc / r.max(1e-9)).clamp(-1.0, 1.0);
+        libm::acos(cos_t) * (180.0 / PI)
+    };
     let angle_from_circle = |c_y: f64, r: f64| -> f64 {
         let cos_t = ((c_y - baseline_y_px) / r.max(1e-9)).clamp(-1.0, 1.0);
         libm::acos(cos_t) * (180.0 / PI)
     };
 
-    let global_angle_deg = angle_from_circle(cy, radius_px);
+    let global_angle_deg = if !is_tilted {
+        angle_from_circle(cy, radius_px)
+    } else {
+        angle_from_vc(vc_center, radius_px)
+    };
 
     // Independent left & right arc circle fits (anchored across the apex for stability)
-    let left_pts: Vec<(f64, f64)> = contour_pts
-        .iter()
-        .copied()
-        .filter(|&(x, _)| x <= cx + 0.35 * radius_px)
-        .collect();
-    let right_pts: Vec<(f64, f64)> = contour_pts
-        .iter()
-        .copied()
-        .filter(|&(x, _)| x >= cx - 0.35 * radius_px)
-        .collect();
+    let (left_contact_angle_deg, right_contact_angle_deg) = if !is_tilted {
+        let y_apex = baseline_y_px - v_max;
+        let left_pts: Vec<(f64, f64)> = contour_pts
+            .iter()
+            .copied()
+            .filter(|&(x, _)| x <= cx + 0.35 * radius_px)
+            .collect();
+        let right_pts: Vec<(f64, f64)> = contour_pts
+            .iter()
+            .copied()
+            .filter(|&(x, _)| x >= cx - 0.35 * radius_px)
+            .collect();
 
-    let left_contact_angle_deg = fit_circle_geometric(&left_pts)
-        .filter(|&(_, _, r, err)| {
-            r > 2.0 && r < 4.0 * radius_px && err <= 3.0 * fit_rmse_px.max(0.5)
-        })
-        .map(|(_, lcy, lr, _)| angle_from_circle(lcy, lr))
-        .unwrap_or(global_angle_deg);
+        let left_deg = fit_circle_geometric(&left_pts)
+            .filter(|&(_, lcy, r, err)| {
+                lcy > y_apex + 0.1 * v_max.max(1.0)
+                    && r > 2.0
+                    && r < 4.0 * radius_px
+                    && err <= 3.0 * fit_rmse_px.max(0.5)
+            })
+            .map(|(_, lcy, lr, _)| angle_from_circle(lcy, lr))
+            .filter(|&a| det_fabs(a - global_angle_deg) <= 35.0)
+            .unwrap_or(global_angle_deg);
 
-    let right_contact_angle_deg = fit_circle_geometric(&right_pts)
-        .filter(|&(_, _, r, err)| {
-            r > 2.0 && r < 4.0 * radius_px && err <= 3.0 * fit_rmse_px.max(0.5)
-        })
-        .map(|(_, rcy, rr, _)| angle_from_circle(rcy, rr))
-        .unwrap_or(global_angle_deg);
+        let right_deg = fit_circle_geometric(&right_pts)
+            .filter(|&(_, rcy, r, err)| {
+                rcy > y_apex + 0.1 * v_max.max(1.0)
+                    && r > 2.0
+                    && r < 4.0 * radius_px
+                    && err <= 3.0 * fit_rmse_px.max(0.5)
+            })
+            .map(|(_, rcy, rr, _)| angle_from_circle(rcy, rr))
+            .filter(|&a| det_fabs(a - global_angle_deg) <= 35.0)
+            .unwrap_or(global_angle_deg);
+
+        (left_deg, right_deg)
+    } else {
+        let left_pts: Vec<(f64, f64)> = contour_uv
+            .iter()
+            .copied()
+            .filter(|&(u, _)| u <= uc_center + 0.35 * radius_px)
+            .collect();
+        let right_pts: Vec<(f64, f64)> = contour_uv
+            .iter()
+            .copied()
+            .filter(|&(u, _)| u >= uc_center - 0.35 * radius_px)
+            .collect();
+
+        let left_deg = fit_circle_geometric(&left_pts)
+            .filter(|&(_, lvc, r, err)| {
+                lvc < v_max - 0.1 * v_max.max(1.0)
+                    && r > 2.0
+                    && r < 4.0 * radius_px
+                    && err <= 3.0 * fit_rmse_px.max(0.5)
+            })
+            .map(|(_, lvc, lr, _)| angle_from_vc(lvc, lr))
+            .filter(|&a| det_fabs(a - global_angle_deg) <= 35.0)
+            .unwrap_or(global_angle_deg);
+
+        let right_deg = fit_circle_geometric(&right_pts)
+            .filter(|&(_, rvc, r, err)| {
+                rvc < v_max - 0.1 * v_max.max(1.0)
+                    && r > 2.0
+                    && r < 4.0 * radius_px
+                    && err <= 3.0 * fit_rmse_px.max(0.5)
+            })
+            .map(|(_, rvc, rr, _)| angle_from_vc(rvc, rr))
+            .filter(|&a| det_fabs(a - global_angle_deg) <= 35.0)
+            .unwrap_or(global_angle_deg);
+
+        (left_deg, right_deg)
+    };
 
     let mean_contact_angle_deg = 0.5 * (left_contact_angle_deg + right_contact_angle_deg);
 
     // Contact footprint & spherical cap volume
-    let dy_base = baseline_y_px - cy;
+    let dy_base = if !is_tilted {
+        baseline_y_px - cy
+    } else {
+        vc_center
+    };
     let half_chord = det_sqrt((radius_px * radius_px - dy_base * dy_base).max(0.0));
     let contact_left_x_px = cx - half_chord;
     let contact_right_x_px = cx + half_chord;
     let contact_width_px = 2.0 * half_chord;
-    let drop_height_px = (baseline_y_px - (cy - radius_px)).max(0.0);
+    let drop_height_px = if !is_tilted {
+        (baseline_y_px - (cy - radius_px)).max(0.0)
+    } else {
+        (vc_center + radius_px).max(0.0)
+    };
     let drop_volume_px3 =
         (PI / 3.0) * drop_height_px * drop_height_px * (3.0 * radius_px - drop_height_px).max(0.0);
 
@@ -5480,6 +6021,86 @@ mod tests {
             rep_move.freezing_pct < 1e-6,
             "moving animal with dropout frames should have 0% freezing, got {}",
             rep_move.freezing_pct
+        );
+    }
+
+    #[test]
+    fn test_contact_angle_dark_background_tilted_substrate_and_needle_robustness() {
+        let (w, h) = (240usize, 180usize);
+
+        // 1. Bright hydrophilic drop on solid black background (mimics dark-field fig4b)
+        let mut bright_img = vec![0.0_f32; w * h];
+        let base_y = 132.0_f64;
+        let r = 80.0_f64;
+        let theta_deg = 40.0_f64;
+        let cy = base_y + r * det_cos(theta_deg * PI / 180.0);
+        let cx = 120.0_f64;
+        for y in 0..h {
+            for x in 0..w {
+                if (y as f64) < base_y && det_hypot(x as f64 - cx, y as f64 - cy) <= r {
+                    bright_img[y * w + x] = 180.0;
+                }
+            }
+        }
+        let rep_dark_bg =
+            analyze_contact_angle(&bright_img, w, h, &ContactAngleParams::default()).unwrap();
+        assert!(
+            det_fabs(rep_dark_bg.mean_contact_angle_deg - theta_deg) < 2.5,
+            "dark-background bright drop failed: got {:.2} deg (expected {theta_deg})",
+            rep_dark_bg.mean_contact_angle_deg
+        );
+
+        // 2. Acute drop (38 deg) with top-entering dispensing needle touching apex (no 180-deg flip)
+        let mut needle_img = vec![235.0_f32; w * h];
+        let th_n = 38.0_f64;
+        let r_n = 90.0_f64;
+        let cy_n = base_y + r_n * det_cos(th_n * PI / 180.0);
+        for y in 0..h {
+            for x in 0..w {
+                let yf = y as f64;
+                let xf = x as f64;
+                let is_sub = yf >= base_y;
+                let is_drop = yf < base_y && det_hypot(xf - cx, yf - cy_n) <= r_n;
+                let is_needle = yf <= base_y - 10.0 && (xf - cx).abs() <= 10.0;
+                if is_sub || is_drop || is_needle {
+                    needle_img[y * w + x] = 20.0;
+                }
+            }
+        }
+        let rep_needle =
+            analyze_contact_angle(&needle_img, w, h, &ContactAngleParams::default()).unwrap();
+        assert!(
+            det_fabs(rep_needle.mean_contact_angle_deg - th_n) < 3.0,
+            "needle-attached acute drop failed: got {:.2} deg (expected {th_n})",
+            rep_needle.mean_contact_angle_deg
+        );
+
+        // 3. Obtuse drop (120 deg) on a 2-degree tilted substrate
+        let mut tilted_img = vec![235.0_f32; w * h];
+        let th_t = 120.0_f64;
+        let r_t = 44.0_f64;
+        let slope = 0.035_f64; // ~2.0 deg tilt
+        let cos_a = 1.0 / det_hypot(1.0, slope);
+        let sin_a = slope * cos_a;
+        let vc_t = -r_t * det_cos(th_t * PI / 180.0);
+        let cx_t = cx + vc_t * sin_a;
+        let cy_t = base_y - vc_t * cos_a;
+        for y in 0..h {
+            for x in 0..w {
+                let xf = x as f64;
+                let yf = y as f64;
+                let yb = base_y + slope * (xf - cx);
+                if yf >= yb || (yf < yb && det_hypot(xf - cx_t, yf - cy_t) <= r_t) {
+                    tilted_img[y * w + x] = 20.0;
+                }
+            }
+        }
+        let rep_tilted =
+            analyze_contact_angle(&tilted_img, w, h, &ContactAngleParams::default()).unwrap();
+        assert!(
+            det_fabs(rep_tilted.mean_contact_angle_deg - th_t) < 2.5,
+            "tilted-substrate obtuse drop failed: got {:.2} deg (expected {th_t})",
+            rep_tilted.mean_contact_angle_deg
         );
     }
 }

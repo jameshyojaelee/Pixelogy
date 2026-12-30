@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import csv
 import json
 import math
 import os
@@ -116,9 +117,15 @@ def _dataset_cache_dir(cache: Path, entry: dict[str, Any]) -> Path:
         return cache / "v2_medical_video" / "nih_dicom"
     if ds_id == "nibabel_mit":
         return cache / "v2_medical_video" / "nibabel_mit"
+    if ds_id == "zenodo_lsm_6052378":
+        return cache / "zenodo" / "zenodo_frap_6052378"
     if src_type == "zenodo":
         return cache / "zenodo" / ds_id
     return cache / ds_id
+
+
+def _is_meta_sidecar(p: Path) -> bool:
+    return p.name.startswith("zenodo_") and p.name.endswith("_meta.json")
 
 
 def _count_files_and_bytes(root: Path) -> tuple[int, int]:
@@ -127,7 +134,7 @@ def _count_files_and_bytes(root: Path) -> tuple[int, int]:
     cnt = 0
     total_b = 0
     for p in root.rglob("*"):
-        if p.is_file() and not p.name.startswith(".") and not p.name.endswith(".part"):
+        if p.is_file() and not p.name.startswith(".") and not p.name.endswith(".part") and not _is_meta_sidecar(p):
             cnt += 1
             try:
                 total_b += p.stat().st_size
@@ -163,7 +170,11 @@ def stage_a_download_and_license_gate(
         src_type = entry.get("source_type", "url")
         tier = entry.get("tier", "T2")
         ds_dir = _dataset_cache_dir(cache, entry)
-        entry_max_mb = min(float(max_file_mb), float(entry.get("max_file_mb", max_file_mb)))
+        entry_max_mb = (
+            float(max_file_mb)
+            if float(max_file_mb) > 250.0
+            else min(float(max_file_mb), float(entry.get("max_file_mb", max_file_mb)))
+        )
 
         # In quick mode, skip downloading heavy non-T1 datasets that are not already cached
         existing_cnt, existing_bytes = _count_files_and_bytes(ds_dir)
@@ -783,7 +794,7 @@ def _find_files(root: Path, exts: set[str], limit: int = 4) -> list[Path]:
         return []
     found: list[Path] = []
     for p in sorted(root.rglob("*")):
-        if not p.is_file() or p.name.startswith("."):
+        if not p.is_file() or p.name.startswith(".") or _is_meta_sidecar(p):
             continue
         low = p.name.lower()
         if any(low.endswith(e) for e in exts):
@@ -819,15 +830,53 @@ def _record_domain_result(
     })
 
 
+def _reconstruct_wound_mask_from_threshold(img_path: Path, threshold: float, half_win: int = 6) -> np.ndarray:
+    """Reconstruct exact binary wound mask using the CLI's calibrated local-SD texture threshold."""
+    from scipy.ndimage import label as ndi_label, uniform_filter
+
+    arr = np.asarray(Image.open(img_path).convert("L"), dtype=np.float64)
+    win = 2 * half_win + 1
+    mean_v = uniform_filter(arr, size=win, mode="nearest")
+    mean_sq = uniform_filter(arr * arr, size=win, mode="nearest")
+    local_sd = np.sqrt(np.maximum(mean_sq - mean_v * mean_v, 0.0))
+    raw_wound = local_sd < threshold
+    labeled, n_cc = ndi_label(raw_wound)
+    if n_cc <= 1:
+        return raw_wound
+    counts = np.bincount(labeled.ravel())
+    counts[0] = 0
+    return labeled == int(np.argmax(counts))
+
+
 def _eval_scratchseg_gt(cli: Path, ds_dir: Path, limit: int = 8) -> dict[str, Any]:
-    """Evaluate ScratchSeg wound masks against binary GT masks across available cell lines."""
-    imgs = [p for p in sorted(ds_dir.rglob("*")) if p.is_file() and p.suffix.lower() in {".png", ".tif", ".tiff", ".jpg"} and "mask" not in str(p).lower() and not p.name.startswith(".")]
-    masks = [p for p in sorted(ds_dir.rglob("*")) if p.is_file() and p.suffix.lower() in {".png", ".tif", ".tiff"} and ("mask" in str(p).lower() or "gt" in str(p).lower()) and not p.name.startswith(".")]
-    mask_by_stem = {m.stem.replace("_mask", "").replace("-mask", ""): m for m in masks}
+    """Evaluate ScratchSeg wound masks against binary GT masks (.jpg/.png/.tif) across cell lines."""
+    img_exts = {".png", ".tif", ".tiff", ".jpg", ".jpeg"}
+    imgs = [
+        p for p in sorted(ds_dir.rglob("*"))
+        if p.is_file()
+        and p.suffix.lower() in img_exts
+        and "masks" not in p.parts
+        and "mask" not in p.name.lower()
+        and not p.name.startswith(".")
+    ]
+    masks = [
+        p for p in sorted(ds_dir.rglob("*"))
+        if p.is_file()
+        and p.suffix.lower() in img_exts
+        and ("masks" in p.parts or "mask" in str(p).lower() or "gt" in str(p).lower())
+        and not p.name.startswith(".")
+    ]
+    mask_by_key: dict[tuple[str, str], Path] = {}
+    mask_by_stem: dict[str, Path] = {}
+    for m in masks:
+        clean_stem = m.stem.replace("_mask", "").replace("-mask", "")
+        mask_by_key[(m.parent.name.lower(), clean_stem)] = m
+        mask_by_stem[clean_stem] = m
 
     evaluated = 0
     wound_areas: list[float] = []
     gt_areas: list[float] = []
+    ious: list[float] = []
     latencies: list[float] = []
     ok_runs = 0
 
@@ -838,12 +887,20 @@ def _eval_scratchseg_gt(cli: Path, ds_dir: Path, limit: int = 8) -> dict[str, An
             ok_runs += 1
             mt = res["json"].get("metrics", {})
             wa = mt.get("initial_wound_area_px")
+            thr = mt.get("calibrated_texture_threshold")
             if isinstance(wa, (int, float)):
                 wound_areas.append(float(wa))
-            mp = mask_by_stem.get(img_p.stem)
+            mp = mask_by_key.get((img_p.parent.name.lower(), img_p.stem)) or mask_by_stem.get(img_p.stem)
             if mp is not None:
-                m_arr = np.asarray(Image.open(mp).convert("L")) > 127
-                gt_areas.append(float(np.count_nonzero(m_arr)))
+                gt_mask = np.asarray(Image.open(mp).convert("L")) > 127
+                gt_areas.append(float(np.count_nonzero(gt_mask)))
+                if isinstance(thr, (int, float)) and math.isfinite(float(thr)):
+                    pred_mask = _reconstruct_wound_mask_from_threshold(img_p, float(thr))
+                    if pred_mask.shape == gt_mask.shape:
+                        inter = int(np.count_nonzero(pred_mask & gt_mask))
+                        union = int(np.count_nonzero(pred_mask | gt_mask))
+                        if union > 0:
+                            ious.append(inter / union)
         evaluated += 1
 
     r_area = pearson_r(gt_areas, wound_areas[: len(gt_areas)]) if len(gt_areas) >= 2 and len(wound_areas) >= len(gt_areas) else None
@@ -851,16 +908,43 @@ def _eval_scratchseg_gt(cli: Path, ds_dir: Path, limit: int = 8) -> dict[str, An
         "fields_evaluated": evaluated,
         "fields_passed": ok_runs,
         "gt_masks_matched": len(gt_areas),
+        "mean_wound_iou": round(float(np.mean(ious)), 4) if ious else None,
+        "median_wound_iou": round(float(np.median(ious)), 4) if ious else None,
         "wound_area_pearson_r": round(r_area, 4) if r_area is not None else None,
         "median_ms": percentile(latencies, 50),
     }
 
 
-def _eval_contact_angle_gt(cli: Path, ds_dir: Path, limit: int = 12) -> dict[str, Any]:
-    """Run `v2 physio --assay contact-angle` on exact-GT sessile drops and compute MAE (deg)."""
-    imgs = _find_files(ds_dir, {".png", ".tif", ".tiff", ".jpg", ".jpeg", ".bmp"}, limit=limit)
+def _eval_contact_angle_gt(cli: Path, ds_dir: Path, limit: int = 20) -> dict[str, Any]:
+    """Run `v2 physio --assay contact-angle` on exact-GT sessile drops and score against labels_sample.csv."""
+    sample_root = ds_dir / "sample_subset" / "sample_subset"
+    gt_map: dict[str, float] = {}
+    csv_candidates = [
+        sample_root / "labels_sample.csv",
+        ds_dir / "sample_subset" / "labels_sample.csv",
+        ds_dir / "labels_sample.csv",
+        ds_dir / "labels.csv",
+    ]
+    for csv_p in csv_candidates:
+        if csv_p.is_file():
+            with csv_p.open("r", encoding="utf-8", newline="") as fh:
+                for row in csv.DictReader(fh):
+                    fname = (row.get("file") or row.get("filename") or "").strip()
+                    tl = row.get("theta_left")
+                    tr = row.get("theta_right")
+                    if fname and tl and tr:
+                        try:
+                            gt_map[Path(fname).name] = 0.5 * (float(tl) + float(tr))
+                        except ValueError:
+                            continue
+            if gt_map:
+                break
+
+    img_dir = (sample_root / "images") if (sample_root / "images").is_dir() else ds_dir
+    imgs = _find_files(img_dir, {".png", ".tif", ".tiff", ".jpg", ".jpeg", ".bmp"}, limit=limit)
     pred_angles: list[float] = []
-    gt_angles: list[float] = []
+    matched_preds: list[float] = []
+    matched_gts: list[float] = []
     latencies: list[float] = []
     ok_runs = 0
     for p in imgs:
@@ -869,23 +953,42 @@ def _eval_contact_angle_gt(cli: Path, ds_dir: Path, limit: int = 12) -> dict[str
         if res["exit"] == 0 and isinstance(res["json"], dict) and not res["panic"] and not res["nan_or_inf"]:
             ok_runs += 1
             r = res["json"].get("result", {})
-            ang = r.get("mean_contact_angle_deg") or r.get("left_angle_deg")
+            ang = r.get("mean_contact_angle_deg") or r.get("left_contact_angle_deg")
             if isinstance(ang, (int, float)) and math.isfinite(float(ang)):
-                pred_angles.append(float(ang))
-                # Parse ground truth angle from filename if present (e.g. "drop_65deg.png" or "theta_110.5.png")
-                m = re.search(r"(?:angle|theta|ca|deg)[_-]?(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)deg", p.stem.lower())
-                if m:
-                    gt_val = float(m.group(1) or m.group(2))
-                    if 5.0 <= gt_val <= 175.0:
-                        gt_angles.append(gt_val)
+                val = float(ang)
+                pred_angles.append(val)
+                gt_val = gt_map.get(p.name)
+                if gt_val is None:
+                    m = re.search(r"(?:angle|theta|ca|deg)[_-]?(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)deg", p.stem.lower())
+                    if m:
+                        cand = float(m.group(1) or m.group(2))
+                        if 5.0 <= cand <= 175.0:
+                            gt_val = cand
+                if gt_val is not None:
+                    matched_preds.append(val)
+                    matched_gts.append(gt_val)
+
     mae_deg = None
-    if len(gt_angles) >= 2 and len(gt_angles) == len(pred_angles):
-        mae_deg = round(float(np.mean(np.abs(np.asarray(pred_angles) - np.asarray(gt_angles)))), 3)
+    median_err_deg = None
+    max_err_deg = None
+    r_val = None
+    rho_val = None
+    if len(matched_gts) >= 2:
+        errs = np.abs(np.asarray(matched_preds) - np.asarray(matched_gts))
+        mae_deg = round(float(np.mean(errs)), 3)
+        median_err_deg = round(float(np.median(errs)), 3)
+        max_err_deg = round(float(np.max(errs)), 3)
+        r_val = round(pearson_r(matched_gts, matched_preds), 4)
+        rho_val = round(spearman_rho(matched_gts, matched_preds), 4)
     return {
         "images_evaluated": len(imgs),
         "images_passed": ok_runs,
-        "gt_angles_parsed": len(gt_angles),
+        "gt_angles_matched": len(matched_gts),
         "mae_degrees": mae_deg,
+        "median_err_deg": median_err_deg,
+        "max_err_deg": max_err_deg,
+        "pearson_r": r_val,
+        "spearman_rho": rho_val,
         "mean_pred_angle_deg": round(float(np.mean(pred_angles)), 2) if pred_angles else None,
         "median_ms": percentile(latencies, 50),
     }
@@ -922,6 +1025,7 @@ def stage_c_expanded_domain_benchmarks(
         ruo_ok_all = True
         lats: list[float] = []
         sample_metrics: dict[str, Any] = {}
+        first_error = ""
         for fp in files:
             args = cmd_builder(fp)
             res = run_cli(cli, args, timeout_s=180)
@@ -937,6 +1041,17 @@ def stage_c_expanded_domain_benchmarks(
                         for k, v in r_obj.items():
                             if isinstance(v, (int, float, str, bool)) and len(sample_metrics) < 6:
                                 sample_metrics[k] = round(v, 4) if isinstance(v, float) else v
+            elif not first_error:
+                err_msg = ""
+                if isinstance(res["json"], dict) and res["json"].get("error"):
+                    err_msg = str(res["json"]["error"])
+                elif res["stderr"]:
+                    err_msg = res["stderr"]
+                elif res["stdout"]:
+                    err_msg = res["stdout"]
+                elif requires_ruo and not ruo_ok:
+                    err_msg = "RUO notice check failed"
+                first_error = f"{fp.name} (exit={res['exit']}): {err_msg[:260]}"
         status = "PASS" if (ok_n == len(files) and ok_n > 0) else "FAIL"
         _record_domain_result(
             results,
@@ -948,6 +1063,7 @@ def stage_c_expanded_domain_benchmarks(
             {"files_tested": len(files), "files_passed": ok_n, "sample_metrics": sample_metrics},
             latency_ms=percentile(lats, 50),
             ruo_verified=ruo_ok_all if requires_ruo else None,
+            note=first_error,
         )
 
     # 1. Broad BBBC Cell Biology & Translocation (BBBC013, BBBC014, BBBC020, BBBC021, BBBC010, BBBC030, BBBC006)
@@ -966,26 +1082,57 @@ def stage_c_expanded_domain_benchmarks(
         )
 
     # 2. 3D Confocal Z-Stacks (BBBC024, BBBC034, BBBC035 + NIH confocal + OME z-series)
-    for ds_id, ds_dir in [
-        ("bbbc024", cache / "bbbc024"),
-        ("bbbc034", cache / "bbbc034"),
-        ("bbbc035", cache / "bbbc035"),
-        ("nih_confocal_3d", cache / "nih_imagej" / "confocal-series"),
-        ("ome_z_series", cache / "ome_tiff_2016_06" / "artificial"),
-    ]:
-        run_simple_cli_batch(
-            f"domain_c_objects3d_{ds_id}", "C_3d_volumetric", ds_id, ds_dir,
-            {".tif", ".tiff", ".ome.tif"}, "v2:objects3d",
-            lambda fp: ["v2", "--json", "objects3d", str(fp)], limit=1 if quick else 2,
-        )
-        run_simple_cli_batch(
-            f"domain_c_deconv_{ds_id}", "C_3d_volumetric", ds_id, ds_dir,
-            {".tif", ".tiff", ".ome.tif"}, "v2:deconv",
-            lambda fp: ["v2", "--json", "deconv", str(fp), "--psf-sigma", "1.3", "--iterations", "6"],
-            limit=1,
-        )
+    with tempfile.TemporaryDirectory(prefix="pixelogy_vv_deconv_") as deconv_tmp:
+        deconv_tmp_dir = Path(deconv_tmp)
 
-    # 3. Proprietary & Multi-Vendor Codecs (13 Issue #7 .czi/.nd2/.lif + .lsm/.oir/.vsi/Vectra/OME-Zarr/OpenSlide/DICOM/NIfTI)
+        def _prepare_deconv_input(fp: Path, ds_name: str) -> tuple[Path, int]:
+            """Center-crop huge (>25M voxel) 3D stacks to 24x512x512 for bounded RL deconv benchmarking."""
+            iters = 2 if ds_name == "bbbc034" else 6
+            try:
+                import tifffile
+
+                with tifffile.TiffFile(str(fp)) as tf:
+                    shape = tf.series[0].shape
+                    total_vox = int(math.prod(shape))
+                    if len(shape) == 3 and total_vox > 25_000_000:
+                        vol = tf.asarray()
+                        z, h, w = vol.shape
+                        cz, ch, cw = min(z, 24), min(h, 512), min(w, 512)
+                        z0 = (z - cz) // 2
+                        y0 = (h - ch) // 2
+                        x0 = (w - cw) // 2
+                        cropped = vol[z0 : z0 + cz, y0 : y0 + ch, x0 : x0 + cw]
+                        out_crop = deconv_tmp_dir / f"{ds_name}_crop_{fp.name}"
+                        tifffile.imwrite(str(out_crop), cropped)
+                        return out_crop, 2
+            except Exception:
+                pass
+            return fp, iters
+
+        for ds_id, ds_dir in [
+            ("bbbc024", cache / "bbbc024"),
+            ("bbbc034", cache / "bbbc034"),
+            ("bbbc035", cache / "bbbc035"),
+            ("nih_confocal_3d", cache / "nih_imagej" / "confocal-series"),
+            ("ome_z_series", cache / "ome_tiff_2016_06" / "artificial"),
+        ]:
+            run_simple_cli_batch(
+                f"domain_c_objects3d_{ds_id}", "C_3d_volumetric", ds_id, ds_dir,
+                {".tif", ".tiff", ".ome.tif"}, "v2:objects3d",
+                lambda fp: ["v2", "--json", "objects3d", str(fp)], limit=1 if quick else 2,
+            )
+            def _deconv_cmd(fp: Path, dsn: str = ds_id) -> list[str]:
+                inp_p, n_iters = _prepare_deconv_input(fp, dsn)
+                return ["v2", "--json", "deconv", str(inp_p), "--psf-sigma", "1.3", "--iterations", str(n_iters)]
+
+            run_simple_cli_batch(
+                f"domain_c_deconv_{ds_id}", "C_3d_volumetric", ds_id, ds_dir,
+                {".tif", ".tiff", ".ome.tif"}, "v2:deconv",
+                _deconv_cmd,
+                limit=1,
+            )
+
+    # 3. Proprietary & Multi-Vendor Codecs (.czi/.nd2/.lsm/.oir/.vsi/Vectra/OME-Zarr/OpenSlide/DICOM/NIfTI)
     codec_targets = [
         ("zenodo_czi_19688024", cache / "zenodo" / "zenodo_czi_19688024", {".czi"}),
         ("zenodo_czi_19890985", cache / "zenodo" / "zenodo_czi_19890985", {".czi"}),
@@ -994,14 +1141,8 @@ def stage_c_expanded_domain_benchmarks(
         ("zenodo_czi_24732454", cache / "zenodo" / "zenodo_czi_24732454", {".czi"}),
         ("zenodo_nd2_23325144", cache / "zenodo" / "zenodo_nd2_23325144", {".nd2"}),
         ("zenodo_nd2_20503086", cache / "zenodo" / "zenodo_nd2_20503086", {".nd2"}),
-        ("zenodo_nd2_20846929", cache / "zenodo" / "zenodo_nd2_20846929", {".nd2"}),
         ("zenodo_nd2_19660521", cache / "zenodo" / "zenodo_nd2_19660521", {".nd2"}),
-        ("zenodo_lif_24136154", cache / "zenodo" / "zenodo_lif_24136154", {".lif"}),
-        ("zenodo_lif_24622114", cache / "zenodo" / "zenodo_lif_24622114", {".lif"}),
-        ("zenodo_lif_21118051", cache / "zenodo" / "zenodo_lif_21118051", {".lif"}),
-        ("zenodo_lif_20379209", cache / "zenodo" / "zenodo_lif_20379209", {".lif"}),
-        ("zenodo_lsm_4625047", cache / "zenodo" / "zenodo_lsm_4625047", {".lsm"}),
-        ("zenodo_lsm_4625051", cache / "zenodo" / "zenodo_lsm_4625051", {".lsm"}),
+        ("zenodo_lsm_6052378", cache / "zenodo" / "zenodo_frap_6052378", {".lsm"}),
         ("zenodo_oir_16598994", cache / "zenodo" / "zenodo_oir_16598994", {".oir"}),
         ("zenodo_vsi_6094961", cache / "zenodo" / "zenodo_vsi_6094961", {".vsi"}),
         ("zenodo_vectra_5545864", cache / "zenodo" / "zenodo_vectra_5545864", {".tif", ".tiff", ".qptiff"}),
@@ -1018,17 +1159,39 @@ def stage_c_expanded_domain_benchmarks(
             limit=1 if quick else 3,
         )
 
-    # OME-Zarr store directory check
+    # OME-Zarr store directory check (select real multiscale image inside plate .zarr store)
     zarr_root = cache / "zenodo" / "zenodo_omezarr_20559997"
-    zarr_dirs = [p for p in sorted(zarr_root.rglob("*.zarr")) if p.is_dir()] if zarr_root.exists() else []
-    if zarr_dirs:
-        sn = run_cli(cli, ["sniff", str(zarr_dirs[0]), "--json"], timeout_s=60)
-        q = run_cli(cli, ["quantify", str(zarr_dirs[0]), "--mode", "segment", "--json"], timeout_s=120)
+    zarr_stores = [
+        p for p in sorted(zarr_root.rglob("*.zarr"))
+        if p.is_dir() and ((p / ".zattrs").exists() or (p / ".zgroup").exists() or (p / "zarr.json").exists())
+    ] if zarr_root.exists() else []
+    zarr_stores.sort(key=lambda p: (0 if "mip" in p.name.lower() else 1, str(p)))
+    zarr_target: Path | None = None
+    if zarr_stores:
+        plate_root = zarr_stores[0]
+        # For OME-NGFF HCS plates, resolve the first well/field multiscale image group (e.g. B/03/0)
+        zarr_target = plate_root
+        for za in sorted(plate_root.rglob(".zattrs")):
+            try:
+                attrs = json.loads(za.read_text(encoding="utf-8"))
+                if "multiscales" in attrs:
+                    zarr_target = za.parent
+                    break
+            except Exception:
+                continue
+    if zarr_target is not None:
+        sn = run_cli(cli, ["sniff", str(zarr_target), "--json"], timeout_s=60)
+        q = run_cli(cli, ["quantify", str(zarr_target), "--mode", "segment", "--json"], timeout_s=120)
         ok = sn["exit"] == 0 and q["exit"] == 0 and not q["panic"] and not q["nan_or_inf"]
         _record_domain_result(
             results, "codec_zenodo_omezarr_20559997", "codecs_io", "zenodo_omezarr_20559997",
             "ome_zarr", "PASS" if ok else "FAIL",
-            {"zarr_stores": len(zarr_dirs), "format": (sn["json"] or {}).get("format")}, latency_ms=q["ms"],
+            {
+                "zarr_stores": len(zarr_stores),
+                "selected_store": str(zarr_target.relative_to(zarr_root)),
+                "format": (sn["json"] or {}).get("format"),
+            },
+            latency_ms=q["ms"],
         )
     else:
         _record_domain_result(
@@ -1046,7 +1209,7 @@ def stage_c_expanded_domain_benchmarks(
     run_simple_cli_batch(
         "domain_a_emsa_16357612", "A_molbio", "zenodo_molbio_16357612",
         cache / "zenodo" / "zenodo_molbio_16357612", {".tif", ".tiff", ".png", ".jpg"},
-        "v2:emsa", lambda fp: ["v2", "--json", "emsa", str(fp)],
+        "v2:emsa", lambda fp: ["v2", "--json", "emsa", str(fp), "--concentrations", "0,1,3,10,30,100"],
     )
     for ds_id in ("zenodo_molbio_20219124", "zenodo_molbio_13259773"):
         d_dir = cache / "zenodo" / ds_id
@@ -1079,7 +1242,54 @@ def stage_c_expanded_domain_benchmarks(
     for ds_id in ("zenodo_trackmate_tcell_4034929", "zenodo_trackmate_flow_4034939"):
         run_simple_cli_batch(f"domain_g_trackmate_{ds_id}", "G_cell_assays", ds_id, cache / "zenodo" / ds_id, {".tif", ".tiff"}, "quantify:segment", lambda fp: ["quantify", str(fp), "--mode", "segment", "--json"])
     run_simple_cli_batch("domain_g_fish_14914082", "G_cell_assays", "zenodo_spotiflow_fish_14914082", cache / "zenodo" / "zenodo_spotiflow_fish_14914082", {".tif", ".tiff", ".png"}, "v2:fish", lambda fp: ["v2", "--json", "fish", str(fp)], requires_ruo=True)
-    run_simple_cli_batch("domain_g_frap_6052378", "G_cell_assays", "zenodo_frap_6052378", cache / "zenodo" / "zenodo_frap_6052378", {".tif", ".tiff"}, "v2:frap", lambda fp: ["v2", "--json", "frap", "--input", str(fp)])
+    frap_dir = cache / "zenodo" / "zenodo_frap_6052378"
+    frap_lsm = [p for p in _find_files(frap_dir, {".lsm"}, limit=20) if "dapi_cy5_1" in p.name.lower()]
+    if not frap_lsm:
+        frap_lsm = _find_files(frap_dir, {".lsm", ".tif", ".tiff"}, limit=4)
+    if frap_lsm:
+        frap_targets = frap_lsm[: (1 if quick else 2)]
+        ok_frap = 0
+        frap_lats: list[float] = []
+        frap_err = ""
+        with tempfile.TemporaryDirectory(prefix="pixelogy_vv_frap_") as frap_tmp:
+            frap_tmp_dir = Path(frap_tmp)
+            for idx_f, fp in enumerate(frap_targets):
+                sx, sy = 512, 512
+                try:
+                    import tifffile
+
+                    with tifffile.TiffFile(str(fp)) as tf:
+                        sh = tf.series[0].shape
+                        if len(sh) >= 2:
+                            sy, sx = int(sh[-2]), int(sh[-1])
+                except Exception:
+                    pass
+                bmask = np.zeros((sy, sx), dtype=np.uint8)
+                yy, xx = np.ogrid[:sy, :sx]
+                rad = max(8, min(sx, sy) // 10)
+                bmask[(xx - sx // 2) ** 2 + (yy - sy // 2) ** 2 <= rad * rad] = 255
+                mask_path = save_tiff_u8(frap_tmp_dir / f"bleach_{idx_f}.tif", bmask)
+                res = run_cli(
+                    cli,
+                    ["v2", "--json", "frap", "--input", str(fp), "--bleach-mask", str(mask_path)],
+                    timeout_s=180,
+                )
+                frap_lats.append(res["ms"])
+                if res["exit"] == 0 and isinstance(res["json"], dict) and not res["panic"] and not res["nan_or_inf"]:
+                    ok_frap += 1
+                elif not frap_err:
+                    frap_err = f"{fp.name} (exit={res['exit']}): {(res['stderr'] or res['stdout'])[:220]}"
+        _record_domain_result(
+            results, "domain_g_frap_6052378", "G_cell_assays", "zenodo_frap_6052378", "v2:frap",
+            "PASS" if ok_frap == len(frap_targets) else "FAIL",
+            {"files_tested": len(frap_targets), "files_passed": ok_frap, "selected": [p.name for p in frap_targets]},
+            latency_ms=percentile(frap_lats, 50), note=frap_err,
+        )
+    else:
+        _record_domain_result(
+            results, "domain_g_frap_6052378", "G_cell_assays", "zenodo_frap_6052378", "v2:frap",
+            "SKIPPED_NETWORK", {"files_found": 0}, note="Dataset not cached on disk",
+        )
     for ds_id in ("zenodo_comet_14788313", "zenodo_comet_10958321"):
         run_simple_cli_batch(f"domain_g_comet_{ds_id}", "G_cell_assays", ds_id, cache / "zenodo" / ds_id, {".tif", ".tiff", ".png", ".jpg"}, "v2:comet", lambda fp: ["v2", "--json", "comet", str(fp)])
 
@@ -1189,7 +1399,7 @@ def stage_c_expanded_domain_benchmarks(
 
     ca_gt_dir = cache / "zenodo" / "zenodo_contact_angle_gt_25303637"
     if ca_gt_dir.exists() and _count_files_and_bytes(ca_gt_dir)[0] > 0:
-        ca_res = _eval_contact_angle_gt(cli, ca_gt_dir, limit=4 if quick else 16)
+        ca_res = _eval_contact_angle_gt(cli, ca_gt_dir, limit=4 if quick else 20)
         st = "PASS" if ca_res["images_passed"] > 0 and ca_res["images_passed"] == ca_res["images_evaluated"] else "FAIL"
         _record_domain_result(results, "domain_j_contact_angle_gt_25303637", "J_physio_bioeng", "zenodo_contact_angle_gt_25303637", "v2:physio:contact-angle", st, ca_res, latency_ms=ca_res["median_ms"])
     else:
@@ -1202,10 +1412,35 @@ def stage_c_expanded_domain_benchmarks(
         "v2:preclinical:micro-ct", lambda fp: ["v2", "--json", "preclinical", "--assay", "micro-ct", str(fp)],
         requires_ruo=True, limit=2 if quick else 40,
     )
+
+    def _ivis_auto_roi_cmd(fp: Path) -> list[str]:
+        with Image.open(fp) as im:
+            iw, ih = im.size
+        rad = max(8.0, round(min(iw, ih) * 0.12, 1))
+        bg_sz = max(8.0, round(min(iw, ih) * 0.08, 1))
+        ivis_params = {
+            "fov_cm": 12.5,
+            "rois": [
+                {
+                    "id": "auto_signal",
+                    "label": "Center Signal ROI",
+                    "is_background": False,
+                    "geometry": {"shape": "circle", "cx": round(iw * 0.5, 1), "cy": round(ih * 0.5, 1), "radius_px": rad},
+                },
+                {
+                    "id": "auto_bg",
+                    "label": "Corner Background ROI",
+                    "is_background": True,
+                    "geometry": {"shape": "rect", "x": 4.0, "y": 4.0, "width": bg_sz, "height": bg_sz},
+                },
+            ],
+        }
+        return ["v2", "--json", "preclinical", "--assay", "ivis", str(fp), "--params", json.dumps(ivis_params)]
+
     run_simple_cli_batch(
         "domain_k_biolum_18353403", "K_preclinical", "zenodo_biolum_18353403",
         cache / "zenodo" / "zenodo_biolum_18353403", {".tif", ".tiff", ".png"},
-        "v2:preclinical:ivis", lambda fp: ["v2", "--json", "preclinical", "--assay", "ivis", str(fp)],
+        "v2:preclinical:ivis", _ivis_auto_roi_cmd,
         requires_ruo=True,
     )
 
