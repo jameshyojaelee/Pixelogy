@@ -1,6 +1,6 @@
 //! Pure-Rust, zero-GPL, `#![forbid(unsafe_code)]` wet-lab raster codecs:
 //! PNG (8/16-bit grayscale & RGB/RGBA + `pHYs` calibration), JPEG (grayscale & RGB via `zune-jpeg`),
-//! and GIF (single- and multi-frame grayscale/RGB via `gif`).
+//! GIF (single- and multi-frame grayscale/RGB via `gif`), and Windows BMP (8/24/32-bit uncompressed).
 
 use crate::error::CodecError;
 use crate::tiff_io::{MAX_DECODED_IMAGE_BYTES, MAX_PLANES};
@@ -491,6 +491,295 @@ pub fn decode_gif(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         channels: standard_channels(spp_usize, "GIF"),
         pyramid_levels: Vec::new(),
         planes,
+        linearization_applied: None,
+        metadata,
+        embedded_rois: Vec::new(),
+    })
+}
+
+/// Returns `true` if `bytes` begins with a valid Windows/OS2 BMP (`"BM"`) header and DIB size.
+pub fn is_bmp_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 26 || &bytes[0..2] != b"BM" {
+        return false;
+    }
+    let pixel_offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+    let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
+    let valid_dib = matches!(dib_size, 12 | 40 | 52 | 56 | 64 | 108 | 124);
+    valid_dib && pixel_offset >= 14usize.saturating_add(dib_size)
+}
+
+/// Decode an uncompressed Windows/OS2 BMP image (8-bit grayscale/indexed palette, 24-bit BGR,
+/// or 32-bit BGRA), supporting both bottom-up and top-down row order, 4-byte row padding, and
+/// optional physical calibration from `XPelsPerMeter` / `YPelsPerMeter`.
+pub fn decode_bmp(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> {
+    if bytes.len() < 26 || &bytes[0..2] != b"BM" {
+        return Err(CodecError::InvalidMagic);
+    }
+    let pixel_offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+    let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
+    if dib_size < 12 {
+        return Err(CodecError::MalformedHeader(format!(
+            "Invalid BMP DIB header size {dib_size}"
+        )));
+    }
+    let dib_end = 14usize
+        .checked_add(dib_size)
+        .ok_or(CodecError::OutOfBounds)?;
+    if dib_end > bytes.len() || pixel_offset < dib_end || pixel_offset > bytes.len() {
+        return Err(CodecError::MalformedHeader(
+            "BMP header or pixel offset out of bounds".to_string(),
+        ));
+    }
+
+    let (width, height, bottom_up, planes_hdr, bpp, compression, x_ppm, y_ppm, clr_used, pal_entry) =
+        if dib_size == 12 {
+            // BITMAPCOREHEADER (OS/2 1.x)
+            let w = u32::from(u16::from_le_bytes([bytes[18], bytes[19]]));
+            let h = u32::from(u16::from_le_bytes([bytes[20], bytes[21]]));
+            let planes_hdr = u16::from_le_bytes([bytes[22], bytes[23]]);
+            let bpp = u16::from_le_bytes([bytes[24], bytes[25]]);
+            (w, h, true, planes_hdr, bpp, 0u32, 0i32, 0i32, 0u32, 3usize)
+        } else if dib_size >= 40 {
+            // BITMAPINFOHEADER and V2/V3/V4/V5 extensions
+            let raw_w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+            let raw_h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+            if raw_w <= 0 || raw_h == 0 {
+                return Err(CodecError::MalformedHeader(format!(
+                    "BMP has invalid dimensions {raw_w}x{raw_h}"
+                )));
+            }
+            let w = raw_w as u32;
+            let h = raw_h.unsigned_abs();
+            let bottom_up = raw_h > 0;
+            let planes_hdr = u16::from_le_bytes([bytes[26], bytes[27]]);
+            let bpp = u16::from_le_bytes([bytes[28], bytes[29]]);
+            let compression = u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]]);
+            let x_ppm = i32::from_le_bytes([bytes[38], bytes[39], bytes[40], bytes[41]]);
+            let y_ppm = i32::from_le_bytes([bytes[42], bytes[43], bytes[44], bytes[45]]);
+            let clr_used = u32::from_le_bytes([bytes[46], bytes[47], bytes[48], bytes[49]]);
+            (
+                w,
+                h,
+                bottom_up,
+                planes_hdr,
+                bpp,
+                compression,
+                x_ppm,
+                y_ppm,
+                clr_used,
+                4usize,
+            )
+        } else {
+            return Err(CodecError::UnsupportedFormat(format!(
+                "Unsupported BMP DIB header size {dib_size}"
+            )));
+        };
+
+    if width == 0 || height == 0 {
+        return Err(CodecError::MalformedHeader(
+            "BMP has zero width or height".to_string(),
+        ));
+    }
+    if planes_hdr != 1 {
+        return Err(CodecError::MalformedHeader(format!(
+            "BMP has invalid color planes count {planes_hdr} (expected 1)"
+        )));
+    }
+    if compression != 0 {
+        return Err(CodecError::UnsupportedFormat(format!(
+            "Unsupported BMP compression method {compression} (only uncompressed BI_RGB=0 is supported)"
+        )));
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+    let pixel_count = w.checked_mul(h).ok_or(CodecError::OutOfBounds)?;
+    let pixel_data = &bytes[pixel_offset..];
+    let mut metadata = BTreeMap::new();
+    metadata.insert("bmp.bit_count".to_string(), bpp.to_string());
+    metadata.insert(
+        "bmp.orientation".to_string(),
+        if bottom_up { "bottom_up" } else { "top_down" }.to_string(),
+    );
+
+    let (spp, pixels): (u16, PixelBuffer) = match bpp {
+        8 => {
+            let pal_bytes = &bytes[dib_end..pixel_offset];
+            let max_entries = pal_bytes.len() / pal_entry;
+            let num_entries = if clr_used > 0 {
+                (clr_used as usize).min(256).min(max_entries)
+            } else {
+                256usize.min(max_entries)
+            };
+            let mut palette = Vec::with_capacity(num_entries);
+            for i in 0..num_entries {
+                let off = i * pal_entry;
+                // BMP palette stores B, G, R (, reserved)
+                palette.push([pal_bytes[off + 2], pal_bytes[off + 1], pal_bytes[off]]);
+            }
+            let is_grayscale =
+                palette.is_empty() || palette.iter().all(|p| p[0] == p[1] && p[1] == p[2]);
+
+            let row_stride = w.checked_add(3).ok_or(CodecError::OutOfBounds)? & !3;
+            let required = row_stride.checked_mul(h).ok_or(CodecError::OutOfBounds)?;
+            if pixel_data.len() < required {
+                return Err(CodecError::MalformedHeader(format!(
+                    "Truncated 8-bit BMP pixel payload: got {} bytes, need {}",
+                    pixel_data.len(),
+                    required
+                )));
+            }
+
+            if is_grayscale {
+                if pixel_count > MAX_DECODED_IMAGE_BYTES {
+                    return Err(CodecError::OutOfBounds);
+                }
+                let mut out = Vec::with_capacity(pixel_count);
+                let use_palette = !palette.is_empty();
+                for y in 0..h {
+                    let src_y = if bottom_up { h - 1 - y } else { y };
+                    let row = &pixel_data[src_y * row_stride..src_y * row_stride + w];
+                    if use_palette {
+                        for &idx in row {
+                            let val = palette.get(usize::from(idx)).map_or(idx, |rgb| rgb[0]);
+                            out.push(val);
+                        }
+                    } else {
+                        out.extend_from_slice(row);
+                    }
+                }
+                (1, PixelBuffer::U8(out))
+            } else {
+                let out_len = pixel_count.checked_mul(3).ok_or(CodecError::OutOfBounds)?;
+                if out_len > MAX_DECODED_IMAGE_BYTES {
+                    return Err(CodecError::OutOfBounds);
+                }
+                let mut out = Vec::with_capacity(out_len);
+                for y in 0..h {
+                    let src_y = if bottom_up { h - 1 - y } else { y };
+                    let row = &pixel_data[src_y * row_stride..src_y * row_stride + w];
+                    for &idx in row {
+                        let rgb = palette
+                            .get(usize::from(idx))
+                            .copied()
+                            .unwrap_or([idx, idx, idx]);
+                        out.extend_from_slice(&rgb);
+                    }
+                }
+                (3, PixelBuffer::U8(out))
+            }
+        }
+        24 => {
+            let row_bytes = w.checked_mul(3).ok_or(CodecError::OutOfBounds)?;
+            let row_stride = row_bytes.checked_add(3).ok_or(CodecError::OutOfBounds)? & !3;
+            let required = row_stride.checked_mul(h).ok_or(CodecError::OutOfBounds)?;
+            if pixel_data.len() < required {
+                return Err(CodecError::MalformedHeader(format!(
+                    "Truncated 24-bit BMP pixel payload: got {} bytes, need {}",
+                    pixel_data.len(),
+                    required
+                )));
+            }
+            let out_len = row_bytes.checked_mul(h).ok_or(CodecError::OutOfBounds)?;
+            if out_len > MAX_DECODED_IMAGE_BYTES {
+                return Err(CodecError::OutOfBounds);
+            }
+            let mut out = Vec::with_capacity(out_len);
+            for y in 0..h {
+                let src_y = if bottom_up { h - 1 - y } else { y };
+                let row = &pixel_data[src_y * row_stride..src_y * row_stride + row_bytes];
+                for px in row.chunks_exact(3) {
+                    out.push(px[2]);
+                    out.push(px[1]);
+                    out.push(px[0]);
+                }
+            }
+            (3, PixelBuffer::U8(out))
+        }
+        32 => {
+            let row_bytes = w.checked_mul(4).ok_or(CodecError::OutOfBounds)?;
+            let required = row_bytes.checked_mul(h).ok_or(CodecError::OutOfBounds)?;
+            if pixel_data.len() < required {
+                return Err(CodecError::MalformedHeader(format!(
+                    "Truncated 32-bit BMP pixel payload: got {} bytes, need {}",
+                    pixel_data.len(),
+                    required
+                )));
+            }
+            let out_len = pixel_count.checked_mul(3).ok_or(CodecError::OutOfBounds)?;
+            if out_len > MAX_DECODED_IMAGE_BYTES {
+                return Err(CodecError::OutOfBounds);
+            }
+            metadata.insert("bmp.alpha_stripped".to_string(), "true".to_string());
+            let mut out = Vec::with_capacity(out_len);
+            for y in 0..h {
+                let src_y = if bottom_up { h - 1 - y } else { y };
+                let row = &pixel_data[src_y * row_bytes..src_y * row_bytes + row_bytes];
+                for px in row.chunks_exact(4) {
+                    out.push(px[2]);
+                    out.push(px[1]);
+                    out.push(px[0]);
+                }
+            }
+            (3, PixelBuffer::U8(out))
+        }
+        other => {
+            return Err(CodecError::UnsupportedFormat(format!(
+                "Unsupported BMP bit depth {other} (supported: 8, 24, 32)"
+            )));
+        }
+    };
+
+    let calibration = if x_ppm > 0 && y_ppm > 0 {
+        PhysicalCalibration {
+            size_x: Some(1_000_000.0 / f64::from(x_ppm)),
+            size_y: Some(1_000_000.0 / f64::from(y_ppm)),
+            size_z: None,
+            unit: "\u{00b5}m".to_string(),
+            time_increment_s: None,
+            source: "bmp_pels_per_meter".to_string(),
+        }
+    } else {
+        PhysicalCalibration {
+            unit: "px".to_string(),
+            source: "uncalibrated".to_string(),
+            ..PhysicalCalibration::default()
+        }
+    };
+
+    let spp_usize = usize::from(spp);
+    let plane = ImagePlane {
+        c: 0,
+        z: 0,
+        t: 0,
+        width,
+        height,
+        samples_per_pixel: spp,
+        source_pixel_type: PixelType::U8,
+        effective_bit_depth: 8,
+        pixels,
+        label: Some(if spp == 1 {
+            "Gray".to_string()
+        } else {
+            "RGB".to_string()
+        }),
+    };
+
+    Ok(DecodedImage {
+        format: DetectedFormat::Bmp,
+        name: name.to_string(),
+        size_x: width,
+        size_y: height,
+        size_z: 1,
+        size_c: spp_usize,
+        size_t: 1,
+        dimension_order: "XYCZT".to_string(),
+        source_pixel_type: PixelType::U8,
+        effective_bit_depth: 8,
+        calibration,
+        channels: standard_channels(spp_usize, "BMP"),
+        pyramid_levels: Vec::new(),
+        planes: vec![plane],
         linearization_applied: None,
         metadata,
         embedded_rois: Vec::new(),

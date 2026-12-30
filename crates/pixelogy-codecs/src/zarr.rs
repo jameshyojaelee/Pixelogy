@@ -115,22 +115,221 @@ fn normalize_dataset_path(path: &str) -> Result<String, CodecError> {
     Ok(format!("/{}", segments.join("/")))
 }
 
-fn detect_array_pixel_type<T: ?Sized + ReadableStorageTraits + 'static>(
+fn join_group_path(group_prefix: &str, rel_path: &str) -> Result<String, CodecError> {
+    let rel = normalize_dataset_path(rel_path)?;
+    if group_prefix == "/" || group_prefix.is_empty() {
+        Ok(rel)
+    } else {
+        Ok(format!("{}{}", group_prefix.trim_end_matches('/'), rel))
+    }
+}
+
+fn extract_ome_subobj<'a>(
+    attrs: &'a serde_json::Value,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    attrs
+        .get(key)
+        .or_else(|| attrs.get("ome").and_then(|ome| ome.get(key)))
+}
+
+fn has_multiscales(attrs: &serde_json::Value) -> bool {
+    extract_ome_subobj(attrs, "multiscales")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty())
+}
+
+struct ResolvedOmeTarget<S: ReadableStorageTraits + 'static> {
+    group: Group<S>,
+    group_path: String,
+    plate_well: Option<String>,
+    plate_field: Option<String>,
+}
+
+fn resolve_ome_target_group<S>(
+    store: Arc<S>,
+    root_group: Group<S>,
+) -> Result<ResolvedOmeTarget<S>, CodecError>
+where
+    S: ReadableStorageTraits + 'static,
+{
+    let root_attrs = serde_json::Value::Object(root_group.attributes().clone());
+    if has_multiscales(&root_attrs) {
+        return Ok(ResolvedOmeTarget {
+            group: root_group,
+            group_path: "/".to_string(),
+            plate_well: None,
+            plate_field: None,
+        });
+    }
+
+    if let Some(plate) = extract_ome_subobj(&root_attrs, "plate") {
+        let wells = plate
+            .get("wells")
+            .and_then(|w| w.as_array())
+            .ok_or_else(|| {
+                CodecError::Zarr("OME-Zarr HCS plate metadata missing wells array".to_string())
+            })?;
+        for well_entry in wells {
+            let Some(well_rel) = well_entry
+                .get("path")
+                .and_then(|p| p.as_str())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Ok(well_path) = join_group_path("/", well_rel) else {
+                continue;
+            };
+            let Ok(well_group) = Group::open(store.clone(), &well_path) else {
+                continue;
+            };
+            let well_attrs = serde_json::Value::Object(well_group.attributes().clone());
+            if let Some(well_meta) = extract_ome_subobj(&well_attrs, "well") {
+                if let Some(images) = well_meta.get("images").and_then(|v| v.as_array()) {
+                    for img_entry in images {
+                        let Some(field_rel) = img_entry
+                            .get("path")
+                            .and_then(|p| p.as_str())
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        let Ok(field_path) = join_group_path(&well_path, field_rel) else {
+                            continue;
+                        };
+                        let Ok(field_group) = Group::open(store.clone(), &field_path) else {
+                            continue;
+                        };
+                        let field_attrs =
+                            serde_json::Value::Object(field_group.attributes().clone());
+                        if has_multiscales(&field_attrs) {
+                            return Ok(ResolvedOmeTarget {
+                                group: field_group,
+                                group_path: field_path,
+                                plate_well: Some(well_rel.to_string()),
+                                plate_field: Some(field_rel.to_string()),
+                            });
+                        }
+                    }
+                }
+            }
+            if has_multiscales(&well_attrs) {
+                return Ok(ResolvedOmeTarget {
+                    group: well_group,
+                    group_path: well_path,
+                    plate_well: Some(well_rel.to_string()),
+                    plate_field: None,
+                });
+            }
+        }
+        return Err(CodecError::Zarr(
+            "OME-Zarr HCS plate contains no readable well/field multiscale image".to_string(),
+        ));
+    }
+
+    if let Some(well_meta) = extract_ome_subobj(&root_attrs, "well") {
+        if let Some(images) = well_meta.get("images").and_then(|v| v.as_array()) {
+            for img_entry in images {
+                let Some(field_rel) = img_entry
+                    .get("path")
+                    .and_then(|p| p.as_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let Ok(field_path) = join_group_path("/", field_rel) else {
+                    continue;
+                };
+                let Ok(field_group) = Group::open(store.clone(), &field_path) else {
+                    continue;
+                };
+                let field_attrs = serde_json::Value::Object(field_group.attributes().clone());
+                if has_multiscales(&field_attrs) {
+                    return Ok(ResolvedOmeTarget {
+                        group: field_group,
+                        group_path: field_path,
+                        plate_well: None,
+                        plate_field: Some(field_rel.to_string()),
+                    });
+                }
+            }
+        }
+        return Err(CodecError::Zarr(
+            "OME-Zarr HCS well contains no readable field multiscale image".to_string(),
+        ));
+    }
+
+    Ok(ResolvedOmeTarget {
+        group: root_group,
+        group_path: "/".to_string(),
+        plate_well: None,
+        plate_field: None,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZarrArrayDtype {
+    U8,
+    U16,
+    I16,
+    U32,
+    I32,
+    F16,
+    F32,
+    F64,
+}
+
+impl ZarrArrayDtype {
+    fn pixel_type(self) -> PixelType {
+        match self {
+            Self::U8 => PixelType::U8,
+            Self::U16 => PixelType::U16,
+            Self::I16 => PixelType::I16,
+            Self::U32 | Self::I32 | Self::F32 => PixelType::F32,
+            Self::F16 => PixelType::F16,
+            Self::F64 => PixelType::F64,
+        }
+    }
+
+    fn source_dtype_label(self) -> Option<&'static str> {
+        match self {
+            Self::U32 => Some("uint32"),
+            Self::I32 => Some("int32"),
+            _ => None,
+        }
+    }
+
+    fn worst_bytes_per_sample(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::U16 | Self::I16 => 2,
+            Self::U32 | Self::I32 | Self::F16 | Self::F32 => 4,
+            Self::F64 => 8,
+        }
+    }
+}
+
+fn detect_array_dtype<T: ?Sized + ReadableStorageTraits + 'static>(
     array: &Array<T>,
-) -> Result<PixelType, CodecError> {
+) -> Result<ZarrArrayDtype, CodecError> {
     let dt = array.data_type();
     if *dt == data_type::uint8() {
-        Ok(PixelType::U8)
+        Ok(ZarrArrayDtype::U8)
     } else if *dt == data_type::uint16() {
-        Ok(PixelType::U16)
+        Ok(ZarrArrayDtype::U16)
     } else if *dt == data_type::int16() {
-        Ok(PixelType::I16)
+        Ok(ZarrArrayDtype::I16)
+    } else if *dt == data_type::uint32() {
+        Ok(ZarrArrayDtype::U32)
+    } else if *dt == data_type::int32() {
+        Ok(ZarrArrayDtype::I32)
     } else if *dt == data_type::float16() {
-        Ok(PixelType::F16)
+        Ok(ZarrArrayDtype::F16)
     } else if *dt == data_type::float32() {
-        Ok(PixelType::F32)
+        Ok(ZarrArrayDtype::F32)
     } else if *dt == data_type::float64() {
-        Ok(PixelType::F64)
+        Ok(ZarrArrayDtype::F64)
     } else {
         Err(CodecError::Zarr(format!(
             "Unsupported OME-Zarr array data type: {dt}"
@@ -141,28 +340,40 @@ fn detect_array_pixel_type<T: ?Sized + ReadableStorageTraits + 'static>(
 fn read_plane_subset<T: ?Sized + ReadableStorageTraits + 'static>(
     array: &Array<T>,
     subset: &ArraySubset,
-    pixel_type: PixelType,
+    array_dtype: ZarrArrayDtype,
 ) -> Result<PixelBuffer, CodecError> {
-    match pixel_type {
-        PixelType::U8 => {
+    match array_dtype {
+        ZarrArrayDtype::U8 => {
             let v: Vec<u8> = array
                 .retrieve_array_subset(subset)
                 .map_err(|e| CodecError::Zarr(e.to_string()))?;
             Ok(PixelBuffer::U8(v))
         }
-        PixelType::U12 | PixelType::U16 => {
+        ZarrArrayDtype::U16 => {
             let v: Vec<u16> = array
                 .retrieve_array_subset(subset)
                 .map_err(|e| CodecError::Zarr(e.to_string()))?;
             Ok(PixelBuffer::U16(v))
         }
-        PixelType::I16 => {
+        ZarrArrayDtype::I16 => {
             let v: Vec<i16> = array
                 .retrieve_array_subset(subset)
                 .map_err(|e| CodecError::Zarr(e.to_string()))?;
             Ok(PixelBuffer::I16(v))
         }
-        PixelType::F16 => {
+        ZarrArrayDtype::U32 => {
+            let v: Vec<u32> = array
+                .retrieve_array_subset(subset)
+                .map_err(|e| CodecError::Zarr(e.to_string()))?;
+            Ok(PixelBuffer::F32(v.into_iter().map(|x| x as f32).collect()))
+        }
+        ZarrArrayDtype::I32 => {
+            let v: Vec<i32> = array
+                .retrieve_array_subset(subset)
+                .map_err(|e| CodecError::Zarr(e.to_string()))?;
+            Ok(PixelBuffer::F32(v.into_iter().map(|x| x as f32).collect()))
+        }
+        ZarrArrayDtype::F16 => {
             let v: Vec<half::f16> = array
                 .retrieve_array_subset(subset)
                 .map_err(|e| CodecError::Zarr(e.to_string()))?;
@@ -170,13 +381,13 @@ fn read_plane_subset<T: ?Sized + ReadableStorageTraits + 'static>(
                 v.into_iter().map(|h| h.to_f32()).collect(),
             ))
         }
-        PixelType::F32 => {
+        ZarrArrayDtype::F32 => {
             let v: Vec<f32> = array
                 .retrieve_array_subset(subset)
                 .map_err(|e| CodecError::Zarr(e.to_string()))?;
             Ok(PixelBuffer::F32(v))
         }
-        PixelType::F64 => {
+        ZarrArrayDtype::F64 => {
             let v: Vec<f64> = array
                 .retrieve_array_subset(subset)
                 .map_err(|e| CodecError::Zarr(e.to_string()))?;
@@ -193,8 +404,14 @@ where
 {
     let root_group = Group::open(store.clone(), "/")
         .map_err(|e| CodecError::Zarr(format!("Failed to open OME-Zarr root group: {e}")))?;
+    let ResolvedOmeTarget {
+        group: target_group,
+        group_path: target_group_path,
+        plate_well,
+        plate_field,
+    } = resolve_ome_target_group(store.clone(), root_group)?;
 
-    let attrs_value = serde_json::Value::Object(root_group.attributes().clone());
+    let attrs_value = serde_json::Value::Object(target_group.attributes().clone());
     let ome_fields: AnyOmeFields = serde_json::from_value(attrs_value)
         .map_err(|e| CodecError::Zarr(format!("Invalid OME-Zarr NGFF metadata: {e}")))?;
 
@@ -302,7 +519,7 @@ where
     // Inspect all multiscale pyramid levels
     let mut pyramid_levels = Vec::with_capacity(datasets.len());
     for (level, ds) in datasets.iter().enumerate() {
-        let arr_path = normalize_dataset_path(&ds.path)?;
+        let arr_path = join_group_path(&target_group_path, &ds.path)?;
         if let Ok(arr) = Array::open(store.clone(), &arr_path) {
             let shape = arr.shape();
             let w = shape.get(x_idx).copied().unwrap_or(0) as u32;
@@ -328,7 +545,7 @@ where
     }
 
     // Open level 0 array
-    let level0_path = normalize_dataset_path(&datasets[0].path)?;
+    let level0_path = join_group_path(&target_group_path, &datasets[0].path)?;
     let array0 = Array::open(store.clone(), &level0_path).map_err(|e| {
         CodecError::Zarr(format!(
             "Failed to open OME-Zarr level 0 ({level0_path}): {e}"
@@ -399,14 +616,10 @@ where
         return Err(CodecError::OutOfBounds);
     }
 
-    let pixel_type = detect_array_pixel_type(&array0)?;
+    let array_dtype = detect_array_dtype(&array0)?;
+    let pixel_type = array_dtype.pixel_type();
     let effective_bit_depth = pixel_type.default_effective_bit_depth();
-    let worst_bytes_per_sample = match pixel_type {
-        PixelType::U8 => 1usize,
-        PixelType::U12 | PixelType::U16 | PixelType::I16 => 2usize,
-        PixelType::F16 | PixelType::F32 => 4usize,
-        PixelType::F64 => 8usize,
-    };
+    let worst_bytes_per_sample = array_dtype.worst_bytes_per_sample();
     let total_bytes = (size_x as usize)
         .checked_mul(size_y as usize)
         .and_then(|px| px.checked_mul(worst_bytes_per_sample))
@@ -538,7 +751,7 @@ where
                 ranges[y_idx] = 0..(size_y as u64);
                 ranges[x_idx] = 0..(size_x as u64);
                 let subset = ArraySubset::new_with_ranges(&ranges);
-                let mut pixels = read_plane_subset(&array0, &subset, pixel_type)?;
+                let mut pixels = read_plane_subset(&array0, &subset, array_dtype)?;
 
                 // If array stores X before Y (rare), transpose to row-major (Y, X)
                 if x_idx < y_idx {
@@ -587,6 +800,18 @@ where
             _ => "2".to_string(),
         },
     );
+    if let Some(source_dtype) = array_dtype.source_dtype_label() {
+        metadata.insert(
+            "ome_zarr.source_dtype".to_string(),
+            source_dtype.to_string(),
+        );
+    }
+    if let Some(well) = plate_well {
+        metadata.insert("ome_zarr.plate_well".to_string(), well);
+    }
+    if let Some(field) = plate_field {
+        metadata.insert("ome_zarr.plate_field".to_string(), field);
+    }
 
     Ok(DecodedImage {
         format,

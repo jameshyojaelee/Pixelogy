@@ -1391,11 +1391,13 @@ fn parse_vsi_xml_calibration(desc: &str) -> (Option<f64>, Option<f64>, BTreeMap<
     let mut sx = None;
     let mut sy = None;
     let mut kv = BTreeMap::new();
-    if !desc.trim_start().starts_with('<') {
+    let trimmed = desc.trim_start();
+    if !trimmed.starts_with('<') || trimmed.starts_with("<OME-metadata") {
         return (sx, sy, kv);
     }
-    let mut reader = Reader::from_str(desc);
+    let mut reader = Reader::from_str(trimmed);
     reader.config_mut().trim_text(true);
+    reader.config_mut().check_end_names = false;
     let mut stack = Vec::new();
     loop {
         match reader.read_event() {

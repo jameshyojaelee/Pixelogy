@@ -44,7 +44,7 @@ pub use types::*;
 ///
 /// Supports pure-Rust Tier-1/Tier-2 decoders (TIFF/BigTIFF, OME-TIFF, ImageJ, Cytiva `.gel`,
 /// LI-COR, Akoya `.qptiff`, Aperio `.svs`, Zeiss `.czi`/`.lsm`, Nikon `.nd2`, Leica `.lif`,
-/// Bio-Rad `.scn`, Olympus `.oir`/`.vsi`/`.oib`, PNG/JPEG/GIF) with graceful
+/// Bio-Rad `.scn`, Olympus `.oir`/`.vsi`/`.oib`, PNG/JPEG/GIF/BMP) with graceful
 /// `CodecError::ExternalBridgeRequired` fallback for Leica `.scn` and unsupported sub-variants.
 pub fn decode_bytes(bytes: &[u8], filename_hint: Option<&str>) -> Result<DecodedImage, CodecError> {
     decode_bytes_impl(bytes, filename_hint, None)
@@ -96,6 +96,7 @@ fn decode_bytes_impl(
         },
         DetectedFormat::Jpeg => raster::decode_jpeg(bytes, name),
         DetectedFormat::Gif => raster::decode_gif(bytes, name),
+        DetectedFormat::Bmp => raster::decode_bmp(bytes, name),
         DetectedFormat::Dicom => medical::decode_dicom(bytes, name),
         DetectedFormat::Nifti => medical::decode_nifti(bytes, name),
         DetectedFormat::Avi => video::decode_avi(bytes, name),

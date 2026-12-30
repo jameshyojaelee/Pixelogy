@@ -574,6 +574,30 @@ fn check_wsi_downsample_guard(img: &DecodedImage, mode: QuantMode) -> Result<(),
     Ok(())
 }
 
+pub(crate) fn calibrated_um_per_px_from(cal: &pixelogy_codecs::PhysicalCalibration) -> Option<f64> {
+    let source = cal.source.trim();
+    if source.eq_ignore_ascii_case("tiff_resolution_none")
+        || source.eq_ignore_ascii_case("uncalibrated")
+    {
+        return None;
+    }
+    let val = cal.size_x.filter(|&v| v.is_finite() && v > 0.0)?;
+    let unit = cal.unit.trim().to_ascii_lowercase();
+    let factor = match unit.as_str() {
+        "um" | "\u{00b5}m" | "\u{03bc}m" | "micron" | "microns" | "micrometer" | "micrometers" => {
+            1.0
+        }
+        "nm" | "nanometer" | "nanometers" => 1e-3,
+        "mm" | "millimeter" | "millimeters" => 1e3,
+        "cm" | "centimeter" | "centimeters" => 1e4,
+        "m" | "meter" | "meters" => 1e6,
+        "in" | "inch" | "inches" => 25_400.0,
+        _ => return None,
+    };
+    let um = val * factor;
+    (um.is_finite() && um > 0.0).then_some(um)
+}
+
 pub(crate) fn nullify_uncalibrated_physical_fields(val: &mut serde_json::Value) {
     match val {
         serde_json::Value::Object(map) => {
@@ -635,7 +659,7 @@ pub fn run_quantification_with_options(
     // `auto_contrast_bounds` takes percentiles in [0.0, 100.0] (1st to 99th percentile).
     let plane0_auto_contrast = auto_contrast_bounds(&p0.pixels, 1.0, 99.0);
     let plane0_saturation = detect_plane_saturation(p0);
-    let calibrated_um_per_px = img.calibration.size_x.filter(|&v| v.is_finite() && v > 0.0);
+    let calibrated_um_per_px = calibrated_um_per_px_from(&img.calibration);
     let calibration_source = if calibrated_um_per_px.is_some() {
         if img.calibration.source.trim().is_empty() {
             "embedded_metadata".to_string()
@@ -1000,11 +1024,8 @@ pub fn run_quantification_with_options(
                 // Full-frame single-dish fallback (no hardcoded circle crop or fabricated seeded_cells)
                 Vec::new()
             };
-            let calibrated_mm = target_img
-                .calibration
-                .size_x
-                .filter(|&um| um.is_finite() && um > 0.0)
-                .map(|um| um / 1000.0);
+            let calibrated_mm =
+                calibrated_um_per_px_from(&target_img.calibration).map(|um| um / 1000.0);
             let (colony_scale_mm, colony_units) = match calibrated_mm {
                 Some(mm) => (mm, "mm"),
                 None => (1.0, "px"),
@@ -1139,10 +1160,7 @@ pub fn run_quantification_with_options(
                 .map(|pl| plane_to_grayscale_f64(&pl.pixels, fw, fh, pl.samples_per_pixel))
                 .collect();
             let slices: Vec<&[f64]> = frames.iter().map(Vec::as_slice).collect();
-            let wound_um_per_px = target_img
-                .calibration
-                .size_x
-                .filter(|&v| v.is_finite() && v > 0.0);
+            let wound_um_per_px = calibrated_um_per_px_from(&target_img.calibration);
             let (wound_scale, wound_units) = match wound_um_per_px {
                 Some(um) => (um, "um"),
                 None => (1.0, "px"),
@@ -1283,11 +1301,23 @@ pub fn run_audit_command(
                 declared_bit_depth: Some(p0.effective_bit_depth),
             },
             blot: None,
-            scale_bar: img.calibration.size_x.map(|sx| AuditScaleBar {
+            scale_bar: calibrated_um_per_px_from(&img.calibration).map(|sx| AuditScaleBar {
                 present: true,
-                unit: img.calibration.unit.clone(),
+                unit: "\u{00b5}m".to_string(),
                 physical_size_x: Some(sx),
-                physical_size_y: img.calibration.size_y.or(Some(sx)),
+                physical_size_y: img
+                    .calibration
+                    .size_y
+                    .filter(|&v| v.is_finite() && v > 0.0)
+                    .map(|sy| {
+                        let ratio = img
+                            .calibration
+                            .size_x
+                            .filter(|&x| x.is_finite() && x > 0.0)
+                            .map_or(1.0, |x| sx / x);
+                        sy * ratio
+                    })
+                    .or(Some(sx)),
                 length_value: Some(10.0),
             }),
             gamma_disclosed_in_legend: false,
@@ -1357,5 +1387,51 @@ mod tests {
         assert_eq!(val["timepoints"][0]["wound_area_px"], 400);
         assert!(val["timepoints"][0]["wound_area_um2"].is_null());
         assert!(val["timepoints"][0]["mean_width_um"].is_null());
+    }
+
+    #[test]
+    fn tiff_resolution_unit_none_is_treated_as_uncalibrated() {
+        use pixelogy_codecs::tiff_io::{
+            encode_tiff_pages, TiffExtraTagValue, TiffWritePage, TAG_RESOLUTION_UNIT,
+            TAG_X_RESOLUTION, TAG_Y_RESOLUTION,
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let mut pixels = vec![500u16; 32 * 32];
+        for y in 10..22 {
+            for x in 10..22 {
+                pixels[y * 32 + x] = 25_000;
+            }
+        }
+        let mut page = TiffWritePage::from_u16(32, 32, 1, &pixels, None).unwrap();
+        page.extra_tags
+            .insert(TAG_RESOLUTION_UNIT, TiffExtraTagValue::Short(vec![1]));
+        page.extra_tags
+            .insert(TAG_X_RESOLUTION, TiffExtraTagValue::Rational(1, 1));
+        page.extra_tags
+            .insert(TAG_Y_RESOLUTION, TiffExtraTagValue::Rational(1, 1));
+
+        let tiff_bytes = encode_tiff_pages(&[page], false).unwrap();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!(
+            "pixelogy_resunit_none_{}_{}.tif",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::write(&tmp, &tiff_bytes).unwrap();
+
+        let out = run_quantification(tmp.to_str().unwrap(), QuantMode::Segment).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(out.summary.calibration.unit, "px");
+        assert_eq!(out.summary.calibration.source, "tiff_resolution_none");
+        assert_eq!(out.um_per_px, None);
+        assert_eq!(out.calibration_source, "uncalibrated");
+        assert_eq!(out.metrics["calibrated"].as_bool(), Some(false));
+        assert_eq!(out.metrics["units"].as_str(), Some("px"));
+        assert!(out.metrics["um_per_px"].is_null());
     }
 }
