@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pix
 
 ---
 
+## [0.2.4] - 2026-12-29
+
+### Real-Instrument Codecs, Bidirectional QuPath/Fiji Interop, Security & Scientific Metrology Hardening
+- **Real-Instrument Microscopy Codecs (Issue #7 & Wave 3A):** Fixed Zeiss `.czi` (`ZISRAWDIRECTORY` segment header + scoped channel/distance XML parsing), Nikon `.nd2` (`eCompression` 0=zlib / 1=lossy / 2=uncompressed, real `CLX_LEVEL` framing, `SLxExperiment` Z/T loops, BGR-to-RGB color brightfield, nested camera `uiComp` guard), and Leica `.lif` (depth-scoped `<Element>` XML tracking preventing nested ROI/attachment `MemoryBlockID` clobbering + IEEE-754 `F16` decoding). Verified across 13 published Zenodo microscopy records (21/21 real `.czi`, `.nd2`, and `.lif` files). Hardened LIF, MRXS, OME-TIFF, CZI, ND2, NIfTI, NDPI, SVS, bounded file reads, publication package provenance, and canonical DAG ordering.
+- **Bidirectional QuPath `.geojson` & Fiji `.roi`/`.zip` Interop:** Added full QuPath GeoJSON import and export (including interior hole rings mapped to `subtractPoints` and classification colors/names) and full-type Fiji `.roi` / `RoiSet.zip` import and export across Rust, WASM, and Web Studio (`Workbench` ROI Manager + drawer), plus ImageJ subpixel/large-coordinate (`>32,767 px`) encoding.
+- **Privacy Shield, Plugin Sandbox & Desktop IPC Hardening (Wave 1):** Defaulted Desktop, MCP, and cloud agent installs to `metrics_only_redaction` with a monotonic upward floor; hardened Browser and Node plugin sandboxes against regex-lexer IIFE breakout and pre-validation raw-pixel transfer; replaced `curl -L` ONNX downloads with HTTPS-only redirect-validated, byte-capped streaming; fixed ChatGPT connector shell quoting, AI CLI secret/path redaction and `attachments` gating, Tauri `O_NOFOLLOW` file safety, MCP HTTP timeouts/413/CORS, and `AsyncLocalStorage` per-request V2 QC state.
+- **Scientific Metrology, Honesty & Transpiler/Bridge Fixes (Wave 2 & PRs #5/#6):** Fixed 6x to 144x downsampled 3D/time-lapse voxel scaling in Studio WASM panels; removed silent synthetic fallbacks and tautological pathology auto-labels; eliminated fabricated physical calibration defaults across Rust engines, CLI, and Web Studio; calibrated exported scale bars to the actual clipped/rounded raster width (PR #5) and exact pixel-edge Magic Wand / hole-preserving measurements (PR #6); fixed HER2 sector coverage, membranous DAB hematoxylin-only segmentation, `wasm32` EDT overflow, `.ijm` `redirect=[rawTitle]` + Python 3D/RGB transpilation, and SigCurve/FlowCyto/pStash bridge contracts.
+- **Core Engine & Forensics Hardening (Wave 3B & Wave 4):** Fixed MIL slide-grouped cross-validation, registration convergence and JSON structural validation, empty-arena freezing, N/C zero-cytoplasm floor, apoptotic sub-G1 vs G1 peak assignment, manuscript scanner scale/inversion/splice gates and parameter-bound provenance hashes, Costes/Otsu/FRAP/scratch-wound/RECIST/FLIM edge cases, and aligned docs, benchmark scripts, `NOTICE`, and `tauri-plugin-pixelogy` license/release checks.
+
+---
+
 ## [0.2.3] - 2026-12-29
 
 ### Whole-Slide Pathology AI, Multi-Modality Embeddings, Registration & WSI Codecs

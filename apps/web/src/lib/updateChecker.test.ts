@@ -40,7 +40,7 @@ function memoryStorage(): StorageLike {
 describe('updateChecker SemVer 2.0.0 parsing & precedence', () => {
   it('reads current Pixelogy version from package.json', () => {
     expect(parseSemver(PIXELOGY_APP_VERSION)).not.toBeNull()
-    expect(PIXELOGY_APP_VERSION).toBe('0.2.3')
+    expect(PIXELOGY_APP_VERSION).toBe('0.2.4')
   })
 
   it('parses valid SemVer tags and rejects invalid strings', () => {
