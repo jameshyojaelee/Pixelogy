@@ -291,8 +291,8 @@ pub mod commands {
         update
             .download_and_install(
                 move |chunk_len, content_len| {
-                    let total_so_far =
-                        downloaded.fetch_add(chunk_len as u64, Ordering::Relaxed) + chunk_len as u64;
+                    let total_so_far = downloaded.fetch_add(chunk_len as u64, Ordering::Relaxed)
+                        + chunk_len as u64;
                     let _ = app_chunk.emit(
                         "pixelogy:update-progress",
                         SignedUpdateProgress {
