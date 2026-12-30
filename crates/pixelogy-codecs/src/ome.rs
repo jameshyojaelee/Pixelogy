@@ -672,6 +672,58 @@ fn map_tiff_data_planes(
     Ok(mappings)
 }
 
+/// Fallback plane mapping when OME-XML `<TiffData><UUID FileName="...">` references missing
+/// external companion file(s) (for example after renaming a single-file OME-TIFF), while the
+/// opened TIFF itself contains valid local IFDs.
+///
+/// Rejects corrupt OME-XML coordinates (out-of-range or duplicate `(c, z, t)`) when mapping
+/// single-file renamed `<TiffData>` entries, and returns an empty vector only if no local IFDs
+/// can be mapped.
+fn build_local_ifd_fallback_mappings(
+    ome: &OmeMetadata,
+    plane_c_count: usize,
+    ifd_count: usize,
+    unique_missing_files: usize,
+) -> Result<Vec<OmePlaneMapping>, CodecError> {
+    if ifd_count == 0 {
+        return Ok(Vec::new());
+    }
+    let full_seq_len = czt_total_planes(plane_c_count, ome.size_z, ome.size_t)?;
+    let max_local_planes = ifd_count.min(MAX_PLANES);
+
+    if unique_missing_files <= 1 && !ome.tiff_data.is_empty() {
+        let mut seen = HashSet::new();
+        let mut mapped = Vec::new();
+        for td in &ome.tiff_data {
+            mapped.extend(map_tiff_data_planes(
+                ome,
+                td,
+                plane_c_count,
+                ifd_count,
+                &mut seen,
+            )?);
+        }
+        if !mapped.is_empty() {
+            return Ok(mapped);
+        }
+    }
+
+    let count = full_seq_len.min(max_local_planes);
+    let mut sequential = Vec::with_capacity(count);
+    for idx in 0..count {
+        if let Some((c, z, t)) = czt_at_index(
+            &ome.dimension_order,
+            plane_c_count,
+            ome.size_z,
+            ome.size_t,
+            idx,
+        ) {
+            sequential.push(OmePlaneMapping { ifd: idx, c, z, t });
+        }
+    }
+    Ok(sequential)
+}
+
 /// Add `bytes` to the running decode total, failing once it exceeds `MAX_DECODED_IMAGE_BYTES`.
 fn charge_budget(total: &mut usize, bytes: usize) -> Result<(), CodecError> {
     *total = total
@@ -754,19 +806,35 @@ pub fn decode_ome_tiff(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecEr
         }
     }
 
+    let mut companion_fallback_local = false;
     if plane_mappings.is_empty() {
         if !external_companions.is_empty() {
-            return Err(CodecError::MalformedHeader(format!(
-                "OME-TIFF references only external companion file(s): {}",
-                external_companions.join(", ")
-            )));
+            if !doc.ifds.is_empty() {
+                let fallback = build_local_ifd_fallback_mappings(
+                    &ome,
+                    plane_c_count,
+                    doc.ifds.len(),
+                    external_companions.len(),
+                )?;
+                if !fallback.is_empty() {
+                    plane_mappings = fallback;
+                    companion_fallback_local = true;
+                }
+            }
+            if plane_mappings.is_empty() {
+                return Err(CodecError::MalformedHeader(format!(
+                    "OME-TIFF references only external companion file(s): {}",
+                    external_companions.join(", ")
+                )));
+            }
+        } else {
+            plane_mappings.push(OmePlaneMapping {
+                ifd: 0,
+                c: 0,
+                z: 0,
+                t: 0,
+            });
         }
-        plane_mappings.push(OmePlaneMapping {
-            ifd: 0,
-            c: 0,
-            z: 0,
-            t: 0,
-        });
     }
 
     let mut planes = Vec::with_capacity(plane_mappings.len());
@@ -813,6 +881,12 @@ pub fn decode_ome_tiff(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecEr
         metadata.insert(
             "ome.external_companions".to_string(),
             external_companions.join(","),
+        );
+    }
+    if companion_fallback_local {
+        metadata.insert(
+            "ome.companion_fallback".to_string(),
+            "local_ifds".to_string(),
         );
     }
 
@@ -1079,6 +1153,22 @@ pub fn decode_ome_tiff_path(path: &std::path::Path) -> Result<DecodedImage, Code
         }
     }
 
+    let mut companion_fallback_local = false;
+    if plan.is_empty() && !missing_companions.is_empty() && !doc.ifds.is_empty() {
+        let fallback = build_local_ifd_fallback_mappings(
+            &ome,
+            plane_c_count,
+            doc.ifds.len(),
+            missing_companions.len(),
+        )?;
+        if !fallback.is_empty() {
+            for mapping in fallback {
+                plan.push((None, mapping));
+            }
+            companion_fallback_local = true;
+        }
+    }
+
     let mut planes = Vec::with_capacity(plan.len());
     let mut cumulative_decoded_bytes = 0usize;
     charge_budget(&mut cumulative_decoded_bytes, ome.retained_bytes())?;
@@ -1152,6 +1242,12 @@ pub fn decode_ome_tiff_path(path: &std::path::Path) -> Result<DecodedImage, Code
         metadata.insert(
             "ome.external_companions".to_string(),
             missing_companions.join(","),
+        );
+    }
+    if companion_fallback_local {
+        metadata.insert(
+            "ome.companion_fallback".to_string(),
+            "local_ifds".to_string(),
         );
     }
 

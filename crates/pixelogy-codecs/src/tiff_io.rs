@@ -1885,6 +1885,156 @@ fn decode_packbits_bounded(raw: &[u8], max_output_bytes: usize) -> Result<Vec<u8
     Ok(out)
 }
 
+/// Pure-Rust MSB-first TIFF LZW fallback supporting encoders that emit the final EOI code (257)
+/// using the previous bit width right after hitting an early-change boundary (511/1023/2047).
+fn decode_tiff_lzw_msb_with_early_eoi_quirk(
+    raw: &[u8],
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, CodecError> {
+    const CLEAR: usize = 256;
+    const EOI: usize = 257;
+    const MAX_TABLE: usize = 4096;
+
+    let total_bits = raw.len().saturating_mul(8);
+    let mut bitpos = 0usize;
+    let read_code = |bitpos: &mut usize, width: usize| -> Option<usize> {
+        if *bitpos + width > total_bits {
+            return None;
+        }
+        let mut val = 0usize;
+        for _ in 0..width {
+            let byte = raw[*bitpos >> 3];
+            let shift = 7 - (*bitpos & 7);
+            val = (val << 1) | usize::from((byte >> shift) & 1);
+            *bitpos += 1;
+        }
+        Some(val)
+    };
+
+    let mut prefix = vec![u16::MAX; MAX_TABLE];
+    let mut suffix = vec![0u8; MAX_TABLE];
+    let mut first_byte = vec![0u8; MAX_TABLE];
+    for i in 0..256usize {
+        suffix[i] = i as u8;
+        first_byte[i] = i as u8;
+    }
+
+    let mut table_len = 258usize;
+    let mut code_len = 9usize;
+    let mut prev_code: Option<usize> = None;
+    let mut out = Vec::new();
+    let mut stack = Vec::with_capacity(64);
+
+    while let Some(code) = read_code(&mut bitpos, code_len) {
+        if code == CLEAR {
+            table_len = 258;
+            code_len = 9;
+            prev_code = None;
+            continue;
+        }
+        if code == EOI {
+            return Ok(out);
+        }
+
+        if code > table_len {
+            // Recognize the classic TIFF early-change writer quirk where EOI (257) is emitted
+            // with (code_len - 1) bits right after reaching table_len = 2^(code_len - 1) - 1,
+            // followed only by < 8 zero padding bits to end of strip.
+            let is_boundary = code_len >= 10 && table_len == ((1usize << (code_len - 1)) - 1);
+            if is_boundary && (code >> 1) == EOI && (code & 1) == 0 {
+                let eoi_end_bit = bitpos.saturating_sub(1);
+                let trailing_bits = total_bits.saturating_sub(eoi_end_bit);
+                let mut trailing_zero = trailing_bits < 8;
+                if trailing_zero {
+                    for b in bitpos..total_bits {
+                        let bit = (raw[b >> 3] >> (7 - (b & 7))) & 1;
+                        if bit != 0 {
+                            trailing_zero = false;
+                            break;
+                        }
+                    }
+                }
+                if trailing_zero {
+                    return Ok(out);
+                }
+            }
+            return Err(CodecError::MalformedHeader(
+                "TIFF LZW decode failed: invalid code in LZW stream".to_string(),
+            ));
+        }
+
+        stack.clear();
+        let cur_first = if code < table_len {
+            let mut cur = code;
+            let mut steps = 0usize;
+            while cur != usize::from(u16::MAX) {
+                steps += 1;
+                if steps > MAX_TABLE {
+                    return Err(CodecError::MalformedHeader(
+                        "TIFF LZW decode failed: corrupted dictionary chain".to_string(),
+                    ));
+                }
+                stack.push(suffix[cur]);
+                let p = prefix[cur];
+                if p == u16::MAX {
+                    break;
+                }
+                cur = usize::from(p);
+            }
+            first_byte[code]
+        } else {
+            let prev = prev_code.ok_or_else(|| {
+                CodecError::MalformedHeader(
+                    "TIFF LZW decode failed: invalid KwKwK code without previous entry".to_string(),
+                )
+            })?;
+            let fb = first_byte[prev];
+            stack.push(fb);
+            let mut cur = prev;
+            let mut steps = 0usize;
+            while cur != usize::from(u16::MAX) {
+                steps += 1;
+                if steps > MAX_TABLE {
+                    return Err(CodecError::MalformedHeader(
+                        "TIFF LZW decode failed: corrupted dictionary chain".to_string(),
+                    ));
+                }
+                stack.push(suffix[cur]);
+                let p = prefix[cur];
+                if p == u16::MAX {
+                    break;
+                }
+                cur = usize::from(p);
+            }
+            fb
+        };
+
+        let new_len = out
+            .len()
+            .checked_add(stack.len())
+            .ok_or(CodecError::OutOfBounds)?;
+        if new_len > max_output_bytes {
+            return Err(CodecError::OutOfBounds);
+        }
+        out.extend(stack.iter().rev().copied());
+
+        if let Some(prev) = prev_code {
+            if table_len < MAX_TABLE {
+                prefix[table_len] = prev as u16;
+                suffix[table_len] = cur_first;
+                first_byte[table_len] = first_byte[prev];
+                table_len += 1;
+                if matches!(table_len, 511 | 1023 | 2047) {
+                    code_len += 1;
+                }
+            }
+        }
+        prev_code = Some(code);
+    }
+
+    Ok(out)
+}
+
 /// Bounded LZW decoder preventing OOM decompression bombs.
 pub fn decode_lzw_bounded(
     raw: &[u8],
@@ -1926,6 +2076,9 @@ pub fn decode_lzw_bounded(
                 if res.consumed_in == 0 && res.consumed_out == 0 {
                     return Ok(out);
                 }
+            }
+            Err(weezl::LzwError::InvalidCode) if tiff_size_switch => {
+                return decode_tiff_lzw_msb_with_early_eoi_quirk(raw, max_output_bytes);
             }
             Err(e) => {
                 return Err(CodecError::MalformedHeader(format!(

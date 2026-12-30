@@ -2048,6 +2048,185 @@ mod native_runtime {
         })
     }
 
+    /// Mirror/edge index helper for symmetric reflect padding along one spatial axis.
+    #[inline]
+    fn reflect_pad_index(idx: usize, len: usize) -> usize {
+        if idx < len {
+            idx
+        } else if len <= 1 {
+            0
+        } else {
+            let period = 2 * len - 2;
+            let r = idx % period;
+            if r < len {
+                r
+            } else {
+                period - r
+            }
+        }
+    }
+
+    /// Reflect/edge-pad an NCHW `f32` tensor `[n, c, h, w]` to `[n, c, pad_h, pad_w]`.
+    fn reflect_pad_nchw_2d(
+        input_nchw: &[f32],
+        shape: [usize; 4],
+        pad_h: usize,
+        pad_w: usize,
+    ) -> EngineResult<Vec<f32>> {
+        let [n, c, h, w] = shape;
+        let expected_len = n
+            .checked_mul(c)
+            .and_then(|v| v.checked_mul(h))
+            .and_then(|v| v.checked_mul(w))
+            .ok_or_else(|| EngineError::InvalidInput("ONNX input shape overflow".to_string()))?;
+        if input_nchw.len() != expected_len {
+            return Err(EngineError::DimensionMismatch {
+                expected: format!("{n}x{c}x{h}x{w} ({expected_len})"),
+                actual: input_nchw.len().to_string(),
+            });
+        }
+        let out_len = n
+            .checked_mul(c)
+            .and_then(|v| v.checked_mul(pad_h))
+            .and_then(|v| v.checked_mul(pad_w))
+            .ok_or_else(|| {
+                EngineError::InvalidInput("ONNX padded input shape overflow".to_string())
+            })?;
+        let mut padded = vec![0.0f32; out_len];
+        let src_hw = h * w;
+        let dst_hw = pad_h * pad_w;
+        for b in 0..n {
+            for ch in 0..c {
+                let src_base = (b * c + ch) * src_hw;
+                let dst_base = (b * c + ch) * dst_hw;
+                for y in 0..pad_h {
+                    let sy = reflect_pad_index(y, h);
+                    let src_row = src_base + sy * w;
+                    let dst_row = dst_base + y * pad_w;
+                    padded[dst_row..dst_row + w].copy_from_slice(&input_nchw[src_row..src_row + w]);
+                    for x in w..pad_w {
+                        let sx = reflect_pad_index(x, w);
+                        padded[dst_row + x] = input_nchw[src_row + sx];
+                    }
+                }
+            }
+        }
+        Ok(padded)
+    }
+
+    /// Crop any spatial 2D output tensors matching `(pad_h, pad_w)` back to `(orig_h, orig_w)`.
+    fn crop_onnx_outputs_2d(
+        outputs: Vec<OnnxTensorOutput>,
+        orig_h: usize,
+        orig_w: usize,
+        pad_h: usize,
+        pad_w: usize,
+    ) -> Vec<OnnxTensorOutput> {
+        outputs
+            .into_iter()
+            .map(|o| match o.shape.as_slice() {
+                // NCHW: [n, c, pad_h, pad_w]
+                [n, c, oh, ow] if *oh == pad_h && *ow == pad_w => {
+                    let nc = n.saturating_mul(*c);
+                    let src_hw = pad_h * pad_w;
+                    let mut cropped = Vec::with_capacity(nc * orig_h * orig_w);
+                    for p in 0..nc {
+                        let base = p * src_hw;
+                        for y in 0..orig_h {
+                            let row = base + y * pad_w;
+                            cropped.extend_from_slice(&o.data[row..row + orig_w]);
+                        }
+                    }
+                    OnnxTensorOutput {
+                        name: o.name,
+                        shape: vec![*n, *c, orig_h, orig_w],
+                        data: cropped,
+                    }
+                }
+                // NHWC: [n, pad_h, pad_w, c]
+                [n, oh, ow, c] if *oh == pad_h && *ow == pad_w => {
+                    let mut cropped = Vec::with_capacity(n * orig_h * orig_w * c);
+                    let plane_stride = pad_h * pad_w * c;
+                    let row_stride = pad_w * c;
+                    let keep_row = orig_w * c;
+                    for b in 0..*n {
+                        let base = b * plane_stride;
+                        for y in 0..orig_h {
+                            let row = base + y * row_stride;
+                            cropped.extend_from_slice(&o.data[row..row + keep_row]);
+                        }
+                    }
+                    OnnxTensorOutput {
+                        name: o.name,
+                        shape: vec![*n, orig_h, orig_w, *c],
+                        data: cropped,
+                    }
+                }
+                // NHW: [n, pad_h, pad_w]
+                [n, oh, ow] if *oh == pad_h && *ow == pad_w => {
+                    let src_hw = pad_h * pad_w;
+                    let mut cropped = Vec::with_capacity(n * orig_h * orig_w);
+                    for b in 0..*n {
+                        let base = b * src_hw;
+                        for y in 0..orig_h {
+                            let row = base + y * pad_w;
+                            cropped.extend_from_slice(&o.data[row..row + orig_w]);
+                        }
+                    }
+                    OnnxTensorOutput {
+                        name: o.name,
+                        shape: vec![*n, orig_h, orig_w],
+                        data: cropped,
+                    }
+                }
+                // HW: [pad_h, pad_w]
+                [oh, ow] if *oh == pad_h && *ow == pad_w => {
+                    let mut cropped = Vec::with_capacity(orig_h * orig_w);
+                    for y in 0..orig_h {
+                        let row = y * pad_w;
+                        cropped.extend_from_slice(&o.data[row..row + orig_w]);
+                    }
+                    OnnxTensorOutput {
+                        name: o.name,
+                        shape: vec![orig_h, orig_w],
+                        data: cropped,
+                    }
+                }
+                _ => o,
+            })
+            .collect()
+    }
+
+    /// Execute a spatial 2D UNet/CNN ONNX model with automatic reflect/edge padding to
+    /// multiples of 16 when `(H, W)` is not 16-aligned, cropping every spatial output tensor
+    /// back to `(H, W)`. Falls back to exact unpadded execution if the graph has fixed static
+    /// spatial dimensions matching `(H, W)`.
+    fn run_onnx_f32_nchw_auto_pad16(
+        model_bytes: &[u8],
+        manifest: &OnnxModelManifest,
+        input_nchw: &[f32],
+        shape: [usize; 4],
+    ) -> EngineResult<OnnxExecutionReport> {
+        let [n, c, h, w] = shape;
+        if h == 0 || w == 0 || (h % 16 == 0 && w % 16 == 0) {
+            return run_onnx_f32_nchw(model_bytes, manifest, input_nchw, shape);
+        }
+        let pad_h = h.div_ceil(16) * 16;
+        let pad_w = w.div_ceil(16) * 16;
+        let padded = reflect_pad_nchw_2d(input_nchw, shape, pad_h, pad_w)?;
+        match run_onnx_f32_nchw(model_bytes, manifest, &padded, [n, c, pad_h, pad_w]) {
+            Ok(exec) => {
+                let cropped = crop_onnx_outputs_2d(exec.outputs, h, w, pad_h, pad_w);
+                Ok(OnnxExecutionReport {
+                    verified: exec.verified,
+                    input_shape: shape.to_vec(),
+                    outputs: cropped,
+                })
+            }
+            Err(_) => run_onnx_f32_nchw(model_bytes, manifest, input_nchw, shape),
+        }
+    }
+
     struct ExtractedStarDistTensors {
         prob: Vec<f32>,
         dist: Vec<f32>,
@@ -2147,7 +2326,7 @@ mod native_runtime {
         shape: [usize; 4],
         params: &StarDist2DParams,
     ) -> EngineResult<StarDist2DOnnxOutput> {
-        let exec = run_onnx_f32_nchw(model_bytes, manifest, input_nchw, shape)?;
+        let exec = run_onnx_f32_nchw_auto_pad16(model_bytes, manifest, input_nchw, shape)?;
         let extracted = extract_stardist_tensors(&exec.outputs)?;
         let segmentation = decode_stardist_2d(
             &extracted.prob,
@@ -2360,7 +2539,7 @@ mod native_runtime {
         shape: [usize; 4],
         params: &InstanSeg2DParams,
     ) -> EngineResult<InstanSeg2DOnnxOutput> {
-        let exec = run_onnx_f32_nchw(model_bytes, manifest, input_nchw, shape)?;
+        let exec = run_onnx_f32_nchw_auto_pad16(model_bytes, manifest, input_nchw, shape)?;
         let ext = extract_instanseg_tensors(&exec.outputs)?;
         let segmentation = if let Some(cell) = ext.cell_head {
             decode_instanseg_2d_dual_head(
@@ -2493,7 +2672,7 @@ mod native_runtime {
         shape: [usize; 4],
         params: &Spotiflow2DParams,
     ) -> EngineResult<Spotiflow2DOnnxOutput> {
-        let exec = run_onnx_f32_nchw(model_bytes, manifest, input_nchw, shape)?;
+        let exec = run_onnx_f32_nchw_auto_pad16(model_bytes, manifest, input_nchw, shape)?;
         let ext = extract_spotiflow_tensors(&exec.outputs)?;
         let detection = decode_spotiflow_2d_with_params(
             ext.prob, ext.s0, ext.s1, ext.s2, ext.height, ext.width, params,
@@ -2512,7 +2691,7 @@ mod native_runtime {
         input_nchw: &[f32],
         shape: [usize; 4],
     ) -> EngineResult<ImageToImage2DOnnxOutput> {
-        let exec = run_onnx_f32_nchw(model_bytes, manifest, input_nchw, shape)?;
+        let exec = run_onnx_f32_nchw_auto_pad16(model_bytes, manifest, input_nchw, shape)?;
         if exec.outputs.is_empty() {
             return Err(EngineError::InvalidInput(
                 "Image-to-Image 2D ONNX model produced 0 output tensors".to_string(),
@@ -2657,7 +2836,7 @@ mod native_runtime {
         shape: [usize; 4],
         params: &BoundaryWatershed2DParams,
     ) -> EngineResult<BoundaryWatershed2DOnnxOutput> {
-        let exec = run_onnx_f32_nchw(model_bytes, manifest, input_nchw, shape)?;
+        let exec = run_onnx_f32_nchw_auto_pad16(model_bytes, manifest, input_nchw, shape)?;
         let ext = extract_boundary_watershed_tensors(&exec.outputs)?;
         let segmentation = decode_boundary_watershed_2d_with_interior(
             &ext.fg,

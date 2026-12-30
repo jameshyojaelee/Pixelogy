@@ -1347,21 +1347,13 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                     .and_then(|v| v.get("voxel_size_um").cloned())
                     .is_some()
             });
-            let cal_x = img.calibration.size_x.filter(|&v| v.is_finite() && v > 0.0);
-            let is_calibrated = explicit_voxel_um || cal_x.is_some();
+            let cal_um = valid_physical_calibration_um(&img.calibration);
+            let is_calibrated = explicit_voxel_um || cal_um.is_some();
             let mut p: Objects3dParams = parse_json_arg_or_default(params.as_deref())?;
             if !explicit_voxel_um {
-                if let Some(dx) = cal_x {
-                    let dy = img
-                        .calibration
-                        .size_y
-                        .filter(|&v| v.is_finite() && v > 0.0)
-                        .unwrap_or(dx);
-                    let dz = img
-                        .calibration
-                        .size_z
-                        .filter(|&v| v.is_finite() && v > 0.0)
-                        .unwrap_or(dx);
+                if let Some((dx, dy_opt, dz_opt)) = cal_um {
+                    let dy = dy_opt.unwrap_or(dx);
+                    let dz = dz_opt.unwrap_or(dx);
                     p.voxel_size_um = [dx, dy, dz];
                 }
             }
@@ -2938,7 +2930,7 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
             let w = img.size_x as usize;
             let h = img.size_y as usize;
             let mask = rasterize_polygon_mask(&poly, w, h)?;
-            let um = img.calibration.size_x.filter(|v| v.is_finite() && *v > 0.0);
+            let um = valid_physical_calibration_um(&img.calibration).map(|(dx, _, _)| dx);
             let report =
                 compute_tumor_margin_distance_bands(&mask, None, w, h, um, &edge_vals, &cell_pts)?;
             Ok(V2CommandOutput {
@@ -3023,6 +3015,53 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
             })
         }
     }
+}
+
+/// Return physically calibrated voxel spacing `(dx, dy, dz)` in micrometers ONLY when the
+/// decoded image carries a recognized physical length unit (not unitless `"px"` / `""`)
+/// and is not a unitless TIFF `ResolutionUnit=1` (`source == "tiff_resolution_none"`).
+fn valid_physical_calibration_um(
+    cal: &pixelogy_codecs::types::PhysicalCalibration,
+) -> Option<(f64, Option<f64>, Option<f64>)> {
+    let unit = cal.unit.trim().to_ascii_lowercase();
+    if unit.is_empty()
+        || matches!(
+            unit.as_str(),
+            "px" | "pixel" | "pixels" | "none" | "unknown"
+        )
+    {
+        return None;
+    }
+    if cal
+        .source
+        .trim()
+        .eq_ignore_ascii_case("tiff_resolution_none")
+    {
+        return None;
+    }
+    let scale_to_um = match unit.as_str() {
+        "um" | "\u{00b5}m" | "\u{03bc}m" | "micrometer" | "micrometers" | "micron" | "microns" => {
+            1.0
+        }
+        "nm" | "nanometer" | "nanometers" => 1e-3,
+        "mm" | "millimeter" | "millimeters" => 1e3,
+        "cm" | "centimeter" | "centimeters" => 1e4,
+        "m" | "meter" | "meters" => 1e6,
+        _ => return None,
+    };
+    let dx = cal
+        .size_x
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .map(|v| v * scale_to_um)?;
+    let dy = cal
+        .size_y
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .map(|v| v * scale_to_um);
+    let dz = cal
+        .size_z
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .map(|v| v * scale_to_um);
+    Some((dx, dy, dz))
 }
 
 struct LoadedOnnxInput {

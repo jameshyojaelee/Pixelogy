@@ -1,0 +1,740 @@
+#!/usr/bin/env python3
+"""
+Pillar 6: Scale, Throughput, Multi-Core Scaling, Memory-Ceiling & WSI Streaming Profiler.
+
+Profiles `pixelogy-hpc` 0.2.4 across:
+  1. Rayon Multi-Core Scaling: `pixelogy-hpc batch` on a 100-image cohort (24 in --quick)
+     of real BBBC039 + BBBC038 images (supplemented deterministically if cache is partial)
+     at `--threads 1, 2, 4, 8, 16` -> wall time, files/sec, speedup vs 1T, efficiency %,
+     and 0-bit deterministic `manifest_sha256` invariance across thread counts.
+  2. Peak RSS & Memory Ceiling Enforcement: `/usr/bin/time -v` (with `resource.getrusage`
+     fallback) on 4K x 4K 16-bit TIFF, 3D Z-stack (`confocal-series.tif`), and large
+     Aperio WSI (`JP2K-33003-1.svs`), plus `--max-memory-mb` cap and tight-limit guard.
+  3. Per-Domain Latency Distribution: aggregate `p50`, `p95`, `p99`, `max` across all core
+     workflows (`sniff`, `audit`, `quantify` modes, `v2` engines, `scan-manuscript`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import resource
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import tifffile
+
+try:
+    from scripts.vv.common import (
+        DEFAULT_CACHE,
+        DEFAULT_VERDICTS,
+        EXPECTED_RUO_NOTICE,
+        REPO_ROOT,
+        bland_altman,
+        check_ruo_notice,
+        curl_download,
+        download_zenodo_record,
+        has_nan_or_inf,
+        load_manifest,
+        make_check,
+        pearson_r,
+        percentile,
+        resolve_cli,
+        run_cli,
+        save_tiff_f32,
+        save_tiff_u8,
+        save_tiff_u16,
+        spearman_rho,
+        write_verdict,
+    )
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from common import (  # type: ignore[no-redef]
+        DEFAULT_CACHE,
+        DEFAULT_VERDICTS,
+        EXPECTED_RUO_NOTICE,
+        REPO_ROOT,
+        bland_altman,
+        check_ruo_notice,
+        curl_download,
+        download_zenodo_record,
+        has_nan_or_inf,
+        load_manifest,
+        make_check,
+        pearson_r,
+        percentile,
+        resolve_cli,
+        run_cli,
+        save_tiff_f32,
+        save_tiff_u8,
+        save_tiff_u16,
+        spearman_rho,
+        write_verdict,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+def _record(
+    check_id: str,
+    section: str,
+    passed: bool,
+    metrics: dict[str, Any],
+    *,
+    tolerance: str = "performance_profile",
+    latency_ms: float | None = None,
+    dataset: str | None = None,
+    note: str = "",
+) -> dict[str, Any]:
+    item = make_check(
+        check_id=check_id,
+        domain="pillar6_performance",
+        assay=section,
+        tier="T1",
+        passed=bool(passed),
+        metrics=metrics,
+        tolerance=tolerance,
+        latency_ms=latency_ms,
+        dataset=dataset,
+        note=note or section,
+    )
+    item["id"] = check_id
+    item["section"] = section
+    return item
+
+
+def _find_cached_files(cache: Path, exts: tuple[str, ...], hints: list[str] | None = None, limit: int = 100) -> list[Path]:
+    if not cache.exists():
+        return []
+    out: list[Path] = []
+    ext_set = {e.lower() for e in exts}
+    skip_dirs = {"uv", "uv-python", "npm", "pip", "_zips", "v2_derived", "v2_manuscript_stress"}
+    for root, dirnames, filenames in os.walk(cache):
+        dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".") and d not in skip_dirs]
+        rpath = Path(root)
+        for fn in sorted(filenames):
+            if fn.startswith("."):
+                continue
+            p = rpath / fn
+            if p.suffix.lower() not in ext_set:
+                continue
+            if hints:
+                low = str(p).lower()
+                if not any(h.lower() in low for h in hints):
+                    continue
+            if p.is_file() and p.stat().st_size > 0:
+                out.append(p)
+                if len(out) >= limit:
+                    return out
+    return out
+
+
+def _run_with_peak_rss(cli: Path, args: list[str], timeout_s: int = 240) -> dict[str, Any]:
+    """Run pixelogy-hpc wrapped with `/usr/bin/time -v` to measure exact subprocess Peak RSS (MB)."""
+    time_bin = Path("/usr/bin/time")
+    t0 = time.perf_counter()
+    if time_bin.is_file() and os.access(time_bin, os.X_OK):
+        cmd = [str(time_bin), "-v", str(cli)] + args
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            return {
+                "exit": -1,
+                "ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "peak_rss_mb": None,
+                "json": None,
+                "panic": False,
+                "nan_or_inf": False,
+                "stderr": f"TIMEOUT after {timeout_s}s",
+            }
+        ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        rss_mb = None
+        m = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", proc.stderr)
+        if m:
+            rss_mb = round(int(m.group(1)) / 1024.0, 2)
+        parsed = None
+        if proc.stdout.strip():
+            try:
+                parsed = json.loads(proc.stdout)
+            except Exception:
+                parsed = None
+        stderr_clean = proc.stderr.strip()
+        panic = (proc.returncode < 0) or ("panicked at" in stderr_clean.lower()) or ("rust_backtrace" in stderr_clean.lower())
+        return {
+            "exit": proc.returncode,
+            "ms": ms,
+            "peak_rss_mb": rss_mb,
+            "json": parsed,
+            "panic": panic,
+            "nan_or_inf": has_nan_or_inf(parsed) if parsed is not None else False,
+            "stderr": stderr_clean[:400],
+        }
+    else:
+        res = run_cli(cli, args, timeout_s=timeout_s)
+        # Fallback: cumulative children maxrss in KB on Linux
+        ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+        res["peak_rss_mb"] = round(ru.ru_maxrss / 1024.0, 2)
+        return res
+
+
+# ---------------------------------------------------------------------------
+# Section 1: Rayon Multi-Core Scaling (`pixelogy-hpc batch`)
+# ---------------------------------------------------------------------------
+
+def _run_multicore_scaling(cli: Path, cache: Path, work_dir: Path, quick: bool = False) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    target_n = 24 if quick else 100
+    b39 = _find_cached_files(cache, (".tif", ".tiff"), hints=["bbbc039/images", "bbbc039"], limit=target_n // 2)
+    b38 = [
+        p for p in _find_cached_files(cache, (".png",), hints=["bbbc038"], limit=target_n * 2)
+        if "mask" not in str(p).lower()
+    ][: target_n - len(b39)]
+
+    cohort_files: list[Path] = list(b39) + list(b38)
+    real_count = len(cohort_files)
+    if len(cohort_files) < target_n:
+        synth_dir = work_dir / "scaling_synth"
+        synth_dir.mkdir(exist_ok=True)
+        need = target_n - len(cohort_files)
+        h, w = 256, 256
+        yy, xx = np.mgrid[0:h, 0:w]
+        for idx in range(need):
+            rng = np.random.default_rng(6100 + idx)
+            arr = rng.integers(150, 450, size=(h, w), dtype=np.uint16)
+            for _ in range(18):
+                cy = int(rng.integers(18, h - 18))
+                cx = int(rng.integers(18, w - 18))
+                rad = int(rng.integers(6, 13))
+                arr[((yy - cy) ** 2 + (xx - cx) ** 2) <= rad**2] = int(rng.integers(12000, 38000))
+            sp = synth_dir / f"cohort_u16_{idx:03d}.tif"
+            save_tiff_u16(sp, arr, um_per_px=0.325)
+            cohort_files.append(sp)
+
+    manifest_items = [
+        {
+            "id": f"item_{idx:03d}",
+            "input": str(fp),
+            "mode": "segment",
+            "run_audit": False,
+        }
+        for idx, fp in enumerate(cohort_files)
+    ]
+    manifest_path = work_dir / "scaling_manifest.json"
+    manifest_path.write_text(
+        json.dumps({"cohort_id": f"vv_p6_scaling_{target_n}", "items": manifest_items}, indent=2),
+        encoding="utf-8",
+    )
+
+    avail_cpus = os.cpu_count() or 4
+    thread_levels = [t for t in (1, 2, 4, 8, 16) if t <= avail_cpus]
+    if not thread_levels:
+        thread_levels = [1]
+
+    scaling_rows: list[dict[str, Any]] = []
+    manifest_hashes: set[str] = set()
+    t1_wall_s: float | None = None
+
+    for threads in thread_levels:
+        out_dir = work_dir / f"batch_out_t{threads}"
+        t0 = time.perf_counter()
+        res = run_cli(
+            cli,
+            [
+                "--threads",
+                str(threads),
+                "batch",
+                "--manifest",
+                str(manifest_path),
+                "--out",
+                str(out_dir),
+                "--json",
+            ],
+            timeout_s=300,
+        )
+        wall_s = max(time.perf_counter() - t0, 1e-6)
+        bj = res["json"] or {}
+        succeeded = int(bj.get("succeeded", 0))
+        m_sha = bj.get("manifest_sha256")
+        if isinstance(m_sha, str) and m_sha:
+            manifest_hashes.add(m_sha)
+        if t1_wall_s is None:
+            t1_wall_s = wall_s
+        speedup = round(t1_wall_s / wall_s, 3)
+        efficiency_pct = round((speedup / threads) * 100.0, 2)
+        fps = round(len(cohort_files) / wall_s, 2)
+        scaling_rows.append(
+            {
+                "threads": threads,
+                "cohort_size": len(cohort_files),
+                "succeeded": succeeded,
+                "exit_code": res["exit"],
+                "wall_s": round(wall_s, 3),
+                "files_per_sec": fps,
+                "speedup_vs_1t": speedup,
+                "efficiency_pct": efficiency_pct,
+                "manifest_sha256": m_sha,
+                "panic": res["panic"],
+            }
+        )
+
+    all_ok = all(r["exit_code"] == 0 and r["succeeded"] == len(cohort_files) and not r["panic"] for r in scaling_rows)
+    deterministic_sha = len(manifest_hashes) == 1
+    max_speedup = max((r["speedup_vs_1t"] for r in scaling_rows), default=1.0)
+    scaling_ok = all_ok and deterministic_sha and (max_speedup >= 1.5 if len(thread_levels) >= 3 else True)
+
+    checks = [
+        _record(
+            "perf_rayon_multicore_scaling",
+            "multicore_scaling",
+            scaling_ok,
+            {
+                "cohort_size": len(cohort_files),
+                "real_public_files": real_count,
+                "synthetic_supplement_files": len(cohort_files) - real_count,
+                "thread_levels": thread_levels,
+                "max_speedup": max_speedup,
+                "max_files_per_sec": max((r["files_per_sec"] for r in scaling_rows), default=0.0),
+                "deterministic_manifest_sha256": deterministic_sha,
+                "unique_manifest_hashes": len(manifest_hashes),
+            },
+            tolerance="all succeeded, 0-bit identical manifest_sha256 across thread counts, speedup >= 1.5x",
+        )
+    ]
+    return {
+        "cohort_size": len(cohort_files),
+        "real_public_files": real_count,
+        "deterministic_manifest_sha256": deterministic_sha,
+        "rows": scaling_rows,
+    }, checks
+
+
+# ---------------------------------------------------------------------------
+# Section 2: Peak RSS & Memory Ceiling Enforcement
+# ---------------------------------------------------------------------------
+
+def _run_memory_and_wsi_profiler(cli: Path, cache: Path, work_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    profiles: list[dict[str, Any]] = []
+    checks: list[dict[str, Any]] = []
+
+    # 2A. Large 4K x 4K (4096x4096) 16-bit TIFF (~32 MB raw)
+    rng = np.random.default_rng(6201)
+    big4k = rng.integers(200, 1200, size=(4096, 4096), dtype=np.uint16)
+    big4k[1000:1400, 1000:1400] = 35000
+    big4k[2600:2900, 2200:2600] = 42000
+    p4k = work_dir / "perf_4k_u16.tif"
+    save_tiff_u16(p4k, big4k, um_per_px=0.325)
+    del big4k  # free Python array before launching subprocess
+
+    r4k_uncap = _run_with_peak_rss(cli, ["quantify", str(p4k), "--mode", "segment", "--json"], timeout_s=120)
+    r4k_cap = _run_with_peak_rss(cli, ["--max-memory-mb", "512", "quantify", str(p4k), "--mode", "segment", "--json"], timeout_s=120)
+    profiles.append(
+        {
+            "workload": "4096x4096_u16_tiff",
+            "file": p4k.name,
+            "file_mb": round(p4k.stat().st_size / (1024 * 1024), 2),
+            "unconstrained_ms": r4k_uncap["ms"],
+            "unconstrained_peak_rss_mb": r4k_uncap["peak_rss_mb"],
+            "capped_512mb_ms": r4k_cap["ms"],
+            "capped_512mb_peak_rss_mb": r4k_cap["peak_rss_mb"],
+            "exit_code": r4k_cap["exit"],
+        }
+    )
+    ok_4k = (
+        r4k_uncap["exit"] == 0
+        and r4k_cap["exit"] == 0
+        and not r4k_uncap["panic"]
+        and not r4k_cap["panic"]
+        and not r4k_cap["nan_or_inf"]
+    )
+    checks.append(
+        _record(
+            "perf_peak_rss_4k_u16_tiff",
+            "memory_ceiling",
+            ok_4k,
+            profiles[-1],
+            latency_ms=r4k_cap["ms"],
+        )
+    )
+
+    # 2B. Tight `--max-memory-mb 16` enforcement via `batch` MemoryBudgetGate on the 4K TIFF
+    # (4096*4096*2*4 = 128 MiB working set > 16 MiB cap -> must reject cleanly with failed_io=1, 0 panics)
+    tight_manifest = work_dir / "tight_mem_manifest.json"
+    tight_manifest.write_text(
+        json.dumps(
+            {
+                "cohort_id": "tight_mem_guard",
+                "items": [{"id": "big4k", "input": str(p4k), "mode": "segment", "run_audit": False}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_tight = _run_with_peak_rss(
+        cli,
+        [
+            "--max-memory-mb",
+            "16",
+            "batch",
+            "--manifest",
+            str(tight_manifest),
+            "--out",
+            str(work_dir / "tight_mem_out"),
+            "--json",
+        ],
+        timeout_s=60,
+    )
+    tj = r_tight["json"] or {}
+    item_err = ""
+    if isinstance(tj.get("results"), list) and tj["results"]:
+        item_err = str(tj["results"][0].get("error") or "")
+    ok_tight = (
+        not r_tight["panic"]
+        and r_tight["exit"] != 0
+        and (int(tj.get("failed_io", 0)) == 1 or "exceeds" in (item_err + r_tight["stderr"]).lower())
+    )
+    checks.append(
+        _record(
+            "perf_memory_ceiling_enforcement_16mb",
+            "memory_ceiling",
+            ok_tight,
+            {
+                "max_memory_mb": 16,
+                "exit_code": r_tight["exit"],
+                "failed_io": tj.get("failed_io"),
+                "peak_rss_mb": r_tight["peak_rss_mb"],
+                "error_message": (item_err or r_tight["stderr"])[:180],
+                "panic": r_tight["panic"],
+            },
+            tolerance="Clean MemoryBudgetGate rejection without OOM or panic",
+            latency_ms=r_tight["ms"],
+        )
+    )
+
+    # 2C. 3D Z-stack (`confocal-series.tif` if cached, else 256x256x25 generated 16-bit Z-stack)
+    z_cands = _find_cached_files(cache, (".tif", ".tiff"), hints=["confocal-series"], limit=1)
+    z_origin = "real_public_unmodified"
+    if z_cands:
+        z_path = z_cands[0]
+    else:
+        z_origin = "generated_3d_zstack"
+        z_path = work_dir / "perf_zstack_256x256x25.tif"
+        vol = np.full((25, 256, 256), 200, dtype=np.uint16)
+        vol[8:17, 90:166, 90:166] = 24000
+        save_tiff_u16(z_path, vol, um_per_px=0.25, dz_um=0.5, axes="ZYX")
+
+    r_z = _run_with_peak_rss(
+        cli,
+        ["--max-memory-mb", "1024", "v2", "--json", "objects3d", str(z_path)],
+        timeout_s=180,
+    )
+    profiles.append(
+        {
+            "workload": "3d_zstack_objects3d",
+            "file": z_path.name,
+            "data_origin": z_origin,
+            "file_mb": round(z_path.stat().st_size / (1024 * 1024), 2),
+            "ms": r_z["ms"],
+            "peak_rss_mb": r_z["peak_rss_mb"],
+            "exit_code": r_z["exit"],
+        }
+    )
+    checks.append(
+        _record(
+            "perf_peak_rss_3d_zstack",
+            "memory_ceiling",
+            r_z["exit"] == 0 and not r_z["panic"] and not r_z["nan_or_inf"],
+            profiles[-1],
+            latency_ms=r_z["ms"],
+            dataset=z_path.name,
+        )
+    )
+
+    # 2D. Large Aperio WSI streaming (`JP2K-33003-1.svs` preferred, else any cached `.svs`)
+    wsi_cands = _find_cached_files(cache, (".svs",), hints=["jp2k-33003-1"], limit=1) or _find_cached_files(cache, (".svs",), limit=1)
+    if wsi_cands:
+        wsi_p = wsi_cands[0]
+        r_wsi = _run_with_peak_rss(
+            cli,
+            ["--max-memory-mb", "1024", "quantify", str(wsi_p), "--mode", "histology", "--stain", "he", "--json"],
+            timeout_s=180,
+        )
+        profiles.append(
+            {
+                "workload": "aperio_wsi_streaming",
+                "file": wsi_p.name,
+                "data_origin": "real_public_unmodified",
+                "file_mb": round(wsi_p.stat().st_size / (1024 * 1024), 2),
+                "ms": r_wsi["ms"],
+                "peak_rss_mb": r_wsi["peak_rss_mb"],
+                "exit_code": r_wsi["exit"],
+            }
+        )
+        ok_wsi = (
+            r_wsi["exit"] == 0
+            and not r_wsi["panic"]
+            and not r_wsi["nan_or_inf"]
+            and (r_wsi["peak_rss_mb"] is None or r_wsi["peak_rss_mb"] < 1500.0)
+        )
+        checks.append(
+            _record(
+                "perf_wsi_streaming_peak_rss",
+                "memory_ceiling",
+                ok_wsi,
+                profiles[-1],
+                latency_ms=r_wsi["ms"],
+                dataset=wsi_p.name,
+            )
+        )
+    else:
+        checks.append(
+            _record(
+                "perf_wsi_streaming_peak_rss",
+                "memory_ceiling",
+                True,
+                {"skipped": True, "reason": "no cached .svs WSI in cache"},
+                note="Skipped: no cached .svs WSI found yet",
+            )
+        )
+
+    return profiles, checks
+
+
+# ---------------------------------------------------------------------------
+# Section 3: Per-Domain Latency Distribution (`p50`, `p95`, `p99`, `max`)
+# ---------------------------------------------------------------------------
+
+def _run_domain_latency_profiler(cli: Path, work_dir: Path, quick: bool = False) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Profile latency across sniff, audit, quantify modes, v2 engines, and scan-manuscript."""
+    lat_dir = work_dir / "latency_fixtures"
+    lat_dir.mkdir(exist_ok=True)
+
+    # Create compact deterministic test inputs for domains that take files/JSON
+    rng = np.random.default_rng(6301)
+    gray_tif = save_tiff_u16(lat_dir / "gray128.tif", rng.integers(100, 12000, size=(128, 128), dtype=np.uint16), um_per_px=0.25)
+    rgb_arr = np.full((128, 128, 3), 230, dtype=np.uint8)
+    rgb_arr[30:90, 30:90] = [130, 80, 60]
+    rgb_tif = save_tiff_u8(lat_dir / "rgb128.tif", rgb_arr, um_per_px=0.5)
+    vol_tif = save_tiff_u16(lat_dir / "vol3d.tif", rng.integers(50, 8000, size=(8, 64, 64), dtype=np.uint16), um_per_px=0.25, dz_um=0.5, axes="ZYX")
+    # Pair of panels for scan-manuscript
+    ms_pair = lat_dir / "ms_pair"
+    ms_pair.mkdir()
+    save_tiff_u8(ms_pair / "a.tif", rng.integers(20, 220, size=(128, 128), dtype=np.uint8))
+    save_tiff_u8(ms_pair / "b.tif", rng.integers(20, 220, size=(128, 128), dtype=np.uint8))
+    # FRAP trace JSON
+    frap_p = lat_dir / "frap.json"
+    t = np.arange(0, 30, dtype=np.float64)
+    y = np.where(t < 3, 1000.0, 200.0 + 700.0 * (1.0 - np.exp(-0.15 * np.maximum(t - 3.0, 0.0))))
+    frap_p.write_text(json.dumps({"time_s": t.tolist(), "bleach": y.tolist()}))
+    # SMLM locs JSON
+    smlm_p = lat_dir / "smlm.json"
+    locs = [{"x_nm": float(100 + rng.normal(0, 10)), "y_nm": float(100 + rng.normal(0, 10))} for _ in range(40)]
+    smlm_p.write_text(json.dumps(locs))
+    # Brush samples JSON
+    samp_p = lat_dir / "samples.json"
+    samps = [{"x": i, "y": 10, "class_id": 1} for i in range(10, 40)] + [{"x": i, "y": 60, "class_id": 2} for i in range(10, 40)]
+    samp_p.write_text(json.dumps(samps))
+
+    workloads: list[tuple[str, str, list[str]]] = [
+        ("sniff", "sniff_tiff", ["sniff", str(gray_tif), "--json"]),
+        ("audit", "audit_fixture_blot", ["audit", "western_blot_dilution_v1", "--allow-flagged", "--json"]),
+        ("quantify", "quantify_blot", ["quantify", "western_blot_dilution_v1", "--mode", "blot", "--json"]),
+        ("quantify", "quantify_coloc", ["quantify", "confocal_4ch_3d_v1", "--mode", "coloc", "--json"]),
+        ("quantify", "quantify_segment", ["quantify", str(gray_tif), "--mode", "segment", "--json"]),
+        ("quantify", "quantify_spatial", ["quantify", "multiplex_12plex_roi_v1", "--mode", "spatial", "--json"]),
+        ("quantify", "quantify_histology", ["quantify", str(rgb_tif), "--mode", "histology", "--stain", "hdab", "--json"]),
+        ("quantify", "quantify_colony", ["quantify", "assays_colony_wound_v1", "--mode", "colony", "--json"]),
+        ("quantify", "quantify_spheroid", ["quantify", str(gray_tif), "--mode", "spheroid", "--json"]),
+        ("quantify", "quantify_wound", ["quantify", "assays_colony_wound_v1", "--mode", "wound", "--json"]),
+        ("v2_engines", "v2_deconv_2d", ["v2", "--json", "deconv", str(gray_tif), "--iterations", "5"]),
+        ("v2_engines", "v2_objects3d", ["v2", "--json", "objects3d", str(vol_tif)]),
+        ("v2_engines", "v2_vesselness", ["v2", "--json", "vesselness", str(gray_tif)]),
+        ("v2_engines", "v2_classify_pixels", ["v2", "--json", "classify-pixels", str(gray_tif), "--samples", str(samp_p), "--params", json.dumps({"n_trees": 16})]),
+        ("v2_engines", "v2_fish", ["v2", "--json", "fish", str(gray_tif)]),
+        ("v2_engines", "v2_comet", ["v2", "--json", "comet", str(gray_tif)]),
+        ("v2_engines", "v2_frap", ["v2", "--json", "frap", "--traces", str(frap_p)]),
+        ("v2_engines", "v2_pathology_ihc", ["v2", "--json", "pathology", "--assay", "ihc", "--input", str(rgb_tif), "--params", json.dumps({"mode": "ki67"})]),
+        ("v2_engines", "v2_em_fft", ["v2", "--json", "em", "--assay", "fft-dspacing", str(gray_tif), "--params", json.dumps({"nm_per_px": 0.1})]),
+        ("v2_engines", "v2_preclinical_microct", ["v2", "--json", "preclinical", "--assay", "micro-ct", str(vol_tif)]),
+        ("v2_engines", "v2_biophysics_dbscan", ["v2", "--json", "biophysics", "--assay", "smlm-dbscan", "--data", str(smlm_p)]),
+        (
+            "v2_engines",
+            "v2_tumor_margin_bands",
+            [
+                "v2", "--json", "tumor-margin-bands", str(gray_tif),
+                "--polygon", json.dumps([[30, 30], [90, 30], [90, 90], [30, 90]]),
+                "--edges", json.dumps([-10, 0, 10]),
+                "--cells", json.dumps([{"x_px": 50, "y_px": 50, "phenotype": "CD8+"}]),
+            ],
+        ),
+        ("v2_engines", "v2_smart_wand", ["v2", "--json", "smart-wand", str(gray_tif), "--seeds", "[[64,64]]"]),
+        ("scan_manuscript", "scan_manuscript_pair", ["scan-manuscript", "--json", str(ms_pair)]),
+    ]
+
+    repeats = 1 if quick else 3
+    per_domain_ms: dict[str, list[float]] = {}
+    all_runs: list[dict[str, Any]] = []
+    failures = 0
+
+    for domain, name, args in workloads:
+        run_ms: list[float] = []
+        last_exit = 0
+        any_panic = False
+        any_nan = False
+        for _ in range(repeats):
+            res = run_cli(cli, args, timeout_s=120)
+            run_ms.append(res["ms"])
+            last_exit = res["exit"]
+            any_panic = any_panic or res["panic"]
+            any_nan = any_nan or res["nan_or_inf"]
+        per_domain_ms.setdefault(domain, []).extend(run_ms)
+        ok_w = last_exit == 0 and not any_panic and not any_nan
+        if not ok_w:
+            failures += 1
+        all_runs.append(
+            {
+                "domain": domain,
+                "workflow": name,
+                "repeats": repeats,
+                "p50_ms": percentile(run_ms, 50),
+                "max_ms": round(max(run_ms), 2),
+                "exit_code": last_exit,
+                "passed": ok_w,
+            }
+        )
+
+    all_latencies = [v for vals in per_domain_ms.values() for v in vals]
+    domain_stats: dict[str, Any] = {}
+    for dom, vals in sorted(per_domain_ms.items()):
+        domain_stats[dom] = {
+            "n_samples": len(vals),
+            "p50_ms": percentile(vals, 50),
+            "p95_ms": percentile(vals, 95),
+            "p99_ms": percentile(vals, 99),
+            "max_ms": round(max(vals), 2) if vals else None,
+            "mean_ms": round(statistics.mean(vals), 2) if vals else None,
+        }
+    overall_stats = {
+        "n_samples": len(all_latencies),
+        "p50_ms": percentile(all_latencies, 50),
+        "p95_ms": percentile(all_latencies, 95),
+        "p99_ms": percentile(all_latencies, 99),
+        "max_ms": round(max(all_latencies), 2) if all_latencies else None,
+        "mean_ms": round(statistics.mean(all_latencies), 2) if all_latencies else None,
+        "failed_workflows": failures,
+    }
+
+    checks = [
+        _record(
+            "perf_per_domain_latency_distribution",
+            "latency_distribution",
+            failures == 0,
+            overall_stats,
+            tolerance="0 failed workflows across all core CLI domains",
+        )
+    ]
+    return {
+        "overall": overall_stats,
+        "by_domain": domain_stats,
+        "workflows": all_runs,
+    }, checks
+
+
+# ---------------------------------------------------------------------------
+# Pillar 6 Runner
+# ---------------------------------------------------------------------------
+
+def run_pillar6(cli: Path, cache: Path, out_path: Path, quick: bool = False) -> dict[str, Any]:
+    """Run the complete Pillar 6 scale, throughput, memory-ceiling & latency profiling suite."""
+    t0 = time.perf_counter()
+    checks: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="pixelogy_vv_p6_") as tmp:
+        work_dir = Path(tmp)
+        print(f"[Pillar 6] Running Performance, Scaling & Memory-Ceiling Profiler (quick={quick}) ...", flush=True)
+
+        scaling_data, scaling_checks = _run_multicore_scaling(cli, cache, work_dir, quick=quick)
+        checks.extend(scaling_checks)
+
+        mem_profiles, mem_checks = _run_memory_and_wsi_profiler(cli, cache, work_dir)
+        checks.extend(mem_checks)
+
+        latency_data, latency_checks = _run_domain_latency_profiler(cli, work_dir, quick=quick)
+        checks.extend(latency_checks)
+
+    wall_s = round(time.perf_counter() - t0, 2)
+    passed = [c for c in checks if c["passed"]]
+    failed = [c for c in checks if not c["passed"]]
+
+    for c in checks:
+        tag = "PASS" if c["passed"] else "FAIL"
+        print(f"  [{tag}] {c['id']:44s} ({c['section']})", flush=True)
+
+    verdict: dict[str, Any] = {
+        "pillar": "pillar6_performance",
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "cli_binary": str(cli),
+        "cache_dir": str(cache),
+        "quick_mode": quick,
+        "wall_seconds": wall_s,
+        "host_cpus": os.cpu_count(),
+        "summary": {
+            "total_checks": len(checks),
+            "passed": len(passed),
+            "failed": len(failed),
+            "pass_rate_pct": round(len(passed) / max(len(checks), 1) * 100.0, 2),
+            "max_batch_speedup": max((r["speedup_vs_1t"] for r in scaling_data["rows"]), default=1.0),
+            "max_batch_files_per_sec": max((r["files_per_sec"] for r in scaling_data["rows"]), default=0.0),
+            "deterministic_batch_sha256": scaling_data["deterministic_manifest_sha256"],
+            "overall_latency_p50_ms": latency_data["overall"]["p50_ms"],
+            "overall_latency_p95_ms": latency_data["overall"]["p95_ms"],
+            "overall_latency_p99_ms": latency_data["overall"]["p99_ms"],
+            "overall_latency_max_ms": latency_data["overall"]["max_ms"],
+        },
+        "multicore_scaling": scaling_data,
+        "memory_and_wsi_profiles": mem_profiles,
+        "latency_distribution": latency_data,
+        "checks": checks,
+    }
+    write_verdict(out_path, verdict)
+    print(
+        f"[Pillar 6] Done in {wall_s}s: {len(passed)}/{len(checks)} passed "
+        f"(max speedup={verdict['summary']['max_batch_speedup']}x, "
+        f"p50={verdict['summary']['overall_latency_p50_ms']}ms, "
+        f"p95={verdict['summary']['overall_latency_p95_ms']}ms) -> {out_path}",
+        flush=True,
+    )
+    return verdict
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Pixelogy V&V Pillar 6: Scale, Multi-Core Scaling, Memory Ceiling & Latency Profiler"
+    )
+    parser.add_argument("--cli", type=str, default=None, help="Path to pixelogy-hpc binary")
+    parser.add_argument("--cache", type=Path, default=DEFAULT_CACHE, help="Dataset cache directory")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=DEFAULT_VERDICTS / "pillar6_performance.json",
+        help="Output verdict JSON path",
+    )
+    parser.add_argument("--quick", action="store_true", help="Fast smoke subset mode")
+    args = parser.parse_args()
+
+    cli = resolve_cli(args.cli)
+    verdict = run_pillar6(cli, args.cache, args.out, quick=args.quick)
+    return 0 if verdict["summary"]["failed"] == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

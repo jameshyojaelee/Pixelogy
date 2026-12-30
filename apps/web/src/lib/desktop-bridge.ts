@@ -147,6 +147,7 @@ export const PIXELOGY_PICK_EXTENSIONS = [
   'jpg',
   'jpeg',
   'gif',
+  'bmp',
   'avi',
   'mp4',
   'webm',
