@@ -48,6 +48,8 @@ import { isOsiMobileHost } from '../lib/desktop-bridge'
 import {
   PIXELOGY_DOWNLOAD_PAGE_URL,
   PIXELOGY_RELEASES_PAGE_URL,
+  installSignedDesktopUpdate,
+  isPixelogyTauriDesktop,
   isUpdateDismissed,
   sanitizeReleaseUrl,
 } from '../lib/updateChecker'
@@ -215,15 +217,37 @@ export function Header({ u }: { u: Studio }) {
                 <strong>Pixelogy v{release.version} available</strong>
                 {release.notes && <small>{release.notes.slice(0, 180)}</small>}
                 <div className="update-popover-actions">
-                  <a
-                    className="update-action-primary"
-                    href={downloadHref}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={() => setUpdateMenuOpen(false)}
-                  >
-                    <Download size={12} /> Download update
-                  </a>
+                  {isPixelogyTauriDesktop() ? (
+                    <button
+                      type="button"
+                      className="update-action-primary"
+                      onClick={() => {
+                        void installSignedDesktopUpdate()
+                          .then((outcome) => {
+                            if (outcome === 'fallback') {
+                              window.open(downloadHref, '_blank', 'noopener,noreferrer')
+                            }
+                            setUpdateMenuOpen(false)
+                          })
+                          .catch(() => {
+                            window.open(downloadHref, '_blank', 'noopener,noreferrer')
+                            setUpdateMenuOpen(false)
+                          })
+                      }}
+                    >
+                      <Download size={12} /> Install &amp; Restart (Signed)
+                    </button>
+                  ) : (
+                    <a
+                      className="update-action-primary"
+                      href={downloadHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => setUpdateMenuOpen(false)}
+                    >
+                      <Download size={12} /> Download update
+                    </a>
+                  )}
                   <a
                     className="update-action-secondary"
                     href={notesHref}
