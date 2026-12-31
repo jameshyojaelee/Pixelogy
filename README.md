@@ -30,23 +30,23 @@
 | Mode | Examples |
 | :--- | :--- |
 | Blots and gels | Western blots with total protein normalization, DNA/RNA gels, EMSA, 2D gels, TLC plates |
-| Fluorescence and 3D | Z-stacks, colocalization, deconvolution, 3D segmentation, FRAP, FISH spots, FLIM |
-| Spatial imaging | Multiplex IF gating, neighborhood and tumor-margin distance bands, cell phenotyping with spatial-gap holdout, trainable pixel classifier, your own ONNX models |
-| Histology | H-DAB and custom stains, whole slides, Ki-67, HER2, ER/PR, PD-L1, fibrosis stains, stereology, patch embeddings, morphology search, slide Attention-MIL, serial-section alignment, smart tissue wand |
+| Fluorescence and 3D | Z-stacks, colocalization, deconvolution, 3D segmentation, FRAP, FISH spots *(RUO)*, FLIM |
+| Spatial imaging | Multiplex IF gating, neighborhood and tumor-margin distance bands *(RUO)*, cell phenotyping with spatial-gap holdout *(RUO)*, trainable pixel classifier, your own ONNX models |
+| Histology *(RUO)* | H-DAB, H&E, and custom stains, whole slides, IHC scoring (`Ki-67`, `HER2`, `ER/PR`, `PD-L1`) *(RUO)*, fibrosis stains *(RUO)*, stereology *(RUO)*, patch embeddings, morphology search *(RUO)*, slide Attention-MIL *(RUO)*, serial-section alignment, smart tissue wand |
 | Plates and microbiology | Colonies, scratch wounds, plaques, disk diffusion, ELISPOT, hemocytometer counts, organoids |
 | Live imaging and behavior | Calcium and FRET traces, cell tracking, beat kinetics, arena tracking, sperm motility |
-| Morphology and EM | Neurites and spines, comet assay, micronuclei, mitochondria, myelin g-ratio, roots, droplets |
-| Preclinical and figure checks | IVIS, micro-CT, tumor volume, manuscript duplication scanner |
+| Morphology and EM | Neurites and spines, comet assay, micronuclei *(RUO)*, mitochondria, myelin g-ratio, roots, droplets |
+| Preclinical *(RUO)* and figure checks | `IVIS` *(RUO)*, `micro-CT` *(RUO)*, 3D `tumor volume` *(RUO)*; local manuscript duplication and blot-splice scanner |
 
 Changing brightness or contrast only affects the display, never the measurements.
 
-The manuscript scanner looks for panels that were reused, rotated, flipped, or cropped across a folder of figures, and for blot splices. It runs locally, so unpublished figures stay with you. Use `--no-splice` for JPEG and GIF files because compression can trigger false splice hits.
+The manuscript scanner checks both **folders of separate figure panels** and **single multi-panel composite figures** locally (no cloud upload) for reused, $90^\circ/180^\circ/270^\circ$-rotated, flipped, rescaled, contrast-shifted, or partially cropped regions, plus 1D blot-splice seams (covers all 8 orthogonal dihedral symmetries, not arbitrary non-$90^\circ$ free-angle rotations; pass `--no-splice` on abutting non-blot composites or lossy JPEG/GIF figures).
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/studio-real-histology-hdab.png" alt="H-DAB stain separation on a histology image in Pixelogy light mode" width="100%" /><br/>
-      <sub>H-DAB stain separation and IHC scoring</sub>
+      <img src="docs/screenshots/studio-real-histology-hdab.png" alt="H-DAB stain separation on a histology image in Pixelogy light mode (Research Use Only)" width="100%" /><br/>
+      <sub>H-DAB stain separation and IHC scoring (RUO)</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/screenshots/studio-dark-confocal.png" alt="Four-channel confocal Z-stack in Pixelogy dark mode" width="100%" /><br/>
@@ -57,14 +57,22 @@ The manuscript scanner looks for panels that were reused, rotated, flipped, or c
 
 ## Files and exports
 
-Pixelogy opens TIFF, OME-TIFF, OME-Zarr, `.czi`, `.nd2`, `.lif`, `.scn`, `.lsm`, `.svs`, `.ndpi`, `.mrxs`, `.qptiff`, `.gel`, LI-COR (`.tif`/`.zip`), `.oir`, `.vsi`, `.oib`, DICOM, NIfTI, and AVI. The `.czi`, `.nd2`, and `.lif` readers have been verified on 13 published Zenodo microscopy records (21 real instrument files via Issue #7). The `.qptiff`, `.gel`, LI-COR, OME-Zarr, AVI, `.scn`, `.lsm`, `.ndpi`, `.mrxs`, `.oir`, `.vsi`, and `.oib` readers have only been tested on synthetic files until validated on real vendor captures, so compare your first few images with the vendor software.
+Pixelogy includes 31 binary format codecs (`22` Tier-1 native, `8` Tier-2 native, `1` Tier-3 external bridge): TIFF, BigTIFF, OME-TIFF, OME-Zarr (v0.4/v0.5), ImageJ TIFF, PNG, JPEG, GIF, Windows `.bmp`, `.czi`, `.lsm`, `.nd2`, `.lif`, Bio-Rad `.scn`, `.svs`, `.ndpi`, `.mrxs`, `.qptiff`, `.gel`, LI-COR (`.tif`/`.zip`), `.oir`, `.vsi`/`.ets`, `.oib`, DICOM, NIfTI, and AVI, plus Leica `.scn` WSI (`bioformats2raw` bridge). Across our cached public bio-imaging audit, **`366 / 368` real instrument and benchmark files decode cleanly** (`0` unexpected errors, `0` panics); `2` proprietary Olympus FluoView `REF_LSM0` `.oir` captures return structured `exit 3` (`ExternalBridgeRequired`) recommending 16-bit OME-TIFF export or `bioformats2raw`. Cytiva `.gel`, LI-COR (`.tif`/`.zip`), Bio-Rad `.scn`, `.oib`, OME-Zarr v0.5, standalone >4 GB BigTIFF, and uncached `.ndpi`/`.mrxs` slides remain synthetic- or oracle-verified rather than tested on cached vendor captures.
 
-It reads and writes Fiji `.roi`/`.zip` and QuPath `.geojson` regions, and has a Fiji keyboard preset. Each analysis is saved as a recipe you can rerun or export as a Python (`scikit-image`) or ImageJ `.ijm` script. Blots can be exported as uncropped source-data files for journal submission.
+It reads and writes Fiji `.roi`/`.zip` and QuPath `.geojson` regions, includes a Fiji keyboard preset, exports reproducible Python (`scikit-image`) or ImageJ `.ijm` scripts, and saves uncropped source-data files for journal submission.
 
-On 23,617 nuclei from the public BBBC039 set, Pixelogy's counts correlate with the ground truth at r = 0.9491. The [verification report](docs/PUBLIC_DATASET_VERIFICATION.md) lists every public dataset and result.
+## Benchmarks
+
+Evaluated with default CLI flags and zero bundled ML weights across strictly permissive public ground-truth datasets (`BBBC039v1`, `BBBC038v1`, `BBBC024`, DeepLIIF Ki-67 *(RUO)*, ADEL HER2 *(RUO)*, and multi-modality forensics suites). For dense or mixed-stain histology requiring higher instance precision, Pixelogy also supports opt-in local **BYO-ONNX** deep learning (`tract-onnx`) or external `--mask` inputs; full per-dataset tables, `T1a` vs. `T1b` scope boundaries, and known limits are in the [public dataset verification report](docs/PUBLIC_DATASET_VERIFICATION.md) and [31-codec × 14-domain validation matrix](docs/VALIDATION_MATRIX.md).
 
 <p align="center">
-  <img src="docs/benchmarks/ground-truth-nuclei-accuracy.png" alt="Pixelogy nuclear count accuracy against ground truth on Broad BBBC039v1 (r = 0.9491) and BBBC038v1 (r = 0.9168)" width="100%" />
+  <img src="docs/benchmarks/pixelogy-accuracy-benchmarks.png" alt="Pixelogy 2D and 3D nuclear segmentation accuracy, DeepLIIF Ki-67 IHC MAE, and ADEL HER2 418-slide grading benchmarks" width="100%" /><br/>
+  <sub>2D/3D nuclear segmentation accuracy (zero bundled ML), DeepLIIF Ki-67 IHC error (RUO), and ADEL HER2 grading across 418 slides (RUO).</sub>
+</p>
+
+<p align="center">
+  <img src="docs/benchmarks/pixelogy-forensics-and-speed.png" alt="Pixelogy manuscript forensics false-positive rate, duplicate and splice recall, and single-thread CPU latency across 2D, scanner, and 3D workloads" width="100%" /><br/>
+  <sub>Local manuscript forensics false-positive rates, duplicate/splice recall, and single-thread CPU latency &amp; peak RAM vs. previous builds and reference tools.</sub>
 </p>
 
 ## CLI and AI agents
@@ -79,14 +87,17 @@ npm install && npm run build && npm link -w @pixelogy/cli -w @pixelogy/mcp-serve
 pixelogy install-agent --host all --dry-run && pixelogy install-agent --host all
 ```
 
-`pixelogy-hpc` is a separate binary for clusters and scripts, included in the [Linux command-line build](https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/pixelogy-hpc-linux-x64.tar.gz):
+`pixelogy-hpc` is a zero-GUI binary for workstations, Slurm clusters, and scripts, included in the [Linux command-line build](https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/pixelogy-hpc-linux-x64.tar.gz) (or built locally via `cargo build --release -p pixelogy-cli`):
 
 ```bash
-# Scan a folder of figure panels (exit code 4 if duplicates or splices are found)
-pixelogy-hpc scan-manuscript ./manuscript_panels/ --json
+pixelogy-hpc quantify ./nuclei_16bit.tif --mode segment --json                                      # 2D fluorescence nuclei
+pixelogy-hpc quantify ./biopsy_he.tif --mode histology --stain he --json                            # Brightfield H&E deconvolution
+pixelogy-hpc v2 pathology --assay ihc --input ./ki67_tile.png --params '{"mode":"ki67"}' --json     # Ki-67 IHC (RUO; add --mask for external/BYO-ONNX labels)
+pixelogy-hpc v2 objects3d ./confocal_zstack.tif --json                                              # 3D volumetric segmentation & morphometry
+pixelogy-hpc scan-manuscript ./manuscript_panels/ --json                                            # Local manuscript scanner (exit 4 on dup/splice; add --no-splice for abutting/JPEG)
 ```
 
-Image analysis runs locally. If you connect a cloud assistant, it receives the results and any image previews you allow. For unpublished or clinical images, the `metrics_only` privacy setting blocks previews. The [user guide](docs/USER_GUIDE.md) explains the settings, and the [ONNX guide](docs/BYO_ONNX_EXPORT_GUIDE.md) covers adding segmentation models.
+**Privacy & network transparency:** **Zero image data, file paths, pixel statistics, or personal identifiers ever leave your device** during local analysis. If you explicitly connect a cloud AI assistant, the default `metrics_only` privacy tier blocks all image previews and scrubs PHI tags (`open` allows downsampled previews to your chosen host; `airgapped` blocks all non-loopback traffic). The hosted Web Studio sends one anonymous, cookie-free `studio_open` session ping per tab session to `openscienceinfra.com/api/event` (and hosted GitHub Pages may enable cookie-free Cloudflare Web Analytics); Desktop update checks query the Ed25519-signed release manifest (`openscienceinfra.com/api/updates/pixelogy/latest.json`) with app version, OS, and CPU architecture only (disableable in Preferences and hard-blocked in Air-Gapped mode; `pixelogy-hpc` makes zero network calls). See the [user guide](docs/USER_GUIDE.md), [security policy](.github/SECURITY.md), and [BYO-ONNX guide](docs/BYO_ONNX_EXPORT_GUIDE.md).
 
 ## Development
 
@@ -107,6 +118,6 @@ This DOI covers all versions. To cite the exact version you used, take its DOI f
 
 ## License
 
-[MIT](LICENSE), with third-party and dataset credits in [NOTICE](NOTICE). Pixelogy is part of [Open Science Infra](https://openscienceinfra.com) and can pass data to [pStash](https://github.com/jameshyojaelee/pStash), [SigCurve](https://github.com/jameshyojaelee/SigCurve), [FlowCyto](https://github.com/jameshyojaelee/FlowCyto), and [FigSmith](https://github.com/jameshyojaelee/FigSmith).
+Clean-room Rust and TypeScript core licensed under [MIT](LICENSE) (`cargo-deny` enforced: zero GPL, LGPL, AGPL, or non-commercial `CC-BY-NC` dependencies or bundled model weights), built with standard permissive transitive crates (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, `SIL OFL-1.1`, plus five isolated file-level `MPL-2.0` upstream Tauri crates in the desktop shell) and linking standard OS shared libraries (`GTK3` / `WebKitGTK` / `Cairo`) on Linux desktop; full third-party and dataset credits are in [NOTICE](NOTICE). Pixelogy is part of [Open Science Infra](https://openscienceinfra.com) and can pass data to [pStash](https://github.com/jameshyojaelee/pStash), [SigCurve](https://github.com/jameshyojaelee/SigCurve), [FlowCyto](https://github.com/jameshyojaelee/FlowCyto), and [FigSmith](https://github.com/jameshyojaelee/FigSmith).
 
-<sub>For research use only, not for clinical diagnosis. This includes the pathology, cytogenetics, and preclinical modules. Product names are trademarks of their respective owners. Pixelogy is not affiliated with or endorsed by any commercial vendor.</sub>
+<sub>**Research Use Only (RUO):** Not for clinical diagnosis or patient management. This applies to all pathology/IHC (`Ki-67`, `HER2`, `ER/PR`, `PD-L1`, stereology, pathology AI), cytogenetics (`FISH`, micronucleus), and preclinical (`IVIS`, `micro-CT`, `tumor volume`) modules. Product names are trademarks of their respective owners. Pixelogy is not affiliated with or endorsed by any commercial vendor.</sub>

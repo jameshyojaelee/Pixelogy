@@ -1,11 +1,14 @@
 {
   "suite": "Pixelogy Comprehensive V&V Suite",
-  "version": "v0.2.4",
-  "cli_binary": "/scratch/jameslee/projects/Pixelogy-vv/target/release/pixelogy-hpc",
+  "version": "v0.2.5",
+  "cli_binary": "./target/release/pixelogy-hpc",
   "cli_version": "pixelogy-hpc 0.2.4",
-  "timestamp_utc": "2026-12-30T05:25:21.009639+00:00",
+  "timestamp_utc": "2026-12-31T08:57:46+00:00",
   "quick_mode": false,
   "pillars_requested": [
+    1,
+    2,
+    3,
     4,
     5,
     6
@@ -14,29 +17,29 @@
   "status": "FAIL",
   "totals": {
     "pillars_executed": 6,
-    "pillars_passed": 5,
-    "pillars_failed": 1,
-    "checks_total": 149,
-    "checks_passed": 143,
-    "checks_failed": 1,
-    "checks_skipped": 5,
+    "pillars_passed": 4,
+    "pillars_failed": 2,
+    "checks_total": 157,
+    "checks_passed": 149,
+    "checks_failed": 2,
+    "checks_skipped": 6,
     "domains_covered": 33,
     "codecs_covered": 22
   },
   "pillars": {
     "pillar4_adversarial_forensics": {
       "pillar_number": 4,
-      "status": "PASS",
-      "passed": true,
+      "status": "FAIL",
+      "passed": false,
       "counts": {
-        "total": 39,
-        "executed": 39,
-        "passed": 39,
-        "failed": 0,
+        "total": 44,
+        "executed": 44,
+        "passed": 43,
+        "failed": 1,
         "skipped": 0
       },
-      "elapsed_s": 106.85,
-      "verdict_file": "/scratch/jameslee/vv-pixelogy/verdicts/pillar4_adversarial_forensics.json"
+      "elapsed_s": 193.72,
+      "verdict_file": "verdicts/pillar4_adversarial_forensics.json"
     },
     "pillar5_cross_platform": {
       "pillar_number": 5,
@@ -49,8 +52,8 @@
         "failed": 0,
         "skipped": 0
       },
-      "elapsed_s": 105.2,
-      "verdict_file": "/scratch/jameslee/vv-pixelogy/verdicts/pillar5_cross_platform.json"
+      "elapsed_s": 239.07,
+      "verdict_file": "verdicts/pillar5_cross_platform.json"
     },
     "pillar6_performance": {
       "pillar_number": 6,
@@ -58,31 +61,30 @@
       "passed": true,
       "counts": {
         "total": 6,
-        "executed": 6,
-        "passed": 6,
+        "executed": 5,
+        "passed": 5,
         "failed": 0,
-        "skipped": 0
+        "skipped": 1
       },
-      "elapsed_s": 67.27,
-      "verdict_file": "/scratch/jameslee/vv-pixelogy/verdicts/pillar6_performance.json"
+      "elapsed_s": 0.0,
+      "verdict_file": "verdicts/pillar6_performance.json"
     },
     "pillar1_phantoms": {
-      "pillar_number": null,
+      "pillar_number": 1,
       "status": "PASS",
       "passed": true,
       "counts": {
-        "total": 53,
-        "executed": 53,
-        "passed": 53,
+        "total": 56,
+        "executed": 56,
+        "passed": 56,
         "failed": 0,
         "skipped": 0
       },
-      "elapsed_s": 5.74,
-      "verdict_file": "/scratch/jameslee/vv-pixelogy/verdicts/pillar1_phantoms.json",
-      "loaded_from_existing": true
+      "elapsed_s": 38.88,
+      "verdict_file": "verdicts/pillar1_phantoms.json"
     },
     "pillar2_oracles": {
-      "pillar_number": null,
+      "pillar_number": 2,
       "status": "PASS",
       "passed": true,
       "counts": {
@@ -92,9 +94,8 @@
         "failed": 0,
         "skipped": 5
       },
-      "elapsed_s": 71.35,
-      "verdict_file": "/scratch/jameslee/vv-pixelogy/verdicts/pillar2_oracles.json",
-      "loaded_from_existing": true
+      "elapsed_s": 242.17,
+      "verdict_file": "verdicts/pillar2_oracles.json"
     },
     "pillar3_real_datasets": {
       "pillar_number": null,
@@ -108,7 +109,7 @@
         "skipped": 0
       },
       "elapsed_s": 2882.04,
-      "verdict_file": "/scratch/jameslee/vv-pixelogy/verdicts/pillar3_real_datasets.json",
+      "verdict_file": "verdicts/pillar3_real_datasets.json",
       "loaded_from_existing": true
     }
   },
@@ -168,7 +169,7 @@
       ]
     },
     "D": {
-      "passed": 5,
+      "passed": 8,
       "failed": 0,
       "skipped": 0,
       "pass_rate_executed_pct": 100.0,
@@ -591,6 +592,6 @@
       ]
     }
   },
-  "verdicts_dir": "/scratch/jameslee/vv-pixelogy/verdicts",
-  "generated_at_utc": "2026-12-30T05:25:21.009825+00:00"
+  "verdicts_dir": "verdicts",
+  "generated_at_utc": "2026-12-31T08:57:46+00:00"
 }

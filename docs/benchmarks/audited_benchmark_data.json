@@ -1,0 +1,253 @@
+{
+  "schema_version": "pixelogy-audited-benchmarks-v1",
+  "generated_utc": "2026-12-31T08:58:00Z",
+  "segmentation_rows": [
+    {
+      "label": "BBBC039 fluo\n(n=200, AP@0.5)",
+      "before": 0.8076,
+      "after": 0.8618,
+      "after_label": "0.862",
+      "before_label": "0.808",
+      "before_dx": -0.024,
+      "after_dx": 0.024,
+      "after_dy": 0.22,
+      "after_va": "bottom",
+      "comparators": [
+        {
+          "short": "StarDist*",
+          "value": 0.85,
+          "marker": "D",
+          "color": "#D97706",
+          "label_dy": -0.25,
+          "label_dx": -0.06,
+          "label_ha": "right"
+        },
+        {
+          "short": "CP-SAM*",
+          "value": 0.87,
+          "marker": "s",
+          "color": "#7C3AED",
+          "label_dy": -0.25,
+          "label_dx": 0.04,
+          "label_ha": "left"
+        }
+      ]
+    },
+    {
+      "label": "BBBC038 train fluo\n(n=549, AP@0.5)",
+      "before": 0.7323,
+      "after": 0.7931,
+      "after_label": "0.793",
+      "before_label": "0.732"
+    },
+    {
+      "label": "BBBC038 test fluo\n(n=53, AP@0.5)",
+      "before": 0.5124,
+      "after": 0.6639,
+      "after_label": "0.664",
+      "before_label": "0.512"
+    },
+    {
+      "label": "BBBC038 H&E\n(n=121, AP@0.5)",
+      "before": 0.2196,
+      "after": 0.4907,
+      "after_label": "0.491",
+      "before_label": "0.220",
+      "after_dx": 0.024,
+      "after_dy": 0.22,
+      "after_va": "bottom",
+      "comparators": [
+        {
+          "short": "StarDist*",
+          "value": 0.47,
+          "marker": "D",
+          "color": "#D97706",
+          "label_dy": -0.26,
+          "label_dx": 0.0,
+          "label_ha": "center"
+        },
+        {
+          "short": "CP-SAM*",
+          "value": 0.77,
+          "marker": "s",
+          "color": "#7C3AED",
+          "label_dy": -0.26,
+          "label_dx": 0.0,
+          "label_ha": "center"
+        }
+      ]
+    },
+    {
+      "label": "BBBC024 3D LZW\n(c00 n=30, F1)",
+      "before": null,
+      "after": 0.9992,
+      "after_label": "0.999",
+      "after_dx": 0.024,
+      "comparators": [
+        {
+          "short": "skimage",
+          "value": 0.99,
+          "marker": "^",
+          "color": "#64748B",
+          "label_dy": -0.26,
+          "label_dx": -0.02,
+          "label_ha": "right"
+        }
+      ],
+      "row_note": {
+        "x": 0.04,
+        "dy": 0.0,
+        "text": "v0.2.4: 97/120 LZW decode fail",
+        "color": "#D94862",
+        "ha": "left"
+      }
+    }
+  ],
+  "ki67_xlim": 104,
+  "ki67_mae_rows": [
+    {
+      "label": "Pixelogy (v0.2.4)",
+      "mae_pp": 75.1,
+      "color": "#D94862",
+      "before": true
+    },
+    {
+      "label": "QuPath OD sum*",
+      "mae_pp": 19.0,
+      "color": "#64748B"
+    },
+    {
+      "label": "StarDist + brown*",
+      "mae_pp": 14.0,
+      "color": "#D97706"
+    },
+    {
+      "label": "Pixelogy OOS (n=91)",
+      "mae_pp": 7.7,
+      "color": "#009E73",
+      "note": "bladder/lung"
+    },
+    {
+      "label": "Pixelogy breast (n=451)",
+      "mae_pp": 4.9,
+      "color": "#0057E7",
+      "hero": true,
+      "note": "r=0.963"
+    }
+  ],
+  "her2_metrics": [
+    {
+      "label": "4-class Acc",
+      "before": 0.362,
+      "after": 0.696
+    },
+    {
+      "label": "Quad. Kappa",
+      "before": 0.553,
+      "after": 0.826
+    },
+    {
+      "label": "3+ Recall",
+      "before": 0.058,
+      "after": 0.825
+    },
+    {
+      "label": "Binary 3+ Acc",
+      "before": 0.767,
+      "after": 0.940
+    }
+  ],
+  "footnote_accuracy": "*External comparator values from independent public-benchmark reports on matching tasks; all other measurements run on identical local cohorts. Histology/IHC modules are RUO.",
+  "forensics_fpr_rows": [
+    {
+      "label": "3-panel 0 px gutter\n(n=30)",
+      "before_pct": 100.0,
+      "after_pct": 0.0
+    },
+    {
+      "label": "Multi-panel figures\n(n=60)",
+      "before_pct": 55.0,
+      "after_pct": 0.0
+    },
+    {
+      "label": "Adversarial controls\n(n=28)",
+      "before_pct": 41.4,
+      "after_pct": 0.0
+    },
+    {
+      "label": "Lossless negatives\n(n=120)",
+      "before_pct": 0.8,
+      "after_pct": 0.0
+    }
+  ],
+  "forensics_recall_rows": [
+    {
+      "label": "3-panel duplicates\n(n=56)",
+      "before_pct": 78.6,
+      "after_pct": 100.0
+    },
+    {
+      "label": "Multi-panel dup/splice\n(n=118)",
+      "before_pct": 68.6,
+      "after_pct": 94.1
+    },
+    {
+      "label": "Adversarial transforms\n(n=41)",
+      "before_pct": 56.1,
+      "after_pct": 90.2
+    }
+  ],
+  "speed_xmax": 1200.0,
+  "speed_rows": [
+    {
+      "label": "2D DSB2018\nPixelogy (new)",
+      "seconds": 0.101,
+      "color": "#0057E7",
+      "hero": true,
+      "note": "80 ms CPU"
+    },
+    {
+      "label": "2D DSB2018\nStarDist*",
+      "seconds": 0.20,
+      "color": "#D97706"
+    },
+    {
+      "label": "2D DSB2018\nCellpose-SAM*",
+      "seconds": 13.0,
+      "color": "#7C3AED"
+    },
+    {
+      "label": "Scanner 696x520\nPixelogy (new)",
+      "seconds": 6.35,
+      "color": "#0057E7",
+      "hero": true,
+      "group_gap_above": true
+    },
+    {
+      "label": "Scanner\nPixelogy (v0.2.4)",
+      "seconds": 68.42,
+      "color": "#D94862",
+      "note": "mean/case"
+    },
+    {
+      "label": "3D 58.8M vx\nPixelogy (new)",
+      "seconds": 10.47,
+      "rss_gb": 1.02,
+      "color": "#0057E7",
+      "hero": true,
+      "group_gap_above": true
+    },
+    {
+      "label": "3D 58.8M vx\nscikit-image",
+      "seconds": 38.65,
+      "rss_gb": 2.92,
+      "color": "#64748B"
+    },
+    {
+      "label": "3D 58.8M vx\nPixelogy (prev)",
+      "seconds": 102.75,
+      "color": "#D94862"
+    }
+  ],
+  "footnote_forensics_speed": "1 CPU thread per run (host loadavg 27-42 on 56-core node; 2D CPU median 80 ms, 3D CPU median 10.03 s). *StarDist & Cellpose-SAM from DSB2018 50-image reports; BBBC024 3D timed head-to-head."
+}

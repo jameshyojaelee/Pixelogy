@@ -191,7 +191,7 @@ class SpotiflowExportWrapper(torch.nn.Module):
 
     def forward(self, x: torch.Tensor):
         out = self.net(x)
-        prob = torch.sigmoid(out["heatmaps"][-1])
+        prob = torch.sigmoid(out["heatmaps"][0])  # index 0 is full-resolution [1, 1, H, W] matching flow
         flow = out["flow"]  # [1, 3, H, W] -> (s0, s1, s2)
         return prob, flow
 
@@ -345,10 +345,28 @@ python3 scripts/export_byo_onnx.py \
 
 ## Running Tier A Models from `pixelogy-hpc`
 
+Match the input image channel count to your exported model's `[1, C, H, W]` contract (`C = 3` RGB for brightfield H&E/IHC `instanseg-2d-brightfield-nuclei-onnx`; `C = 1` grayscale for `instanseg-2d-single-channel-nuclei-onnx`, `stardist-2d-versatile-fluo-onnx`, and `spotiflow-2d-*`):
+
 ```bash
+# 3-channel RGB brightfield H&E biopsy -> instanseg-2d-brightfield-nuclei-onnx ([1, 3, H, W])
 pixelogy-hpc --json models run \
   --model ./instanseg-2d-brightfield-nuclei-onnx.onnx \
   --manifest ./instanseg-2d-brightfield-nuclei-onnx.manifest.json \
   --task instanseg_2d \
+  --input ./he_biopsy_rgb.tif
+
+# 1-channel fluorescence DAPI field -> instanseg-2d-single-channel-nuclei-onnx ([1, 1, H, W])
+pixelogy-hpc --json models run \
+  --model ./instanseg-2d-single-channel-nuclei-onnx.onnx \
+  --manifest ./instanseg-2d-single-channel-nuclei-onnx.manifest.json \
+  --task instanseg_2d \
   --input ./dapi_field.tif
+
+# Equivalent V2 engine invocation via v2 onnx-run
+pixelogy-hpc v2 onnx-run \
+  --input ./he_biopsy_rgb.tif \
+  --model ./instanseg-2d-brightfield-nuclei-onnx.onnx \
+  --manifest ./instanseg-2d-brightfield-nuclei-onnx.manifest.json \
+  --mode instanseg2d \
+  --json
 ```
