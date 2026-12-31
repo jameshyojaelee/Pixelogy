@@ -2,6 +2,10 @@
 //! backed directly by `pixelogy-codecs` and `pixelogy-engine`.
 
 use crate::exit_codes::{CliError, EXIT_INTEGRITY_BLOCKER, EXIT_OK};
+use crate::models_cli::{
+    is_model_installed_locally, resolve_and_verify_model_for_assay, run_neural_nuclei_2d_tiled,
+    AnalysisEngine, OnnxBackendChoice,
+};
 use clap::ValueEnum;
 use pixelogy_codecs::types::{
     DecodedImage, DecodedImageSummary, DetectedFormat, ImagePlane, PixelBuffer,
@@ -128,6 +132,11 @@ pub struct QuantifyOptions {
     pub um_per_px: Option<f64>,
     pub allow_brightfield_segment: bool,
     pub polarity: Option<SegmentPolarity>,
+    pub engine: AnalysisEngine,
+    pub model: Option<String>,
+    pub models_dir: Option<PathBuf>,
+    pub backend: OnnxBackendChoice,
+    pub airgapped: bool,
 }
 
 /// Artifacts written alongside JSON metrics for mask/overlay visual QC.
@@ -1099,14 +1108,56 @@ pub fn run_quantification_and_optional_audit(
                     img.size_z
                 ));
             }
-            let mut seg_params = NucleiWatershedParams::default();
-            if let Some(min_a) = resolved_opts.min_nucleus_area_px {
-                seg_params.min_area_px = min_a;
-            }
-            if let Some(h_max) = resolved_opts.nuclei_h_maxima_h {
-                seg_params.h_maxima_h = h_max;
-            }
-            let (nuc_labels, nuc_count) = segment_nuclei_watershed(&gray, w, h, &seg_params)?;
+            let use_neural = match resolved_opts.engine {
+                AnalysisEngine::Neural | AnalysisEngine::Neural25d | AnalysisEngine::Neural3d => {
+                    true
+                }
+                AnalysisEngine::Auto => is_model_installed_locally(
+                    resolved_opts.model.as_deref(),
+                    "pixelogy-nuclei-2d-fluo",
+                    resolved_opts.models_dir.as_deref(),
+                ),
+                AnalysisEngine::Classical => false,
+            };
+            let (nuc_labels, nuc_count, engine_label, neural_meta) = if use_neural {
+                let loaded = resolve_and_verify_model_for_assay(
+                    resolved_opts.model.as_deref(),
+                    "pixelogy-nuclei-2d-fluo",
+                    resolved_opts.models_dir.as_deref(),
+                )?;
+                let gray_f32: Vec<f32> = gray.iter().map(|&v| v as f32).collect();
+                let neural_out = run_neural_nuclei_2d_tiled(
+                    &[gray_f32],
+                    w,
+                    h,
+                    &loaded,
+                    resolved_opts.backend,
+                    None,
+                    resolved_opts.min_nucleus_area_px,
+                )?;
+                let meta = serde_json::json!({
+                    "model_id": neural_out.verified.model_id,
+                    "model_sha256": neural_out.verified.sha256,
+                    "backend": neural_out.backend,
+                    "tile_count": neural_out.tile_count,
+                });
+                (
+                    neural_out.labels,
+                    neural_out.object_count as usize,
+                    "neural",
+                    Some(meta),
+                )
+            } else {
+                let mut seg_params = NucleiWatershedParams::default();
+                if let Some(min_a) = resolved_opts.min_nucleus_area_px {
+                    seg_params.min_area_px = min_a;
+                }
+                if let Some(h_max) = resolved_opts.nuclei_h_maxima_h {
+                    seg_params.h_maxima_h = h_max;
+                }
+                let (labels, count) = segment_nuclei_watershed(&gray, w, h, &seg_params)?;
+                (labels, count as usize, "classical", None)
+            };
             let (ring_scale, ring_unit) = match calibrated_um_per_px {
                 Some(um) => (um, "um"),
                 None => (1.0, "px"),
@@ -1137,6 +1188,7 @@ pub fn run_quantification_and_optional_audit(
                 }),
             };
             let mut m = serde_json::json!({
+                "engine": engine_label,
                 "width": w,
                 "height": h,
                 "size_z": img.size_z,
@@ -1156,6 +1208,11 @@ pub fn run_quantification_and_optional_audit(
                 "nuclei_mask_sha256": hash_bytes_sha256(&label_bytes),
                 "physical_metrics": physical_metrics,
             });
+            if let Some(nm) = neural_meta {
+                if let Some(obj) = m.as_object_mut() {
+                    obj.insert("neural".to_string(), nm);
+                }
+            }
             if !warnings.is_empty() {
                 if let Some(obj) = m.as_object_mut() {
                     obj.insert("warning".to_string(), serde_json::json!(warnings[0]));
@@ -1385,7 +1442,18 @@ pub fn run_quantification_and_optional_audit(
             if let Some(h_max) = resolved_opts.nuclei_h_maxima_h {
                 params.nuclei_h_maxima_h = h_max;
             }
-            let res = if p0.samples_per_pixel >= 3 {
+            let use_neural = match resolved_opts.engine {
+                AnalysisEngine::Neural | AnalysisEngine::Neural25d | AnalysisEngine::Neural3d => {
+                    true
+                }
+                AnalysisEngine::Auto => is_model_installed_locally(
+                    resolved_opts.model.as_deref(),
+                    "pixelogy-nuclei-2d-brightfield",
+                    resolved_opts.models_dir.as_deref(),
+                ),
+                AnalysisEngine::Classical => false,
+            };
+            let mut res = if p0.samples_per_pixel >= 3 {
                 let rgb = pixel_buffer_to_f64(&p0.pixels);
                 analyze_histology_interleaved_rgb(
                     &rgb,
@@ -1412,6 +1480,63 @@ pub fn run_quantification_and_optional_audit(
                 }
                 analyze_histology_rgb(r, g, b, wr, hr, &params)?
             };
+
+            let (engine_label, neural_meta) = if use_neural {
+                let loaded = resolve_and_verify_model_for_assay(
+                    resolved_opts.model.as_deref(),
+                    "pixelogy-nuclei-2d-brightfield",
+                    resolved_opts.models_dir.as_deref(),
+                )?;
+                let (rw, rh, ch_f32): (usize, usize, Vec<Vec<f32>>) = if p0.samples_per_pixel >= 3 {
+                    let spp = usize::from(p0.samples_per_pixel);
+                    let flat = pixel_buffer_to_f64(&p0.pixels);
+                    let n = w * h;
+                    let mut rv = Vec::with_capacity(n);
+                    let mut gv = Vec::with_capacity(n);
+                    let mut bv = Vec::with_capacity(n);
+                    for px in flat.chunks_exact(spp) {
+                        rv.push(px[0] as f32);
+                        gv.push(px[1] as f32);
+                        bv.push(px[2] as f32);
+                    }
+                    (w, h, vec![rv, gv, bv])
+                } else {
+                    let chs = extract_channel_planes_at(&img, 0, 0);
+                    let (_, wr, hr, ref rv) = chs[0];
+                    let (_, _, _, ref gv) = chs[1];
+                    let (_, _, _, ref bv) = chs[2];
+                    (
+                        wr,
+                        hr,
+                        vec![
+                            rv.iter().map(|&v| v as f32).collect(),
+                            gv.iter().map(|&v| v as f32).collect(),
+                            bv.iter().map(|&v| v as f32).collect(),
+                        ],
+                    )
+                };
+                let neural_out = run_neural_nuclei_2d_tiled(
+                    &ch_f32,
+                    rw,
+                    rh,
+                    &loaded,
+                    resolved_opts.backend,
+                    None,
+                    resolved_opts.min_nucleus_area_px,
+                )?;
+                res.nuclei_labels = neural_out.labels;
+                res.report.nuclei_count = neural_out.object_count as usize;
+                let meta = serde_json::json!({
+                    "model_id": neural_out.verified.model_id,
+                    "model_sha256": neural_out.verified.sha256,
+                    "backend": neural_out.backend,
+                    "tile_count": neural_out.tile_count,
+                });
+                ("neural", Some(meta))
+            } else {
+                ("classical", None)
+            };
+
             if let Some(prefix) = &resolved_opts.mask_output_prefix {
                 mask_artifacts = Some(write_mask_and_overlay(
                     prefix,
@@ -1422,8 +1547,24 @@ pub fn run_quantification_and_optional_audit(
                     res.report.height,
                 )?);
             }
+            let label_bytes: Vec<u8> = res
+                .nuclei_labels
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
             let mut val = serde_json::to_value(res.report)?;
             if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "engine".to_string(),
+                    serde_json::Value::String(engine_label.to_string()),
+                );
+                obj.insert(
+                    "nuclei_mask_sha256".to_string(),
+                    serde_json::Value::String(hash_bytes_sha256(&label_bytes)),
+                );
+                if let Some(nm) = neural_meta {
+                    obj.insert("neural".to_string(), nm);
+                }
                 obj.insert(
                     "calibration_source".to_string(),
                     serde_json::Value::String(calibration_source.clone()),

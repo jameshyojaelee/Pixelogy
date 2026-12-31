@@ -14,6 +14,7 @@ import { exportGated, features, gateColors, presets, tierColors, type Gate } fro
 import { openSource } from '../lib/data'
 import { Toggle } from './Shell'
 import { Slider, Range } from './Range'
+import { LinkedPlotPanel } from './LinkedPlotPanel'
 
 type Props = {v:Session}
 const fmt=(value:number)=>Number.isFinite(value)?String(Number(value.toPrecision(4))):'N/A'
@@ -357,6 +358,20 @@ export function FluorescenceControls({v}:Props){
     {s.autoGate&&<>
       <Segmentation v={v}/>
       {f?<small>Amber · N/C &gt; 1.5 in {f.enriched.size} of {f.valid} valid cells. Raw medians, nucleus / ring. CTCF uses {v.d.names[s.signal]} · {s.rois.some(r=>r.background)?'BG ROI mean':'image p10'} {fmt(f.bg)}.{v.scope?' Cells by centroid in ROI.':''}</small>:<small>Cell measurements unavailable.</small>}
+      {v.wasmSnap?.cellTable?.length ? (
+        <LinkedPlotPanel
+          v={v}
+          onSelectCell={(_id, cx, cy) =>
+            v.camera.current({
+              kind: 'Rectangle',
+              x: Math.max(0, cx - 32),
+              y: Math.max(0, cy - 32),
+              w: 64,
+              h: 64,
+            })
+          }
+        />
+      ) : null}
     </>}
     <div className="rule"/>
     <Toggle on={s.puncta} change={puncta=>change({puncta})}>Puncta overlay</Toggle>
@@ -566,6 +581,18 @@ export function SpatialControls({v}:Props){
     </div>}
     <div className="row">Ripley scope<div className="segment">{['All cells','Gated (+)'].map((name,i)=><button key={name} aria-pressed={s.gatedRipley===!!i} className={s.gatedRipley===!!i?'active':''} onClick={()=>change({gatedRipley:!!i})}>{name}</button>)}</div></div>
     {s.gatedRipley&&gate&&(effectivePositive ?? gate.positive).size<2&&<small>Ripley requires at least two positive cells.</small>}
+    <LinkedPlotPanel
+      v={v}
+      onSelectCell={(_id, cx, cy) =>
+        v.camera.current({
+          kind: 'Rectangle',
+          x: Math.max(0, cx - 32),
+          y: Math.max(0, cy - 32),
+          w: 64,
+          h: 64,
+        })
+      }
+    />
   </div>
 }
 

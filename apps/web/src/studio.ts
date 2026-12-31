@@ -51,6 +51,7 @@ import { useGates } from './lib/gates'
 import { laneSelection } from './lib/measure'
 import {
   RecipeV1Schema,
+  runExtractCellTableWasm,
   type ArenaFramePoint,
   type ArenaZone,
   type GundersenCountingFrame,
@@ -1061,6 +1062,7 @@ export function useSession(u: Studio, source: Dataset) {
   const [edited, setEdited] = useState(false)
   const [analysisRun, rerun] = useState(0)
   const [snapshot, setWasmSnap] = useState<WasmAnalysisSnapshot>()
+  const proofreadCellReqRef = useRef(0)
   const {wasmSnap,...gates}=useGates(d,s,snapshot)
   const [backend, setBackend] = useState('Initializing')
   const [createdAt] = useState(() => new Date().toISOString())
@@ -1368,12 +1370,106 @@ export function useSession(u: Studio, source: Dataset) {
     })
   }
 
+  const applyProofreadLabels = useCallback(
+    (nextLabels: Uint32Array, _editedCount: number) => {
+      const copyLabels = new Uint32Array(nextLabels)
+      const uniqueIds = new Set<number>()
+      for (let i = 0; i < copyLabels.length; i++) {
+        const id = copyLabels[i]!
+        if (id > 0) uniqueIds.add(id)
+      }
+      const objectCount = uniqueIds.size
+
+      setAdvancedOverlay((prev) =>
+        prev.onnxMask
+          ? {
+              ...prev,
+              onnxMask: {
+                ...prev.onnxMask,
+                labels: copyLabels,
+                objectCount,
+              },
+            }
+          : prev,
+      )
+
+      setWasmSnap((prev) => {
+        if (!prev) {
+          return {
+            computedBy: 'Rust WASM',
+            segmentation: {
+              nucleiLabels: copyLabels,
+              wholeCellLabels: copyLabels,
+              width: d.width,
+              height: d.height,
+              objectCount,
+              labelsSha256: '',
+            },
+          }
+        }
+        const next: WasmAnalysisSnapshot = { ...prev }
+        if (d.mode === modes[4] && s.spheroid) {
+          next.spheroidMask = copyLabels
+        } else if (d.mode === modes[4] && !s.manualColony && prev.colonyMask) {
+          next.colonyMask = copyLabels
+        } else if (d.mode === modes[3] && s.scoring === 'Nuclear' && prev.histology) {
+          next.histology = { ...prev.histology, nucleiLabels: copyLabels }
+        } else if (prev.segmentation) {
+          next.segmentation = {
+            ...prev.segmentation,
+            nucleiLabels: copyLabels,
+            wholeCellLabels: copyLabels,
+            objectCount,
+          }
+        } else {
+          next.segmentation = {
+            nucleiLabels: copyLabels,
+            wholeCellLabels: copyLabels,
+            width: d.width,
+            height: d.height,
+            objectCount,
+            labelsSha256: '',
+          }
+        }
+        return next
+      })
+
+      const ticket = ++proofreadCellReqRef.current
+      const slice = d.planes[s.z] ?? d.planes[0]
+      if (!slice || slice.length === 0) return
+      const pxUm = effectivePixelSize(d, s) ?? 1.0
+      void runExtractCellTableWasm({
+        nucLabels: copyLabels,
+        experimentId: 'unknown',
+        biologicalReplicateId: 'unknown',
+        technicalReplicateId: 'unknown',
+        wholeCellLabels: copyLabels,
+        width: d.width,
+        height: d.height,
+        pixelSizeUm: pxUm,
+        channels: d.names.slice(0, slice.length).map((name, idx) => ({
+          name,
+          data: slice[idx]!,
+        })),
+      })
+        .then((cellTable) => {
+          if (proofreadCellReqRef.current !== ticket) return
+          setWasmSnap((prev) => (prev ? { ...prev, cellTable } : prev))
+        })
+        .catch(() => {
+          // Optional WASM table extraction if WASM runtime not loaded
+        })
+    },
+    [d, s],
+  )
+
   return {
     source,
     d,
     s,
     u,
     wasmSnap,
+    applyProofreadLabels,
     ...gates,
     preprocessLabel: preprocessed?.label ?? null,
     applyPreprocess: (label: string, planes: Samples[][], timepoints?: Samples[][][]) =>

@@ -50,21 +50,33 @@ pub mod commands {
     };
     use crate::error::DesktopError;
     use crate::models::{
-        default_models_dir, default_runtimes_dir, install_onnx_model_from_file_in,
-        install_onnx_model_from_url_in, list_installed_onnx_models_in, list_onnx_runtimes_in,
-        remove_onnx_model_in, run_onnx_segmentation_in, InstalledOnnxModel, OnnxRuntimeDescriptor,
-        OnnxSegmentationRequest, OnnxSegmentationResponse,
+        default_models_dir, default_runtimes_dir, encode_sam2_plane_in,
+        import_bioimageio_package_in, inspect_spatial_omics_in, install_catalog_model_in,
+        install_onnx_model_from_file_in, install_onnx_model_from_url_in, install_ort_runtime_in,
+        list_installed_onnx_models_in, list_onnx_runtimes_in, open_pixelogy_study_in,
+        predict_sam2_prompt_in, query_spatial_omics_gene_in, remove_onnx_model_in,
+        run_onnx_3d_volume_in, run_onnx_segmentation_in, save_pixelogy_study_in,
+        BioImageIoImportResponse, DownloadCancelRegistry, InstalledOnnxModel, Onnx3dVolumeResponse,
+        OnnxDownloadProgressEvent, OnnxRuntimeDescriptor, OnnxSegmentationRequest,
+        OnnxSegmentationResponse, OpenStudyResponse, OrtRuntimeInstallResponse, Sam2EncodeReply,
+        ONNX_DOWNLOAD_PROGRESS_EVENT,
     };
     use crate::state::{AssetStore, LoadedAssetResponse};
     use crate::LastExportDir;
     use pixelogy_codecs::pyramid::PyramidLevelInfo;
+    use pixelogy_codecs::spatial_omics::SpatialGeneVector;
     use pixelogy_codecs::types::SniffResult;
     use pixelogy_engine::fixtures::FixtureDescriptor;
-    use pixelogy_engine::onnx::OnnxModelManifest;
+    use pixelogy_engine::onnx::{
+        OnnxModelManifest, Sam2MaskResult, Sam2PromptBox, Sam2PromptPoint,
+    };
+    use pixelogy_engine::study::StudyManifest;
+    use pixelogy_ort::OrtSessionPool;
     use serde::Serialize;
     use std::io::Read;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
+    use std::sync::Arc;
     use tauri::State;
 
     pub const OPENSCIENCEINFRA_UPDATES_URL: &str =
@@ -617,6 +629,231 @@ pub mod commands {
         .await
         .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
     }
+
+    #[tauri::command]
+    pub async fn install_catalog_model(
+        app: tauri::AppHandle,
+        privacy: State<'_, PrivacyState>,
+        cancels: State<'_, DownloadCancelRegistry>,
+        model_id: String,
+        url: String,
+        expected_sha256: String,
+        manifest_json: String,
+    ) -> Result<InstalledOnnxModel, DesktopError> {
+        use tauri::Emitter as _;
+        let server_tier = privacy.get()?;
+        let models_dir = default_models_dir()?;
+        let cancel_reg = cancels.inner().clone();
+        let cancel_flag = cancel_reg.register(&model_id);
+        let download_key = model_id.clone();
+        let app_handle = app.clone();
+        let on_progress: Arc<dyn Fn(OnnxDownloadProgressEvent) + Send + Sync> =
+            Arc::new(move |ev| {
+                let _ = app_handle.emit(ONNX_DOWNLOAD_PROGRESS_EVENT, ev);
+            });
+        let res = tauri::async_runtime::spawn_blocking(move || {
+            install_catalog_model_in(
+                &models_dir,
+                &model_id,
+                &url,
+                &expected_sha256,
+                &manifest_json,
+                server_tier,
+                Some(on_progress.as_ref()),
+                Some(cancel_flag.as_ref()),
+            )
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?;
+        cancel_reg.finish(&download_key);
+        res
+    }
+
+    #[tauri::command]
+    pub async fn remove_installed_model(model_id: String) -> Result<bool, DesktopError> {
+        let models_dir = default_models_dir()?;
+        tauri::async_runtime::spawn_blocking(move || remove_onnx_model_in(&models_dir, &model_id))
+            .await
+            .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub fn cancel_onnx_download(
+        cancels: State<'_, DownloadCancelRegistry>,
+        download_id: String,
+    ) -> bool {
+        cancels.cancel(&download_id)
+    }
+
+    #[tauri::command]
+    pub async fn install_ort_runtime(
+        app: tauri::AppHandle,
+        privacy: State<'_, PrivacyState>,
+        cancels: State<'_, DownloadCancelRegistry>,
+        url: String,
+        expected_sha256: String,
+    ) -> Result<OrtRuntimeInstallResponse, DesktopError> {
+        use tauri::Emitter as _;
+        let server_tier = privacy.get()?;
+        let runtimes_dir = default_runtimes_dir()?;
+        let cancel_reg = cancels.inner().clone();
+        let cancel_flag = cancel_reg.register("ort-runtime");
+        let app_handle = app.clone();
+        let on_progress: Arc<dyn Fn(OnnxDownloadProgressEvent) + Send + Sync> =
+            Arc::new(move |ev| {
+                let _ = app_handle.emit(ONNX_DOWNLOAD_PROGRESS_EVENT, ev);
+            });
+        let res = tauri::async_runtime::spawn_blocking(move || {
+            install_ort_runtime_in(
+                &runtimes_dir,
+                &url,
+                &expected_sha256,
+                server_tier,
+                Some(on_progress.as_ref()),
+                Some(cancel_flag.as_ref()),
+            )
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?;
+        cancel_reg.finish("ort-runtime");
+        res
+    }
+
+    #[tauri::command]
+    pub async fn encode_sam2_plane(
+        pool: State<'_, Arc<OrtSessionPool>>,
+        model_id: String,
+        plane_f32: Vec<f32>,
+        height: usize,
+        width: usize,
+    ) -> Result<Sam2EncodeReply, DesktopError> {
+        let models_dir = default_models_dir()?;
+        let pool_ref = pool.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            encode_sam2_plane_in(&models_dir, &pool_ref, &model_id, &plane_f32, height, width)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn predict_sam2_prompt(
+        pool: State<'_, Arc<OrtSessionPool>>,
+        model_id: String,
+        embedding_handle: String,
+        points: Vec<Sam2PromptPoint>,
+        box_prompt: Option<Sam2PromptBox>,
+        target_height: usize,
+        target_width: usize,
+    ) -> Result<Sam2MaskResult, DesktopError> {
+        let models_dir = default_models_dir()?;
+        let pool_ref = pool.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            predict_sam2_prompt_in(
+                &models_dir,
+                &pool_ref,
+                &model_id,
+                &embedding_handle,
+                points,
+                box_prompt,
+                target_height,
+                target_width,
+            )
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_onnx_3d_volume(
+        pool: State<'_, Arc<OrtSessionPool>>,
+        model_id: String,
+        task: String,
+        volume_f32: Vec<f32>,
+        depth: usize,
+        height: usize,
+        width: usize,
+        voxel_size_um: [f64; 3],
+        params_json: Option<String>,
+    ) -> Result<Onnx3dVolumeResponse, DesktopError> {
+        let models_dir = default_models_dir()?;
+        let pool_ref = pool.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            run_onnx_3d_volume_in(
+                &models_dir,
+                &pool_ref,
+                &model_id,
+                &task,
+                &volume_f32,
+                depth,
+                height,
+                width,
+                voxel_size_um,
+                params_json.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn import_bioimageio_package(
+        path: String,
+        allow_research_only: bool,
+    ) -> Result<BioImageIoImportResponse, DesktopError> {
+        let models_dir = default_models_dir()?;
+        let path_buf = PathBuf::from(path);
+        tauri::async_runtime::spawn_blocking(move || {
+            import_bioimageio_package_in(&models_dir, &path_buf, allow_research_only)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn save_pixelogy_study(
+        dir_path: String,
+        study_payload_json: String,
+    ) -> Result<StudyManifest, DesktopError> {
+        let dir = PathBuf::from(dir_path);
+        tauri::async_runtime::spawn_blocking(move || {
+            save_pixelogy_study_in(&dir, &study_payload_json)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn open_pixelogy_study(dir_path: String) -> Result<OpenStudyResponse, DesktopError> {
+        let dir = PathBuf::from(dir_path);
+        tauri::async_runtime::spawn_blocking(move || open_pixelogy_study_in(&dir))
+            .await
+            .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn inspect_spatial_omics(path: String) -> Result<serde_json::Value, DesktopError> {
+        let path_buf = PathBuf::from(path);
+        tauri::async_runtime::spawn_blocking(move || inspect_spatial_omics_in(&path_buf))
+            .await
+            .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn query_spatial_omics_gene(
+        path: String,
+        gene: String,
+        layer: Option<String>,
+    ) -> Result<SpatialGeneVector, DesktopError> {
+        let path_buf = PathBuf::from(path);
+        tauri::async_runtime::spawn_blocking(move || {
+            query_spatial_omics_gene_in(&path_buf, &gene, layer.as_deref())
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
 }
 
 fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
@@ -746,6 +983,8 @@ pub fn run() {
     let runtime_info = runtime_handle.info.clone();
     let protocol_store = store.clone();
     let protocol_limiter = BioimgConcurrencyLimiter::default();
+    let ort_pool = std::sync::Arc::new(pixelogy_ort::OrtSessionPool::default());
+    let cancel_registry = crate::models::DownloadCancelRegistry::default();
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -754,6 +993,8 @@ pub fn run() {
         .manage(privacy)
         .manage(runtime_info)
         .manage(LastExportDir::default())
+        .manage(ort_pool)
+        .manage(cancel_registry)
         .setup(|app| {
             let menu = build_app_menu(app.handle())?;
             app.set_menu(menu)?;
@@ -812,6 +1053,18 @@ pub fn run() {
             commands::install_onnx_model_from_file,
             commands::install_onnx_model_from_url,
             commands::remove_onnx_model,
+            commands::remove_installed_model,
+            commands::install_catalog_model,
+            commands::cancel_onnx_download,
+            commands::install_ort_runtime,
+            commands::encode_sam2_plane,
+            commands::predict_sam2_prompt,
+            commands::run_onnx_3d_volume,
+            commands::import_bioimageio_package,
+            commands::save_pixelogy_study,
+            commands::open_pixelogy_study,
+            commands::inspect_spatial_omics,
+            commands::query_spatial_omics_gene,
             commands::run_onnx_segmentation,
             commands::open_guide_window,
             commands::check_latest_release,

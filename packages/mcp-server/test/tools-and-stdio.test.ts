@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   PixelogyMcpServer,
   V2_MCP_TOOL_NAMES,
+  V3_MCP_TOOL_NAMES,
   startMcpStdioServer,
 } from '../src/index.js';
 
@@ -42,7 +43,11 @@ const EXPECTED_V1_TOOLS = [
   'match_pstash_gel',
 ] as const;
 
-const EXPECTED_TOOLS = [...EXPECTED_V1_TOOLS, ...V2_MCP_TOOL_NAMES] as const;
+const EXPECTED_TOOLS = [
+  ...EXPECTED_V1_TOOLS,
+  ...V2_MCP_TOOL_NAMES,
+  ...V3_MCP_TOOL_NAMES,
+] as const;
 
 const tempDirs: string[] = [];
 

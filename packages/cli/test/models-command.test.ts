@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { EXIT_CODES, runCli } from '../src/index.js';
 
 describe('pixelogy models CLI subcommand', () => {
-  it('lists all 14 license-cleared BYO-ONNX models with Tier A/B badges, datasets, exportRecipe, and --tier filtering', async () => {
+  it('lists all 22 license-cleared models (8 first-party MIT + 14 Track B/BYO) with Tier A/B badges, datasets, exportRecipe, and --tier filtering', async () => {
     const jsonRes = await runCli(['models', 'list', '--json']);
     expect(jsonRes.exitCode).toBe(EXIT_CODES.OK);
     expect(jsonRes.envelope.ok).toBe(true);
@@ -25,13 +25,20 @@ describe('pixelogy models CLI subcommand', () => {
     };
     expect(parsed.ok).toBe(true);
     expect(parsed.data.allLicenseCleared).toBe(true);
-    expect(parsed.data.count).toBe(14);
-    expect(parsed.data.models.length).toBe(14);
+    expect(parsed.data.count).toBe(22);
+    expect(parsed.data.models.length).toBe(22);
+    expect(parsed.data.models.some((m) => m.id === 'pixelogy-denoise-2d')).toBe(true);
     expect(parsed.data.models.some((m) => m.id === 'stardist-2d-versatile-fluo-onnx')).toBe(true);
     expect(parsed.data.models.some((m) => m.id === 'instanseg-2d-brightfield-nuclei-onnx')).toBe(true);
     expect(parsed.data.models.some((m) => m.id === 'meta-sam2-hvit-tiny-onnx')).toBe(true);
     expect(parsed.data.models.every((m) => m.licenseValidation.valid)).toBe(true);
-    expect(parsed.data.models.every((m) => m.exportRecipe.includes('docs/BYO_ONNX_EXPORT_GUIDE.md'))).toBe(true);
+    expect(
+      parsed.data.models.every(
+        (m) =>
+          m.exportRecipe.includes('scripts/training/') ||
+          m.exportRecipe.includes('docs/BYO_ONNX_EXPORT_GUIDE.md'),
+      ),
+    ).toBe(true);
 
     // Human mode output: Tier A/B badges, datasets, export recipes, zero em-dashes
     const humanRes = await runCli(['models', 'list']);
@@ -50,7 +57,7 @@ describe('pixelogy models CLI subcommand', () => {
       tierFilter: string;
       models: Array<{ tier: string }>;
     };
-    expect(tierAData.count).toBe(9);
+    expect(tierAData.count).toBe(16);
     expect(tierAData.tierFilter).toBe('tier_a_tract');
     expect(tierAData.models.every((m) => m.tier === 'tier_a_tract')).toBe(true);
 
@@ -61,7 +68,7 @@ describe('pixelogy models CLI subcommand', () => {
       tierFilter: string;
       models: Array<{ tier: string }>;
     };
-    expect(tierBData.count).toBe(5);
+    expect(tierBData.count).toBe(6);
     expect(tierBData.tierFilter).toBe('tier_b_gpu_ort');
     expect(tierBData.models.every((m) => m.tier === 'tier_b_gpu_ort')).toBe(true);
 

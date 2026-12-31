@@ -7,6 +7,7 @@ import {
   FigureSceneIRSchema,
   FlowCytoGateBacksyncV1Schema,
   FlowCytoHandoffV1Schema,
+  InsetCalloutSpecSchema,
   JOURNAL_PRESETS,
   JournalPresetIdSchema,
   JournalPresetSchema,
@@ -16,7 +17,11 @@ import {
   PrivacyPolicySchema,
   PrivacyTierSchema,
   RecipeV1Schema,
+  STUDY_SCHEMA_VERSION,
   SigCurveHandoffV1Schema,
+  SpatialGeneVectorSchema,
+  SpatialOmicsDatasetSchema,
+  StudyManifestSchema,
   decodeZ1Handoff,
   encodeZ1Handoff,
   isForbiddenRetouchOp,
@@ -1003,5 +1008,126 @@ describe('PixelogyWorkspaceV1Schema (.pixelogy.json)', () => {
     expect(isForbiddenRetouchOp('custom.patch_tool')).toBe(true);
     expect(isForbiddenRetouchOp('workflow.dispatch')).toBe(false);
     expect(isForbiddenRetouchOp('workflow.dispatcher')).toBe(false);
+  });
+});
+
+describe('InsetCalloutSpec, Spatial Omics & Study Bundle Schemas', () => {
+  it('validates InsetCalloutSpec inside FigureSceneIRSchema matching pixelogy-export', () => {
+    const callout = InsetCalloutSpecSchema.parse({
+      parentPanelId: 'panel_a',
+      insetPanelId: 'panel_b',
+      cropRectPx: { x: 20, y: 30, width: 64, height: 64 },
+    });
+    expect(callout.borderColorHex).toBe('#E69F00');
+    expect(callout.strokeWidthPt).toBe(0.75);
+    expect(callout.connectorLines).toBe(true);
+
+    const fig = FigureSceneIRSchema.parse({
+      schemaVersion: 'figure-scene-ir-v1',
+      figureId: 'fig_inset_01',
+      title: 'Figure 2 Zoom Inset',
+      journalPreset: 'nature',
+      widthMm: 183,
+      heightMm: 90,
+      panels: [
+        {
+          panelId: 'panel_a',
+          label: 'a',
+          kind: 'micrograph',
+          boundsMm: { xMm: 4, yMm: 4, widthMm: 80, heightMm: 80 },
+        },
+        {
+          panelId: 'panel_b',
+          label: 'b',
+          kind: 'inset_zoom',
+          insetParentId: 'panel_a',
+          boundsMm: { xMm: 92, yMm: 4, widthMm: 80, heightMm: 80 },
+          sourceCropPx: { x: 20, y: 30, width: 64, height: 64 },
+        },
+      ],
+      insetCallouts: [callout],
+    });
+    expect(fig.insetCallouts).toHaveLength(1);
+    expect(fig.insetCallouts[0]?.insetPanelId).toBe('panel_b');
+  });
+
+  it('validates SpatialOmicsDatasetSchema, SpatialGeneVectorSchema, and StudyManifestSchema', () => {
+    const ds = SpatialOmicsDatasetSchema.parse({
+      name: 'visium_mouse_brain',
+      modality: 'visium_cyt_assist',
+      n_obs: 2,
+      n_vars: 2,
+      barcodes: ['AAAC-1', 'AAAT-1'],
+      var_names: ['Mki67', 'Cd3e'],
+      var_ids: ['ENSMUSG1', 'ENSMUSG2'],
+      spots: [
+        { barcode: 'AAAC-1', x: 100.5, y: 200.25, in_tissue: true, array_row: 1, array_col: 2 },
+        { barcode: 'AAAT-1', x: 150.0, y: 240.0, in_tissue: true, array_row: 1, array_col: 3 },
+      ],
+      raw_counts: {
+        name: 'raw_counts',
+        n_obs: 2,
+        n_vars: 2,
+        storage: 'csr',
+        is_raw_counts: true,
+        data: [5, 12],
+        indices: [0, 1],
+        indptr: [0, 1, 2],
+      },
+    });
+    expect(ds.raw_counts?.is_raw_counts).toBe(true);
+
+    const gv = SpatialGeneVectorSchema.parse({
+      gene_name: 'Mki67',
+      gene_id: 'ENSMUSG1',
+      var_index: 0,
+      layer_name: 'raw_counts',
+      is_raw_counts: true,
+      barcodes: ['AAAC-1', 'AAAT-1'],
+      x: [100.5, 150.0],
+      y: [200.25, 240.0],
+      values: [5, 0],
+      min: 0,
+      max: 5,
+      mean: 2.5,
+      nonzero_count: 1,
+    });
+    expect(gv.nonzero_count).toBe(1);
+
+    const study = StudyManifestSchema.parse({
+      schema_version: STUDY_SCHEMA_VERSION,
+      study_id: 'study_ki67_01',
+      title: 'Ki-67 Cohort Study',
+      created_utc: NOW_ISO,
+      updated_utc: NOW_ISO,
+      software_version: '0.3.0',
+      sources: [
+        {
+          source_id: 'src_1',
+          path: 'raw/slide01.ome.tif',
+          format: 'ome_tiff',
+          sha256: VALID_SHA256,
+          blake3: VALID_BLAKE3,
+          byte_len: 1048576,
+          dimensions_xyztc: [512, 512, 1, 1, 3],
+          read_only: true,
+        },
+      ],
+      human_edited_instances: [
+        {
+          edit_id: 'edit_1',
+          timestamp_utc: NOW_ISO,
+          mask_id: 'nuc_mask_1',
+          instance_id: 4,
+          action: 'split',
+          reviewer: 'analyst',
+          note: 'Split doublet',
+          before_sha256: VALID_SHA256,
+          after_sha256: VALID_BLAKE3,
+        },
+      ],
+    });
+    expect(study.ruo_flags.research_use_only).toBe(true);
+    expect(study.human_edited_instances).toHaveLength(1);
   });
 });

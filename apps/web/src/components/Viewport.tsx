@@ -41,11 +41,15 @@ import { runSmartTissueWandWasm } from '@pixelogy/data'
 import { BRUSH_CLASS_PALETTE } from './PixelClassifierPanel'
 import { IconButton } from './Shell'
 import { Volume3D } from './Volume3D'
+import { useProofreadBridge } from './MaskProofreadToolbar'
+import { useSpatialOverlayBridge, type SpatialOmicsOverlayData } from './SpatialOmicsPanel'
 import { isOsiMobileHost, listenOsiEvent, osiTriggerHaptic } from '../lib/desktop-bridge'
 
 export interface ViewportProps {
   v: Session
   labels?: Uint32Array
+  spatialOverlay?: SpatialOmicsOverlayData | null
+  onSelectSpatialSpot?: (spotId: string | null) => void
   onPickStainRgb?: (slot: 0 | 1, rgb: [number, number, number]) => void
   onUpdateStage?: (patch: Partial<Stage>) => void
   onAddBandPeak?: (laneIdx: number, y: number) => void
@@ -526,6 +530,8 @@ function translatePolygonRoi(r: Roi, dx: number, dy: number, width: number, heig
 export function Viewport({
   v,
   labels,
+  spatialOverlay: spatialOverlayProp,
+  onSelectSpatialSpot,
   onPickStainRgb,
   onUpdateStage,
   onAddBandPeak,
@@ -533,6 +539,12 @@ export function Viewport({
   onNudgeLane,
 }: ViewportProps) {
   const { d, s } = v
+  const proofread = useProofreadBridge(d)
+  const spatialBridge = useSpatialOverlayBridge(d)
+  const activeSpatialOverlay =
+    spatialOverlayProp !== undefined ? spatialOverlayProp : spatialBridge.overlay
+  const selectSpatialSpot = onSelectSpatialSpot ?? spatialBridge.selectSpot
+  const proofreadTool = proofread?.snapshot.state.tool ?? 'none'
   const ref = useRef<HTMLCanvasElement>(null)
   const viewport = useRef<HTMLDivElement>(null)
   const [renderer, setRenderer] = useState<TileRenderer>()
@@ -541,6 +553,9 @@ export function Viewport({
   const [polyDraft, setPolyDraft] = useState<[number, number][]>([])
   const [hoverPt, setHoverPt] = useState<{ x: number; y: number } | null>(null)
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null)
+  const [sam2DragBox, setSam2DragBox] = useState<[number, number, number, number] | null>(null)
+  const [pulseTarget, setPulseTarget] = useState<{ x: number; y: number; r: number; key: number } | null>(null)
+  const prevSelectedIdRef = useRef<number>(v.selectedId)
   const activeTouches = useRef<Map<number, { x: number; y: number }>>(new Map())
   const pinchState = useRef<{ dist: number; midX: number; midY: number } | null>(null)
   const activePenId = useRef<number | null>(null)
@@ -561,6 +576,9 @@ export function Viewport({
     freehand?: [number, number][]
     brush?: { lastX: number; lastY: number }
     laneNudge?: { laneIdx: number; startX: number; baseDx: number }
+    proofreadKnife?: { x0: number; y0: number }
+    proofreadBrush?: { lastX: number; lastY: number; erase: boolean }
+    sam2Prompt?: { startX: number; startY: number; startClientX: number; startClientY: number; dragged: boolean }
   } | null>(null)
   const reduced = useReducedMotion()
   const ctrl = useMemo(() => new SpringCameraController(undefined, !!reduced), [reduced])
@@ -597,6 +615,73 @@ export function Viewport({
     setPolyDraft([])
     setContextMenu(null)
   }, [v.tool, d])
+
+  // Smooth pan/zoom + pulsing highlight whenever v.selectedId changes (e.g. from linked scatter/gate plot click)
+  useEffect(() => {
+    const id = v.selectedId
+    const prevId = prevSelectedIdRef.current
+    prevSelectedIdRef.current = id
+    if (!id || id === prevId || s.volume3d) return
+
+    let cx: number | null = null
+    let cy: number | null = null
+    let radius = 14
+
+    const cell = v.wasmSnap?.cellTable?.find((c) => c.cell_id === id)
+    if (cell) {
+      cx = cell.centroid_x_px
+      cy = cell.centroid_y_px
+      radius = Math.max(8, Math.sqrt(Math.max(16, cell.area_px) / Math.PI) * 1.45)
+    } else {
+      const lbl =
+        labels ?? v.advancedOverlay.onnxMask?.labels ?? v.wasmSnap?.segmentation?.nucleiLabels
+      if (lbl && lbl.length === d.width * d.height) {
+        let minX = d.width,
+          minY = d.height,
+          maxX = -1,
+          maxY = -1
+        for (let i = 0; i < lbl.length; i++) {
+          if (lbl[i] !== id) continue
+          const px = i % d.width
+          const py = (i - px) / d.width
+          if (px < minX) minX = px
+          if (px > maxX) maxX = px
+          if (py < minY) minY = py
+          if (py > maxY) maxY = py
+        }
+        if (maxX >= minX && maxY >= minY) {
+          cx = (minX + maxX) * 0.5
+          cy = (minY + maxY) * 0.5
+          radius = Math.max(8, Math.hypot(maxX - minX, maxY - minY) * 0.6)
+        }
+      }
+    }
+
+    if (cx === null || cy === null) return
+    const pad = Math.max(radius * 4.5, Math.min(d.width, d.height) * 0.14)
+    v.camera.current({
+      kind: 'Rectangle',
+      x: clamp(cx - pad, 0, Math.max(0, d.width - 16)),
+      y: clamp(cy - pad, 0, Math.max(0, d.height - 16)),
+      w: Math.min(d.width, pad * 2),
+      h: Math.min(d.height, pad * 2),
+    })
+    const key = Date.now()
+    setPulseTarget({ x: cx, y: cy, r: radius, key })
+    const timer = window.setTimeout(() => {
+      setPulseTarget((cur) => (cur?.key === key ? null : cur))
+    }, 1850)
+    return () => window.clearTimeout(timer)
+  }, [
+    v.selectedId,
+    v.wasmSnap?.cellTable,
+    v.wasmSnap?.segmentation?.nucleiLabels,
+    v.advancedOverlay.onnxMask?.labels,
+    labels,
+    d.width,
+    d.height,
+    s.volume3d,
+  ])
 
   const cancelLongPress = () => {
     if (longPressTimer.current !== null) {
@@ -924,7 +1009,7 @@ export function Viewport({
 
   function pointer(e: ReactPointer<HTMLDivElement>) {
     const el = e.currentTarget
-    if ((e.target as Element).closest('.camera,.volume3d,.osi-context-menu')) {
+    if ((e.target as Element).closest('.camera,.volume3d,.osi-context-menu,.sam2-hud')) {
       setHoverPt(null)
       v.setHud('')
       return
@@ -1117,6 +1202,78 @@ export function Viewport({
       }
       if (!inside && !space.current && e.button !== 1 && v.tool !== 'Pan' && v.tool !== 'Select') return
 
+      // 5b. Interactive SAM2 & Mask Proofreading tools (when active in MaskProofreadToolbar)
+      if (proofread && proofreadTool !== 'none' && !space.current && e.button !== 1 && inside) {
+        if (proofreadTool === 'sam2_prompt') {
+          if (e.button === 2 || (e.button === 0 && e.altKey)) {
+            e.preventDefault()
+            proofread.onAddSam2Point(p.x, p.y, false)
+            return
+          }
+          if (e.button === 0) {
+            el.setPointerCapture(e.pointerId)
+            drag.current = {
+              x,
+              y,
+              sam2Prompt: {
+                startX: p.x,
+                startY: p.y,
+                startClientX: e.clientX,
+                startClientY: e.clientY,
+                dragged: false,
+              },
+            }
+            return
+          }
+        } else if (proofreadTool === 'split' && e.button === 0) {
+          el.setPointerCapture(e.pointerId)
+          proofread.onKnifePreview({ x0: p.x, y0: p.y, x1: p.x, y1: p.y })
+          drag.current = { x, y, proofreadKnife: { x0: p.x, y0: p.y } }
+          return
+        } else if (proofreadTool === 'merge' && e.button === 0) {
+          proofread.onClickMerge(p.x, p.y)
+          return
+        } else if (proofreadTool === 'delete' && e.button === 0) {
+          proofread.onDeleteAt(p.x, p.y)
+          return
+        } else if ((proofreadTool === 'paint' || proofreadTool === 'erase') && e.button === 0) {
+          if (proofreadTool === 'paint' && e.altKey) {
+            proofread.onPickLabelAt(p.x, p.y)
+            return
+          }
+          const erase = proofreadTool === 'erase'
+          el.setPointerCapture(e.pointerId)
+          proofread.onBrushStroke(p.x, p.y, p.x, p.y, erase)
+          drag.current = { x, y, proofreadBrush: { lastX: p.x, lastY: p.y, erase } }
+          return
+        }
+      }
+
+      // 5c. Spatial Omics spot click selection (non-destructive overlay above raw pixels)
+      if (
+        activeSpatialOverlay?.visible &&
+        activeSpatialOverlay.spots.length > 0 &&
+        v.tool === 'Select' &&
+        !space.current &&
+        e.button === 0 &&
+        inside
+      ) {
+        let bestId: string | null = null
+        let bestDist = Infinity
+        for (const sp of activeSpatialOverlay.spots) {
+          const hitR = Math.max(4, sp.radiusPx * activeSpatialOverlay.spotRadiusScale * 1.35)
+          const dist = Math.hypot(p.x - sp.xPx, p.y - sp.yPx)
+          if (dist <= hitR && dist < bestDist) {
+            bestDist = dist
+            bestId = sp.id
+          }
+        }
+        if (bestId) {
+          selectSpatialSpot(bestId)
+          return
+        }
+      }
+
       // 6. Brush Pixel Classifier painting stroke
       if (v.tool === 'Brush' && !space.current && e.button === 0 && inside) {
         el.setPointerCapture(e.pointerId)
@@ -1206,6 +1363,43 @@ export function Viewport({
       v.setHud(inside ? formatPixelHud(x, y) : '')
       const start = drag.current
       if (!start || start.pan) return
+      if (start.sam2Prompt) {
+        const moved = Math.hypot(
+          e.clientX - start.sam2Prompt.startClientX,
+          e.clientY - start.sam2Prompt.startClientY,
+        )
+        if (moved >= 5) {
+          start.sam2Prompt.dragged = true
+          setSam2DragBox([
+            start.sam2Prompt.startX,
+            start.sam2Prompt.startY,
+            clamp(p.x, 0, d.width - 1),
+            clamp(p.y, 0, d.height - 1),
+          ])
+        }
+        return
+      }
+      if (start.proofreadKnife && proofread) {
+        proofread.onKnifePreview({
+          x0: start.proofreadKnife.x0,
+          y0: start.proofreadKnife.y0,
+          x1: clamp(p.x, 0, d.width - 1),
+          y1: clamp(p.y, 0, d.height - 1),
+        })
+        return
+      }
+      if (start.proofreadBrush && proofread) {
+        proofread.onBrushStroke(
+          start.proofreadBrush.lastX,
+          start.proofreadBrush.lastY,
+          p.x,
+          p.y,
+          start.proofreadBrush.erase,
+        )
+        start.proofreadBrush.lastX = p.x
+        start.proofreadBrush.lastY = p.y
+        return
+      }
       if (start.brush) {
         v.brush.paintSegment(start.brush.lastX, start.brush.lastY, p.x, p.y)
         start.brush.lastX = p.x
@@ -1272,7 +1466,22 @@ export function Viewport({
           h: Math.abs(y - start.y) + 1,
         })
     } else {
-      if (e.type === 'pointerup' && drag.current?.freehand) {
+      if (e.type === 'pointerup' && drag.current?.sam2Prompt && proofread) {
+        const sp = drag.current.sam2Prompt
+        if (sp.dragged && sam2DragBox) {
+          proofread.onSetSam2Box(sam2DragBox)
+        } else {
+          proofread.onAddSam2Point(sp.startX, sp.startY, true)
+        }
+        setSam2DragBox(null)
+      } else if (e.type === 'pointerup' && drag.current?.proofreadKnife && proofread) {
+        proofread.onCommitKnifeSplit(
+          drag.current.proofreadKnife.x0,
+          drag.current.proofreadKnife.y0,
+          clamp(p.x, 0, d.width - 1),
+          clamp(p.y, 0, d.height - 1),
+        )
+      } else if (e.type === 'pointerup' && drag.current?.freehand) {
         const simplified = simplifyPolylineRdp(drag.current.freehand, 1.5)
         if (simplified.length >= 3) {
           const bounds = polygonBounds(simplified, d.width, d.height)
@@ -1372,6 +1581,9 @@ export function Viewport({
         onPointerMove={pointer}
         onPointerUp={pointer}
         onPointerCancel={pointer}
+        onContextMenu={(e) => {
+          if (proofreadTool === 'sam2_prompt') e.preventDefault()
+        }}
         onDoubleClick={() => {
           if (v.tool === 'Polygon' && polyDraft.length >= 3) commitPolygon(polyDraft)
         }}
@@ -1391,12 +1603,26 @@ export function Viewport({
           }}
         />
         {s.volume3d && d.planes.length > 1 ? (
-          <Volume3D d={d} s={s} onClose={() => patchStage({ volume3d: false })} />
+          <Volume3D
+            d={d}
+            s={s}
+            labels3d={
+              labels ?? v.advancedOverlay.onnxMask?.labels ?? v.wasmSnap?.segmentation?.nucleiLabels ?? null
+            }
+            selectedId={v.selectedId || null}
+            onSelectId={(id) => {
+              v.inspect(id ?? 0)
+              if (id) v.setTab('Analysis')
+            }}
+            onClose={() => patchStage({ volume3d: false })}
+          />
         ) : v.split && d.names.length > 1 ? (
           <SplitGrid view={view} d={d} s={s} planes={planes} hover={hoverPt} />
         ) : (
           <>
-            {s.projection === 'Slice' && <ScientificOverlay v={v} view={view} />}
+            {s.projection === 'Slice' && (
+              <ScientificOverlay v={v} view={view} spatialOverlay={activeSpatialOverlay} />
+            )}
             <svg className="overlay">
               {s.rois.map((r, i) => {
                 if (draft && drag.current?.index === i) return null
@@ -1460,8 +1686,198 @@ export function Viewport({
                   strokeDasharray="3 2"
                 />
               )}
+              {/* Mask Proofreading brush cursor (paint/erase) */}
+              {(proofreadTool === 'paint' || proofreadTool === 'erase') && hoverPt && proofread && (
+                <circle
+                  cx={panX + (hoverPt.x + 0.5) * zoom}
+                  cy={panY + (hoverPt.y + 0.5) * zoom}
+                  r={Math.max(3, proofread.snapshot.state.brushRadiusPx * zoom)}
+                  fill="none"
+                  stroke={proofreadTool === 'erase' ? '#f87171' : '#38bdf8'}
+                  strokeWidth={1.8}
+                  strokeDasharray="4 2"
+                />
+              )}
+              {/* Mask Proofreading knife split preview line */}
+              {proofread?.snapshot.knifePreview && (
+                <g>
+                  <line
+                    x1={panX + proofread.snapshot.knifePreview.x0 * zoom}
+                    y1={panY + proofread.snapshot.knifePreview.y0 * zoom}
+                    x2={panX + proofread.snapshot.knifePreview.x1 * zoom}
+                    y2={panY + proofread.snapshot.knifePreview.y1 * zoom}
+                    stroke="#ffffff"
+                    strokeWidth={3.2}
+                    strokeLinecap="round"
+                  />
+                  <line
+                    x1={panX + proofread.snapshot.knifePreview.x0 * zoom}
+                    y1={panY + proofread.snapshot.knifePreview.y0 * zoom}
+                    x2={panX + proofread.snapshot.knifePreview.x1 * zoom}
+                    y2={panY + proofread.snapshot.knifePreview.y1 * zoom}
+                    stroke="#ef4444"
+                    strokeWidth={1.8}
+                    strokeDasharray="5 3"
+                    strokeLinecap="round"
+                  />
+                </g>
+              )}
+              {/* Interactive SAM2 Box Prompt (live drag or committed) */}
+              {(sam2DragBox ?? proofread?.snapshot.state.sam2Box) && (() => {
+                const bx = (sam2DragBox ?? proofread!.snapshot.state.sam2Box)!
+                const rx = panX + Math.min(bx[0], bx[2]) * zoom
+                const ry = panY + Math.min(bx[1], bx[3]) * zoom
+                const rw = Math.abs(bx[2] - bx[0]) * zoom
+                const rh = Math.abs(bx[3] - bx[1]) * zoom
+                return (
+                  <rect
+                    x={rx}
+                    y={ry}
+                    width={rw}
+                    height={rh}
+                    fill="rgba(34, 211, 238, 0.1)"
+                    stroke="#22d3ee"
+                    strokeWidth={1.8}
+                    strokeDasharray="5 3"
+                  />
+                )
+              })()}
+              {/* Interactive SAM2 Point Prompts (green + / red -) */}
+              {proofread?.snapshot.state.sam2Points.map((pt, idx) => {
+                const cx = panX + pt.x * zoom
+                const cy = panY + pt.y * zoom
+                return (
+                  <g key={'sam2-pt-' + idx}>
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r={5.5}
+                      fill={pt.positive ? '#22c55e' : '#ef4444'}
+                      stroke="#ffffff"
+                      strokeWidth={1.5}
+                    />
+                    <text
+                      x={cx}
+                      y={cy + 3}
+                      textAnchor="middle"
+                      fill="#ffffff"
+                      fontSize={9}
+                      fontWeight={700}
+                    >
+                      {pt.positive ? '+' : '−'}
+                    </text>
+                  </g>
+                )
+              })}
+              {/* Pulsing highlight ring when v.selectedId updates from a linked plot click */}
+              {pulseTarget && (
+                <g key={pulseTarget.key}>
+                  <motion.circle
+                    cx={panX + (pulseTarget.x + 0.5) * zoom}
+                    cy={panY + (pulseTarget.y + 0.5) * zoom}
+                    r={Math.max(10, pulseTarget.r * zoom)}
+                    fill="none"
+                    stroke="#38bdf8"
+                    strokeWidth={2.4}
+                    initial={reduced ? { opacity: 0.95 } : { scale: 0.75, opacity: 1 }}
+                    animate={
+                      reduced
+                        ? { opacity: [0.95, 0.4, 0.95] }
+                        : { scale: [0.85, 1.55, 0.95, 1.4], opacity: [1, 0.25, 0.95, 0] }
+                    }
+                    transition={{ duration: 1.75, ease: 'easeOut' }}
+                  />
+                </g>
+              )}
             </svg>
           </>
+        )}
+        {proofread && proofreadTool === 'sam2_prompt' && !s.volume3d && (
+          <div
+            className="sam2-hud"
+            data-testid="viewport-sam2-hud"
+            style={{
+              position: 'absolute',
+              top: 10,
+              left: '50%',
+              transform: 'translateX(-50%)',
+              zIndex: 8,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              padding: '5px 10px',
+              borderRadius: 999,
+              border: '1px solid rgba(34,211,238,0.45)',
+              background: 'rgba(11,13,18,0.9)',
+              color: '#f1f5f9',
+              fontSize: 11,
+              fontFamily: 'var(--mono)',
+            }}
+          >
+            <span>SAM2 Prompt · L-click +, R/Alt-click −, Drag box</span>
+            <button
+              type="button"
+              className="volume3d-btn"
+              disabled={!proofread.snapshot.sam2PreviewMask}
+              onClick={() => proofread.onCommitSam2()}
+              style={{ background: '#0ea5e9', color: '#09090b', borderColor: '#38bdf8', fontWeight: 600 }}
+            >
+              Commit (Enter)
+            </button>
+            {proofread.snapshot.hasZStack && (
+              <button
+                type="button"
+                className="volume3d-btn"
+                disabled={!proofread.snapshot.sam2PreviewMask}
+                onClick={() => proofread.onPropagateSam2Z()}
+              >
+                Propagate Z
+              </button>
+            )}
+            <button
+              type="button"
+              className="volume3d-btn"
+              disabled={
+                proofread.snapshot.state.sam2Points.length === 0 && !proofread.snapshot.state.sam2Box
+              }
+              onClick={() => proofread.onClearSam2()}
+            >
+              Clear
+            </button>
+          </div>
+        )}
+        {proofread && proofreadTool === 'merge' && proofread.snapshot.state.pendingMergeIds.length > 0 && !s.volume3d && (
+          <div
+            className="sam2-hud"
+            style={{
+              position: 'absolute',
+              top: 10,
+              left: '50%',
+              transform: 'translateX(-50%)',
+              zIndex: 8,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              padding: '5px 10px',
+              borderRadius: 999,
+              border: '1px solid rgba(251,191,36,0.5)',
+              background: 'rgba(11,13,18,0.9)',
+              color: '#fde68a',
+              fontSize: 11,
+              fontFamily: 'var(--mono)',
+            }}
+          >
+            <span>Merge selected: {proofread.snapshot.state.pendingMergeIds.map((id) => `#${id}`).join(', ')}</span>
+            <button
+              type="button"
+              className="volume3d-btn"
+              disabled={proofread.snapshot.state.pendingMergeIds.length < 2}
+              onClick={() => proofread.onCommitMerge()}
+              style={{ background: '#f59e0b', color: '#09090b', borderColor: '#fbbf24', fontWeight: 600 }}
+            >
+              Merge (Enter)
+            </button>
+          </div>
         )}
         {s.stainPickSlot != null && (
           <div className="eyedropper-banner">

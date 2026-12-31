@@ -5,6 +5,12 @@ import type { Session } from '../studio'
 import { modes, clamp } from '../lib/model'
 import { gateColors, tierColors } from '../lib/gates'
 import { BRUSH_CLASS_PALETTE } from './PixelClassifierPanel'
+import { useProofreadBridge } from './MaskProofreadToolbar'
+import {
+  evaluateSpatialColormap,
+  useSpatialOverlayBridge,
+  type SpatialOmicsOverlayData,
+} from './SpatialOmicsPanel'
 
 // Image coordinates everywhere below. Trace the outer edges of labeled pixels
 // once per segmentation, never an interpolated or contrast-adjusted bitmap.
@@ -148,10 +154,23 @@ function drawLanes(ctx:CanvasRenderingContext2D,v:Session,zoom:number){
   }
 }
 
-export function ScientificOverlay({v,view}:{v:Session;view:ViewportCamera}){
+export function ScientificOverlay({
+  v,
+  view,
+  spatialOverlay: spatialOverlayProp,
+}: {
+  v: Session
+  view: ViewportCamera
+  spatialOverlay?: SpatialOmicsOverlayData | null
+}) {
   const ref=useRef<HTMLCanvasElement>(null)
   const {s,d,wasmSnap:snap,gate,effectivePositive,fluorescence,colonies,selectedId,advancedOverlay}=v
   const {width:w,height:h}=d
+  const proofread = useProofreadBridge(d)
+  const spatialBridge = useSpatialOverlayBridge(d)
+  const spatialOverlay = spatialOverlayProp !== undefined ? spatialOverlayProp : spatialBridge.overlay
+  const sam2PreviewMask = proofread?.snapshot.sam2PreviewMask ?? null
+  const pendingMergeIds = proofread?.snapshot.state.pendingMergeIds ?? []
   const seg=snap?.segmentation,hist=snap?.histology,coloc=snap?.colocalization
   const activePos = effectivePositive ?? gate?.positive
   const nuclei=useMemo(()=>outlines(seg?.nucleiLabels,w),[seg,w])
@@ -182,6 +201,16 @@ export function ScientificOverlay({v,view}:{v:Session;view:ViewportCamera}){
     () => (onnxMask && onnxMask.width === w && onnxMask.height === h ? outlines(onnxMask.labels, w) : undefined),
     [onnxMask, w, h],
   )
+  const sam2PreviewRaster = useMemo(() => {
+    if (!sam2PreviewMask || sam2PreviewMask.length !== w * h) return undefined
+    const r = raster(w, h, (i) => (sam2PreviewMask[i] ? 0x22d3ee : 0))
+    return r.count > 0 ? r : undefined
+  }, [sam2PreviewMask, w, h])
+  const sam2PreviewOutline = useMemo(
+    () => (sam2PreviewMask && sam2PreviewMask.length === w * h ? outlines(sam2PreviewMask, w) : undefined),
+    [sam2PreviewMask, w, h],
+  )
+  const pendingMergeSet = useMemo(() => new Set(pendingMergeIds), [pendingMergeIds])
   const onnxSpots = advancedOverlay.onnxSpots
   const onnxRestored = advancedOverlay.onnxRestored
   const onnxRestoredRaster = useMemo(() => {
@@ -403,7 +432,49 @@ export function ScientificOverlay({v,view}:{v:Session;view:ViewportCamera}){
       ctx.drawImage(onnxRaster.layer,0,0)
       ctx.globalAlpha=1
       if(onnxOutlines){
-        for(const path of onnxOutlines.values()) stroke(path,'#38bdf8',1.2)
+        for(const [id,path] of onnxOutlines){
+          if(pendingMergeSet.has(id)){
+            stroke(path,'#fbbf24',3.0)
+          } else {
+            stroke(path,'#38bdf8',1.2)
+          }
+        }
+      }
+    }
+    if(pendingMergeSet.size>0&&!onnxOutlines){
+      for(const id of pendingMergeSet){
+        const path=nuclei.get(id)
+        if(path) stroke(path,'#fbbf24',3.0)
+      }
+    }
+    if(sam2PreviewRaster){
+      ctx.globalAlpha=0.38
+      ctx.drawImage(sam2PreviewRaster.layer,0,0)
+      ctx.globalAlpha=1
+      if(sam2PreviewOutline){
+        for(const path of sam2PreviewOutline.values()) stroke(path,'#22d3ee',2.0)
+      }
+    }
+    if(spatialOverlay&&spatialOverlay.visible&&spatialOverlay.spots.length>0){
+      const radiusScale=spatialOverlay.spotRadiusScale
+      for(const sp of spatialOverlay.spots){
+        const [r,g,b]=evaluateSpatialColormap(spatialOverlay.colormap,sp.normalized)
+        const rad=Math.max(1.5,sp.radiusPx*radiusScale)
+        ctx.beginPath()
+        ctx.arc(sp.xPx,sp.yPx,rad,0,Math.PI*2)
+        ctx.fillStyle=`rgba(${r},${g},${b},${clamp(spatialOverlay.opacity,0.05,1).toFixed(3)})`
+        ctx.fill()
+        const isSel=spatialOverlay.selectedSpotId===sp.id
+        ctx.lineWidth=(isSel?2.4:0.8)/z
+        ctx.strokeStyle=isSel?'#ffffff':'rgba(15,23,42,0.55)'
+        ctx.stroke()
+        if(isSel){
+          ctx.beginPath()
+          ctx.arc(sp.xPx,sp.yPx,rad+2.5/z,0,Math.PI*2)
+          ctx.lineWidth=1.6/z
+          ctx.strokeStyle='#22d3ee'
+          ctx.stroke()
+        }
       }
     }
     if(onnxSpots&&onnxSpots.spots.length>0&&onnxSpots.width===w&&onnxSpots.height===h){
@@ -525,7 +596,7 @@ export function ScientificOverlay({v,view}:{v:Session;view:ViewportCamera}){
       }
     }
     if(d.mode===modes[0]) drawLanes(ctx,v,z)
-  },[view,nuclei,rings,colony,outline,graph,mask,tint,skelRaster,skel,showBrush,brushRaster,onnxRaster,onnxOutlines,onnxMask,onnxSpots,onnxRestoredRaster,onnxRestored,classifierRaster,classifier,arenaHeatmapRaster,advancedOverlay.tracks,advancedOverlay.arena,advancedOverlay.stereology,advancedOverlay.miniscope,gate,activePos,fluorescence,selectedId,colonies,puncta,s,snap?.blot,d,w,h])
+  },[view,nuclei,rings,colony,outline,graph,mask,tint,skelRaster,skel,showBrush,brushRaster,onnxRaster,onnxOutlines,onnxMask,onnxSpots,onnxRestoredRaster,onnxRestored,sam2PreviewRaster,sam2PreviewOutline,pendingMergeSet,spatialOverlay,classifierRaster,classifier,arenaHeatmapRaster,advancedOverlay.tracks,advancedOverlay.arena,advancedOverlay.stereology,advancedOverlay.miniscope,gate,activePos,fluorescence,selectedId,colonies,puncta,s,snap?.blot,d,w,h])
   void BRUSH_CLASS_PALETTE
   return <canvas className="science-layer" aria-label="Quantitative overlays" ref={ref}
     data-nuclei={s.nuclei?nuclei.size:0} data-rings={rings.size} data-edges={graph?.count??0}
@@ -536,6 +607,8 @@ export function ScientificOverlay({v,view}:{v:Session;view:ViewportCamera}){
     data-onnx-objects={onnxMask?.objectCount??0}
     data-onnx-spots={onnxSpots?.spots.length??0}
     data-onnx-restored={onnxRestored?1:0}
+    data-sam2-preview={sam2PreviewRaster?.count??0}
+    data-spatial-spots={spatialOverlay?.visible?spatialOverlay.spots.length:0}
     data-classifier-classes={classifier?.prediction?.classIds.length??0}
     data-stereology-mode={advancedOverlay.stereology?.mode??''}
     data-arena-zones={advancedOverlay.arena?.zones.length??0} />

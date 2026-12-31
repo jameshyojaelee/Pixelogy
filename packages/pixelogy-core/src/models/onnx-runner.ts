@@ -32,7 +32,22 @@ export type OnnxSegmentationTask =
   | 'image_to_image_2d'
   | 'boundary_watershed_2d'
   | 'microsam_mask'
-  | 'microsam';
+  | 'microsam'
+  | 'nuclei_25d_ortho_stitch'
+  | 'nuclei_3d_boundary_offset'
+  | 'spotiflow_3d'
+  | 'image_to_image_3d'
+  | 'sam2_interactive_prompt'
+  | 'gel_bands_2d'
+  | 'scratch_wound_2d'
+  | 'virtual_stain_2d'
+  | 'trackastra_link';
+
+export type OnnxVolume3dTask =
+  | 'nuclei_25d_ortho_stitch'
+  | 'nuclei_3d_boundary_offset'
+  | 'spotiflow_3d'
+  | 'image_to_image_3d';
 
 const VALID_ONNX_TASKS: ReadonlySet<string> = new Set<OnnxSegmentationTask>([
   'stardist_2d',
@@ -42,6 +57,15 @@ const VALID_ONNX_TASKS: ReadonlySet<string> = new Set<OnnxSegmentationTask>([
   'boundary_watershed_2d',
   'microsam_mask',
   'microsam',
+  'nuclei_25d_ortho_stitch',
+  'nuclei_3d_boundary_offset',
+  'spotiflow_3d',
+  'image_to_image_3d',
+  'sam2_interactive_prompt',
+  'gel_bands_2d',
+  'scratch_wound_2d',
+  'virtual_stain_2d',
+  'trackastra_link',
 ]);
 
 export type OnnxExecutionBackend = 'auto' | 'desktop' | 'browser';
@@ -200,6 +224,195 @@ export interface MicroSamMaskResult {
   readonly centroid_y: number;
   readonly bbox: readonly [number, number, number, number] | null;
   readonly iou_confidence: number;
+}
+
+export interface OrthoStitchParams {
+  readonly iou_thresh?: number;
+  readonly containment_thresh?: number;
+  readonly min_z_slices?: number;
+  readonly min_voxel_count?: number;
+  readonly ortho_prob_weight?: number;
+  readonly ortho_prob_min_support?: number;
+}
+
+export interface OrthoStitchResult {
+  readonly depth: number;
+  readonly height: number;
+  readonly width: number;
+  readonly labels: readonly number[];
+  readonly object_count: number;
+  readonly stitched_links: number;
+  readonly rejected_short_z_objects: number;
+}
+
+export interface Nuclei3dBoundaryOffsetParams {
+  readonly fg_thresh?: number;
+  readonly boundary_thresh?: number;
+  readonly min_voxels?: number;
+  readonly max_instances?: number;
+  readonly seed_prominence?: number;
+  readonly offset_vote_weight?: number;
+  readonly min_seed_distance_um?: number;
+  readonly connectivity?: 'Six' | 'Eighteen' | 'TwentySix' | 'six' | 'eighteen' | 'twenty_six';
+}
+
+export interface Nuclei3dInstance {
+  readonly id: number;
+  readonly voxel_count: number;
+  readonly volume_um3: number;
+  readonly centroid_zyx_vox: readonly [number, number, number];
+  readonly centroid_zyx_um: readonly [number, number, number];
+  readonly bbox_zyx: readonly [number, number, number, number, number, number];
+  readonly mean_fg_prob: number;
+}
+
+export interface Nuclei3dResult {
+  readonly depth: number;
+  readonly height: number;
+  readonly width: number;
+  readonly voxel_size_um: readonly [number, number, number];
+  readonly labels: readonly number[];
+  readonly instances: readonly Nuclei3dInstance[];
+  readonly object_count: number;
+}
+
+export interface Spotiflow3dParams {
+  readonly prob_thresh?: number;
+  readonly min_distance_zyx?: readonly [number, number, number];
+  readonly flow_sigma?: number;
+  readonly max_spots?: number;
+}
+
+export interface SpotiflowSpot3d {
+  readonly z: number;
+  readonly y: number;
+  readonly x: number;
+  readonly probability: number;
+}
+
+export interface Spotiflow3dResult {
+  readonly depth: number;
+  readonly height: number;
+  readonly width: number;
+  readonly spots: readonly SpotiflowSpot3d[];
+  readonly spot_count: number;
+}
+
+export interface Sam2PromptPoint {
+  readonly x: number;
+  readonly y: number;
+  readonly positive: boolean;
+}
+
+export interface Sam2PromptBox {
+  readonly x0: number;
+  readonly y0: number;
+  readonly x1: number;
+  readonly y1: number;
+}
+
+export interface Sam2PromptParams {
+  readonly mask_threshold?: number;
+  readonly min_area_px?: number;
+  readonly clip_to_box?: boolean;
+  readonly keep_prompted_or_largest_component?: boolean;
+  readonly contour_simplify_eps?: number;
+  readonly points?: readonly Sam2PromptPoint[];
+  readonly box_prompt?: Sam2PromptBox | null;
+}
+
+export interface Sam2MaskResult {
+  readonly width: number;
+  readonly height: number;
+  readonly selected_mask_index: number;
+  readonly selected_iou: number;
+  readonly mask: readonly number[];
+  readonly area_px: number;
+  readonly centroid_x: number;
+  readonly centroid_y: number;
+  readonly bbox: readonly [number, number, number, number] | null;
+  readonly contours: readonly (readonly (readonly [number, number])[])[];
+}
+
+export interface OnnxVolume3dRunInput {
+  readonly modelId?: string;
+  readonly manifest?: OnnxModelEntry;
+  readonly modelBytes?: Uint8Array;
+  readonly task: OnnxVolume3dTask;
+  /** Input 3D volume in `[N, C, D, H, W]` layout. */
+  readonly inputNcdhw: Float32Array;
+  readonly shape: readonly [number, number, number, number, number];
+  /** Physical voxel spacing `[dx_um, dy_um, dz_um]`. Defaults to `[1, 1, 1]`. */
+  readonly voxelSizeUm?: readonly [number, number, number];
+  readonly tileZyx?: readonly [number, number, number];
+  readonly overlapZyx?: readonly [number, number, number];
+  readonly tileIouMatchThresh?: number;
+  readonly nuclei3dParams?: Nuclei3dBoundaryOffsetParams;
+  readonly orthoStitchParams?: OrthoStitchParams;
+  readonly spotiflow3dParams?: Spotiflow3dParams;
+  readonly imageToImageParams?: ImageToImage2DParams;
+}
+
+export interface OnnxVolume3dRunResult {
+  readonly task: OnnxVolume3dTask;
+  readonly depth: number;
+  readonly height: number;
+  readonly width: number;
+  readonly voxelSizeUm: readonly [number, number, number];
+  readonly objectCount: number;
+  readonly labels: Uint32Array;
+  readonly spots3d?: readonly SpotiflowSpot3d[];
+  readonly restoredVolume?: Float32Array;
+  readonly nuclei3d?: Nuclei3dResult;
+  readonly orthoStitch?: OrthoStitchResult;
+  readonly spotiflow3d?: Spotiflow3dResult;
+  readonly provenance: OnnxProvenanceRecord;
+}
+
+export interface Sam2EncodePlaneInput {
+  readonly modelId?: string;
+  readonly manifest?: OnnxModelEntry;
+  readonly encoderModelBytes?: Uint8Array;
+  readonly inputNchw: Float32Array;
+  readonly shape: readonly [number, number, number, number];
+}
+
+export interface Sam2EncodedPlaneEmbedding {
+  readonly embeddingId: string;
+  readonly modelId: string;
+  readonly imageHeight: number;
+  readonly imageWidth: number;
+  readonly imageEmbedding: Float32Array;
+  readonly embeddingDims: readonly number[];
+  readonly highResFeats?: readonly { readonly data: Float32Array; readonly dims: readonly number[] }[];
+  readonly provenance: OnnxProvenanceRecord;
+}
+
+export interface Sam2PredictPromptInput {
+  readonly modelId?: string;
+  readonly manifest?: OnnxModelEntry;
+  readonly decoderModelBytes?: Uint8Array;
+  readonly encodedPlane: Sam2EncodedPlaneEmbedding;
+  readonly points?: readonly Sam2PromptPoint[];
+  readonly boxPrompt?: Sam2PromptBox | null;
+  readonly targetHeight?: number;
+  readonly targetWidth?: number;
+  readonly params?: Sam2PromptParams;
+}
+
+export interface Sam2PromptPredictionResult {
+  readonly width: number;
+  readonly height: number;
+  readonly selectedMaskIndex: number;
+  readonly selectedIou: number;
+  readonly mask: Uint8Array;
+  readonly labels: Uint32Array;
+  readonly areaPx: number;
+  readonly centroidX: number;
+  readonly centroidY: number;
+  readonly bbox: readonly [number, number, number, number] | null;
+  readonly contours: readonly (readonly (readonly [number, number])[])[];
+  readonly provenance: OnnxProvenanceRecord;
 }
 
 export interface InstalledOnnxModelInfo {
@@ -372,6 +585,68 @@ export interface WasmOnnxPostProcessor {
   verify_onnx_model_manifest_and_bytes_json?(
     manifestJson: string,
     modelBytes: Uint8Array,
+  ): string;
+  plan_overlap_tiles_3d_json?(
+    depth: number,
+    height: number,
+    width: number,
+    tileZ: number,
+    tileY: number,
+    tileX: number,
+    overlapZ: number,
+    overlapY: number,
+    overlapX: number,
+  ): string;
+  stitch_tile_instances_3d_json?(
+    depth: number,
+    height: number,
+    width: number,
+    tilesJson: string,
+    iouMatchThresh: number,
+  ): string;
+  blend_image_to_image_tiles_3d_json?(
+    depth: number,
+    height: number,
+    width: number,
+    tilesJson: string,
+  ): string;
+  segment_3d_25d_ortho_stitch_json?(
+    xySliceLabels: Uint32Array,
+    xzProbOpt: Float32Array | undefined,
+    yzProbOpt: Float32Array | undefined,
+    depth: number,
+    height: number,
+    width: number,
+    paramsJson?: string,
+  ): string;
+  decode_nuclei_3d_boundary_offset_json?(
+    outputNcdhw: Float32Array,
+    channels: number,
+    depth: number,
+    height: number,
+    width: number,
+    voxelDxUm: number,
+    voxelDyUm: number,
+    voxelDzUm: number,
+    paramsJson?: string,
+  ): string;
+  decode_spotiflow_3d_json?(
+    prob: Float32Array,
+    flow: Float32Array,
+    depth: number,
+    height: number,
+    width: number,
+    paramsJson?: string,
+  ): string;
+  decode_sam2_prompt_json?(
+    multiMaskLogits: Float32Array,
+    iouPreds: Float32Array,
+    nMasks: number,
+    logitH: number,
+    logitW: number,
+    targetH: number,
+    targetW: number,
+    paramsJson?: string,
   ): string;
 }
 
@@ -745,12 +1020,22 @@ function extractTaskParamsForHash(input: OnnxSegmentationRunInput): unknown {
     case 'spotiflow_2d':
       return input.spotiflowParams ?? {};
     case 'image_to_image_2d':
+    case 'scratch_wound_2d':
+    case 'virtual_stain_2d':
       return input.imageToImageParams ?? {};
     case 'boundary_watershed_2d':
+    case 'gel_bands_2d':
       return input.boundaryWatershedParams ?? {};
     case 'microsam_mask':
     case 'microsam':
+    case 'sam2_interactive_prompt':
       return input.microsamParams ?? {};
+    case 'nuclei_25d_ortho_stitch':
+    case 'nuclei_3d_boundary_offset':
+    case 'spotiflow_3d':
+    case 'image_to_image_3d':
+    case 'trackastra_link':
+      return {};
   }
 }
 
@@ -902,20 +1187,59 @@ function isTaskCompatibleWithDecoderTask(
   if (!decoderTask) return true;
   switch (decoderTask) {
     case 'stardist_2d':
-      return task === 'stardist_2d';
+      return task === 'stardist_2d' || task === 'nuclei_25d_ortho_stitch';
     case 'instanseg_2d':
-      return task === 'instanseg_2d';
+      return task === 'instanseg_2d' || task === 'nuclei_25d_ortho_stitch';
     case 'spotiflow_2d':
       return task === 'spotiflow_2d';
     case 'image_to_image_2d':
-      return task === 'image_to_image_2d';
+      return (
+        task === 'image_to_image_2d' ||
+        task === 'scratch_wound_2d' ||
+        task === 'virtual_stain_2d'
+      );
     case 'boundary_watershed_2d':
-      return task === 'boundary_watershed_2d';
+      return (
+        task === 'boundary_watershed_2d' ||
+        task === 'gel_bands_2d' ||
+        task === 'nuclei_25d_ortho_stitch'
+      );
     case 'microsam_mask':
-      return task === 'microsam_mask' || task === 'microsam';
+      return (
+        task === 'microsam_mask' ||
+        task === 'microsam' ||
+        task === 'sam2_interactive_prompt'
+      );
+    case 'sam2_interactive_prompt':
+      return (
+        task === 'sam2_interactive_prompt' ||
+        task === 'microsam_mask' ||
+        task === 'microsam'
+      );
+    case 'gel_bands_2d':
+      return task === 'gel_bands_2d' || task === 'boundary_watershed_2d';
+    case 'scratch_wound_2d':
+      return task === 'scratch_wound_2d' || task === 'image_to_image_2d';
+    case 'virtual_stain_2d':
+      return task === 'virtual_stain_2d' || task === 'image_to_image_2d';
+    case 'nuclei_3d_boundary_offset':
+      return task === 'nuclei_3d_boundary_offset';
+    case 'nuclei_25d_ortho_stitch':
+      return task === 'nuclei_25d_ortho_stitch';
+    case 'spotiflow_3d':
+      return task === 'spotiflow_3d';
+    case 'image_to_image_3d':
+      return task === 'image_to_image_3d';
     case 'volume_3d_ort':
+      return (
+        task === 'nuclei_3d_boundary_offset' ||
+        task === 'nuclei_25d_ortho_stitch' ||
+        task === 'spotiflow_3d' ||
+        task === 'image_to_image_3d'
+      );
     case 'trackastra_ort':
-      return false;
+    case 'trackastra_link':
+      return task === 'trackastra_link';
   }
 }
 
@@ -1629,7 +1953,11 @@ export class OnnxModelRunner {
         };
       }
 
-      if (input.task === 'image_to_image_2d') {
+      if (
+        input.task === 'image_to_image_2d' ||
+        input.task === 'scratch_wound_2d' ||
+        input.task === 'virtual_stain_2d'
+      ) {
         const { plane, height, width } = extractImageToImagePlaneFromOutputs(orderedOutputs);
         let restoredPlane: Float32Array;
         if (typeof this.wasmPostProcessor.blend_image_to_image_tiles_wasm === 'function') {
@@ -1677,7 +2005,7 @@ export class OnnxModelRunner {
           restored_plane: Array.from(restoredPlane),
         };
         return {
-          task: 'image_to_image_2d',
+          task: input.task,
           width,
           height,
           objectCount: 0,
@@ -1688,7 +2016,7 @@ export class OnnxModelRunner {
         };
       }
 
-      if (input.task === 'boundary_watershed_2d') {
+      if (input.task === 'boundary_watershed_2d' || input.task === 'gel_bands_2d') {
         if (typeof this.wasmPostProcessor.decode_boundary_watershed_2d_wasm !== 'function') {
           throw new Error(
             'Browser Boundary-Watershed 2D execution requires wasmPostProcessor.decode_boundary_watershed_2d_wasm',
@@ -1708,7 +2036,7 @@ export class OnnxModelRunner {
         );
         const boundaryWatershed = JSON.parse(decodedJson) as BoundaryWatershed2DResult;
         return {
-          task: 'boundary_watershed_2d',
+          task: input.task,
           width: boundaryWatershed.width,
           height: boundaryWatershed.height,
           objectCount: boundaryWatershed.object_count,
@@ -1725,6 +2053,723 @@ export class OnnxModelRunner {
       }
     }
   }
+
+  /**
+   * Execute 3D volumetric ONNX inference (`nuclei_3d_boundary_offset`, `nuclei_25d_ortho_stitch`,
+   * `spotiflow_3d`, or `image_to_image_3d`) via Desktop Tauri IPC (`run_onnx_volume_3d`) or
+   * browser `onnxruntime-web` (WebGPU/WASM) + WASM 3D decoders.
+   */
+  async runVolume3d(input: OnnxVolume3dRunInput): Promise<OnnxVolume3dRunResult> {
+    const manifest =
+      input.manifest ?? (input.modelId ? findCatalogModel(input.modelId) : undefined);
+    if (!manifest) {
+      throw new Error(
+        `Unknown ONNX model '${input.modelId ?? '<unspecified>'}': supply a catalog modelId or explicit manifest`,
+      );
+    }
+
+    assertModelLicenseCleared(manifest);
+
+    if (!isTaskCompatibleWithDecoderTask(input.task, manifest.decoderTask)) {
+      throw new Error(
+        `Incompatible 3D ONNX task '${input.task}' for model '${manifest.id}': manifest declares decoderTask '${manifest.decoderTask}'.`,
+      );
+    }
+
+    const [n, c, d, h, w] = input.shape;
+    const expectedLen = n * c * d * h * w;
+    if (
+      n <= 0 ||
+      c <= 0 ||
+      d <= 0 ||
+      h <= 0 ||
+      w <= 0 ||
+      input.inputNcdhw.length !== expectedLen
+    ) {
+      throw new Error(
+        `ONNX inputNcdhw length (${input.inputNcdhw.length}) does not match NCDHW shape [${input.shape.join(', ')}]`,
+      );
+    }
+
+    const voxelSizeUm: readonly [number, number, number] = input.voxelSizeUm ?? [1, 1, 1];
+    const inputSha256 = sha256Hex(float32LittleEndianBytes(input.inputNcdhw));
+    const paramsSha256 = sha256Hex(
+      canonicalJson({
+        task: input.task,
+        shape: input.shape,
+        voxelSizeUm,
+        nuclei3dParams: input.nuclei3dParams ?? {},
+        orthoStitchParams: input.orthoStitchParams ?? {},
+        spotiflow3dParams: input.spotiflow3dParams ?? {},
+        imageToImageParams: input.imageToImageParams ?? {},
+      }),
+    );
+
+    const pinnedSha256 =
+      manifest.expectedSha256 !== null ? manifest.expectedSha256.trim().toLowerCase() : null;
+    if (
+      pinnedSha256 !== null &&
+      (!SHA256_HEX_RE.test(pinnedSha256) || isSyntheticPlaceholderSha256(pinnedSha256))
+    ) {
+      throw new OnnxIntegrityError(manifest.id, pinnedSha256, '');
+    }
+
+    const resolvedInvoker = this.desktopInvoker ?? detectTauriInvoker();
+    const useDesktop =
+      this.backend === 'desktop' ||
+      (this.backend === 'auto' && Boolean(resolvedInvoker) && !input.modelBytes);
+
+    if (useDesktop) {
+      const invoke = this.getDesktopInvoker();
+      const raw = (await invoke('run_onnx_volume_3d', {
+        request: {
+          model_id: manifest.id,
+          task: input.task,
+          input_ncdhw: Array.from(input.inputNcdhw),
+          shape: [...input.shape],
+          voxel_size_um: [...voxelSizeUm],
+          ...(pinnedSha256 !== null ? { expected_sha256: pinnedSha256 } : {}),
+          ...(input.tileZyx ? { tile_zyx: [...input.tileZyx] } : {}),
+          ...(input.overlapZyx ? { overlap_zyx: [...input.overlapZyx] } : {}),
+          ...(input.nuclei3dParams ? { nuclei_3d_params: input.nuclei3dParams } : {}),
+          ...(input.orthoStitchParams ? { ortho_stitch_params: input.orthoStitchParams } : {}),
+          ...(input.spotiflow3dParams ? { spotiflow_3d_params: input.spotiflow3dParams } : {}),
+          ...(input.imageToImageParams ? { image_to_image_params: input.imageToImageParams } : {}),
+        },
+      })) as Record<string, unknown>;
+
+      const verified = (raw['verified'] ?? {}) as Record<string, unknown>;
+      const verifiedSha256 = String(verified['sha256'] ?? '').trim().toLowerCase();
+      if (!SHA256_HEX_RE.test(verifiedSha256) || isSyntheticPlaceholderSha256(verifiedSha256)) {
+        throw new OnnxIntegrityError(manifest.id, pinnedSha256 ?? '<valid-sha256>', verifiedSha256);
+      }
+      if (pinnedSha256 !== null && !constantTimeHexEqual(verifiedSha256, pinnedSha256)) {
+        throw new OnnxIntegrityError(manifest.id, pinnedSha256, verifiedSha256);
+      }
+
+      const rawLabels = (raw['labels'] ?? []) as readonly number[];
+      const rawSpots = (raw['spots3d'] ?? raw['spots_3d'] ?? (raw['spotiflow3d'] as Spotiflow3dResult | undefined)?.spots) as
+        | readonly SpotiflowSpot3d[]
+        | undefined;
+      const rawRestored = (raw['restoredVolume'] ?? raw['restored_volume']) as
+        | Float32Array
+        | readonly number[]
+        | undefined;
+
+      return {
+        task: input.task,
+        depth: Number(raw['depth'] ?? d),
+        height: Number(raw['height'] ?? h),
+        width: Number(raw['width'] ?? w),
+        voxelSizeUm,
+        objectCount: Number(raw['object_count'] ?? raw['objectCount'] ?? rawSpots?.length ?? 0),
+        labels: Uint32Array.from(rawLabels),
+        ...(rawSpots ? { spots3d: rawSpots } : {}),
+        ...(rawRestored !== undefined ? { restoredVolume: toFloat32Array(rawRestored) } : {}),
+        ...(raw['nuclei3d'] ? { nuclei3d: raw['nuclei3d'] as Nuclei3dResult } : {}),
+        ...(raw['orthoStitch'] || raw['ortho_stitch']
+          ? { orthoStitch: (raw['orthoStitch'] ?? raw['ortho_stitch']) as OrthoStitchResult }
+          : {}),
+        ...(raw['spotiflow3d'] || raw['spotiflow_3d']
+          ? { spotiflow3d: (raw['spotiflow3d'] ?? raw['spotiflow_3d']) as Spotiflow3dResult }
+          : {}),
+        provenance: {
+          modelId: manifest.id,
+          modelVersion: manifest.version,
+          spdxId: String(verified['spdx_id'] ?? manifest.spdxId),
+          modelSha256: verifiedSha256,
+          inputSha256,
+          paramsSha256,
+          backend: 'desktop-tract-onnx',
+          executionProvider: String(raw['runtime'] ?? 'ort-dynamic-gpu'),
+          executedAtIso: this.now().toISOString(),
+        },
+      };
+    }
+
+    // Browser `onnxruntime-web` WebGPU/WASM 3D execution
+    if (!this.browserRuntime) {
+      throw new Error(
+        'Browser 3D ONNX execution requires a browserRuntime adapter (e.g. createOnnxRuntimeWebAdapter(ort))',
+      );
+    }
+    if (!input.modelBytes || input.modelBytes.byteLength === 0) {
+      throw new Error('Browser 3D ONNX execution requires non-empty modelBytes for SHA-256 verification');
+    }
+    if (!this.wasmPostProcessor) {
+      throw new Error('Browser 3D ONNX execution requires wasmPostProcessor (pixelogy-wasm v2_onnx exports)');
+    }
+    if (pinnedSha256 === null) {
+      throw new OnnxIntegrityError(manifest.id, '<missing-user-sha256>', '');
+    }
+
+    const hashCheck = await verifyModelBytesSha256(input.modelBytes, pinnedSha256);
+    if (!hashCheck.valid) {
+      throw new OnnxIntegrityError(manifest.id, hashCheck.expectedSha256, hashCheck.actualSha256);
+    }
+
+    const { session, executionProvider } = await this.browserRuntime.createSession(
+      input.modelBytes,
+      { executionProviders: this.browserExecutionProviders },
+    );
+
+    const provenance: OnnxProvenanceRecord = {
+      modelId: manifest.id,
+      modelVersion: manifest.version,
+      spdxId: manifest.spdxId,
+      modelSha256: hashCheck.actualSha256,
+      inputSha256,
+      paramsSha256,
+      backend: 'browser-onnxruntime-web',
+      executionProvider,
+      executedAtIso: this.now().toISOString(),
+    };
+
+    try {
+      const inputName = session.inputNames[0] ?? 'input';
+      const inputTensor: BrowserOnnxTensor = this.browserRuntime.createTensor
+        ? this.browserRuntime.createTensor(input.inputNcdhw, input.shape)
+        : { data: input.inputNcdhw, dims: input.shape };
+
+      const outputMap = await session.run({ [inputName]: inputTensor });
+      const orderedOutputs: BrowserOnnxTensor[] =
+        session.outputNames.length > 0
+          ? session.outputNames.map((name) => {
+              const t = outputMap[name];
+              if (!t) {
+                throw new Error(`ONNX 3D session missing declared output tensor '${name}'`);
+              }
+              return t;
+            })
+          : Object.values(outputMap);
+
+      if (orderedOutputs.length === 0) {
+        throw new Error('ONNX 3D session produced 0 output tensors');
+      }
+
+      if (input.task === 'nuclei_3d_boundary_offset') {
+        if (typeof this.wasmPostProcessor.decode_nuclei_3d_boundary_offset_json !== 'function') {
+          throw new Error(
+            'Browser nuclei_3d_boundary_offset requires wasmPostProcessor.decode_nuclei_3d_boundary_offset_json',
+          );
+        }
+        const out = orderedOutputs[0]!;
+        const outChannels = out.dims.length === 5 ? out.dims[1]! : 5;
+        const outD = out.dims.length === 5 ? out.dims[2]! : d;
+        const outH = out.dims.length === 5 ? out.dims[3]! : h;
+        const outW = out.dims.length === 5 ? out.dims[4]! : w;
+        const decodedJson = this.wasmPostProcessor.decode_nuclei_3d_boundary_offset_json(
+          toFloat32Array(out.data),
+          outChannels,
+          outD,
+          outH,
+          outW,
+          voxelSizeUm[0],
+          voxelSizeUm[1],
+          voxelSizeUm[2],
+          input.nuclei3dParams ? JSON.stringify(input.nuclei3dParams) : undefined,
+        );
+        const nuclei3d = JSON.parse(decodedJson) as Nuclei3dResult;
+        return {
+          task: 'nuclei_3d_boundary_offset',
+          depth: nuclei3d.depth,
+          height: nuclei3d.height,
+          width: nuclei3d.width,
+          voxelSizeUm: nuclei3d.voxel_size_um,
+          objectCount: nuclei3d.object_count,
+          labels: Uint32Array.from(nuclei3d.labels),
+          nuclei3d,
+          provenance,
+        };
+      }
+
+      if (input.task === 'spotiflow_3d') {
+        if (typeof this.wasmPostProcessor.decode_spotiflow_3d_json !== 'function') {
+          throw new Error('Browser spotiflow_3d requires wasmPostProcessor.decode_spotiflow_3d_json');
+        }
+        const dhw = d * h * w;
+        let prob: Float32Array;
+        let flow: Float32Array;
+        if (orderedOutputs.length >= 2) {
+          prob = toFloat32Array(orderedOutputs[0]!.data).subarray(0, dhw);
+          flow = toFloat32Array(orderedOutputs[1]!.data).subarray(0, 4 * dhw);
+        } else {
+          const raw = toFloat32Array(orderedOutputs[0]!.data);
+          prob = raw.subarray(0, dhw);
+          flow = raw.subarray(dhw, 5 * dhw);
+        }
+        const decodedJson = this.wasmPostProcessor.decode_spotiflow_3d_json(
+          prob,
+          flow,
+          d,
+          h,
+          w,
+          input.spotiflow3dParams ? JSON.stringify(input.spotiflow3dParams) : undefined,
+        );
+        const spotiflow3d = JSON.parse(decodedJson) as Spotiflow3dResult;
+        return {
+          task: 'spotiflow_3d',
+          depth: spotiflow3d.depth,
+          height: spotiflow3d.height,
+          width: spotiflow3d.width,
+          voxelSizeUm,
+          objectCount: spotiflow3d.spot_count,
+          labels: new Uint32Array(0),
+          spots3d: spotiflow3d.spots,
+          spotiflow3d,
+          provenance,
+        };
+      }
+
+      if (input.task === 'nuclei_25d_ortho_stitch') {
+        if (typeof this.wasmPostProcessor.segment_3d_25d_ortho_stitch_json !== 'function') {
+          throw new Error(
+            'Browser nuclei_25d_ortho_stitch requires wasmPostProcessor.segment_3d_25d_ortho_stitch_json',
+          );
+        }
+        const rawXY = toFloat32Array(orderedOutputs[0]!.data);
+        const xyLabels = new Uint32Array(d * h * w);
+        for (let i = 0; i < xyLabels.length && i < rawXY.length; i += 1) {
+          xyLabels[i] = Math.max(0, Math.round(rawXY[i]!));
+        }
+        const xzProb = orderedOutputs[1] ? toFloat32Array(orderedOutputs[1].data) : undefined;
+        const yzProb = orderedOutputs[2] ? toFloat32Array(orderedOutputs[2].data) : undefined;
+        const decodedJson = this.wasmPostProcessor.segment_3d_25d_ortho_stitch_json(
+          xyLabels,
+          xzProb,
+          yzProb,
+          d,
+          h,
+          w,
+          input.orthoStitchParams ? JSON.stringify(input.orthoStitchParams) : undefined,
+        );
+        const orthoStitch = JSON.parse(decodedJson) as OrthoStitchResult;
+        return {
+          task: 'nuclei_25d_ortho_stitch',
+          depth: orthoStitch.depth,
+          height: orthoStitch.height,
+          width: orthoStitch.width,
+          voxelSizeUm,
+          objectCount: orthoStitch.object_count,
+          labels: Uint32Array.from(orthoStitch.labels),
+          orthoStitch,
+          provenance,
+        };
+      }
+
+      // image_to_image_3d
+      const rawOut = toFloat32Array(orderedOutputs[0]!.data);
+      const restoredVolume = new Float32Array(rawOut.subarray(0, d * h * w));
+      const clipMin = input.imageToImageParams?.clip_min;
+      const clipMax = input.imageToImageParams?.clip_max;
+      if (clipMin !== undefined || clipMax !== undefined) {
+        for (let i = 0; i < restoredVolume.length; i += 1) {
+          let v = restoredVolume[i]!;
+          if (clipMin !== undefined && v < clipMin) v = clipMin;
+          if (clipMax !== undefined && v > clipMax) v = clipMax;
+          restoredVolume[i] = v;
+        }
+      }
+      return {
+        task: 'image_to_image_3d',
+        depth: d,
+        height: h,
+        width: w,
+        voxelSizeUm,
+        objectCount: 0,
+        labels: new Uint32Array(0),
+        restoredVolume,
+        provenance,
+      };
+    } finally {
+      if (typeof session.release === 'function') {
+        await session.release();
+      }
+    }
+  }
+
+  /**
+   * Encode a 2D image plane once into a cached SAM 2 image embedding via Desktop Tauri IPC
+   * (`encode_sam2_plane`) or browser `onnxruntime-web` (WebGPU/WASM).
+   */
+  async encodeSam2Plane(input: Sam2EncodePlaneInput): Promise<Sam2EncodedPlaneEmbedding> {
+    const manifest =
+      input.manifest ??
+      findCatalogModel(input.modelId ?? 'meta-sam2-hvit-tiny-onnx');
+    if (!manifest) {
+      throw new Error(
+        `Unknown SAM2 model '${input.modelId ?? 'meta-sam2-hvit-tiny-onnx'}': supply a catalog modelId or explicit manifest`,
+      );
+    }
+
+    assertModelLicenseCleared(manifest);
+
+    const [n, c, h, w] = input.shape;
+    if (n <= 0 || c <= 0 || h <= 0 || w <= 0 || input.inputNchw.length !== n * c * h * w) {
+      throw new Error(
+        `SAM2 encoder inputNchw length (${input.inputNchw.length}) does not match NCHW shape [${input.shape.join(', ')}]`,
+      );
+    }
+
+    const inputSha256 = sha256Hex(float32LittleEndianBytes(input.inputNchw));
+    const paramsSha256 = sha256Hex(canonicalJson({ op: 'encode_sam2_plane', shape: input.shape }));
+    const pinnedSha256 =
+      manifest.expectedSha256 !== null ? manifest.expectedSha256.trim().toLowerCase() : null;
+
+    const resolvedInvoker = this.desktopInvoker ?? detectTauriInvoker();
+    const useDesktop =
+      this.backend === 'desktop' ||
+      (this.backend === 'auto' && Boolean(resolvedInvoker) && !input.encoderModelBytes);
+
+    if (useDesktop) {
+      const invoke = this.getDesktopInvoker();
+      const raw = (await invoke('encode_sam2_plane', {
+        request: {
+          model_id: manifest.id,
+          input_nchw: Array.from(input.inputNchw),
+          shape: [...input.shape],
+          ...(pinnedSha256 !== null ? { expected_sha256: pinnedSha256 } : {}),
+        },
+      })) as Record<string, unknown>;
+
+      const verified = (raw['verified'] ?? {}) as Record<string, unknown>;
+      const verifiedSha256 = String(verified['sha256'] ?? '').trim().toLowerCase();
+      if (!SHA256_HEX_RE.test(verifiedSha256) || isSyntheticPlaceholderSha256(verifiedSha256)) {
+        throw new OnnxIntegrityError(manifest.id, pinnedSha256 ?? '<valid-sha256>', verifiedSha256);
+      }
+      if (pinnedSha256 !== null && !constantTimeHexEqual(verifiedSha256, pinnedSha256)) {
+        throw new OnnxIntegrityError(manifest.id, pinnedSha256, verifiedSha256);
+      }
+
+      const embeddingId = String(raw['embedding_id'] ?? raw['embeddingId'] ?? `sam2_${inputSha256.slice(0, 16)}`);
+      const rawEmb = (raw['image_embedding'] ?? raw['imageEmbedding'] ?? []) as
+        | Float32Array
+        | readonly number[];
+      const embeddingDims = (raw['embedding_dims'] ?? raw['embeddingDims'] ?? []) as readonly number[];
+
+      return {
+        embeddingId,
+        modelId: manifest.id,
+        imageHeight: Number(raw['image_height'] ?? raw['imageHeight'] ?? h),
+        imageWidth: Number(raw['image_width'] ?? raw['imageWidth'] ?? w),
+        imageEmbedding: toFloat32Array(rawEmb),
+        embeddingDims,
+        provenance: {
+          modelId: manifest.id,
+          modelVersion: manifest.version,
+          spdxId: String(verified['spdx_id'] ?? manifest.spdxId),
+          modelSha256: verifiedSha256,
+          inputSha256,
+          paramsSha256,
+          backend: 'desktop-tract-onnx',
+          executionProvider: String(raw['runtime'] ?? 'ort-dynamic-gpu'),
+          executedAtIso: this.now().toISOString(),
+        },
+      };
+    }
+
+    if (!this.browserRuntime) {
+      throw new Error(
+        'Browser SAM2 encoder execution requires a browserRuntime adapter (e.g. createOnnxRuntimeWebAdapter(ort))',
+      );
+    }
+    if (!input.encoderModelBytes || input.encoderModelBytes.byteLength === 0) {
+      throw new Error('Browser SAM2 encoder requires non-empty encoderModelBytes for SHA-256 verification');
+    }
+    if (pinnedSha256 === null) {
+      throw new OnnxIntegrityError(manifest.id, '<missing-user-sha256>', '');
+    }
+
+    const hashCheck = await verifyModelBytesSha256(input.encoderModelBytes, pinnedSha256);
+    if (!hashCheck.valid) {
+      throw new OnnxIntegrityError(manifest.id, hashCheck.expectedSha256, hashCheck.actualSha256);
+    }
+
+    const { session, executionProvider } = await this.browserRuntime.createSession(
+      input.encoderModelBytes,
+      { executionProviders: this.browserExecutionProviders },
+    );
+
+    try {
+      const inputName = session.inputNames[0] ?? 'image';
+      const inputTensor: BrowserOnnxTensor = this.browserRuntime.createTensor
+        ? this.browserRuntime.createTensor(input.inputNchw, input.shape)
+        : { data: input.inputNchw, dims: input.shape };
+
+      const outputMap = await session.run({ [inputName]: inputTensor });
+      const orderedOutputs: BrowserOnnxTensor[] =
+        session.outputNames.length > 0
+          ? session.outputNames.map((name) => {
+              const t = outputMap[name];
+              if (!t) throw new Error(`SAM2 encoder missing declared output '${name}'`);
+              return t;
+            })
+          : Object.values(outputMap);
+
+      if (orderedOutputs.length === 0) {
+        throw new Error('SAM2 encoder session produced 0 output tensors');
+      }
+
+      const mainEmb = orderedOutputs[0]!;
+      const highResFeats = orderedOutputs.slice(1).map((t) => ({
+        data: toFloat32Array(t.data),
+        dims: [...t.dims],
+      }));
+
+      return {
+        embeddingId: `sam2_${inputSha256.slice(0, 16)}`,
+        modelId: manifest.id,
+        imageHeight: h,
+        imageWidth: w,
+        imageEmbedding: toFloat32Array(mainEmb.data),
+        embeddingDims: [...mainEmb.dims],
+        ...(highResFeats.length > 0 ? { highResFeats } : {}),
+        provenance: {
+          modelId: manifest.id,
+          modelVersion: manifest.version,
+          spdxId: manifest.spdxId,
+          modelSha256: hashCheck.actualSha256,
+          inputSha256,
+          paramsSha256,
+          backend: 'browser-onnxruntime-web',
+          executionProvider,
+          executedAtIso: this.now().toISOString(),
+        },
+      };
+    } finally {
+      if (typeof session.release === 'function') {
+        await session.release();
+      }
+    }
+  }
+
+  /**
+   * Predict an interactive SAM 2 segmentation mask and polygon contours from a cached
+   * `Sam2EncodedPlaneEmbedding` plus positive/negative click points and/or box prompt.
+   */
+  async predictSam2Prompt(input: Sam2PredictPromptInput): Promise<Sam2PromptPredictionResult> {
+    const manifest =
+      input.manifest ??
+      findCatalogModel(input.modelId ?? input.encodedPlane.modelId ?? 'meta-sam2-hvit-tiny-onnx');
+    if (!manifest) {
+      throw new Error(
+        `Unknown SAM2 decoder model '${input.modelId ?? input.encodedPlane.modelId}': supply a catalog modelId or explicit manifest`,
+      );
+    }
+
+    assertModelLicenseCleared(manifest);
+
+    const targetHeight = input.targetHeight ?? input.encodedPlane.imageHeight;
+    const targetWidth = input.targetWidth ?? input.encodedPlane.imageWidth;
+    const points = input.points ?? input.params?.points ?? [];
+    const boxPrompt = input.boxPrompt !== undefined ? input.boxPrompt : (input.params?.box_prompt ?? null);
+    const mergedParams: Sam2PromptParams = {
+      ...input.params,
+      points,
+      box_prompt: boxPrompt,
+    };
+
+    const paramsSha256 = sha256Hex(
+      canonicalJson({
+        op: 'predict_sam2_prompt',
+        embeddingId: input.encodedPlane.embeddingId,
+        targetHeight,
+        targetWidth,
+        params: mergedParams,
+      }),
+    );
+
+    const pinnedSha256 =
+      manifest.expectedSha256 !== null ? manifest.expectedSha256.trim().toLowerCase() : null;
+
+    const resolvedInvoker = this.desktopInvoker ?? detectTauriInvoker();
+    const useDesktop =
+      this.backend === 'desktop' ||
+      (this.backend === 'auto' && Boolean(resolvedInvoker) && !input.decoderModelBytes);
+
+    if (useDesktop) {
+      const invoke = this.getDesktopInvoker();
+      const raw = (await invoke('predict_sam2_prompt', {
+        request: {
+          model_id: manifest.id,
+          embedding_id: input.encodedPlane.embeddingId,
+          target_height: targetHeight,
+          target_width: targetWidth,
+          points,
+          box_prompt: boxPrompt,
+          params: mergedParams,
+          ...(pinnedSha256 !== null ? { expected_sha256: pinnedSha256 } : {}),
+        },
+      })) as Record<string, unknown>;
+
+      const verified = (raw['verified'] ?? {}) as Record<string, unknown>;
+      const verifiedSha256 = String(verified['sha256'] ?? input.encodedPlane.provenance.modelSha256)
+        .trim()
+        .toLowerCase();
+      if (!SHA256_HEX_RE.test(verifiedSha256) || isSyntheticPlaceholderSha256(verifiedSha256)) {
+        throw new OnnxIntegrityError(manifest.id, pinnedSha256 ?? '<valid-sha256>', verifiedSha256);
+      }
+      if (pinnedSha256 !== null && !constantTimeHexEqual(verifiedSha256, pinnedSha256)) {
+        throw new OnnxIntegrityError(manifest.id, pinnedSha256, verifiedSha256);
+      }
+
+      const maskArr = Uint8Array.from((raw['mask'] ?? []) as readonly number[]);
+      const labelsArr = new Uint32Array(maskArr.length);
+      for (let i = 0; i < maskArr.length; i += 1) {
+        labelsArr[i] = maskArr[i]! > 0 ? 1 : 0;
+      }
+
+      return {
+        width: Number(raw['width'] ?? targetWidth),
+        height: Number(raw['height'] ?? targetHeight),
+        selectedMaskIndex: Number(raw['selected_mask_index'] ?? raw['selectedMaskIndex'] ?? 0),
+        selectedIou: Number(raw['selected_iou'] ?? raw['selectedIou'] ?? 0),
+        mask: maskArr,
+        labels: labelsArr,
+        areaPx: Number(raw['area_px'] ?? raw['areaPx'] ?? 0),
+        centroidX: Number(raw['centroid_x'] ?? raw['centroidX'] ?? 0),
+        centroidY: Number(raw['centroid_y'] ?? raw['centroidY'] ?? 0),
+        bbox: (raw['bbox'] as readonly [number, number, number, number] | null | undefined) ?? null,
+        contours: (raw['contours'] as readonly (readonly (readonly [number, number])[])[] | undefined) ?? [],
+        provenance: {
+          modelId: manifest.id,
+          modelVersion: manifest.version,
+          spdxId: String(verified['spdx_id'] ?? manifest.spdxId),
+          modelSha256: verifiedSha256,
+          inputSha256: input.encodedPlane.provenance.inputSha256,
+          paramsSha256,
+          backend: 'desktop-tract-onnx',
+          executionProvider: String(raw['runtime'] ?? 'ort-dynamic-gpu'),
+          executedAtIso: this.now().toISOString(),
+        },
+      };
+    }
+
+    if (!this.browserRuntime) {
+      throw new Error(
+        'Browser SAM2 prompt prediction requires a browserRuntime adapter (e.g. createOnnxRuntimeWebAdapter(ort))',
+      );
+    }
+    if (!input.decoderModelBytes || input.decoderModelBytes.byteLength === 0) {
+      throw new Error('Browser SAM2 decoder requires non-empty decoderModelBytes for SHA-256 verification');
+    }
+    if (!this.wasmPostProcessor || typeof this.wasmPostProcessor.decode_sam2_prompt_json !== 'function') {
+      throw new Error(
+        'Browser SAM2 prompt prediction requires wasmPostProcessor.decode_sam2_prompt_json',
+      );
+    }
+    if (pinnedSha256 === null) {
+      throw new OnnxIntegrityError(manifest.id, '<missing-user-sha256>', '');
+    }
+
+    const hashCheck = await verifyModelBytesSha256(input.decoderModelBytes, pinnedSha256);
+    if (!hashCheck.valid) {
+      throw new OnnxIntegrityError(manifest.id, hashCheck.expectedSha256, hashCheck.actualSha256);
+    }
+
+    const { session, executionProvider } = await this.browserRuntime.createSession(
+      input.decoderModelBytes,
+      { executionProviders: this.browserExecutionProviders },
+    );
+
+    try {
+      // Pack click points + optional box corners as standard SAM2 [1, P, 2] coords & [1, P] labels
+      const coordsList: number[] = [];
+      const labelsList: number[] = [];
+      for (const pt of points) {
+        coordsList.push(pt.x, pt.y);
+        labelsList.push(pt.positive ? 1 : 0);
+      }
+      if (boxPrompt) {
+        coordsList.push(boxPrompt.x0, boxPrompt.y0, boxPrompt.x1, boxPrompt.y1);
+        labelsList.push(2, 3);
+      }
+      if (labelsList.length === 0) {
+        coordsList.push(targetWidth * 0.5, targetHeight * 0.5);
+        labelsList.push(1);
+      }
+
+      const makeTensor = (data: Float32Array, dims: readonly number[]): BrowserOnnxTensor =>
+        this.browserRuntime!.createTensor ? this.browserRuntime!.createTensor(data, dims) : { data, dims };
+
+      const feeds: Record<string, BrowserOnnxTensor> = {};
+      const embName = session.inputNames[0] ?? 'image_embed';
+      feeds[embName] = makeTensor(input.encodedPlane.imageEmbedding, input.encodedPlane.embeddingDims);
+      const coordName = session.inputNames[1] ?? 'point_coords';
+      feeds[coordName] = makeTensor(Float32Array.from(coordsList), [1, labelsList.length, 2]);
+      const labelName = session.inputNames[2] ?? 'point_labels';
+      feeds[labelName] = makeTensor(Float32Array.from(labelsList), [1, labelsList.length]);
+
+      const outputMap = await session.run(feeds);
+      const orderedOutputs: BrowserOnnxTensor[] =
+        session.outputNames.length > 0
+          ? session.outputNames.map((name) => {
+              const t = outputMap[name];
+              if (!t) throw new Error(`SAM2 decoder missing declared output '${name}'`);
+              return t;
+            })
+          : Object.values(outputMap);
+
+      if (orderedOutputs.length === 0) {
+        throw new Error('SAM2 decoder session produced 0 output tensors');
+      }
+
+      const maskTensor = orderedOutputs[0]!;
+      const dims = maskTensor.dims;
+      const nMasks = dims.length === 4 ? dims[1]! : dims.length === 3 ? dims[0]! : 1;
+      const logitH = dims.length === 4 ? dims[2]! : dims.length === 3 ? dims[1]! : dims[0]!;
+      const logitW = dims.length === 4 ? dims[3]! : dims.length === 3 ? dims[2]! : dims[1]!;
+      const iouPreds = orderedOutputs[1]
+        ? toFloat32Array(orderedOutputs[1].data).subarray(0, nMasks)
+        : new Float32Array(nMasks).fill(1.0);
+
+      const decodedJson = this.wasmPostProcessor.decode_sam2_prompt_json(
+        toFloat32Array(maskTensor.data),
+        iouPreds,
+        nMasks,
+        logitH,
+        logitW,
+        targetHeight,
+        targetWidth,
+        JSON.stringify(mergedParams),
+      );
+      const decoded = JSON.parse(decodedJson) as Sam2MaskResult;
+      const maskArr = Uint8Array.from(decoded.mask);
+      const labelsArr = new Uint32Array(maskArr.length);
+      for (let i = 0; i < maskArr.length; i += 1) {
+        labelsArr[i] = maskArr[i]! > 0 ? 1 : 0;
+      }
+
+      return {
+        width: decoded.width,
+        height: decoded.height,
+        selectedMaskIndex: decoded.selected_mask_index,
+        selectedIou: decoded.selected_iou,
+        mask: maskArr,
+        labels: labelsArr,
+        areaPx: decoded.area_px,
+        centroidX: decoded.centroid_x,
+        centroidY: decoded.centroid_y,
+        bbox: decoded.bbox,
+        contours: decoded.contours,
+        provenance: {
+          modelId: manifest.id,
+          modelVersion: manifest.version,
+          spdxId: manifest.spdxId,
+          modelSha256: hashCheck.actualSha256,
+          inputSha256: input.encodedPlane.provenance.inputSha256,
+          paramsSha256,
+          backend: 'browser-onnxruntime-web',
+          executionProvider,
+          executedAtIso: this.now().toISOString(),
+        },
+      };
+    } finally {
+      if (typeof session.release === 'function') {
+        await session.release();
+      }
+    }
+  }
 }
 
 /** Convenience helper to execute one-shot ONNX segmentation with full firewall & provenance. */
@@ -1734,4 +2779,31 @@ export async function runOnnxSegmentation(
 ): Promise<OnnxSegmentationOutput> {
   const runner = new OnnxModelRunner(config);
   return runner.runSegmentation(input);
+}
+
+/** Convenience helper to execute 3D volumetric ONNX inference with full firewall & provenance. */
+export async function runVolume3d(
+  input: OnnxVolume3dRunInput,
+  config: OnnxRunnerConfig = {},
+): Promise<OnnxVolume3dRunResult> {
+  const runner = new OnnxModelRunner(config);
+  return runner.runVolume3d(input);
+}
+
+/** Convenience helper to encode a 2D image plane into a SAM 2 embedding. */
+export async function encodeSam2Plane(
+  input: Sam2EncodePlaneInput,
+  config: OnnxRunnerConfig = {},
+): Promise<Sam2EncodedPlaneEmbedding> {
+  const runner = new OnnxModelRunner(config);
+  return runner.encodeSam2Plane(input);
+}
+
+/** Convenience helper to decode an interactive SAM 2 prompt from a cached plane embedding. */
+export async function predictSam2Prompt(
+  input: Sam2PredictPromptInput,
+  config: OnnxRunnerConfig = {},
+): Promise<Sam2PromptPredictionResult> {
+  const runner = new OnnxModelRunner(config);
+  return runner.predictSam2Prompt(input);
 }

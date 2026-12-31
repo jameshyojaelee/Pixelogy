@@ -277,11 +277,18 @@ def load_deepliif_instance_gt(seg_rgb: np.ndarray) -> tuple[np.ndarray, dict[int
         if n_raw == 0:
             continue
         counts = np.bincount(lbl.ravel())
-        for cid in range(1, n_raw + 1):
-            if int(counts[cid]) >= 10:
-                label_map[lbl == cid] = next_id
-                is_pos_map[next_id] = is_pos
-                next_id += 1
+        keep_ids = np.flatnonzero(counts[1:] >= 10) + 1
+        if keep_ids.size == 0:
+            continue
+        remap = np.zeros(n_raw + 1, dtype=np.int32)
+        new_ids = np.arange(next_id, next_id + keep_ids.size, dtype=np.int32)
+        remap[keep_ids] = new_ids
+        mapped = remap[lbl]
+        nz = mapped > 0
+        label_map[nz] = mapped[nz]
+        for nid in new_ids.tolist():
+            is_pos_map[nid] = is_pos
+        next_id += int(keep_ids.size)
     return label_map, is_pos_map
 
 
@@ -629,15 +636,21 @@ def build_bbbc024_splits(data_root: Path) -> dict[str, Any]:
                 root / f"BBBC024_v1_{level}_foreground",
             ]
         )
-        if not img_dir or not fg_dir:
+        if not img_dir:
             continue
         for img_path in sorted(img_dir.glob("image-final_*.tif")):
             m = re.search(r"(\d{4})", img_path.stem)
             if not m:
                 continue
             idx_str = m.group(1)
-            lbl_path = fg_dir / f"image-labels_{idx_str}.ics"
-            if not lbl_path.is_file():
+            # Prefer paired image-labels_XXXX.tif in the TIFF directory over the separate
+            # foreground .ics archive (Broad's c75_highSNR_foreground/*.ics archive contains
+            # mismatched c50_highSNR masks, whereas image-labels_*.tif is exact for all levels).
+            lbl_tif_path = img_dir / f"image-labels_{idx_str}.tif"
+            lbl_ics_path = (fg_dir / f"image-labels_{idx_str}.ics") if fg_dir else None
+            has_tif = lbl_tif_path.is_file()
+            has_ics = bool(lbl_ics_path and lbl_ics_path.is_file())
+            if not has_tif and not has_ics:
                 continue
             stack_id = f"{level}_{idx_str}"
             rec = {
@@ -646,7 +659,8 @@ def build_bbbc024_splits(data_root: Path) -> dict[str, Any]:
                 "level": level,
                 "stack_index": idx_str,
                 "image": str(img_path),
-                "label_ics": str(lbl_path),
+                "label_tif": str(lbl_tif_path) if has_tif else None,
+                "label_ics": str(lbl_ics_path) if has_ics else None,
                 "spdx": "CC0-1.0",
             }
             if sha256_unit_interval(f"bbbc024:{stack_id}") < 0.80:

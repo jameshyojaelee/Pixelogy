@@ -17,6 +17,25 @@ export {
   simulateCvdLinearRgb,
   simulateCvdSrgb,
 } from './luts.js';
+export {
+  VOLUME3D_VERTEX_WGSL,
+  VOLUME3D_FRAGMENT_WGSL,
+  VOLUME3D_VERTEX_GLSL,
+  VOLUME3D_FRAGMENT_GLSL,
+  VOLUME3D_UNIFORM_FLOATS,
+} from './shaders/volume3d-wgsl.js';
+export {
+  createVolume3dRenderer,
+  computeVolume3dCamera,
+  raycastPickLabel3d,
+  renderVolume3dSoftware,
+  type Volume3dRenderMode,
+  type Volume3dFrameSpec,
+  type Volume3dChannelInput,
+  type Volume3dInputVolume,
+  type Volume3dRendererHandle,
+  type Volume3dCameraBasis,
+} from './volume3d-webgpu.js';
 
 // Isolate canvas context types. A WebGPU canvas cannot later acquire a WebGL2
 // or 2D context. Prefer an off-DOM HTMLCanvasElement over OffscreenCanvas+bitmaprenderer

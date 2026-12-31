@@ -2,46 +2,98 @@ import { describe, expect, it } from 'vitest';
 import {
   ALLOWED_MODEL_SPDX_IDS,
   MODEL_CATALOG,
+  MODEL_ZOO_CATEGORIES,
   SYNTHETIC_PLACEHOLDER_MODEL_SHA256S,
   findCatalogModel,
   getModelCatalogEntry,
   isSafeModelId,
   listClearedModels,
+  recommendModelsForDataset,
   sha256Hex,
   validateModelLicense,
   verifyModelBytesSha256,
   type OnnxModelEntry,
 } from '../src/index.js';
 
-describe('V2 Opt-In ONNX Model Catalog & Hardened License Firewall', () => {
-  it('ships 14 verified commercial-safe BYO-ONNX templates across Tier A (9) and Tier B (5) with zero bundled weights and zero em-dashes', () => {
-    expect(MODEL_CATALOG.length).toBe(14);
+describe('V3 Opt-In ONNX Model Zoo Catalog & Hardened License Firewall', () => {
+  it('ships 22 verified commercial-safe models (8 first-party MIT + 8 Track B + 6 BYO templates) with zero bundled weights and zero em-dashes', () => {
+    expect(MODEL_CATALOG.length).toBe(22);
+    expect(MODEL_ZOO_CATEGORIES).toEqual([
+      'all',
+      'nuclei',
+      'cells',
+      'interactive_sam',
+      'denoise_virtual',
+      'spots_tracking',
+      'blots_assays',
+    ]);
+
+    const firstParty = MODEL_CATALOG.filter((m) => m.provenanceTier === 'pixelogy_mit_first_party');
+    const upstream = MODEL_CATALOG.filter((m) => m.provenanceTier === 'permissive_verified_upstream');
+    expect(firstParty.length).toBe(8);
+    expect(upstream.length).toBe(14);
 
     const tierA = MODEL_CATALOG.filter((m) => m.tier === 'tier_a_tract');
     const tierB = MODEL_CATALOG.filter((m) => m.tier === 'tier_b_gpu_ort');
-    expect(tierA.length).toBe(9);
-    expect(tierB.length).toBe(5);
+    expect(tierA.length).toBe(16);
+    expect(tierB.length).toBe(6);
 
-    const expectedIds = [
-      // Tier A (built-in pure-Rust tract-onnx)
-      'instanseg-2d-brightfield-nuclei-onnx',
-      'instanseg-2d-single-channel-nuclei-onnx',
-      'instanseg-2d-multiplex-if-cells-onnx',
+    const firstPartyIds = [
+      'pixelogy-nuclei-2d-fluo',
+      'pixelogy-nuclei-2d-brightfield',
+      'pixelogy-nuclei-3d',
+      'pixelogy-cells-2d-dual',
+      'pixelogy-scratch-2d',
+      'pixelogy-virtual-dapi-2d',
+      'pixelogy-gel-bands-2d',
+      'pixelogy-denoise-2d',
+    ];
+    for (const id of firstPartyIds) {
+      const m = findCatalogModel(id);
+      expect(m, `Missing first-party MIT model ${id}`).toBeDefined();
+      expect(m?.spdxId).toBe('MIT');
+      expect(m?.provenanceTier).toBe('pixelogy_mit_first_party');
+      expect(m?.downloadUrl).toBe(
+        `https://huggingface.co/jameshyojaelee/pixelogy-models/resolve/main/v1/${id}/model.onnx`,
+      );
+      expect(m?.manifestUrl).toBe(
+        `https://huggingface.co/jameshyojaelee/pixelogy-models/resolve/main/v1/${id}/manifest.json`,
+      );
+      expect(m?.previewBeforeUrl).toContain(`/v1/${id}/preview_before.png`);
+      expect(m?.previewAfterUrl).toContain(`/v1/${id}/preview_after.png`);
+      expect((m?.estimatedRamMb ?? 0) > 0).toBe(true);
+      expect((m?.recommendedModalities?.length ?? 0) > 0).toBe(true);
+    }
+
+    const trackBIds = [
+      'meta-sam2-hvit-tiny-onnx',
       'spotiflow-2d-synth-complex-onnx',
       'spotiflow-2d-hybiss-onnx',
+      'spotiflow-3d-synth-onnx',
       'stardist-2d-versatile-fluo-onnx',
+      'instanseg-2d-brightfield-nuclei-onnx',
+      'instanseg-2d-single-channel-nuclei-onnx',
+      'cellseg3d-wnet3d-onnx',
+    ];
+    for (const id of trackBIds) {
+      const m = findCatalogModel(id);
+      expect(m, `Missing Track B model ${id}`).toBeDefined();
+      expect(m?.provenanceTier).toBe('permissive_verified_upstream');
+      expect(m?.downloadUrl).toBe(
+        `https://huggingface.co/jameshyojaelee/pixelogy-models/resolve/main/v1/${id}/model.onnx`,
+      );
+    }
+
+    const byoTemplateIds = [
+      'instanseg-2d-multiplex-if-cells-onnx',
       'careamics-n2v2-2d-denoise-onnx',
       'panseg-2d-confocal-boundary-onnx',
       'nnunet-v2-2d-byo-onnx',
-      // Tier B (opt-in GPU / 3D / ViT ORT)
-      'meta-sam2-hvit-tiny-onnx',
-      'cellseg3d-wnet3d-onnx',
-      'spotiflow-3d-synth-onnx',
       'panseg-3d-confocal-onnx',
       'trackastra-byo-clean-onnx',
     ];
-    for (const id of expectedIds) {
-      expect(findCatalogModel(id), `Missing catalog model ${id}`).toBeDefined();
+    for (const id of byoTemplateIds) {
+      expect(findCatalogModel(id), `Missing BYO template ${id}`).toBeDefined();
       expect(getModelCatalogEntry(id)?.id).toBe(id);
     }
 
@@ -64,15 +116,12 @@ describe('V2 Opt-In ONNX Model Catalog & Hardened License Firewall', () => {
       expect(entry.tier).toMatch(/^tier_(a_tract|b_gpu_ort)$/);
       expect(entry.runtime).toMatch(/^(tract_onnx_cpu|webgpu_ort|ort_dynamic_gpu)$/);
       expect(entry.decoderTask).toBeTruthy();
-      expect(entry.exportRecipe).toContain(`python scripts/export_byo_onnx.py --model ${entry.id} --out `);
-      expect(entry.exportRecipe).toContain('docs/BYO_ONNX_EXPORT_GUIDE.md');
       expect(entry.sourceUrl).not.toContain('/releases');
       expect(entry.notes).toMatch(/0 bundled weights/i);
       expect(entry.notes).toMatch(/license-metadata lint/i);
-      if (entry.tier === 'tier_b_gpu_ort') {
-        expect(entry.notes).toMatch(/browser onnxruntime-web/i);
-        expect(entry.notes).toMatch(/planned/i);
-      }
+      expect(typeof entry.supports2d).toBe('boolean');
+      expect(typeof entry.supports3d).toBe('boolean');
+      expect((entry.estimatedRamMb ?? 0) > 0).toBe(true);
 
       // Zero em-dashes in user-facing descriptions/notes
       const textFields = [
@@ -86,12 +135,99 @@ describe('V2 Opt-In ONNX Model Catalog & Hardened License Firewall', () => {
       expect(textFields, `${entry.id} contains em-dash`).not.toContain('\u2014');
     }
 
-    expect(listClearedModels().length).toBe(14);
-    expect(listClearedModels('tier_a_tract').length).toBe(9);
-    expect(listClearedModels('tier_b_gpu_ort').length).toBe(5);
+    const denoise2d = findCatalogModel('pixelogy-denoise-2d');
+    expect(denoise2d?.sizeMb).toBe(2.76);
+    expect(denoise2d?.decoderTask).toBe('image_to_image_2d');
+
+    expect(listClearedModels().length).toBe(22);
+    expect(listClearedModels('tier_a_tract').length).toBe(16);
+    expect(listClearedModels('tier_b_gpu_ort').length).toBe(6);
   });
 
-  it('hard-rejects copyleft licenses, NC/RUO restrictions, all restricted datasets (including DeepCell/Cellpose/EmbedSeg/NeurIPS-CellSeg/Laminar-B), synthetic hashes, and unsafe IDs', () => {
+  it('recommends modality-matched models across 2D/3D fluorescence, brightfield, phase, blots, smFISH, and EM', () => {
+    const fluo2d = recommendModelsForDataset({
+      is3d: false,
+      isRgb: false,
+      isBrightfield: false,
+      channelCount: 1,
+    });
+    expect(fluo2d.length).toBeGreaterThan(0);
+    expect(fluo2d[0]?.id).toBe('pixelogy-nuclei-2d-fluo');
+    expect(fluo2d.every((m) => m.supports2d !== false)).toBe(true);
+
+    const dualFluo = recommendModelsForDataset({
+      is3d: false,
+      isRgb: false,
+      isBrightfield: false,
+      channelCount: 2,
+    });
+    expect(dualFluo[0]?.id).toBe('pixelogy-cells-2d-dual');
+
+    const he = recommendModelsForDataset({
+      is3d: false,
+      isRgb: true,
+      isBrightfield: true,
+      mode: 'brightfield_he',
+      channelCount: 3,
+    });
+    expect(he[0]?.id).toBe('pixelogy-nuclei-2d-brightfield');
+    expect(he.some((m) => m.id === 'pixelogy-virtual-dapi-2d')).toBe(true);
+    expect(he.some((m) => m.id === 'instanseg-2d-brightfield-nuclei-onnx')).toBe(true);
+
+    const fluo3d = recommendModelsForDataset({
+      is3d: true,
+      isRgb: false,
+      isBrightfield: false,
+      channelCount: 1,
+    });
+    expect(fluo3d.length).toBeGreaterThan(0);
+    expect(fluo3d[0]?.id).toBe('pixelogy-nuclei-3d');
+    expect(fluo3d.every((m) => m.supports3d === true)).toBe(true);
+
+    const phase = recommendModelsForDataset({
+      is3d: false,
+      isRgb: false,
+      isBrightfield: false,
+      mode: 'phase_contrast',
+    });
+    expect(phase[0]?.id).toBe('pixelogy-scratch-2d');
+
+    const blot = recommendModelsForDataset({
+      is3d: false,
+      isRgb: false,
+      isBrightfield: false,
+      mode: 'blot_gel',
+    });
+    expect(blot[0]?.id).toBe('pixelogy-gel-bands-2d');
+
+    const smfish2d = recommendModelsForDataset({
+      is3d: false,
+      isRgb: false,
+      isBrightfield: false,
+      mode: 'smfish',
+    });
+    expect(smfish2d[0]?.id).toBe('spotiflow-2d-synth-complex-onnx');
+    expect(smfish2d.some((m) => m.id === 'spotiflow-2d-hybiss-onnx')).toBe(true);
+
+    const smfish3d = recommendModelsForDataset({
+      is3d: true,
+      isRgb: false,
+      isBrightfield: false,
+      mode: 'smfish',
+    });
+    expect(smfish3d[0]?.id).toBe('spotiflow-3d-synth-onnx');
+
+    const em = recommendModelsForDataset({
+      is3d: false,
+      isRgb: false,
+      isBrightfield: false,
+      mode: 'em',
+    });
+    expect(em.some((m) => m.id === 'nnunet-v2-2d-byo-onnx')).toBe(true);
+    expect(em.some((m) => m.id === 'careamics-n2v2-2d-denoise-onnx')).toBe(true);
+  });
+
+  it('hard-rejects copyleft licenses, NC/RUO restrictions, all restricted datasets, synthetic hashes, and unsafe IDs', () => {
     const validSha = sha256Hex('valid-user-supplied-onnx-model-bytes');
     const base: OnnxModelEntry = {
       ...MODEL_CATALOG[0]!,
@@ -158,6 +294,7 @@ describe('V2 Opt-In ONNX Model Catalog & Hardened License Firewall', () => {
       ['Unicode dash bypass', { notes: 'Licensed CC\u2013BY\u2014NC 4.0' }],
       ['citation audit field', { citation: 'Trained on TissueNet_v1 benchmark' }],
       ['sourceUrl audit field', { sourceUrl: 'https://example.org/models/monuseg_2018' }],
+      ['non-HTTPS downloadUrl', { downloadUrl: 'http://insecure.example/model.onnx' }],
       ['invalid SHA-256', { expectedSha256: 'not-a-valid-sha256' }],
       ['null SHA-256 without requiresUserWeights', { expectedSha256: null, requiresUserWeights: false }],
       ['non-HTTPS URL', { sourceUrl: 'http://insecure.example/model.onnx' }],

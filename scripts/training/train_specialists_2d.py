@@ -185,11 +185,16 @@ class DualCellDataset(Dataset):
     def __init__(
         self,
         real_samples: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
-        crop_size: int = 256,
+        crop_size: int = 320,
         steps_per_epoch: int = 768,
         seed: int = 42,
     ) -> None:
-        self.real_samples = real_samples
+        # Pre-downsample BBBC020 2x (520x694) so whole-cell radii (~27-58 px) match
+        # the evaluation scale and fit cleanly inside crops with full spatial context.
+        self.real_samples = [
+            (img[:, ::2, ::2].copy(), n[::2, ::2].copy(), c[::2, ::2].copy())
+            for img, n, c in real_samples
+        ]
         self.crop_size = crop_size
         self.steps_per_epoch = steps_per_epoch
         self.base_seed = seed
@@ -199,15 +204,24 @@ class DualCellDataset(Dataset):
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         rng = np.random.default_rng(self.base_seed + idx * 4099 + random.randrange(1 << 20))
-        if not self.real_samples or rng.random() < 0.35:
+        if not self.real_samples or rng.random() < 0.30:
             img, n_lbl, c_lbl = _generate_synthetic_dual_cells(self.crop_size, rng)
         else:
             src_img, src_n, src_c = self.real_samples[int(rng.integers(0, len(self.real_samples)))]
-            # Downsample 2x occasionally to handle varied cell radii within 256x256
-            if rng.random() < 0.65:
-                src_img = src_img[:, ::2, ::2]
-                src_n = src_n[::2, ::2]
-                src_c = src_c[::2, ::2]
+            # Mild multi-scale jitter [0.75, 1.25] around 2x scale
+            scale = float(rng.uniform(0.75, 1.25))
+            _, h0, w0 = src_img.shape
+            nh, nw = max(64, int(round(h0 * scale))), max(64, int(round(w0 * scale)))
+            if abs(scale - 1.0) > 0.05:
+                src_img = np.stack(
+                    [
+                        np.asarray(Image.fromarray(src_img[ci]).resize((nw, nh), Image.BILINEAR), dtype=np.float32)
+                        for ci in range(src_img.shape[0])
+                    ],
+                    axis=0,
+                )
+                src_n = np.asarray(Image.fromarray(src_n.astype(np.int32)).resize((nw, nh), Image.NEAREST), dtype=np.int32)
+                src_c = np.asarray(Image.fromarray(src_c.astype(np.int32)).resize((nw, nh), Image.NEAREST), dtype=np.int32)
             _, h, w = src_img.shape
             cs = self.crop_size
             if h < cs or w < cs:
@@ -297,8 +311,16 @@ def train_cells_2d_dual(args: argparse.Namespace, manifest: dict[str, Any], devi
     n_params = sum(p.numel() for p in model.parameters())
     print(f"[{model_id}] device={device} params={n_params:,} train={len(train_samples)} eval={len(eval_samples)}", flush=True)
 
-    ds = DualCellDataset(train_samples, crop_size=256, steps_per_epoch=args.samples_per_epoch, seed=args.seed)
-    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=args.workers, collate_fn=_collate_dual, drop_last=True)
+    ds = DualCellDataset(train_samples, crop_size=320, steps_per_epoch=args.samples_per_epoch, seed=args.seed)
+    loader = DataLoader(
+        ds,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.workers,
+        pin_memory=(device.type == "cuda"),
+        collate_fn=_collate_dual,
+        drop_last=True,
+    )
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=1e-5)
@@ -326,12 +348,30 @@ def train_cells_2d_dual(args: argparse.Namespace, manifest: dict[str, Any], devi
             with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
                 pred = model(img)
             ln = instanseg_multi_task_loss(
-                pred[:, 0:4], n_lbl, tn["seed_map"], tn["off_y"], tn["off_x"], tn["fg_mask"], tn["touch_mask"], tn["bg_ring"], tn["instances"]
+                pred[:, 0:4],
+                n_lbl,
+                tn["seed_map"],
+                tn["off_y"],
+                tn["off_x"],
+                tn["fg_mask"],
+                tn["touch_mask"],
+                tn["bg_ring"],
+                tn["instances"],
+                max_target_sigma=10.0,
             )
             lc = instanseg_multi_task_loss(
-                pred[:, 4:8], c_lbl, tc["seed_map"], tc["off_y"], tc["off_x"], tc["fg_mask"], tc["touch_mask"], tc["bg_ring"], tc["instances"]
+                pred[:, 4:8],
+                c_lbl,
+                tc["seed_map"],
+                tc["off_y"],
+                tc["off_x"],
+                tc["fg_mask"],
+                tc["touch_mask"],
+                tc["bg_ring"],
+                tc["instances"],
+                max_target_sigma=18.0,
             )
-            loss = ln["total"] + lc["total"]
+            loss = ln["total"] + 1.5 * lc["total"]
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
@@ -351,7 +391,7 @@ def train_cells_2d_dual(args: argparse.Namespace, manifest: dict[str, Any], devi
                 n_ds, c_ds = n_gt[::2, ::2], c_gt[::2, ::2]
                 out = predict_padded_16(model, im_ds, device)
                 pn = decode_instanseg_2d_np(out[0:4], min_area_px=8)
-                pc = decode_instanseg_2d_np(out[4:8], min_area_px=20, max_cluster_radius_px=48)
+                pc = decode_instanseg_2d_np(out[4:8], min_area_px=20, max_cluster_radius_px=64)
                 nuc_aps.append(compute_instance_ap50_f1(n_ds, pn)["ap50"])
                 if c_ds.max() > 0:
                     cell_aps.append(compute_instance_ap50_f1(c_ds, pc)["ap50"])
@@ -369,6 +409,8 @@ def train_cells_2d_dual(args: argparse.Namespace, manifest: dict[str, Any], devi
                 best_metrics = m
                 best_preview = prev
                 torch.save({"state_dict": model.state_dict(), "metrics": m}, best_ckpt)
+        else:
+            print(f"[{model_id}] epoch={epoch}/{args.epochs} elapsed={time.time()-t0:.0f}s loss={run_loss/max(steps,1):.4f}", flush=True)
 
     ckpt = torch.load(best_ckpt, map_location="cpu", weights_only=False)
     model.load_state_dict(ckpt["state_dict"])

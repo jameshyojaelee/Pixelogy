@@ -1,17 +1,17 @@
 /**
- * Opt-in, Bring-Your-Own-ONNX (BYO-ONNX) architecture templates and license-metadata lint
- * + SHA-256 byte integrity check for Pixelogy V2.
+ * Opt-in ONNX Model Zoo catalog, architecture templates, dataset-aware recommendations,
+ * license-metadata lint, and constant-time SHA-256 byte integrity verification for Pixelogy.
  *
  * ZERO model weights are bundled in the Pixelogy repository or desktop installers
- * (keeping desktop bundles < 35 MB). Users supply their own local permissive `.onnx` file
- * along with a pinned 64-character SHA-256 digest. This firewall performs a strict
+ * (keeping desktop bundles < 35 MB). First-party MIT models and verified permissive
+ * upstream checkpoints are downloaded on demand with pinned SHA-256 verification, or
+ * supplied locally by the user (BYO-ONNX). This firewall performs a strict
  * license-metadata lint and constant-time SHA-256 byte integrity check; verifying true
  * upstream training provenance remains the user's responsibility.
  *
  * Tier A templates execute natively via built-in pure-Rust `tract-onnx` on CPU (Desktop/HPC)
  * and via browser `onnxruntime-web` + WASM decoders. Tier B templates target browser
- * `onnxruntime-web` (WebGPU/WASM) today; native Desktop/HPC GPU execution is planned
- * (Desktop currently stages and SHA-256-verifies optional `libonnxruntime` shared libraries).
+ * `onnxruntime-web` (WebGPU/WASM) and opt-in dynamic ONNX Runtime GPU backends.
  */
 
 import { sha256Hex } from '../utils/hash.js';
@@ -19,6 +19,8 @@ import { sha256Hex } from '../utils/hash.js';
 export type ModelTask =
   | 'nuclei_segmentation_fluo'
   | 'nuclei_segmentation_he'
+  | 'nuclei_segmentation_3d'
+  | 'cells_segmentation_2d_dual'
   | 'multiplex_if_cell_segmentation'
   | 'spot_detection_2d'
   | 'spot_detection_3d'
@@ -27,7 +29,10 @@ export type ModelTask =
   | 'cell_segmentation_3d'
   | 'cell_segmentation_interactive'
   | 'cell_tracking_transformer'
-  | 'instance_embedding';
+  | 'instance_embedding'
+  | 'scratch_wound_2d'
+  | 'virtual_stain_2d'
+  | 'gel_bands_2d';
 
 export type ModelTier = 'tier_a_tract' | 'tier_b_gpu_ort';
 
@@ -41,7 +46,44 @@ export type ModelDecoderTask =
   | 'boundary_watershed_2d'
   | 'microsam_mask'
   | 'volume_3d_ort'
-  | 'trackastra_ort';
+  | 'trackastra_ort'
+  | 'nuclei_25d_ortho_stitch'
+  | 'nuclei_3d_boundary_offset'
+  | 'spotiflow_3d'
+  | 'image_to_image_3d'
+  | 'sam2_interactive_prompt'
+  | 'gel_bands_2d'
+  | 'scratch_wound_2d'
+  | 'virtual_stain_2d'
+  | 'trackastra_link';
+
+export type ModelProvenanceTier =
+  | 'pixelogy_mit_first_party'
+  | 'permissive_verified_upstream'
+  | 'community_bioimageio';
+
+export type ModelRecommendedModality =
+  | 'fluorescence_2d'
+  | 'fluorescence_3d'
+  | 'brightfield_he'
+  | 'brightfield_ihc'
+  | 'phase_contrast'
+  | 'blot_gel'
+  | 'smfish'
+  | 'em'
+  | 'general';
+
+export const MODEL_ZOO_CATEGORIES = [
+  'all',
+  'nuclei',
+  'cells',
+  'interactive_sam',
+  'denoise_virtual',
+  'spots_tracking',
+  'blots_assays',
+] as const;
+
+export type ModelZooCategory = (typeof MODEL_ZOO_CATEGORIES)[number];
 
 export interface OnnxModelEntry {
   readonly id: string;
@@ -50,9 +92,9 @@ export interface OnnxModelEntry {
   readonly license: string;
   readonly spdxId: string;
   readonly commercialSafe: boolean;
-  /** Pinned 64-char lowercase hex SHA-256 digest, or `null` on BYO-ONNX catalog templates awaiting user weights. */
+  /** Pinned 64-char lowercase hex SHA-256 digest, or `null` on templates awaiting pinned/user weights. */
   readonly expectedSha256: string | null;
-  /** True on BYO-ONNX architecture templates where the user must supply their own local `.onnx` file + SHA-256. */
+  /** True on architecture templates where local or downloaded `.onnx` weights + SHA-256 are required at install/run time. */
   readonly requiresUserWeights?: boolean;
   readonly sizeMb: number;
   readonly tier?: ModelTier;
@@ -64,6 +106,24 @@ export interface OnnxModelEntry {
   readonly citation: string;
   readonly sourceUrl: string;
   readonly notes?: string;
+  readonly downloadUrl?: string;
+  readonly manifestUrl?: string;
+  readonly previewBeforeUrl?: string;
+  readonly previewAfterUrl?: string;
+  readonly provenanceTier?: ModelProvenanceTier;
+  readonly estimatedRamMb?: number;
+  readonly supports2d?: boolean;
+  readonly supports3d?: boolean;
+  readonly recommendedModalities?: readonly ModelRecommendedModality[];
+  readonly zooCategory?: Exclude<ModelZooCategory, 'all'>;
+}
+
+export interface DatasetRecommendationMeta {
+  readonly is3d: boolean;
+  readonly isRgb: boolean;
+  readonly isBrightfield: boolean;
+  readonly mode?: string;
+  readonly channelCount?: number;
 }
 
 export interface ValidateModelLicenseOptions {
@@ -109,6 +169,23 @@ export const MAX_MODEL_ID_LEN = 128;
 
 const SAFE_MODEL_ID_RE = /^[A-Za-z0-9._-]+$/;
 
+const PIXELOGY_HF_V1_BASE =
+  'https://huggingface.co/jameshyojaelee/pixelogy-models/resolve/main/v1';
+
+function buildHostedModelUrls(id: string): {
+  readonly downloadUrl: string;
+  readonly manifestUrl: string;
+  readonly previewBeforeUrl: string;
+  readonly previewAfterUrl: string;
+} {
+  return {
+    downloadUrl: `${PIXELOGY_HF_V1_BASE}/${id}/model.onnx`,
+    manifestUrl: `${PIXELOGY_HF_V1_BASE}/${id}/manifest.json`,
+    previewBeforeUrl: `${PIXELOGY_HF_V1_BASE}/${id}/preview_before.png`,
+    previewAfterUrl: `${PIXELOGY_HF_V1_BASE}/${id}/preview_after.png`,
+  };
+}
+
 /**
  * Validate a model ID matching Rust `pixelogy_engine::onnx::is_safe_model_id`:
  * 1..=128 ASCII `[A-Za-z0-9._-]`, blocking `..`, `/`, `\`, and leading `.`.
@@ -123,7 +200,7 @@ export function isSafeModelId(id: string): boolean {
  * Normalize audit text before regex matching so Unicode fullwidth characters,
  * zero-width/bidi characters, and non-ASCII dashes cannot bypass the metadata lint.
  */
-function normalizeAuditText(raw: string): string {
+export function normalizeAuditText(raw: string): string {
   return raw
     .normalize('NFKC')
     .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '')
@@ -133,11 +210,8 @@ function normalizeAuditText(raw: string): string {
 /**
  * Tokens that immediately disqualify a model entry in the license-metadata lint due to
  * copyleft licensing or non-commercial / academic-only training dataset provenance.
- * Uses non-alphanumeric boundaries (`(?<![a-z0-9])`) so underscore/digit suffixes like
- * `tissuenet_v1`, `monuseg_2018`, `livecell_train`, `pannuke2020`, `deepcell_v1`,
- * `cellpose3`, `embedseg_2d`, `neurips_cellseg`, `gpl_v3`, `gplv3`, `lgplv2.1`,
- * `agplv3`, `mesmer`, `cyto2`, `cyto3`, `cpsam`, `consep`, `cpm17`, and `lizard`
- * cannot bypass the check.
+ * Uses non-alphanumeric boundaries (`(?<![a-z0-9])`) so underscore/digit suffixes cannot
+ * bypass the check.
  */
 const FORBIDDEN_LICENSE_OR_DATASET_PATTERNS: readonly { label: string; regex: RegExp }[] = [
   {
@@ -279,14 +353,276 @@ export function isSyntheticPlaceholderSha256(hash: string): boolean {
 }
 
 /**
- * Curated BYO-ONNX architecture templates (14 verified commercial-safe entries across
- * Tier A built-in pure-Rust `tract-onnx` and Tier B opt-in GPU/3D/ViT runtimes).
- * 0 weights are bundled or hosted by Pixelogy; users supply their own local permissive
- * `.onnx` file and pinned SHA-256 digest before installation or inference.
+ * Curated Pixelogy Model Zoo catalog (22 commercial-safe entries):
+ * - 8 Pixelogy First-Party MIT Native models (compact opset-17 ONNX)
+ * - 8 Verified Permissive Upstream Track B models
+ * - 6 Additional BYO-ONNX architecture templates
+ *
+ * 0 weights are bundled in the repository or installers.
  */
 export const MODEL_CATALOG: readonly OnnxModelEntry[] = [
   // -------------------------------------------------------------------------
-  // Tier A: Built-in pure-Rust `tract-onnx` CPU runtime (zero installer bloat)
+  // Pixelogy First-Party MIT Native Models (8 compact models)
+  // -------------------------------------------------------------------------
+  {
+    id: 'pixelogy-nuclei-2d-fluo',
+    name: 'Pixelogy Nuclei 2D Fluorescence (MIT Native)',
+    version: '1.0.0',
+    license: 'MIT License',
+    spdxId: 'MIT',
+    commercialSafe: true,
+    expectedSha256: null,
+    requiresUserWeights: true,
+    sizeMb: 7.6,
+    estimatedRamMb: 128,
+    supports2d: true,
+    supports3d: false,
+    tier: 'tier_a_tract',
+    runtime: 'tract_onnx_cpu',
+    decoderTask: 'instanseg_2d',
+    provenanceTier: 'pixelogy_mit_first_party',
+    zooCategory: 'nuclei',
+    recommendedModalities: ['fluorescence_2d'],
+    ...buildHostedModelUrls('pixelogy-nuclei-2d-fluo'),
+    exportRecipe:
+      'python scripts/training/train_nuclei_2d.py --variant fluo --out ./pixelogy-nuclei-2d-fluo.onnx',
+    tasks: ['nuclei_segmentation_fluo'],
+    trainingDatasets: [
+      'Broad BBBC038 fluorescence train split (CC0-1.0)',
+      'Broad BBBC039 train wells (CC0-1.0)',
+      'Broad BBBC020 train split (CC0-1.0)',
+    ],
+    citation: 'Pixelogy First-Party MIT Model Zoo (2026), MobileUNetV2 InstanSeg 2D fluorescence nuclei.',
+    sourceUrl: 'https://huggingface.co/jameshyojaelee/pixelogy-models',
+    notes:
+      'First-party MIT MobileUNetV2 fluorescence nuclei model (0 bundled weights): compact opset-17 ONNX matching pure-Rust decode_instanseg_2d via built-in tract-onnx or browser onnxruntime-web. Firewall performs license-metadata lint and SHA-256 byte integrity checks.',
+  },
+  {
+    id: 'pixelogy-nuclei-2d-brightfield',
+    name: 'Pixelogy Nuclei 2D Brightfield H&E/IHC (MIT Native)',
+    version: '1.0.0',
+    license: 'MIT License',
+    spdxId: 'MIT',
+    commercialSafe: true,
+    expectedSha256: null,
+    requiresUserWeights: true,
+    sizeMb: 7.6,
+    estimatedRamMb: 140,
+    supports2d: true,
+    supports3d: false,
+    tier: 'tier_a_tract',
+    runtime: 'tract_onnx_cpu',
+    decoderTask: 'instanseg_2d',
+    provenanceTier: 'pixelogy_mit_first_party',
+    zooCategory: 'nuclei',
+    recommendedModalities: ['brightfield_he', 'brightfield_ihc'],
+    ...buildHostedModelUrls('pixelogy-nuclei-2d-brightfield'),
+    exportRecipe:
+      'python scripts/training/train_nuclei_2d.py --variant brightfield --out ./pixelogy-nuclei-2d-brightfield.onnx',
+    tasks: ['nuclei_segmentation_he'],
+    trainingDatasets: [
+      'Broad BBBC038 brightfield H&E train split (CC0-1.0)',
+      'DeepLIIF paired brightfield IHC train split (CC-BY-4.0)',
+    ],
+    citation:
+      'Pixelogy First-Party MIT Model Zoo (2026), MobileUNetV2 InstanSeg 2D brightfield H&E and IHC nuclei.',
+    sourceUrl: 'https://huggingface.co/jameshyojaelee/pixelogy-models',
+    notes:
+      'First-party MIT MobileUNetV2 RGB brightfield H&E and IHC nuclei model (0 bundled weights): compact opset-17 ONNX running via built-in tract-onnx or browser onnxruntime-web. Firewall performs license-metadata lint and SHA-256 byte integrity checks.',
+  },
+  {
+    id: 'pixelogy-nuclei-3d',
+    name: 'Pixelogy Nuclei 3D Anisotropic ResUNet (MIT Native)',
+    version: '1.0.0',
+    license: 'MIT License',
+    spdxId: 'MIT',
+    commercialSafe: true,
+    expectedSha256: null,
+    requiresUserWeights: true,
+    sizeMb: 7.6,
+    estimatedRamMb: 512,
+    supports2d: false,
+    supports3d: true,
+    tier: 'tier_b_gpu_ort',
+    runtime: 'ort_dynamic_gpu',
+    decoderTask: 'nuclei_3d_boundary_offset',
+    provenanceTier: 'pixelogy_mit_first_party',
+    zooCategory: 'nuclei',
+    recommendedModalities: ['fluorescence_3d'],
+    ...buildHostedModelUrls('pixelogy-nuclei-3d'),
+    exportRecipe:
+      'python scripts/training/train_nuclei_3d.py --out ./pixelogy-nuclei-3d.onnx',
+    tasks: ['nuclei_segmentation_3d', 'cell_segmentation_3d'],
+    trainingDatasets: [
+      'Broad BBBC024 3D synthetic nuclei train split (CC0-1.0)',
+      'Broad BBBC035 3D train split (CC0-1.0)',
+      'Physics-based anisotropic 3D nuclear cluster generator (MIT)',
+    ],
+    citation:
+      'Pixelogy First-Party MIT Model Zoo (2026), Anisotropic 3D ResUNet boundary and offset nuclear segmentation.',
+    sourceUrl: 'https://huggingface.co/jameshyojaelee/pixelogy-models',
+    notes:
+      'First-party MIT anisotropic 3D ResUNet model (0 bundled weights): predicts 5-channel [fg_prob, boundary_prob, dz, dy, dx] volumes for decode_nuclei_3d_boundary_offset targeting browser onnxruntime-web and opt-in native GPU runtimes (native GPU auto-provisioning planned). Firewall performs license-metadata lint and SHA-256 byte integrity checks.',
+  },
+  {
+    id: 'pixelogy-cells-2d-dual',
+    name: 'Pixelogy Cells + Nuclei 2D Dual-Head (MIT Native)',
+    version: '1.0.0',
+    license: 'MIT License',
+    spdxId: 'MIT',
+    commercialSafe: true,
+    expectedSha256: null,
+    requiresUserWeights: true,
+    sizeMb: 7.8,
+    estimatedRamMb: 160,
+    supports2d: true,
+    supports3d: false,
+    tier: 'tier_a_tract',
+    runtime: 'tract_onnx_cpu',
+    decoderTask: 'instanseg_2d',
+    provenanceTier: 'pixelogy_mit_first_party',
+    zooCategory: 'cells',
+    recommendedModalities: ['fluorescence_2d'],
+    ...buildHostedModelUrls('pixelogy-cells-2d-dual'),
+    exportRecipe:
+      'python scripts/training/train_specialists_2d.py --model cells_2d_dual --out ./pixelogy-cells-2d-dual.onnx',
+    tasks: ['cells_segmentation_2d_dual', 'multiplex_if_cell_segmentation', 'nuclei_segmentation_fluo'],
+    trainingDatasets: [
+      'Broad BBBC020 paired cells and nuclei train split (CC0-1.0)',
+      'Physics-based paired cytoplasm and nuclei generator (MIT)',
+    ],
+    citation:
+      'Pixelogy First-Party MIT Model Zoo (2026), MobileUNetV2 dual-head joint nuclei and whole-cell segmentation.',
+    sourceUrl: 'https://huggingface.co/jameshyojaelee/pixelogy-models',
+    notes:
+      'First-party MIT dual-head MobileUNetV2 model (0 bundled weights): jointly predicts 8-channel [nuclei(4), cell(4)] InstanSeg embeddings from fluorescence cytoplasm plus DAPI channels via built-in tract-onnx or browser onnxruntime-web. Firewall performs license-metadata lint and SHA-256 byte integrity checks.',
+  },
+  {
+    id: 'pixelogy-scratch-2d',
+    name: 'Pixelogy Scratch Wound 2D Phase Contrast (MIT Native)',
+    version: '1.0.0',
+    license: 'MIT License',
+    spdxId: 'MIT',
+    commercialSafe: true,
+    expectedSha256: null,
+    requiresUserWeights: true,
+    sizeMb: 7.4,
+    estimatedRamMb: 120,
+    supports2d: true,
+    supports3d: false,
+    tier: 'tier_a_tract',
+    runtime: 'tract_onnx_cpu',
+    decoderTask: 'scratch_wound_2d',
+    provenanceTier: 'pixelogy_mit_first_party',
+    zooCategory: 'blots_assays',
+    recommendedModalities: ['phase_contrast'],
+    ...buildHostedModelUrls('pixelogy-scratch-2d'),
+    exportRecipe:
+      'python scripts/training/train_specialists_2d.py --model scratch_2d --out ./pixelogy-scratch-2d.onnx',
+    tasks: ['scratch_wound_2d'],
+    trainingDatasets: ['ScratchSeg phase-contrast wound assay train split (CC-BY-4.0)'],
+    citation:
+      'Pixelogy First-Party MIT Model Zoo (2026), MobileUNetV2 phase-contrast scratch wound closure segmentation.',
+    sourceUrl: 'https://huggingface.co/jameshyojaelee/pixelogy-models',
+    notes:
+      'First-party MIT MobileUNetV2 scratch wound gap model (0 bundled weights): predicts per-pixel wound-gap probability maps on phase-contrast time-lapse assays via built-in tract-onnx or browser onnxruntime-web. Firewall performs license-metadata lint and SHA-256 byte integrity checks.',
+  },
+  {
+    id: 'pixelogy-virtual-dapi-2d',
+    name: 'Pixelogy Virtual DAPI 2D Brightfield-to-Fluorescence (MIT Native)',
+    version: '1.0.0',
+    license: 'MIT License',
+    spdxId: 'MIT',
+    commercialSafe: true,
+    expectedSha256: null,
+    requiresUserWeights: true,
+    sizeMb: 7.5,
+    estimatedRamMb: 140,
+    supports2d: true,
+    supports3d: false,
+    tier: 'tier_a_tract',
+    runtime: 'tract_onnx_cpu',
+    decoderTask: 'virtual_stain_2d',
+    provenanceTier: 'pixelogy_mit_first_party',
+    zooCategory: 'denoise_virtual',
+    recommendedModalities: ['brightfield_ihc', 'brightfield_he'],
+    ...buildHostedModelUrls('pixelogy-virtual-dapi-2d'),
+    exportRecipe:
+      'python scripts/training/train_specialists_2d.py --model virtual_dapi_2d --out ./pixelogy-virtual-dapi-2d.onnx',
+    tasks: ['virtual_stain_2d', 'image_denoising_restoration'],
+    trainingDatasets: ['DeepLIIF paired brightfield IHC to DAPI train split (CC-BY-4.0)'],
+    citation:
+      'Pixelogy First-Party MIT Model Zoo (2026), MobileUNetV2 virtual DAPI nuclear staining from brightfield IHC/H&E.',
+    sourceUrl: 'https://huggingface.co/jameshyojaelee/pixelogy-models',
+    notes:
+      'First-party MIT MobileUNetV2 virtual staining model (0 bundled weights): synthesizes nuclear DAPI maps from brightfield IHC/H&E images for display exploration and downstream nuclear localization via built-in tract-onnx or browser onnxruntime-web. Firewall performs license-metadata lint and SHA-256 byte integrity checks.',
+  },
+  {
+    id: 'pixelogy-gel-bands-2d',
+    name: 'Pixelogy Western Blot & DNA Gel Bands 2D (MIT Native)',
+    version: '1.0.0',
+    license: 'MIT License',
+    spdxId: 'MIT',
+    commercialSafe: true,
+    expectedSha256: null,
+    requiresUserWeights: true,
+    sizeMb: 7.4,
+    estimatedRamMb: 110,
+    supports2d: true,
+    supports3d: false,
+    tier: 'tier_a_tract',
+    runtime: 'tract_onnx_cpu',
+    decoderTask: 'gel_bands_2d',
+    provenanceTier: 'pixelogy_mit_first_party',
+    zooCategory: 'blots_assays',
+    recommendedModalities: ['blot_gel'],
+    ...buildHostedModelUrls('pixelogy-gel-bands-2d'),
+    exportRecipe:
+      'python scripts/training/train_specialists_2d.py --model gel_bands_2d --out ./pixelogy-gel-bands-2d.onnx',
+    tasks: ['gel_bands_2d', 'cell_boundary_watershed_2d'],
+    trainingDatasets: ['Physics-based synthetic Western blot and agarose gel generator (MIT)'],
+    citation:
+      'Pixelogy First-Party MIT Model Zoo (2026), MobileUNetV2 Western blot and agarose gel band detector.',
+    sourceUrl: 'https://huggingface.co/jameshyojaelee/pixelogy-models',
+    notes:
+      'First-party MIT MobileUNetV2 blot and gel band segmentation model (0 bundled weights): separates curved, smiling, and doublet bands via [band_fg_prob, band_boundary_prob] watershed decoding on built-in tract-onnx or browser onnxruntime-web. Firewall performs license-metadata lint and SHA-256 byte integrity checks.',
+  },
+  {
+    id: 'pixelogy-denoise-2d',
+    name: 'Pixelogy Denoise 2D Fluorescence & Microscopy (MIT Native)',
+    version: '1.0.0',
+    license: 'MIT License',
+    spdxId: 'MIT',
+    commercialSafe: true,
+    expectedSha256: null,
+    requiresUserWeights: true,
+    sizeMb: 2.76,
+    estimatedRamMb: 120,
+    supports2d: true,
+    supports3d: false,
+    tier: 'tier_a_tract',
+    runtime: 'tract_onnx_cpu',
+    decoderTask: 'image_to_image_2d',
+    provenanceTier: 'pixelogy_mit_first_party',
+    zooCategory: 'denoise_virtual',
+    recommendedModalities: ['fluorescence_2d', 'em', 'general'],
+    ...buildHostedModelUrls('pixelogy-denoise-2d'),
+    exportRecipe:
+      'python scripts/training/train_denoise_2d.py --out ./pixelogy-denoise-2d.onnx',
+    tasks: ['image_denoising_restoration'],
+    trainingDatasets: [
+      'Self-supervised Poisson-Gaussian fluorescence microscopy corpus (CC0-1.0)',
+      'Broad BBBC039 low-SNR fluorescence train split (CC0-1.0)',
+    ],
+    citation:
+      'Pixelogy First-Party MIT Model Zoo (2026), Residual UNet 2D self-supervised fluorescence denoising and restoration.',
+    sourceUrl: 'https://huggingface.co/jameshyojaelee/pixelogy-models',
+    notes:
+      'First-party MIT 2D self-supervised denoising model (0 bundled weights; 2.76 MB FP16 / 5.44 MB FP32): compact opset-17 ONNX running via built-in tract-onnx or browser onnxruntime-web for non-destructive preview restoration. Firewall performs license-metadata lint and SHA-256 byte integrity checks.',
+  },
+
+  // -------------------------------------------------------------------------
+  // Tier A: Built-in pure-Rust `tract-onnx` CPU runtime (verified upstream & BYO)
   // -------------------------------------------------------------------------
   {
     id: 'instanseg-2d-brightfield-nuclei-onnx',
@@ -298,9 +634,16 @@ export const MODEL_CATALOG: readonly OnnxModelEntry[] = [
     expectedSha256: null,
     requiresUserWeights: true,
     sizeMb: 15.8,
+    estimatedRamMb: 256,
+    supports2d: true,
+    supports3d: false,
     tier: 'tier_a_tract',
     runtime: 'tract_onnx_cpu',
     decoderTask: 'instanseg_2d',
+    provenanceTier: 'permissive_verified_upstream',
+    zooCategory: 'nuclei',
+    recommendedModalities: ['brightfield_he', 'brightfield_ihc'],
+    ...buildHostedModelUrls('instanseg-2d-brightfield-nuclei-onnx'),
     exportRecipe:
       'python scripts/export_byo_onnx.py --model instanseg-2d-brightfield-nuclei-onnx --out ./instanseg-2d-brightfield-nuclei-onnx.onnx --opset 17 (see docs/BYO_ONNX_EXPORT_GUIDE.md)',
     tasks: ['nuclei_segmentation_he'],
@@ -326,9 +669,16 @@ export const MODEL_CATALOG: readonly OnnxModelEntry[] = [
     expectedSha256: null,
     requiresUserWeights: true,
     sizeMb: 15.8,
+    estimatedRamMb: 256,
+    supports2d: true,
+    supports3d: false,
     tier: 'tier_a_tract',
     runtime: 'tract_onnx_cpu',
     decoderTask: 'instanseg_2d',
+    provenanceTier: 'permissive_verified_upstream',
+    zooCategory: 'nuclei',
+    recommendedModalities: ['fluorescence_2d'],
+    ...buildHostedModelUrls('instanseg-2d-single-channel-nuclei-onnx'),
     exportRecipe:
       'python scripts/export_byo_onnx.py --model instanseg-2d-single-channel-nuclei-onnx --out ./instanseg-2d-single-channel-nuclei-onnx.onnx --opset 17 (see docs/BYO_ONNX_EXPORT_GUIDE.md)',
     tasks: ['nuclei_segmentation_fluo'],
@@ -349,9 +699,15 @@ export const MODEL_CATALOG: readonly OnnxModelEntry[] = [
     expectedSha256: null,
     requiresUserWeights: true,
     sizeMb: 20.9,
+    estimatedRamMb: 320,
+    supports2d: true,
+    supports3d: false,
     tier: 'tier_a_tract',
     runtime: 'tract_onnx_cpu',
     decoderTask: 'instanseg_2d',
+    provenanceTier: 'permissive_verified_upstream',
+    zooCategory: 'cells',
+    recommendedModalities: ['fluorescence_2d'],
     exportRecipe:
       'python scripts/export_byo_onnx.py --model instanseg-2d-multiplex-if-cells-onnx --out ./instanseg-2d-multiplex-if-cells-onnx.onnx --opset 17 (see docs/BYO_ONNX_EXPORT_GUIDE.md)',
     tasks: ['multiplex_if_cell_segmentation', 'nuclei_segmentation_fluo'],
@@ -372,9 +728,16 @@ export const MODEL_CATALOG: readonly OnnxModelEntry[] = [
     expectedSha256: null,
     requiresUserWeights: true,
     sizeMb: 47.4,
+    estimatedRamMb: 384,
+    supports2d: true,
+    supports3d: false,
     tier: 'tier_a_tract',
     runtime: 'tract_onnx_cpu',
     decoderTask: 'spotiflow_2d',
+    provenanceTier: 'permissive_verified_upstream',
+    zooCategory: 'spots_tracking',
+    recommendedModalities: ['smfish', 'fluorescence_2d'],
+    ...buildHostedModelUrls('spotiflow-2d-synth-complex-onnx'),
     exportRecipe:
       'python scripts/export_byo_onnx.py --model spotiflow-2d-synth-complex-onnx --out ./spotiflow-2d-synth-complex-onnx.onnx --opset 17 (see docs/BYO_ONNX_EXPORT_GUIDE.md)',
     tasks: ['spot_detection_2d'],
@@ -395,9 +758,16 @@ export const MODEL_CATALOG: readonly OnnxModelEntry[] = [
     expectedSha256: null,
     requiresUserWeights: true,
     sizeMb: 47.4,
+    estimatedRamMb: 384,
+    supports2d: true,
+    supports3d: false,
     tier: 'tier_a_tract',
     runtime: 'tract_onnx_cpu',
     decoderTask: 'spotiflow_2d',
+    provenanceTier: 'permissive_verified_upstream',
+    zooCategory: 'spots_tracking',
+    recommendedModalities: ['smfish', 'fluorescence_2d'],
+    ...buildHostedModelUrls('spotiflow-2d-hybiss-onnx'),
     exportRecipe:
       'python scripts/export_byo_onnx.py --model spotiflow-2d-hybiss-onnx --out ./spotiflow-2d-hybiss-onnx.onnx --opset 17 (see docs/BYO_ONNX_EXPORT_GUIDE.md)',
     tasks: ['spot_detection_2d'],
@@ -418,9 +788,16 @@ export const MODEL_CATALOG: readonly OnnxModelEntry[] = [
     expectedSha256: null,
     requiresUserWeights: true,
     sizeMb: 5.4,
+    estimatedRamMb: 128,
+    supports2d: true,
+    supports3d: false,
     tier: 'tier_a_tract',
     runtime: 'tract_onnx_cpu',
     decoderTask: 'stardist_2d',
+    provenanceTier: 'permissive_verified_upstream',
+    zooCategory: 'nuclei',
+    recommendedModalities: ['fluorescence_2d'],
+    ...buildHostedModelUrls('stardist-2d-versatile-fluo-onnx'),
     exportRecipe:
       'python scripts/export_byo_onnx.py --model stardist-2d-versatile-fluo-onnx --out ./stardist-2d-versatile-fluo-onnx.onnx --opset 17 (see docs/BYO_ONNX_EXPORT_GUIDE.md)',
     tasks: ['nuclei_segmentation_fluo'],
@@ -440,9 +817,15 @@ export const MODEL_CATALOG: readonly OnnxModelEntry[] = [
     expectedSha256: null,
     requiresUserWeights: true,
     sizeMb: 8.5,
+    estimatedRamMb: 160,
+    supports2d: true,
+    supports3d: false,
     tier: 'tier_a_tract',
     runtime: 'tract_onnx_cpu',
     decoderTask: 'image_to_image_2d',
+    provenanceTier: 'permissive_verified_upstream',
+    zooCategory: 'denoise_virtual',
+    recommendedModalities: ['fluorescence_2d', 'em', 'general'],
     exportRecipe:
       'python scripts/export_byo_onnx.py --model careamics-n2v2-2d-denoise-onnx --out ./careamics-n2v2-2d-denoise-onnx.onnx --opset 17 (see docs/BYO_ONNX_EXPORT_GUIDE.md)',
     tasks: ['image_denoising_restoration'],
@@ -463,9 +846,15 @@ export const MODEL_CATALOG: readonly OnnxModelEntry[] = [
     expectedSha256: null,
     requiresUserWeights: true,
     sizeMb: 18.0,
+    estimatedRamMb: 256,
+    supports2d: true,
+    supports3d: false,
     tier: 'tier_a_tract',
     runtime: 'tract_onnx_cpu',
     decoderTask: 'boundary_watershed_2d',
+    provenanceTier: 'permissive_verified_upstream',
+    zooCategory: 'cells',
+    recommendedModalities: ['fluorescence_2d', 'em'],
     exportRecipe:
       'python scripts/export_byo_onnx.py --model panseg-2d-confocal-boundary-onnx --out ./panseg-2d-confocal-boundary-onnx.onnx --opset 17 (see docs/BYO_ONNX_EXPORT_GUIDE.md)',
     tasks: ['cell_boundary_watershed_2d'],
@@ -486,9 +875,15 @@ export const MODEL_CATALOG: readonly OnnxModelEntry[] = [
     expectedSha256: null,
     requiresUserWeights: true,
     sizeMb: 24.0,
+    estimatedRamMb: 320,
+    supports2d: true,
+    supports3d: false,
     tier: 'tier_a_tract',
     runtime: 'tract_onnx_cpu',
     decoderTask: 'boundary_watershed_2d',
+    provenanceTier: 'permissive_verified_upstream',
+    zooCategory: 'cells',
+    recommendedModalities: ['em', 'general', 'fluorescence_2d'],
     exportRecipe:
       'python scripts/export_byo_onnx.py --model nnunet-v2-2d-byo-onnx --out ./nnunet-v2-2d-byo-onnx.onnx --opset 17 (see docs/BYO_ONNX_EXPORT_GUIDE.md)',
     tasks: ['cell_boundary_watershed_2d'],
@@ -501,7 +896,7 @@ export const MODEL_CATALOG: readonly OnnxModelEntry[] = [
   },
 
   // -------------------------------------------------------------------------
-  // Tier B: Opt-in browser `onnxruntime-web` (native Desktop/HPC GPU planned)
+  // Tier B: Opt-in browser `onnxruntime-web` & dynamic GPU runtimes
   // -------------------------------------------------------------------------
   {
     id: 'meta-sam2-hvit-tiny-onnx',
@@ -513,9 +908,23 @@ export const MODEL_CATALOG: readonly OnnxModelEntry[] = [
     expectedSha256: null,
     requiresUserWeights: true,
     sizeMb: 78.0,
+    estimatedRamMb: 768,
+    supports2d: true,
+    supports3d: false,
     tier: 'tier_b_gpu_ort',
     runtime: 'webgpu_ort',
     decoderTask: 'microsam_mask',
+    provenanceTier: 'permissive_verified_upstream',
+    zooCategory: 'interactive_sam',
+    recommendedModalities: [
+      'general',
+      'fluorescence_2d',
+      'brightfield_he',
+      'brightfield_ihc',
+      'phase_contrast',
+      'em',
+    ],
+    ...buildHostedModelUrls('meta-sam2-hvit-tiny-onnx'),
     exportRecipe:
       'python scripts/export_byo_onnx.py --model meta-sam2-hvit-tiny-onnx --out ./meta-sam2-hvit-tiny-onnx.onnx --fp16 --opset 17 (see docs/BYO_ONNX_EXPORT_GUIDE.md)',
     tasks: ['cell_segmentation_interactive', 'instance_embedding'],
@@ -535,9 +944,16 @@ export const MODEL_CATALOG: readonly OnnxModelEntry[] = [
     expectedSha256: null,
     requiresUserWeights: true,
     sizeMb: 22.0,
+    estimatedRamMb: 768,
+    supports2d: false,
+    supports3d: true,
     tier: 'tier_b_gpu_ort',
     runtime: 'ort_dynamic_gpu',
     decoderTask: 'volume_3d_ort',
+    provenanceTier: 'permissive_verified_upstream',
+    zooCategory: 'cells',
+    recommendedModalities: ['fluorescence_3d'],
+    ...buildHostedModelUrls('cellseg3d-wnet3d-onnx'),
     exportRecipe:
       'python scripts/export_byo_onnx.py --model cellseg3d-wnet3d-onnx --out ./cellseg3d-wnet3d-onnx.onnx --opset 17 (see docs/BYO_ONNX_EXPORT_GUIDE.md)',
     tasks: ['cell_segmentation_3d'],
@@ -558,9 +974,16 @@ export const MODEL_CATALOG: readonly OnnxModelEntry[] = [
     expectedSha256: null,
     requiresUserWeights: true,
     sizeMb: 142.0,
+    estimatedRamMb: 1024,
+    supports2d: false,
+    supports3d: true,
     tier: 'tier_b_gpu_ort',
     runtime: 'ort_dynamic_gpu',
     decoderTask: 'volume_3d_ort',
+    provenanceTier: 'permissive_verified_upstream',
+    zooCategory: 'spots_tracking',
+    recommendedModalities: ['smfish', 'fluorescence_3d'],
+    ...buildHostedModelUrls('spotiflow-3d-synth-onnx'),
     exportRecipe:
       'python scripts/export_byo_onnx.py --model spotiflow-3d-synth-onnx --out ./spotiflow-3d-synth-onnx.onnx --opset 17 (see docs/BYO_ONNX_EXPORT_GUIDE.md)',
     tasks: ['spot_detection_3d'],
@@ -584,9 +1007,15 @@ export const MODEL_CATALOG: readonly OnnxModelEntry[] = [
     expectedSha256: null,
     requiresUserWeights: true,
     sizeMb: 36.0,
+    estimatedRamMb: 896,
+    supports2d: false,
+    supports3d: true,
     tier: 'tier_b_gpu_ort',
     runtime: 'ort_dynamic_gpu',
     decoderTask: 'volume_3d_ort',
+    provenanceTier: 'permissive_verified_upstream',
+    zooCategory: 'cells',
+    recommendedModalities: ['fluorescence_3d', 'em'],
     exportRecipe:
       'python scripts/export_byo_onnx.py --model panseg-3d-confocal-onnx --out ./panseg-3d-confocal-onnx.onnx --opset 17 (see docs/BYO_ONNX_EXPORT_GUIDE.md)',
     tasks: ['cell_segmentation_3d'],
@@ -607,9 +1036,15 @@ export const MODEL_CATALOG: readonly OnnxModelEntry[] = [
     expectedSha256: null,
     requiresUserWeights: true,
     sizeMb: 40.0,
+    estimatedRamMb: 512,
+    supports2d: true,
+    supports3d: true,
     tier: 'tier_b_gpu_ort',
     runtime: 'ort_dynamic_gpu',
     decoderTask: 'trackastra_ort',
+    provenanceTier: 'permissive_verified_upstream',
+    zooCategory: 'spots_tracking',
+    recommendedModalities: ['fluorescence_2d', 'fluorescence_3d', 'phase_contrast', 'general'],
     exportRecipe:
       'python scripts/export_byo_onnx.py --model trackastra-byo-clean-onnx --out ./trackastra-byo-clean-onnx.onnx --opset 17 (see docs/BYO_ONNX_EXPORT_GUIDE.md)',
     tasks: ['cell_tracking_transformer'],
@@ -665,6 +1100,8 @@ export function validateModelLicense(
       entry.spdxId,
       entry.citation,
       entry.sourceUrl,
+      entry.downloadUrl ?? '',
+      entry.manifestUrl ?? '',
       entry.notes ?? '',
       entry.exportRecipe ?? '',
       ...entry.tasks,
@@ -703,6 +1140,17 @@ export function validateModelLicense(
 
   if (!entry.sourceUrl.startsWith('https://')) {
     reasons.push('sourceUrl must use HTTPS');
+  }
+
+  for (const [label, url] of [
+    ['downloadUrl', entry.downloadUrl],
+    ['manifestUrl', entry.manifestUrl],
+    ['previewBeforeUrl', entry.previewBeforeUrl],
+    ['previewAfterUrl', entry.previewAfterUrl],
+  ] as const) {
+    if (url !== undefined && !url.startsWith('https://')) {
+      reasons.push(`${label} must use HTTPS`);
+    }
   }
 
   if (!(Number.isFinite(entry.sizeMb) && entry.sizeMb > 0)) {
@@ -779,4 +1227,147 @@ export function listClearedModels(tier?: ModelTier): readonly OnnxModelEntry[] {
       (tier === undefined || entry.tier === tier) &&
       validateModelLicense(entry, { allowTemplateDigest: true }).valid,
   );
+}
+
+function inferTargetModalities(meta: DatasetRecommendationMeta): readonly ModelRecommendedModality[] {
+  const mode = (meta.mode ?? '').trim().toLowerCase();
+
+  if (
+    mode.includes('blot') ||
+    mode.includes('gel') ||
+    mode.includes('western') ||
+    mode === 'blot_gel'
+  ) {
+    return ['blot_gel'];
+  }
+  if (
+    mode.includes('phase') ||
+    mode.includes('scratch') ||
+    mode.includes('wound') ||
+    mode.includes('dic')
+  ) {
+    return ['phase_contrast'];
+  }
+  if (
+    mode.includes('smfish') ||
+    mode.includes('fish') ||
+    mode.includes('spot') ||
+    mode.includes('puncta')
+  ) {
+    return meta.is3d ? ['smfish', 'fluorescence_3d'] : ['smfish', 'fluorescence_2d'];
+  }
+  if (mode === 'em' || mode.includes('electron') || mode.includes('mito') || mode.includes('tem') || mode.includes('sem')) {
+    return meta.is3d ? ['em', 'fluorescence_3d'] : ['em', 'general'];
+  }
+  if (mode.includes('ihc') || mode.includes('dab') || mode.includes('ki67')) {
+    return ['brightfield_ihc', 'brightfield_he'];
+  }
+  if (
+    meta.isBrightfield ||
+    mode.includes('brightfield') ||
+    mode.includes('h&e') ||
+    mode.includes('he') ||
+    mode.includes('histology') ||
+    mode.includes('pathology')
+  ) {
+    return ['brightfield_he', 'brightfield_ihc'];
+  }
+  if (meta.is3d) {
+    return ['fluorescence_3d'];
+  }
+  return ['fluorescence_2d'];
+}
+
+/**
+ * Deterministically recommend and rank cleared catalog models for the active dataset
+ * based on dimensionality (`is3d`), brightfield/RGB staining, channel count, and modality mode.
+ */
+export function recommendModelsForDataset(
+  meta: DatasetRecommendationMeta,
+): readonly OnnxModelEntry[] {
+  const cleared = listClearedModels();
+  const targetModalities = inferTargetModalities(meta);
+  const primaryModality = targetModalities[0]!;
+  const mode = (meta.mode ?? '').trim().toLowerCase();
+  const channels = meta.channelCount ?? (meta.isRgb ? 3 : 1);
+  const isTrackingMode = mode.includes('track') || mode.includes('timelapse') || mode.includes('time_lapse');
+  const isDenoiseMode = mode.includes('denoise') || mode.includes('restore') || mode.includes('virtual');
+
+  const scored: Array<{ entry: OnnxModelEntry; score: number; index: number }> = [];
+
+  for (let index = 0; index < cleared.length; index += 1) {
+    const entry = cleared[index]!;
+    const supportsDim = meta.is3d ? entry.supports3d === true : entry.supports2d !== false;
+    if (!supportsDim) continue;
+
+    const mods = entry.recommendedModalities ?? [];
+    let score = 0;
+
+    if (mods.includes(primaryModality)) {
+      score += 120;
+    }
+    for (let i = 1; i < targetModalities.length; i += 1) {
+      if (mods.includes(targetModalities[i]!)) {
+        score += 60;
+      }
+    }
+    if (score === 0 && mods.includes('general')) {
+      score += 20;
+    }
+
+    if (score === 0) continue;
+
+    // Provenance tier preference: first-party MIT native models lead for their target modality
+    if (entry.provenanceTier === 'pixelogy_mit_first_party') {
+      score += 30;
+    } else if (entry.provenanceTier === 'permissive_verified_upstream') {
+      score += 10;
+    }
+
+    // Multi-channel fluorescence boost for dual/multiplex cell segmentation
+    if (
+      !meta.is3d &&
+      !meta.isBrightfield &&
+      primaryModality === 'fluorescence_2d' &&
+      (channels >= 2 || meta.isRgb)
+    ) {
+      if (
+        entry.tasks.includes('cells_segmentation_2d_dual') ||
+        entry.tasks.includes('multiplex_if_cell_segmentation')
+      ) {
+        score += 25;
+      }
+    }
+
+    // Explicit mode boosts
+    if (isTrackingMode && entry.tasks.includes('cell_tracking_transformer')) {
+      score += 90;
+    }
+    if (
+      isDenoiseMode &&
+      (entry.tasks.includes('image_denoising_restoration') || entry.tasks.includes('virtual_stain_2d'))
+    ) {
+      score += 70;
+    }
+    if (primaryModality === 'smfish' && (entry.tasks.includes('spot_detection_2d') || entry.tasks.includes('spot_detection_3d'))) {
+      score += 50;
+    }
+    if (primaryModality === 'blot_gel' && entry.tasks.includes('gel_bands_2d')) {
+      score += 50;
+    }
+    if (primaryModality === 'phase_contrast' && entry.tasks.includes('scratch_wound_2d')) {
+      score += 50;
+    }
+    if (
+      (primaryModality === 'brightfield_he' || primaryModality === 'brightfield_ihc') &&
+      entry.tasks.includes('nuclei_segmentation_he')
+    ) {
+      score += 20;
+    }
+
+    scored.push({ entry, score, index });
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.index - b.index);
+  return scored.map((item) => item.entry);
 }

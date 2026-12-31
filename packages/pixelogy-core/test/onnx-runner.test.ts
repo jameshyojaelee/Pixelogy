@@ -794,5 +794,254 @@ describe('V2 OnnxModelRunner: License Firewall, SHA-256 Gate, Tier A/B Desktop I
       boundaryWatershedParams: { fg_thresh: 0.5, min_area_px: 4 },
     });
     expect(bwRes.boundaryWatershed?.instances).toHaveLength(1);
+
+    // 3. New 2D specialist tasks: gel_bands_2d, scratch_wound_2d, virtual_stain_2d
+    const gelRes = await browserRunner.runSegmentation({
+      manifest: makeManifestForBytes(modelBytes, {
+        id: 'pixelogy-gel-bands-2d',
+        decoderTask: 'gel_bands_2d',
+      }),
+      modelBytes,
+      task: 'gel_bands_2d',
+      inputNchw: new Float32Array(16),
+      shape: [1, 1, 4, 4],
+    });
+    expect(gelRes.task).toBe('gel_bands_2d');
+    expect(gelRes.objectCount).toBe(1);
+
+    activeTask = 'image_to_image_2d';
+    const scratchRes = await browserRunner.runSegmentation({
+      manifest: makeManifestForBytes(modelBytes, {
+        id: 'pixelogy-scratch-2d',
+        decoderTask: 'scratch_wound_2d',
+      }),
+      modelBytes,
+      task: 'scratch_wound_2d',
+      inputNchw: new Float32Array(16),
+      shape: [1, 1, 4, 4],
+    });
+    expect(scratchRes.task).toBe('scratch_wound_2d');
+    expect(scratchRes.restoredPlane).toBeInstanceOf(Float32Array);
+
+    const vdapiRes = await browserRunner.runSegmentation({
+      manifest: makeManifestForBytes(modelBytes, {
+        id: 'pixelogy-virtual-dapi-2d',
+        decoderTask: 'virtual_stain_2d',
+      }),
+      modelBytes,
+      task: 'virtual_stain_2d',
+      inputNchw: new Float32Array(16),
+      shape: [1, 1, 4, 4],
+    });
+    expect(vdapiRes.task).toBe('virtual_stain_2d');
+    expect(vdapiRes.restoredPlane).toBeInstanceOf(Float32Array);
+  });
+
+  it('dispatches runVolume3d, encodeSam2Plane, and predictSam2Prompt across both browser ORT and Desktop IPC', async () => {
+    const modelBytes = new Uint8Array([0x08, 0x07, 0x12, 0x08, 0x33, 0x64, 0x73, 0x61, 0x6d, 0x32, 0x01, 0x02]);
+    const modelSha = sha256Hex(modelBytes);
+    const vol3dManifest = makeManifestForBytes(modelBytes, {
+      id: 'pixelogy-nuclei-3d',
+      tier: 'tier_b_gpu_ort',
+      runtime: 'ort_dynamic_gpu',
+      decoderTask: 'nuclei_3d_boundary_offset',
+      spdxId: 'MIT',
+    });
+    const sam2Manifest = makeManifestForBytes(modelBytes, {
+      id: 'meta-sam2-hvit-tiny-onnx',
+      tier: 'tier_b_gpu_ort',
+      runtime: 'webgpu_ort',
+      decoderTask: 'microsam_mask',
+      spdxId: 'Apache-2.0',
+    });
+
+    // Browser runtime test
+    let sessionKind: 'vol3d' | 'sam2_enc' | 'sam2_dec' = 'vol3d';
+    const browserAdapter = {
+      createSession: async () => ({
+        executionProvider: 'webgpu',
+        session: {
+          inputNames:
+            sessionKind === 'sam2_dec' ? ['image_embed', 'point_coords', 'point_labels'] : ['input'],
+          outputNames:
+            sessionKind === 'sam2_dec' ? ['masks', 'iou_predictions'] : ['output'],
+          run: async (): Promise<Record<string, BrowserOnnxTensor>> => {
+            if (sessionKind === 'vol3d') {
+              return {
+                output: { data: new Float32Array(5 * 2 * 4 * 4).fill(0.8), dims: [1, 5, 2, 4, 4] },
+              };
+            }
+            if (sessionKind === 'sam2_enc') {
+              return {
+                output: { data: new Float32Array(8 * 4 * 4).fill(0.25), dims: [1, 8, 4, 4] },
+              };
+            }
+            return {
+              masks: { data: new Float32Array(2 * 4 * 4).fill(2.5), dims: [1, 2, 4, 4] },
+              iou_predictions: { data: new Float32Array([0.65, 0.94]), dims: [1, 2] },
+            };
+          },
+        },
+      }),
+    };
+
+    const wasmPostProcessor: WasmOnnxPostProcessor = {
+      decode_stardist_2d_json: vi.fn(),
+      decode_microsam_mask_json: vi.fn(),
+      decode_nuclei_3d_boundary_offset_json: vi.fn(() =>
+        JSON.stringify({
+          depth: 2,
+          height: 4,
+          width: 4,
+          voxel_size_um: [0.5, 0.5, 1.0],
+          labels: new Array(32).fill(1),
+          instances: [
+            {
+              id: 1,
+              voxel_count: 32,
+              volume_um3: 8.0,
+              centroid_zyx_vox: [0.5, 1.5, 1.5],
+              centroid_zyx_um: [0.5, 0.75, 0.75],
+              bbox_zyx: [0, 0, 0, 2, 4, 4],
+              mean_fg_prob: 0.9,
+            },
+          ],
+          object_count: 1,
+        }),
+      ),
+      decode_sam2_prompt_json: vi.fn(() =>
+        JSON.stringify({
+          width: 8,
+          height: 8,
+          selected_mask_index: 1,
+          selected_iou: 0.94,
+          mask: new Array(64).fill(1),
+          area_px: 64,
+          centroid_x: 3.5,
+          centroid_y: 3.5,
+          bbox: [0, 0, 8, 8],
+          contours: [
+            [
+              [0, 0],
+              [8, 0],
+              [8, 8],
+              [0, 8],
+            ],
+          ],
+        }),
+      ),
+    };
+
+    const browserRunner = new OnnxModelRunner({
+      backend: 'browser',
+      browserRuntime: browserAdapter,
+      wasmPostProcessor,
+    });
+
+    sessionKind = 'vol3d';
+    const v3d = await browserRunner.runVolume3d({
+      manifest: vol3dManifest,
+      modelBytes,
+      task: 'nuclei_3d_boundary_offset',
+      inputNcdhw: new Float32Array(2 * 4 * 4).fill(0.5),
+      shape: [1, 1, 2, 4, 4],
+      voxelSizeUm: [0.5, 0.5, 1.0],
+    });
+    expect(v3d.objectCount).toBe(1);
+    expect(v3d.labels).toBeInstanceOf(Uint32Array);
+    expect(v3d.nuclei3d?.instances[0]?.volume_um3).toBe(8.0);
+    expect(v3d.provenance.executionProvider).toBe('webgpu');
+
+    sessionKind = 'sam2_enc';
+    const encoded = await browserRunner.encodeSam2Plane({
+      manifest: sam2Manifest,
+      encoderModelBytes: modelBytes,
+      inputNchw: new Float32Array(3 * 8 * 8).fill(0.5),
+      shape: [1, 3, 8, 8],
+    });
+    expect(encoded.embeddingDims).toEqual([1, 8, 4, 4]);
+    expect(encoded.imageHeight).toBe(8);
+    expect(encoded.imageWidth).toBe(8);
+
+    sessionKind = 'sam2_dec';
+    const pred = await browserRunner.predictSam2Prompt({
+      manifest: sam2Manifest,
+      decoderModelBytes: modelBytes,
+      encodedPlane: encoded,
+      points: [{ x: 4, y: 4, positive: true }],
+    });
+    expect(pred.selectedMaskIndex).toBe(1);
+    expect(pred.selectedIou).toBeCloseTo(0.94, 4);
+    expect(pred.mask).toBeInstanceOf(Uint8Array);
+    expect(pred.labels).toBeInstanceOf(Uint32Array);
+    expect(pred.contours).toHaveLength(1);
+
+    // Desktop IPC test for runVolume3d + encodeSam2Plane + predictSam2Prompt
+    const desktopInvoker = vi.fn<DesktopOnnxInvoker>(async (cmd) => {
+      if (cmd === 'run_onnx_volume_3d') {
+        return {
+          runtime: 'ort-dynamic-gpu',
+          verified: { model_id: vol3dManifest.id, spdx_id: 'MIT', sha256: modelSha, byte_len: modelBytes.length },
+          depth: 2,
+          height: 4,
+          width: 4,
+          object_count: 1,
+          labels: new Array(32).fill(1),
+        };
+      }
+      if (cmd === 'encode_sam2_plane') {
+        return {
+          runtime: 'ort-dynamic-gpu',
+          verified: { model_id: sam2Manifest.id, spdx_id: 'Apache-2.0', sha256: modelSha, byte_len: modelBytes.length },
+          embedding_id: 'emb_desktop_01',
+          image_height: 8,
+          image_width: 8,
+          image_embedding: new Array(16).fill(0.1),
+          embedding_dims: [1, 4, 2, 2],
+        };
+      }
+      if (cmd === 'predict_sam2_prompt') {
+        return {
+          runtime: 'ort-dynamic-gpu',
+          verified: { model_id: sam2Manifest.id, spdx_id: 'Apache-2.0', sha256: modelSha, byte_len: modelBytes.length },
+          width: 8,
+          height: 8,
+          selected_mask_index: 0,
+          selected_iou: 0.91,
+          mask: new Array(64).fill(1),
+          area_px: 64,
+          centroid_x: 3.5,
+          centroid_y: 3.5,
+          bbox: [0, 0, 8, 8],
+          contours: [],
+        };
+      }
+      throw new Error(`Unexpected IPC command: ${cmd}`);
+    });
+
+    const desktopRunner = new OnnxModelRunner({ backend: 'desktop', desktopInvoker });
+    const dVol = await desktopRunner.runVolume3d({
+      manifest: vol3dManifest,
+      task: 'nuclei_3d_boundary_offset',
+      inputNcdhw: new Float32Array(2 * 4 * 4).fill(0.5),
+      shape: [1, 1, 2, 4, 4],
+    });
+    expect(dVol.objectCount).toBe(1);
+    expect(dVol.provenance.modelSha256).toBe(modelSha);
+
+    const dEnc = await desktopRunner.encodeSam2Plane({
+      manifest: sam2Manifest,
+      inputNchw: new Float32Array(3 * 8 * 8),
+      shape: [1, 3, 8, 8],
+    });
+    expect(dEnc.embeddingId).toBe('emb_desktop_01');
+
+    const dPred = await desktopRunner.predictSam2Prompt({
+      manifest: sam2Manifest,
+      encodedPlane: dEnc,
+      points: [{ x: 3, y: 3, positive: true }],
+    });
+    expect(dPred.areaPx).toBe(64);
+    expect(dPred.selectedIou).toBeCloseTo(0.91, 4);
   });
 });

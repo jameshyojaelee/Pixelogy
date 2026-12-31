@@ -1860,6 +1860,9 @@ pub fn register_desktop_runtime_managed_with_privacy(
         protocols: vec![
             crate::protocol::BIOIMG_SCHEME.to_string(),
             "desktop-ai-cli-v1".to_string(),
+            "pixelogy-ort-v1".to_string(),
+            "pixelogy-study-v1".to_string(),
+            "pixelogy-spatial-omics-v1".to_string(),
         ],
     };
     let json = serde_json::to_vec_pretty(&schema_doc)?;

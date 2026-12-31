@@ -487,9 +487,9 @@ describe('@pixelogy/mcp-server adversarial regression suite (Findings 1, 5, 6, 7
     expect(frapSingle.isError).toBe(true);
     expect(String(frapSingle.structuredContent.message)).toContain('frames');
 
-    // 5. All 21 V2 tools declare includePreviewPng & includeRawPixels and hard-block includeRawPixels under Tier 1
+    // 5. All 28 V2+V3 pixelogy_* tools declare includePreviewPng & includeRawPixels and hard-block includeRawPixels under Tier 1
     const v2Tools = server.listTools().filter((t) => t.name.startsWith('pixelogy_'));
-    expect(v2Tools.length).toBe(21);
+    expect(v2Tools.length).toBe(28);
     for (const t of v2Tools) {
       expect(t.inputSchema.properties).toHaveProperty('includePreviewPng');
       expect(t.inputSchema.properties).toHaveProperty('includeRawPixels');

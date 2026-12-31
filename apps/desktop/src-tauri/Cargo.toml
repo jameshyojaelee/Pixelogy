@@ -20,6 +20,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 pixelogy-codecs = { path = "../../../crates/pixelogy-codecs" }
 pixelogy-engine = { path = "../../../crates/pixelogy-engine" }
+pixelogy-ort = { version = "0.2.4", path = "../../../crates/pixelogy-ort" }
 tauri = { version = "2", features = [] }
 tauri-plugin-process = "2"
 tauri-plugin-updater = "2"
@@ -30,6 +31,8 @@ http = "1"
 getrandom = "0.4"
 base64 = "0.22"
 sha2 = "0.11"
+blake3 = { version = "1.8", default-features = false, features = ["std", "pure"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 tokio = { version = "1", features = ["sync"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

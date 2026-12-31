@@ -20,7 +20,7 @@ afterEach(() => {
 });
 
 describe('@pixelogy/mcp-server BYO-ONNX model catalog, inspection & hardened provenance firewall', () => {
-  it('lists all 14 cleared BYO-ONNX models with tier, runtime, decoderTask, exportRecipe, and runtimeReadiness', async () => {
+  it('lists all 22 cleared models with tier, runtime, decoderTask, exportRecipe, and runtimeReadiness', async () => {
     const server = new PixelogyMcpServer({ pixelogyHomeDir: makeTempHome() });
 
     const callTool = async (name: string, args: Record<string, unknown>) => {
@@ -38,7 +38,7 @@ describe('@pixelogy/mcp-server BYO-ONNX model catalog, inspection & hardened pro
 
     const allRes = await callTool('pixelogy_models_list', {});
     expect(allRes.isError).toBeUndefined();
-    expect(allRes.structuredContent.count).toBe(14);
+    expect(allRes.structuredContent.count).toBe(22);
     expect(allRes.structuredContent.allLicenseCleared).toBe(true);
     expect(allRes.structuredContent.zeroBundledWeights).toBe(true);
     expect(allRes.structuredContent.pixelDataEmitted).toBe(false);
@@ -51,7 +51,7 @@ describe('@pixelogy/mcp-server BYO-ONNX model catalog, inspection & hardened pro
       exportRecipe: string;
       licenseValidation: { valid: boolean };
     }>;
-    expect(models).toHaveLength(14);
+    expect(models).toHaveLength(22);
     expect(models.every((m) => m.licenseValidation.valid)).toBe(true);
     expect(models.every((m) => Boolean(m.tier && m.runtime && m.decoderTask && m.exportRecipe))).toBe(true);
 
@@ -64,11 +64,11 @@ describe('@pixelogy/mcp-server BYO-ONNX model catalog, inspection & hardened pro
     expect(readiness.runtimes.some((r) => r.id === 'webgpu_ort' && r.optIn)).toBe(true);
     expect(readiness.runtimes.some((r) => r.id === 'ort_dynamic_gpu' && r.optIn)).toBe(true);
 
-    // Filter Tier A (9) and Tier B (5)
+    // Filter Tier A (16) and Tier B (6)
     const tierA = await callTool('pixelogy_models_list', { tier: 'tier_a' });
-    expect(tierA.structuredContent.count).toBe(9);
+    expect(tierA.structuredContent.count).toBe(16);
     const tierB = await callTool('pixelogy_models_list', { tier: 'tier_b' });
-    expect(tierB.structuredContent.count).toBe(5);
+    expect(tierB.structuredContent.count).toBe(6);
 
     // Filter by decoderTask
     const spotiflow = await callTool('pixelogy_models_list', { task: 'spotiflow_2d' });

@@ -368,6 +368,20 @@ export const FigureAnnotationSchema = z.discriminatedUnion('kind', [
 ]);
 export type FigureAnnotation = z.infer<typeof FigureAnnotationSchema>;
 
+export const InsetCalloutSpecSchema = z.object({
+  parentPanelId: z.string().min(1),
+  insetPanelId: z.string().min(1),
+  cropRectPx: SourceCropPxSchema,
+  borderColorHex: z
+    .string()
+    .regex(/^#[0-9A-Fa-f]{6}$/)
+    .default('#E69F00'),
+  strokeWidthPt: z.number().finite().positive().default(0.75),
+  connectorLines: z.boolean().default(true),
+  label: z.string().optional(),
+});
+export type InsetCalloutSpec = z.infer<typeof InsetCalloutSpecSchema>;
+
 export const FigureSceneIRSchema = z.object({
   schemaVersion: z.literal('figure-scene-ir-v1'),
   figureId: z.string().min(1),
@@ -382,6 +396,7 @@ export const FigureSceneIRSchema = z.object({
   losslessOnly: z.literal(true).default(true),
   panels: z.array(FigurePanelSchema),
   annotations: z.array(FigureAnnotationSchema).default([]),
+  insetCallouts: z.array(InsetCalloutSpecSchema).default([]),
   legendDraft: z.string().optional(),
 });
 export type FigureSceneIR = z.infer<typeof FigureSceneIRSchema>;

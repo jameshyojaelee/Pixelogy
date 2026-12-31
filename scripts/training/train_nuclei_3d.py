@@ -541,6 +541,30 @@ class Nuclei3DDataset(Dataset):
         )
 
 
+def _load_bbbc024_label(rec: dict[str, Any], vol: np.ndarray | None = None) -> np.ndarray:
+    """
+    Load exact 3D instance ground truth for BBBC024, preferring `image-labels_*.tif`
+    co-located with `image-final_*.tif` over the `.ics` foreground archive (which has
+    mismatched c50 masks inside Broad's c75_highSNR_foreground zip).
+    """
+    lbl_tif = rec.get("label_tif")
+    if lbl_tif and Path(lbl_tif).is_file():
+        gt = tifffile.imread(lbl_tif).astype(np.int32)
+    elif rec.get("label_ics") and Path(rec["label_ics"]).is_file():
+        gt = read_ics_v2(Path(rec["label_ics"])).astype(np.int32)
+    else:
+        raise FileNotFoundError(f"Missing BBBC024 label volume for {rec.get('id')}")
+    if vol is not None and gt.shape == vol.shape and np.any(gt > 0):
+        fg_mean = float(vol[gt > 0].mean())
+        bg_mean = float(vol[gt == 0].mean())
+        if fg_mean <= bg_mean * 1.15:
+            raise RuntimeError(
+                f"BBBC024 image/label misalignment detected for {rec.get('id')}: "
+                f"fg_mean={fg_mean:.2f} vs bg_mean={bg_mean:.2f} (label={lbl_tif or rec.get('label_ics')})"
+            )
+    return gt
+
+
 def _downsample_for_3d_training(vol: np.ndarray, lbl: np.ndarray, max_xy: int = 448) -> tuple[np.ndarray, np.ndarray]:
     """Keep 3D stacks memory-friendly while preserving anisotropic nuclear geometry."""
     d, h, w = vol.shape
@@ -566,7 +590,7 @@ def evaluate_3d(
 
     for rec in eval_stacks:
         vol = tifffile.imread(rec["image"]).astype(np.float32)
-        gt = read_ics_v2(Path(rec["label_ics"]))
+        gt = _load_bbbc024_label(rec, vol=vol)
         vol_ds, gt_ds = _downsample_for_3d_training(vol, gt, max_xy=448)
         out = predict_volume_tiled(model, vol_ds, device)
         pred = decode_nuclei_3d_boundary_offset_np(out, min_voxels=30)
@@ -603,9 +627,11 @@ def evaluate_3d(
         except Exception as exc:
             metrics["bbbc034_eval_note"] = str(exc)
 
-    c75_f1 = metrics.get("bbbc024_c75_highSNR_f1_50", float(np.mean(all_f1)) if all_f1 else 0.0)
+    c75_hi = metrics.get("bbbc024_c75_highSNR_f1_50", float(np.mean(all_f1)) if all_f1 else 0.0)
+    c75_lo = metrics.get("bbbc024_c75_lowSNR_f1_50", c75_hi)
+    c75_mean = 0.5 * (float(c75_hi) + float(c75_lo))
     metrics["primary_score"] = round(
-        0.5 * float(c75_f1) + 0.5 * (float(np.mean(all_f1)) if all_f1 else 0.0), 4
+        0.5 * c75_mean + 0.5 * (float(np.mean(all_f1)) if all_f1 else 0.0), 4
     )
     return metrics, preview_mip
 
@@ -626,7 +652,7 @@ def train(args: argparse.Namespace) -> int:
     real_volumes: list[tuple[np.ndarray, np.ndarray]] = []
     for rec in manifest["bbbc024"]["train"]:
         vol = tifffile.imread(rec["image"]).astype(np.float32)
-        gt = read_ics_v2(Path(rec["label_ics"]))
+        gt = _load_bbbc024_label(rec, vol=vol)
         real_volumes.append(_downsample_for_3d_training(vol, gt, max_xy=448))
 
     for rec in manifest["bbbc035"]["train"][:40]:

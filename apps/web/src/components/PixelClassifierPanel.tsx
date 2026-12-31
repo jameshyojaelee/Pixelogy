@@ -28,10 +28,12 @@ import {
   FolderOpen,
   Play,
   ShieldCheck,
+  Sparkles,
   Terminal,
   Trash2,
   Upload,
 } from 'lucide-react'
+import { ModelZooModal } from './ModelZooModal'
 import type { Session } from '../studio'
 import {
   invokeInstallOnnxModelFromUrl,
@@ -63,6 +65,7 @@ export function PixelClassifierPanel({ v }: { v: Session }) {
   const [diagnostics, setDiagnostics] = useState<ClassifierDiagnostics | null>(null)
   const [prediction, setPrediction] = useState<PixelClassifierPrediction | null>(null)
   const [modelJson, setModelJson] = useState<string | null>(null)
+  const [zooOpen, setZooOpen] = useState(false)
   const mountedRef = useRef(true)
   const reqRef = useRef(0)
 
@@ -213,6 +216,21 @@ export function PixelClassifierPanel({ v }: { v: Session }) {
 
   return (
     <div className="stack" data-testid="pixel-classifier-panel">
+      <button
+        type="button"
+        className="primary"
+        data-testid="open-model-zoo-btn"
+        onClick={() => {
+          const ev = new CustomEvent('pixelogy-open-model-zoo', { cancelable: true })
+          window.dispatchEvent(ev)
+          if (!ev.defaultPrevented) setZooOpen(true)
+        }}
+        style={{ justifyContent: 'center' }}
+      >
+        <Sparkles size={13} /> Open Model Zoo (2D/3D Neural, SAM2, Denoise)
+      </button>
+      {zooOpen && <ModelZooModal v={v} open={zooOpen} onClose={() => setZooOpen(false)} />}
+
       <div className="row">
         <button
           type="button"
@@ -476,6 +494,8 @@ async function computeBytesSha256Hex(bytes: Uint8Array): Promise<string> {
 const MODEL_TASK_LABELS: Record<ModelTask, string> = {
   nuclei_segmentation_fluo: 'Nuclei Fluo',
   nuclei_segmentation_he: 'Nuclei H&E',
+  nuclei_segmentation_3d: '3D Nuclei',
+  cells_segmentation_2d_dual: 'Cells + Nuclei 2D',
   multiplex_if_cell_segmentation: 'Multiplex IF',
   spot_detection_2d: '2D Spots',
   spot_detection_3d: '3D Spots',
@@ -485,6 +505,9 @@ const MODEL_TASK_LABELS: Record<ModelTask, string> = {
   cell_segmentation_interactive: 'Interactive SAM',
   cell_tracking_transformer: 'Cell Tracking',
   instance_embedding: 'Embedding',
+  scratch_wound_2d: 'Scratch Wound',
+  virtual_stain_2d: 'Virtual Stain',
+  gel_bands_2d: 'Gel & Blot Bands',
 }
 
 function resolveRunnerTask(entry: OnnxModelEntry): OnnxSegmentationTask | null {
@@ -557,6 +580,7 @@ export function LocalOnnxModelsPanel({ v }: { v: Session }) {
   const [maskOpacity, setMaskOpacity] = useState(0.42)
   const [restoredOpacity, setRestoredOpacity] = useState(0.85)
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [zooOpen, setZooOpen] = useState(false)
   const runner = useMemo(() => new OnnxModelRunner(), [])
   const mountedRef = useRef(true)
   const reqRef = useRef(0)
@@ -862,6 +886,21 @@ export function LocalOnnxModelsPanel({ v }: { v: Session }) {
 
   return (
     <div className="stack" data-testid="onnx-models-panel">
+      <button
+        type="button"
+        className="primary"
+        data-testid="open-model-zoo-from-onnx-btn"
+        onClick={() => {
+          const ev = new CustomEvent('pixelogy-open-model-zoo', { cancelable: true })
+          window.dispatchEvent(ev)
+          if (!ev.defaultPrevented) setZooOpen(true)
+        }}
+        style={{ justifyContent: 'center' }}
+      >
+        <Sparkles size={13} /> Open Model Zoo (2D/3D Neural, SAM2, Denoise)
+      </button>
+      {zooOpen && <ModelZooModal v={v} open={zooOpen} onClose={() => setZooOpen(false)} />}
+
       <div className="row" style={{ flexWrap: 'wrap', justifyContent: 'flex-start' }}>
         <span className="tag green">
           <ShieldCheck size={12} /> 0 Bundled Weights

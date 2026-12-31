@@ -10,4 +10,6 @@ export * from './bridges/osi-svg-handoff.js';
 export * from './ai/client.js';
 export * from './ai/models.js';
 export * from './models/catalog.js';
+export * from './models/bioimageio.js';
 export * from './models/onnx-runner.js';
+export * from './mask-editor.js';

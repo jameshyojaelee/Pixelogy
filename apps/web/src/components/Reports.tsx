@@ -16,6 +16,7 @@ import { audit, detect } from '../lib/measure'
 import { runAuditWithWasm } from '../lib/data'
 import { invokeOpenGuideWindow, isOsiMobileHost, isTauriDesktop } from '../lib/desktop-bridge'
 import { preview, stainPlane } from './Viewport'
+import { FigureStripComposer } from './FigureStripComposer'
 
 function viewerMethods({ d, ch, s }: Session) {
   const c = s.channels[ch]
@@ -225,6 +226,9 @@ export function Audit({ v }: { v: Session }) {
 }
 
 export function Composer({ v }: { v: Session }) {
+  const [composerTab, setComposerTab] = useState<'strip' | 'source'>(() =>
+    v.d.mode === modes[0] ? 'source' : 'strip',
+  )
   const [preset, set] = useState<JournalPresetId>('nature')
   const [url, image] = useState('')
   const [wide, size] = useState(false)
@@ -385,13 +389,37 @@ export function Composer({ v }: { v: Session }) {
 
   return (
     <div className="stack">
-      <div className="segment">
-        {(Object.keys(JOURNAL_PRESETS) as JournalPresetId[]).map((p) => (
-          <button key={p} className={p === preset ? 'active' : ''} onClick={() => set(p)}>
-            {JOURNAL_PRESETS[p].displayName.split(' ')[0]}
-          </button>
-        ))}
+      <div className="segment" role="tablist" aria-label="Figure composer mode">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={composerTab === 'strip'}
+          className={composerTab === 'strip' ? 'active' : ''}
+          onClick={() => setComposerTab('strip')}
+        >
+          Channel Strip &amp; Zoom Inset
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={composerTab === 'source'}
+          className={composerTab === 'source' ? 'active' : ''}
+          onClick={() => setComposerTab('source')}
+        >
+          Blot &amp; Uncropped Source Pack
+        </button>
       </div>
+      {composerTab === 'strip' ? (
+        <FigureStripComposer v={v} />
+      ) : (
+        <>
+          <div className="segment">
+            {(Object.keys(JOURNAL_PRESETS) as JournalPresetId[]).map((p) => (
+              <button key={p} className={p === preset ? 'active' : ''} onClick={() => set(p)}>
+                {JOURNAL_PRESETS[p].displayName.split(' ')[0]}
+              </button>
+            ))}
+          </div>
       <div className="row">
         <h3>Uncropped source data · {corePackage.sourcePack.manifest.recommendedSourceDataFilename}</h3>
         <select value={wide ? 'Double' : 'Single'} onChange={(e) => size(e.target.value === 'Double')}>
@@ -475,6 +503,8 @@ export function Composer({ v }: { v: Session }) {
           Save preview PNG
         </button>
       </div>
+        </>
+      )}
     </div>
   )
 }

@@ -227,7 +227,7 @@ describe('Pathology AI, Spatial Margin Bands, Embeddings/MIL, Registration & Sma
     const home = makeTempHome();
     const server = new PixelogyMcpServer({ pixelogyHomeDir: home, workspaceRoot: home });
     const tools = server.listTools();
-    expect(tools).toHaveLength(51);
+    expect(tools).toHaveLength(58);
     const schemaByName = new Map(tools.map((t) => [t.name, t.outputSchema]));
 
     const call = async (name: string, args: Record<string, unknown>) => {

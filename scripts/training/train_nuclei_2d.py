@@ -163,10 +163,10 @@ class MobileUNetV2(nn.Module):
                 self.head.bias[4] = -2.0
                 self.head.bias[7] = 3.5
 
-    def _format_instanseg_head(self, raw4: torch.Tensor) -> torch.Tensor:
+    def _format_instanseg_head(self, raw4: torch.Tensor, max_offset: float = 32.0) -> torch.Tensor:
         seed = torch.sigmoid(raw4[:, 0:1])
-        oy = 32.0 * torch.tanh(raw4[:, 1:2] / 32.0)
-        ox = 32.0 * torch.tanh(raw4[:, 2:3] / 32.0)
+        oy = max_offset * torch.tanh(raw4[:, 1:2] / max_offset)
+        ox = max_offset * torch.tanh(raw4[:, 2:3] / max_offset)
         sigma = F.softplus(raw4[:, 3:4]) + 0.5
         return torch.cat([seed, oy, ox, sigma], dim=1)
 
@@ -188,10 +188,10 @@ class MobileUNetV2(nn.Module):
         raw = self.head(d0)
 
         if self.head_mode == "instanseg_1head":
-            return self._format_instanseg_head(raw)
+            return self._format_instanseg_head(raw, max_offset=48.0)
         if self.head_mode == "instanseg_2head":
-            nuc = self._format_instanseg_head(raw[:, 0:4])
-            cell = self._format_instanseg_head(raw[:, 4:8])
+            nuc = self._format_instanseg_head(raw[:, 0:4], max_offset=48.0)
+            cell = self._format_instanseg_head(raw[:, 4:8], max_offset=64.0)
             return torch.cat([nuc, cell], dim=1)
         if self.head_mode == "sigmoid":
             return torch.sigmoid(raw)
@@ -406,7 +406,7 @@ def build_instanseg_targets(labels: np.ndarray) -> dict[str, np.ndarray]:
         cy = float(sy.start + local_cy)
         cx = float(sx.start + local_cx)
         r_eq = math.sqrt(area / math.pi)
-        r_seed = min(max(0.28 * r_eq, 1.5), 4.0)
+        r_seed = min(max(0.28 * r_eq, 1.5), 6.5)
 
         ys = np.arange(sy.start, sy.stop, dtype=np.float32)[:, None]
         xs = np.arange(sx.start, sx.stop, dtype=np.float32)[None, :]
@@ -453,6 +453,7 @@ def instanseg_multi_task_loss(
     touch_gt: torch.Tensor,
     bg_ring_gt: torch.Tensor,
     instances_batch: list[list[tuple[int, float, float, float, int, int, int, int]]],
+    max_target_sigma: float = 10.0,
 ) -> dict[str, torch.Tensor]:
     """
     Exact loss aligned with `decode_instanseg_2d`:
@@ -486,16 +487,18 @@ def instanseg_multi_task_loss(
     xs_full = torch.arange(w, device=device, dtype=torch.float32)[None, :]
 
     aff_losses: list[torch.Tensor] = []
-    repulse_losses: list[torch.Tensor] = []
+    repulse_num = torch.tensor(0.0, device=device)
+    repulse_den = torch.tensor(0.0, device=device)
     sigma_reg_losses: list[torch.Tensor] = []
 
+    sig_clamp_hi = max(24.0, max_target_sigma * 2.0)
     for bi in range(b):
         insts = instances_batch[bi]
         if not insts:
             continue
-        # Subsample up to 64 instances per crop for O(1) GPU step time even in ultra-dense crops
-        if len(insts) > 64:
-            chosen = random.sample(insts, 64)
+        # Subsample up to 48 instances per crop for fast GPU step time even in ultra-dense crops
+        if len(insts) > 48:
+            chosen = random.sample(insts, 48)
         else:
             chosen = insts
         ey_map = ys_full + oy_p[bi]
@@ -506,9 +509,7 @@ def instanseg_multi_task_loss(
         for inst_id, cy, cx, r_eq, y0, y1, x0, x1 in chosen:
             sub_lbl = lbl_bi[y0:y1, x0:x1]
             target = (sub_lbl == inst_id).float()
-            target_sum = target.sum()
-            if target_sum < 1.0:
-                continue
+            target_sum = target.sum().clamp_min(1.0)
             other_fg = ((sub_lbl > 0) & (sub_lbl != inst_id)).float()
 
             iy = min(max(int(round(cy)), 0), h - 1)
@@ -516,8 +517,8 @@ def instanseg_multi_task_loss(
             # Match Rust decoder: read sigma and seed embedding at the seed pixel (iy, ix)
             # combined softly with instance mean for smooth gradients
             sig_k = 0.5 * sig_bi[iy, ix] + 0.5 * (sig_bi[y0:y1, x0:x1] * target).sum() / target_sum
-            sig_k = sig_k.clamp(0.5, 24.0)
-            target_sig = min(max(0.45 * r_eq, 1.4), 10.0)
+            sig_k = sig_k.clamp(0.5, sig_clamp_hi)
+            target_sig = min(max(0.45 * r_eq, 1.4), max_target_sigma)
             sigma_reg_losses.append(F.smooth_l1_loss(sig_k, torch.tensor(target_sig, device=device)))
 
             ey_k = 0.5 * ey_map[iy, ix] + 0.5 * cy
@@ -535,12 +536,14 @@ def instanseg_multi_task_loss(
             bce_aff = -(target * torch.log(aff) + (1.0 - target) * torch.log(1.0 - aff))
             aff_losses.append(dice_loss + 0.5 * (w_pix * bce_aff).mean())
 
-            # Explicit boundary repulsion on touching neighbor pixels
-            if other_fg.sum() > 0:
-                repulse_losses.append(((aff * other_fg) ** 2).sum() / other_fg.sum().clamp_min(1.0))
+            # Explicit boundary repulsion on touching neighbor pixels (zero GPU->CPU sync)
+            other_sum = other_fg.sum()
+            has_other = (other_sum > 0.5).float()
+            repulse_num = repulse_num + has_other * (((aff * other_fg) ** 2).sum() / other_sum.clamp_min(1.0))
+            repulse_den = repulse_den + has_other
 
     l_aff = torch.stack(aff_losses).mean() if aff_losses else torch.tensor(0.0, device=device)
-    l_rep = torch.stack(repulse_losses).mean() if repulse_losses else torch.tensor(0.0, device=device)
+    l_rep = repulse_num / repulse_den.clamp_min(1.0)
     l_sig = torch.stack(sigma_reg_losses).mean() if sigma_reg_losses else torch.tensor(0.0, device=device)
 
     # 4. Mild background ring regularization (keep seed_p near 0 on immediate background ring)
@@ -570,8 +573,8 @@ def _augment_spatial_and_crop(
 ) -> tuple[np.ndarray, np.ndarray]:
     c, h, w = img_chw.shape
 
-    # Random scale [0.7, 1.4]
-    scale = rng.uniform(0.70, 1.40)
+    # Random multi-scale [0.55, 1.75] to cover both tiny (~4 px) and huge (~40 px) nuclei
+    scale = rng.uniform(0.55, 1.75)
     nh = max(32, int(round(h * scale)))
     nw = max(32, int(round(w * scale)))
     if abs(scale - 1.0) > 0.04:
@@ -776,9 +779,9 @@ def load_brightfield_samples(
         gt = load_bbbc038_instance_gt(Path(rec["mask_dir"]), rgb.shape[:2])
         if gt.max() > 0:
             chw = percentile_normalize_chw(np.transpose(rgb, (2, 0, 1)))
-            # Upweight H&E tiles relative to larger IHC corpus
-            train_pairs.append((chw, gt))
-            train_pairs.append((chw, gt))
+            # Upweight H&E tiles relative to larger DeepLIIF IHC corpus (~35% H&E share)
+            for _ in range(4):
+                train_pairs.append((chw, gt))
 
     dl = manifest["deepliif"]
     pq_paths = dl.get("bc_train_parquets", []) + dl.get("train_parquets", [])
@@ -807,11 +810,29 @@ def load_brightfield_samples(
     eval_items: list[dict[str, Any]] = []
     for rec in manifest["bbbc038"]["he_eval"]:
         eval_items.append({"cohort": "bbbc038_he_eval", **rec})
+    bc_val_resolved = 0
     if dl.get("bc_validation_manifest") and Path(dl["bc_validation_manifest"]).is_file():
-        rows = json.loads(Path(dl["bc_validation_manifest"]).read_text(encoding="utf-8"))
+        man_path = Path(dl["bc_validation_manifest"])
+        man_dir = man_path.parent
+        rows = json.loads(man_path.read_text(encoding="utf-8"))
         for row in rows:
-            eval_items.append({"cohort": "deepliif_bc_validation", **row})
-    elif dl.get("bc_validation_parquet") and Path(dl["bc_validation_parquet"]).is_file():
+            # Resolve strictly relative to staged PIXELOGY_DATA_ROOT (manifest parent dir),
+            # never trusting hardcoded absolute paths recorded when the manifest was authored.
+            ihc_name = Path(str(row.get("ihc", ""))).name
+            seg_name = Path(str(row.get("seg_mask", ""))).name
+            ihc_path = man_dir / "ihc" / ihc_name
+            seg_path = man_dir / "seg_mask" / seg_name
+            if ihc_path.is_file() and seg_path.is_file():
+                eval_items.append(
+                    {
+                        "cohort": "deepliif_bc_validation",
+                        "sample_id": row.get("sample_id", ihc_path.stem),
+                        "ihc": str(ihc_path),
+                        "seg_mask": str(seg_path),
+                    }
+                )
+                bc_val_resolved += 1
+    if bc_val_resolved == 0 and dl.get("bc_validation_parquet") and Path(dl["bc_validation_parquet"]).is_file():
         eval_items.append({"cohort": "deepliif_bc_validation_parquet", "parquet": dl["bc_validation_parquet"]})
     return train_pairs, eval_items
 
@@ -1085,6 +1106,10 @@ def train(args: argparse.Namespace) -> int:
         raise RuntimeError(f"No training samples discovered for {model_id} under {args.data_root}")
 
     model = MobileUNetV2(in_channels=in_channels, out_channels=4, head_mode="instanseg_1head").to(device)
+    if args.init_ckpt is not None and args.init_ckpt.is_file():
+        init_blob = torch.load(args.init_ckpt, map_location="cpu", weights_only=False)
+        model.load_state_dict(init_blob["state_dict"], strict=True)
+        print(f"[{model_id}] loaded init weights from {args.init_ckpt}", flush=True)
     n_params = sum(p.numel() for p in model.parameters())
     print(
         f"[{model_id}] device={device} params={n_params:,} "
@@ -1140,7 +1165,7 @@ def train(args: argparse.Namespace) -> int:
             with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
                 pred = model(img)
             losses = instanseg_multi_task_loss(
-                pred, lbl, s_gt, oy_gt, ox_gt, fg_gt, t_gt, r_gt, batch["instances"]
+                pred, lbl, s_gt, oy_gt, ox_gt, fg_gt, t_gt, r_gt, batch["instances"], max_target_sigma=14.0
             )
             scaler.scale(losses["total"]).backward()
             scaler.unscale_(optimizer)
@@ -1243,6 +1268,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--eval-every", type=int, default=5)
     parser.add_argument("--max-deepliif", type=int, default=1200)
+    parser.add_argument("--init-ckpt", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args(argv)
 

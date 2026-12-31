@@ -3,21 +3,26 @@
 pub mod batch;
 pub mod exit_codes;
 pub mod export;
+pub mod models_cli;
 pub mod quantify;
 pub mod slurm;
+pub mod study_cli;
 pub mod v2_commands;
 
 use crate::batch::{run_batch_cohort_with_options, BatchRunOptions};
 use crate::exit_codes::{CliError, EXIT_OK};
 use crate::export::{run_export_figure, FigureExportFormat};
+use crate::models_cli::{AnalysisEngine, OnnxBackendChoice};
 use crate::quantify::{
     run_audit_command, run_quantification_with_options, validate_um_per_px, QuantMode,
     QuantifyOptions, QuantifyOutput, SegmentPolarity, StainOption,
 };
 use crate::slurm::{build_bounded_rayon_pool, detect_process_slurm_resources};
+use crate::study_cli::{run_study_command, StudyAction};
 use crate::v2_commands::{
-    run_models_command, run_scan_manuscript_command, run_v2_command_with_options, ModelsAction,
-    ScanManuscriptArgs, ScanManuscriptOutput, V2AssayCommand, V2CommandOutput, V2RuntimeOptions,
+    run_models_command_with_airgapped, run_scan_manuscript_command, run_v2_command_with_options,
+    ModelsAction, ScanManuscriptArgs, ScanManuscriptOutput, V2AssayCommand, V2CommandOutput,
+    V2RuntimeOptions,
 };
 use clap::{Parser, Subcommand};
 use pixelogy_codecs::types::PixelBuffer;
@@ -48,6 +53,10 @@ pub struct HpcCli {
     /// Explicit lateral physical pixel size in micrometers per pixel (finite, > 0.0).
     #[arg(long, global = true, allow_hyphen_values = true)]
     pub um_per_px: Option<f64>,
+
+    /// Strictly block all outbound network requests (offline / air-gapped HPC mode).
+    #[arg(long, global = true)]
+    pub airgapped: bool,
 
     #[command(subcommand)]
     pub command: HpcCommand,
@@ -87,6 +96,18 @@ pub enum HpcCommand {
         /// Explicit object polarity override for `--mode segment`/`--mode spatial` (`auto`, `light-on-dark`, `dark-on-light`).
         #[arg(long, value_enum)]
         polarity: Option<SegmentPolarity>,
+        /// Analysis engine (`classical`, `neural`, `neural-25d`, `neural-3d`, `auto`).
+        #[arg(long, value_enum, default_value_t = AnalysisEngine::Classical)]
+        engine: AnalysisEngine,
+        /// Optional neural model ID (in ~/.pixelogy/models/) or explicit `.onnx` path.
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional override for local ONNX models directory (defaults to ~/.pixelogy/models).
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+        /// Optional ONNX runtime backend (`auto`, `ort`, `tract`).
+        #[arg(long, value_enum, default_value_t = OnnxBackendChoice::Auto)]
+        backend: OnnxBackendChoice,
     },
     /// Run the 11-rule Reviewer #2 Scientific Integrity Auditor (exit code 4 on ERROR).
     Audit {
@@ -155,12 +176,17 @@ pub enum HpcCommand {
         #[arg(long)]
         no_intra_panel: bool,
     },
-    /// Inspect ONNX runtimes, validate model manifests, or run any Tier A ONNX task.
+    /// Inspect ONNX runtimes, pull/verify/remove models, import BioImage.IO packages, or run any ONNX task.
     Models {
         #[command(subcommand)]
         action: ModelsAction,
     },
-    /// Execute any Wave V2-1..V2-4 pure-Rust scientific engine cleanly in headless/HPC mode.
+    /// Inspect, query, verify, and export portable `.pixelogy-study` workspace bundles.
+    Study {
+        #[command(subcommand)]
+        action: StudyAction,
+    },
+    /// Execute any pure-Rust or neural-accelerated scientific engine in headless/HPC mode.
     V2 {
         #[command(subcommand)]
         assay: V2AssayCommand,
@@ -597,6 +623,41 @@ fn format_v2_human(out: &V2CommandOutput) -> String {
             r["verified"]["model_id"].as_str().unwrap_or("unknown"),
             r["object_count"].as_u64().unwrap_or(0)
         ),
+        "restore" => format!(
+            "model={} {}x{}x{} snr_delta_db={:.2}",
+            r["model_id"].as_str().unwrap_or("unknown"),
+            r["width"].as_u64().unwrap_or(0),
+            r["height"].as_u64().unwrap_or(0),
+            r["depth"].as_u64().unwrap_or(1),
+            r["restored_snr_delta_db"].as_f64().unwrap_or(0.0)
+        ),
+        "spatial-omics" => match out.sub_assay.as_deref() {
+            Some("inspect") => format!(
+                "modality={} n_obs={} n_vars={} spots={}",
+                r["modality"].as_str().unwrap_or("unknown"),
+                r["n_obs"].as_u64().unwrap_or(0),
+                r["n_vars"].as_u64().unwrap_or(0),
+                r["spot_count"].as_u64().unwrap_or(0)
+            ),
+            Some("query-gene") => format!(
+                "gene={} layer={} mean={:.3} nonzero={}",
+                r["gene_name"].as_str().unwrap_or("unknown"),
+                r["layer_name"].as_str().unwrap_or("unknown"),
+                r["mean"].as_f64().unwrap_or(0.0),
+                r["nonzero_count"].as_u64().unwrap_or(0)
+            ),
+            _ => format!("inputs={}", out.inputs.len()),
+        },
+        "blot" => format!(
+            "engine={} lanes={}",
+            r["engine"].as_str().unwrap_or("classical"),
+            r["lane_count"].as_u64().unwrap_or(0)
+        ),
+        "assays" => format!(
+            "engine={} assay={}",
+            r["engine"].as_str().unwrap_or("classical"),
+            out.sub_assay.as_deref().unwrap_or("unknown")
+        ),
         _ => format!("inputs={}", out.inputs.len()),
     };
     let ruo_suffix = out
@@ -614,9 +675,25 @@ fn format_v2_human(out: &V2CommandOutput) -> String {
     )
 }
 
+/// RAII guard restoring `pixelogy_engine::deconv`'s thread cap after `execute_cli` returns.
+struct DeconvThreadCapGuard(Option<usize>);
+
+impl Drop for DeconvThreadCapGuard {
+    fn drop(&mut self) {
+        pixelogy_engine::deconv::set_deconv_max_threads(self.0);
+    }
+}
+
 /// Execute parsed CLI command, returning `(stdout_text, exit_code)` without terminating the process.
 pub fn execute_cli(cli: HpcCli) -> Result<(String, i32), CliError> {
     let thread_cap = resolve_global_thread_cap(cli.threads)?;
+    let _deconv_guard = if let Some(threads) = thread_cap {
+        let prev = pixelogy_engine::deconv::get_deconv_max_threads();
+        pixelogy_engine::deconv::set_deconv_max_threads(Some(threads));
+        Some(DeconvThreadCapGuard(prev))
+    } else {
+        None
+    };
     if let Some(0) = cli.max_memory_mb {
         return Err(CliError::UsageOrSchema(
             "--max-memory-mb must be >= 1".to_string(),
@@ -626,6 +703,7 @@ pub fn execute_cli(cli: HpcCli) -> Result<(String, i32), CliError> {
         Some(um) => Some(validate_um_per_px(um)?),
         None => None,
     };
+    let airgapped = cli.airgapped;
 
     // `Batch` manages its own memory-aware bounded Rayon pool; wrap all other commands
     // in a bounded Rayon pool when `--threads` or `SLURM_CPUS_PER_TASK` is active.
@@ -785,6 +863,10 @@ pub fn execute_cli(cli: HpcCli) -> Result<(String, i32), CliError> {
                 mask_out_prefix,
                 allow_brightfield_segment,
                 polarity,
+                engine,
+                model,
+                models_dir,
+                backend,
             } => {
                 if let Some(limit_mb) = cli.max_memory_mb {
                     let limit_bytes = limit_mb.saturating_mul(1024 * 1024);
@@ -805,6 +887,11 @@ pub fn execute_cli(cli: HpcCli) -> Result<(String, i32), CliError> {
                     um_per_px,
                     allow_brightfield_segment,
                     polarity,
+                    engine,
+                    model,
+                    models_dir,
+                    backend,
+                    airgapped,
                     ..QuantifyOptions::default()
                 };
                 let output = run_quantification_with_options(&input, mode, &opts)?;
@@ -879,9 +966,18 @@ pub fn execute_cli(cli: HpcCli) -> Result<(String, i32), CliError> {
                 };
                 Ok((text, code))
             }
-            HpcCommand::Models { action } => run_models_command(action, cli.json),
+            HpcCommand::Models { action } => {
+                run_models_command_with_airgapped(action, cli.json, airgapped)
+            }
+            HpcCommand::Study { action } => run_study_command(action, cli.json),
             HpcCommand::V2 { assay } => {
-                let out = run_v2_command_with_options(assay, &V2RuntimeOptions { um_per_px })?;
+                let out = run_v2_command_with_options(
+                    assay,
+                    &V2RuntimeOptions {
+                        um_per_px,
+                        airgapped,
+                    },
+                )?;
                 let text = if cli.json {
                     serde_json::to_string_pretty(&out)?
                 } else {

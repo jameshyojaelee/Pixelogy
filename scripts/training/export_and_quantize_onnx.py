@@ -125,8 +125,12 @@ def verify_onnx_parity(
     onnx_path: Path,
     sample_input: torch.Tensor,
     max_abs_tol: float,
+    rel_span_tol: float = 0.0,
 ) -> dict[str, float]:
-    """Run PyTorch and onnxruntime on identical input and assert max_abs_diff <= tol."""
+    """
+    Run PyTorch and onnxruntime on identical input and assert
+    `max_abs_diff <= max(max_abs_tol, rel_span_tol * output_span)`.
+    """
     model.eval()
     with torch.no_grad():
         pt_out = model(sample_input)
@@ -135,7 +139,14 @@ def verify_onnx_parity(
         else:
             pt_arrays = [pt_out.detach().cpu().numpy().astype(np.float32)]
 
-    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    sess_opts = ort.SessionOptions()
+    sess_opts.intra_op_num_threads = min(4, max(1, os.cpu_count() or 1))
+    sess_opts.inter_op_num_threads = 1
+    sess = ort.InferenceSession(
+        str(onnx_path),
+        sess_options=sess_opts,
+        providers=["CPUExecutionProvider"],
+    )
     in_name = sess.get_inputs()[0].name
     ort_outs = sess.run(None, {in_name: sample_input.detach().cpu().numpy().astype(np.float32)})
     if len(ort_outs) != len(pt_arrays):
@@ -145,6 +156,7 @@ def verify_onnx_parity(
 
     max_abs = 0.0
     mean_abs = 0.0
+    output_span = 0.0
     for a, b in zip(pt_arrays, ort_outs):
         if a.shape != b.shape:
             raise RuntimeError(f"ONNX shape mismatch: torch={a.shape}, ort={b.shape}")
@@ -153,13 +165,22 @@ def verify_onnx_parity(
         diff = np.abs(a - b)
         max_abs = max(max_abs, float(diff.max()))
         mean_abs = max(mean_abs, float(diff.mean()))
+        span = float(a.max() - a.min()) if a.size > 0 else 0.0
+        output_span = max(output_span, span)
 
-    if max_abs > max_abs_tol:
+    effective_tol = max(max_abs_tol, rel_span_tol * output_span)
+    if max_abs > effective_tol:
         raise RuntimeError(
             f"ONNX parity check FAILED for {onnx_path.name}: "
-            f"max_abs_diff={max_abs:.6g} > tol={max_abs_tol:.6g}"
+            f"max_abs_diff={max_abs:.6g} > tol={effective_tol:.6g} "
+            f"(base_tol={max_abs_tol:.6g}, rel_span_tol={rel_span_tol:.6g}, output_span={output_span:.6g})"
         )
-    return {"max_abs_diff": round(max_abs, 8), "mean_abs_diff": round(mean_abs, 8)}
+    return {
+        "max_abs_diff": round(max_abs, 8),
+        "mean_abs_diff": round(mean_abs, 8),
+        "output_span": round(output_span, 6),
+        "effective_tol": round(effective_tol, 8),
+    }
 
 
 def export_and_package(
@@ -227,11 +248,14 @@ def export_and_package(
         test_shape[3] = 192
     test_input = torch.rand(tuple(test_shape), dtype=torch.float32)
 
-    fp32_parity = verify_onnx_parity(model, fp32_path, test_input, max_abs_tol=1e-4)
+    fp32_parity = verify_onnx_parity(model, fp32_path, test_input, max_abs_tol=1e-4, rel_span_tol=2e-5)
 
     fp16_path = out_dir / f"{model_id}-fp16.onnx"
     _convert_model_fp32_to_fp16_weights(fp32_path, fp16_path)
-    fp16_parity = verify_onnx_parity(model, fp16_path, test_input, max_abs_tol=5e-3)
+    # Keep strict max(1e-4, 2e-5 * output_span) parity for FP32 above; for FP16 weights use
+    # range-scaled tolerance max(0.005, 0.002 * output_span) so spatial offset heads
+    # (range [-24..24] or [-64..64]) account for FP16 mantissa ulp while rejecting bad quantization.
+    fp16_parity = verify_onnx_parity(model, fp16_path, test_input, max_abs_tol=5e-3, rel_span_tol=2e-3)
 
     def _build_manifest(path: Path, suffix_id: str, precision: str, parity: dict[str, float]) -> dict[str, Any]:
         size_bytes = path.stat().st_size

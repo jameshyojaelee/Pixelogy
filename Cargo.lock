@@ -1533,14 +1533,18 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 name = "pixelogy-cli"
 version = "0.2.4"
 dependencies = [
+ "blake3",
  "clap",
  "pixelogy-codecs",
  "pixelogy-engine",
  "pixelogy-export",
+ "pixelogy-ort",
  "rayon",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
+ "zip",
 ]
 
 [[package]]

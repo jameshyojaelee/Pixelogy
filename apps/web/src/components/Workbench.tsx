@@ -9,7 +9,14 @@ import {
 } from './AnalysisControls'
 import { contrastWindow } from '../lib/scientific'
 import { automaticColony, mergedMeasures, pairLabel } from '../lib/results'
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointer } from 'react'
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointer,
+  type ReactNode,
+} from 'react'
 import { motion } from 'framer-motion'
 import {
   Activity,
@@ -22,14 +29,18 @@ import {
   Download,
   Eye,
   EyeOff,
+  FolderOpen,
+  Grid3X3,
   Hand,
   Image as ImageIcon,
+  Layers3,
   Minus,
   MousePointer2,
   PanelRight,
   Pencil,
   Pentagon,
   Redo2,
+  Save,
   ScanLine,
   ShieldCheck,
   MessageSquare,
@@ -41,8 +52,19 @@ import {
   Wand2,
   X,
 } from 'lucide-react'
-import { isOsiMobileHost } from '../lib/desktop-bridge'
-import { handoffCalibratedImageToFigSmith, handoffCsvToSigCurve } from '../lib/osi-handoff'
+import { PIXELOGY_VERSION } from '@pixelogy/core'
+import { isOsiMobileHost, isTauriRuntime } from '../lib/desktop-bridge'
+import {
+  buildQuantificationCsv,
+  handoffCalibratedImageToFigSmith,
+  handoffCsvToSigCurve,
+} from '../lib/osi-handoff'
+import { LinkedPlotPanel } from './LinkedPlotPanel'
+import { PlateHeatmapPanel } from './PlateHeatmapPanel'
+import { FigureStripComposer } from './FigureStripComposer'
+import { ModelZooModal } from './ModelZooModal'
+import { MaskProofreadToolbar, type ProofreadTool } from './MaskProofreadToolbar'
+import { SpatialOmicsPanel } from './SpatialOmicsPanel'
 import { LUT_NAMES as LUT_PRESETS } from '@pixelogy/gpu'
 import {
   runEstimateStainVectorsWasm,
@@ -737,7 +759,15 @@ function Display({ v }: { v: Session }) {
 
 type Results = ReturnType<typeof quantify>
 
-function Analysis({ v, q }: { v: Session; q: Results }) {
+function Analysis({
+  v,
+  q,
+  renderSpatialOmicsPanel,
+}: {
+  v: Session
+  q: Results
+  renderSpatialOmicsPanel?: (v: Session) => ReactNode
+}) {
   const { d, s, change, u } = v,
     i = modes.indexOf(d.mode as Mode)
   const trajectory = useMemo(() => {
@@ -1159,6 +1189,7 @@ function Analysis({ v, q }: { v: Session; q: Results }) {
       {i === 2 && (
         <>
           <SpatialControls v={v} />
+          {renderSpatialOmicsPanel?.(v)}
           {v.wasmSnap?.ripley && <RipleyChart data={v.wasmSnap.ripley} unit={effPx ? 'µm' : 'px'} />}
         </>
       )}
@@ -1734,7 +1765,7 @@ function Quant({
   onResize: (h: number) => void
 }) {
   const { s, d, ch, selected, u } = v
-  const [tableTab, setTableTab] = useState<'rois' | 'cells'>('rois')
+  const [tableTab, setTableTab] = useState<'rois' | 'cells' | 'biaxial' | 'plate' | 'figure'>('rois')
   const line = s.rois[selected]?.kind === 'Line' ? s.rois[selected] : s.rois.find((r) => r.kind === 'Line')
   const values = profile(d.planes[s.z][ch], d.width, line)
   const measures = useMemo(() => mergedMeasures(v, q), [v, q])
@@ -1887,16 +1918,43 @@ function Quant({
           Raw · {d.names[ch]} · Z {s.z + 1}
           {(d.timepoints?.length ?? 1) > 1 ? ` · T ${s.t + 1}` : ''}
         </small>
-        {!!cells?.length && (
-          <div className="flex gap-1">
-            <button className={!showCells ? 'active' : ''} onClick={() => setTableTab('rois')}>
-              ROIs
-            </button>
+        <div className="flex gap-1">
+          <button className={tableTab === 'rois' ? 'active' : ''} onClick={() => setTableTab('rois')}>
+            ROIs
+          </button>
+          {!!cells?.length && (
             <button className={showCells ? 'active' : ''} onClick={() => setTableTab('cells')}>
               Cells ({cells.length})
             </button>
-          </div>
-        )}
+          )}
+          <button
+            className={tableTab === 'biaxial' ? 'active' : ''}
+            onClick={() => {
+              setTableTab('biaxial')
+              if (!u.quant) u.setQuant(true)
+            }}
+          >
+            Biaxial Plot
+          </button>
+          <button
+            className={tableTab === 'plate' ? 'active' : ''}
+            onClick={() => {
+              setTableTab('plate')
+              if (!u.quant) u.setQuant(true)
+            }}
+          >
+            <Grid3X3 size={12} /> Plate QC
+          </button>
+          <button
+            className={tableTab === 'figure' ? 'active' : ''}
+            onClick={() => {
+              setTableTab('figure')
+              if (!u.quant) u.setQuant(true)
+            }}
+          >
+            <Layers3 size={12} /> Strip
+          </button>
+        </div>
         <button
           className="ml-auto"
           aria-label="Recipe"
@@ -1911,6 +1969,33 @@ function Quant({
         </button>
       </div>
       {u.quant && (
+        tableTab === 'biaxial' ? (
+          <div className="scroll" style={{ padding: '8px 12px', flex: 1 }}>
+            <LinkedPlotPanel
+              v={v}
+              onSelectCell={(_cellId, cx, cy) =>
+                v.camera.current({
+                  kind: 'Rectangle',
+                  x: Math.max(0, cx - 32),
+                  y: Math.max(0, cy - 32),
+                  w: 64,
+                  h: 64,
+                })
+              }
+            />
+          </div>
+        ) : tableTab === 'plate' ? (
+          <div className="scroll" style={{ padding: '8px 12px', flex: 1 }}>
+            <PlateHeatmapPanel
+              v={v}
+              onSelectWell={(wellId) => u.notify(`Selected HCS plate well ${wellId}`)}
+            />
+          </div>
+        ) : tableTab === 'figure' ? (
+          <div className="scroll" style={{ padding: '8px 12px', flex: 1 }}>
+            <FigureStripComposer v={v} />
+          </div>
+        ) : (
         <div className="quant-body">
           <div>
             {activeLane ? (
@@ -2020,19 +2105,476 @@ function Quant({
             )}
           </div>
         </div>
+        )
       )}
     </motion.section>
   )
+}
+
+export interface PixelogyStudyBundleV1 {
+  schema_version: 'pixelogy-study-v1'
+  study_id: string
+  title: string
+  description: string
+  created_utc: string
+  updated_utc: string
+  software_version: string
+  sources: Array<{
+    source_id: string
+    path: string
+    format: string
+    sha256: string
+    blake3: string
+    byte_len: number
+    dimensions_xyztc: [number, number, number, number, number]
+    calibration: {
+      um_per_px: number | null
+      voxel_size_um: [number, number, number] | null
+      calibrated: boolean
+    }
+    read_only: true
+  }>
+  display_states: Array<{
+    source_id: string
+    channel_index: number
+    channel_name: string
+    lut_name: string
+    min_val: number
+    max_val: number
+    gamma: number
+    invert: boolean
+    visible: boolean
+    color_hex: string
+  }>
+  roi_sets: Array<{
+    set_id: string
+    name: string
+    source_id: string
+    rois: Array<{
+      roi_id: string
+      label: string
+      kind: 'rect' | 'polygon' | 'ellipse' | 'point' | 'mask_instance'
+      z_slice: number
+      t_frame: number
+      coordinates: [number, number][]
+      metadata: Record<string, string>
+    }>
+  }>
+  active_gates: Array<{
+    gate_id: string
+    name: string
+    table_id: string
+    column: string
+    op: 'gte'
+    min_value: number | null
+    enabled: boolean
+  }>
+  plot_layouts: Array<{
+    plot_id: string
+    title: string
+    kind: 'scatter'
+    table_id: string
+    x_column: string
+    y_column: string
+    gate_ids: string[]
+  }>
+  ruo_flags: {
+    research_use_only: true
+    not_for_clinical_diagnosis: true
+    disclaimer: string
+    display_quant_firewall_verified: true
+  }
+  tables: Array<{
+    table_id: string
+    name: string
+    relative_path: string
+    columns: string[]
+    row_count: number
+    inline_csv?: string
+  }>
+  session_snapshot?: {
+    z: number
+    t: number
+    pixelSizeOverride?: number
+    rois: Stage['rois']
+    gateFeature: Stage['gateFeature']
+    gatePreset: Stage['gatePreset']
+    gateCut: number
+    gateTree?: Stage['gateTree']
+    activeGateNodeId?: string | null
+  }
+}
+
+export function serializePixelogyStudyV1(
+  v: Session,
+  meta?: { title?: string; description?: string },
+): PixelogyStudyBundleV1 {
+  const { d, s } = v
+  const now = new Date().toISOString()
+  const effPx = effectivePixelSize(d, s) ?? null
+  const stem = d.name.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_') || 'study'
+  const sourceId = `src_${stem.slice(0, 24)}`
+  const quantPkg = buildQuantificationCsv(v)
+
+  return {
+    schema_version: 'pixelogy-study-v1',
+    study_id: `${stem}_${now.replace(/[^0-9]/g, '').slice(0, 12)}`,
+    title: meta?.title?.trim() || d.name,
+    description: meta?.description?.trim() || `Pixelogy workspace (${d.mode})`,
+    created_utc: now,
+    updated_utc: now,
+    software_version: PIXELOGY_VERSION,
+    sources: [
+      {
+        source_id: sourceId,
+        path: d.fixtureId ? `fixture:${d.fixtureId}` : d.name,
+        format: d.sourceDtype,
+        sha256: d.sha256 ?? '',
+        blake3: d.blake3 ?? '',
+        byte_len: d.width * d.height * d.names.length * d.planes.length * 2,
+        dimensions_xyztc: [d.width, d.height, d.planes.length, d.timepoints?.length ?? 1, d.names.length],
+        calibration: {
+          um_per_px: effPx,
+          voxel_size_um: effPx ? [effPx, effPx, d.pixelSizeZ ?? effPx] : null,
+          calibrated: effPx !== null,
+        },
+        read_only: true,
+      },
+    ],
+    display_states: s.channels.map((c, idx) => ({
+      source_id: sourceId,
+      channel_index: idx,
+      channel_name: d.names[idx] ?? `Ch${idx + 1}`,
+      lut_name: c.lut,
+      min_val: c.min,
+      max_val: c.max,
+      gamma: c.gamma,
+      invert: c.lut.toLowerCase().includes('invert'),
+      visible: c.visible,
+      color_hex: d.channelColors?.[idx] ?? '#FFFFFF',
+    })),
+    roi_sets: [
+      {
+        set_id: 'rois_primary',
+        name: 'Workspace ROIs',
+        source_id: sourceId,
+        rois: s.rois.map((r, idx) => ({
+          roi_id: `roi_${idx + 1}`,
+          label: r.name || `${r.kind} ${idx + 1}`,
+          kind:
+            r.kind === 'Oval'
+              ? 'ellipse'
+              : r.kind === 'Polygon' || r.kind === 'Freehand' || r.kind === 'Wand'
+                ? 'polygon'
+                : 'rect',
+          z_slice: s.z,
+          t_frame: s.t,
+          coordinates:
+            r.points && r.points.length > 0
+              ? r.points
+              : [
+                  [r.x, r.y],
+                  [r.x + r.w, r.y + r.h],
+                ],
+          metadata: {
+            pixelogy_kind: r.kind,
+            ...(r.color ? { color: r.color } : {}),
+            ...(r.background ? { background: 'true' } : {}),
+          },
+        })),
+      },
+    ],
+    active_gates: [
+      {
+        gate_id: 'gate_primary',
+        name: `${s.gateFeature} (${s.gatePreset})`,
+        table_id: 'measurements',
+        column: s.gateFeature,
+        op: 'gte',
+        min_value: v.gate?.cut ?? s.gateCut,
+        enabled: true,
+      },
+      ...(s.gateTree ?? []).map((node) => ({
+        gate_id: node.id,
+        name: node.label,
+        table_id: 'measurements',
+        column: node.feature,
+        op: 'gte' as const,
+        min_value: node.cut,
+        enabled: true,
+      })),
+    ],
+    plot_layouts: [
+      {
+        plot_id: 'biaxial_primary',
+        title: 'Biaxial Cell Explorer',
+        kind: 'scatter',
+        table_id: 'measurements',
+        x_column: s.gateFeature,
+        y_column: 'Area',
+        gate_ids: ['gate_primary'],
+      },
+    ],
+    ruo_flags: {
+      research_use_only: true,
+      not_for_clinical_diagnosis: true,
+      disclaimer:
+        'Research Use Only (RUO). Raw quantification is strictly isolated from non-destructive display LUTs.',
+      display_quant_firewall_verified: true,
+    },
+    tables: [
+      {
+        table_id: 'measurements',
+        name: quantPkg.fileName,
+        relative_path: 'tables/measurements.csv',
+        columns: quantPkg.tableJson.columns,
+        row_count: quantPkg.rowCount,
+        inline_csv: quantPkg.csv,
+      },
+    ],
+    session_snapshot: {
+      z: s.z,
+      t: s.t,
+      pixelSizeOverride: s.pixelSizeOverride,
+      rois: s.rois,
+      gateFeature: s.gateFeature,
+      gatePreset: s.gatePreset,
+      gateCut: v.gate?.cut ?? s.gateCut,
+      gateTree: s.gateTree,
+      activeGateNodeId: s.activeGateNodeId,
+    },
+  }
+}
+
+export function parsePixelogyStudyV1(rawJson: string): PixelogyStudyBundleV1 {
+  const parsed = JSON.parse(rawJson) as Partial<PixelogyStudyBundleV1>
+  if (!parsed || parsed.schema_version !== 'pixelogy-study-v1') {
+    throw new Error('Invalid study file: expected schema_version "pixelogy-study-v1".')
+  }
+  if (!Array.isArray(parsed.display_states) || !Array.isArray(parsed.sources)) {
+    throw new Error('Invalid study file: missing required sources or display_states arrays.')
+  }
+  return parsed as PixelogyStudyBundleV1
+}
+
+function StudyWorkspaceDialog({
+  v,
+  open,
+  onClose,
+}: {
+  v: Session
+  open: boolean
+  onClose: () => void
+}) {
+  const [title, setTitle] = useState(v.d.name)
+  const [description, setDescription] = useState(`Pixelogy workspace · ${v.d.mode}`)
+  const [statusMsg, setStatusMsg] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    if (open) {
+      setTitle(v.d.name)
+      setDescription(`Pixelogy workspace · ${v.d.mode}`)
+      setStatusMsg('')
+    }
+  }, [open, v.d.name, v.d.mode])
+
+  if (!open) return null
+
+  async function saveStudy() {
+    setBusy(true)
+    setStatusMsg('')
+    try {
+      const bundle = serializePixelogyStudyV1(v, { title, description })
+      const json = JSON.stringify(bundle, null, 2)
+      const stem = (title || v.d.name).replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9._-]+/g, '-') || 'workspace'
+      const fileName = `${stem}.pixelogy-study.json`
+
+      if (isTauriRuntime()) {
+        const tauriInvoke = (
+          window as unknown as {
+            __TAURI__?: { core?: { invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> } }
+          }
+        ).__TAURI__?.core?.invoke
+        if (tauriInvoke) {
+          try {
+            await tauriInvoke('save_study_bundle', { fileName, studyJson: json })
+            setStatusMsg(`Saved ${fileName} via desktop study store.`)
+            v.u.notify(`Saved .pixelogy-study workspace: ${fileName}`)
+            return
+          } catch {
+            // Fall through to standard Tauri/browser file save
+          }
+        }
+      }
+
+      download(fileName, new Blob([json], { type: 'application/json' }))
+      setStatusMsg(
+        `Exported ${fileName} (${bundle.display_states.length} LUTs, ${bundle.roi_sets[0]?.rois.length ?? 0} ROIs, ${bundle.tables[0]?.row_count ?? 0} table rows).`,
+      )
+      v.u.notify(`Saved .pixelogy-study workspace: ${fileName}`)
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Failed to serialize study bundle.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function applyLoadedStudy(bundle: PixelogyStudyBundleV1) {
+    const nextChannels = v.s.channels.map((chItem, idx) => {
+      const st = bundle.display_states.find((ds) => ds.channel_index === idx)
+      if (!st) return chItem
+      return {
+        ...chItem,
+        lut: st.lut_name || chItem.lut,
+        min: Number.isFinite(st.min_val) ? st.min_val : chItem.min,
+        max: Number.isFinite(st.max_val) ? st.max_val : chItem.max,
+        gamma: Number.isFinite(st.gamma) ? st.gamma : chItem.gamma,
+        visible: typeof st.visible === 'boolean' ? st.visible : chItem.visible,
+      }
+    })
+    const snap = bundle.session_snapshot
+    const restoredRois = snap?.rois ?? v.s.rois
+    v.change({
+      channels: nextChannels,
+      rois: restoredRois,
+      ...(snap?.z !== undefined ? { z: clamp(snap.z, 0, Math.max(0, v.d.planes.length - 1)) } : {}),
+      ...(snap?.t !== undefined
+        ? { t: clamp(snap.t, 0, Math.max(0, (v.d.timepoints?.length ?? 1) - 1)) }
+        : {}),
+      ...(snap?.pixelSizeOverride !== undefined ? { pixelSizeOverride: snap.pixelSizeOverride } : {}),
+      ...(snap?.gateFeature ? { gateFeature: snap.gateFeature } : {}),
+      ...(snap?.gatePreset ? { gatePreset: snap.gatePreset } : {}),
+      ...(snap?.gateCut !== undefined ? { gateCut: snap.gateCut } : {}),
+      ...(snap?.gateTree ? { gateTree: snap.gateTree } : {}),
+      ...(snap?.activeGateNodeId !== undefined ? { activeGateNodeId: snap.activeGateNodeId } : {}),
+    })
+    setStatusMsg(
+      `Restored "${bundle.title}" (${bundle.display_states.length} channel LUTs, ${restoredRois.length} ROIs, ${bundle.active_gates.length} gate(s)).`,
+    )
+    v.u.notify(`Loaded .pixelogy-study workspace: ${bundle.title}`)
+  }
+
+  function openStudyFile() {
+    const input = document.createElement('input')
+    input.type = 'file'
+    input.accept = '.pixelogy-study,.json'
+    input.onchange = () => {
+      const file = input.files?.[0]
+      if (!file) return
+      setBusy(true)
+      void file
+        .text()
+        .then((txt) => {
+          const bundle = parsePixelogyStudyV1(txt)
+          applyLoadedStudy(bundle)
+        })
+        .catch((err) => {
+          setStatusMsg(err instanceof Error ? err.message : 'Failed to open study bundle.')
+        })
+        .finally(() => setBusy(false))
+    }
+    input.click()
+  }
+
+  return (
+    <div
+      className="curtain"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Save or open Pixelogy study workspace"
+      data-testid="pixelogy-study-dialog"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose()
+      }}
+    >
+      <div className="sheet">
+        <div className="sheet-title">
+          <Save size={16} />
+          <h2>.pixelogy-study Workspace</h2>
+          <IconButton label="Close study dialog" icon={X} click={onClose} />
+        </div>
+        <div className="sheet-body stack" style={{ padding: 16, gap: 10 }}>
+          <small>
+            Portable <code>pixelogy-study-v1</code> bundle storing immutable dataset provenance (SHA-256),
+            non-destructive channel LUTs, ROIs, active gates, and measurement tables.
+          </small>
+          <label className="stack" style={{ gap: 4 }}>
+            <small>Study title</small>
+            <input
+              aria-label="Study title"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+            />
+          </label>
+          <label className="stack" style={{ gap: 4 }}>
+            <small>Notes / provenance description</small>
+            <input
+              aria-label="Study description"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+            />
+          </label>
+          <div className="metrics">
+            <div>
+              <small>Channels / LUTs</small>
+              <strong>{v.s.channels.length}</strong>
+            </div>
+            <div>
+              <small>ROIs</small>
+              <strong>{v.s.rois.length}</strong>
+            </div>
+            <div>
+              <small>Gates</small>
+              <strong>{1 + (v.s.gateTree?.length ?? 0)}</strong>
+            </div>
+            <div>
+              <small>Source Digest</small>
+              <strong>{v.d.sha256 ? `${v.d.sha256.slice(0, 10)}…` : 'Fixture'}</strong>
+            </div>
+          </div>
+          {statusMsg && <small className="mono">{statusMsg}</small>}
+          <div className="row" style={{ gap: 8 }}>
+            <button type="button" className="primary grow" disabled={busy} onClick={() => void saveStudy()}>
+              <Save size={13} /> Save .pixelogy-study
+            </button>
+            <button type="button" className="secondary grow" disabled={busy} onClick={openStudyFile}>
+              <FolderOpen size={13} /> Open .pixelogy-study…
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * Typed mounting hooks for optional Workbench extensions (model catalog modal,
+ * interactive mask proofreading toolbar, and spatial omics inspector panel).
+ */
+export interface WorkbenchExtensions {
+  /** Mounted directly above the interactive Viewport canvas for mask proofreading tools. */
+  renderMaskProofreadToolbar?: (v: Session) => ReactNode
+  /** Mounted inside the Spatial IF Analysis inspector section. */
+  renderSpatialOmicsPanel?: (v: Session) => ReactNode
+  /** Mounted as a root-level modal triggered by the optional Models ribbon button. */
+  renderModelCatalogModal?: (ctx: {
+    open: boolean
+    onClose: () => void
+    v: Session
+  }) => ReactNode
 }
 
 export function Workbench({
   v,
   mobileInspectorOpen,
   onCloseMobileInspector,
+  extensions,
 }: {
   v: Session
   mobileInspectorOpen?: boolean
   onCloseMobileInspector?: () => void
+  extensions?: WorkbenchExtensions
 }) {
   const { d, u, s, change, ch } = v
   const mobileHost = isOsiMobileHost()
@@ -2040,6 +2582,34 @@ export function Workbench({
   const [inspectorWidth, setInspectorWidth] = useState<number | null>(null)
   const [inspectorCollapsed, setInspectorCollapsed] = useState(false)
   const [handoffBusy, setHandoffBusy] = useState<'sigcurve' | 'figsmith' | null>(null)
+  const [studyDialogOpen, setStudyDialogOpen] = useState(false)
+  const [modelCatalogOpen, setModelCatalogOpen] = useState(false)
+  const [proofreadVisible, setProofreadVisible] = useState<boolean | null>(null)
+  const [proofreadInitialTool, setProofreadInitialTool] = useState<ProofreadTool>('none')
+
+  useEffect(() => {
+    const onOpenZoo = (ev: Event) => {
+      ev.preventDefault()
+      setModelCatalogOpen(true)
+    }
+    const onActivateProofread = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ tool?: ProofreadTool }>).detail
+      if (detail?.tool) setProofreadInitialTool(detail.tool)
+      setProofreadVisible(true)
+    }
+    window.addEventListener('pixelogy-open-model-zoo', onOpenZoo)
+    window.addEventListener('pixelogy-activate-proofread-tool', onActivateProofread)
+    return () => {
+      window.removeEventListener('pixelogy-open-model-zoo', onOpenZoo)
+      window.removeEventListener('pixelogy-activate-proofread-tool', onActivateProofread)
+    }
+  }, [])
+
+  // Reset explicit proofread panel visibility when switching documents
+  useEffect(() => {
+    setProofreadVisible(null)
+    setProofreadInitialTool('none')
+  }, [d])
 
   async function quickHandoff(target: 'sigcurve' | 'figsmith') {
     setHandoffBusy(target)
@@ -2086,6 +2656,9 @@ export function Workbench({
     : (v.wasmSnap?.saturation?.saturated_pixel_count ?? q.summary.clipped)
   const satFrac = v.scope ? q.summary.frac : (v.wasmSnap?.saturation?.saturated_fraction ?? q.summary.frac)
   const activeLabels = useMemo(() => {
+    if (v.advancedOverlay.onnxMask?.labels) {
+      return v.advancedOverlay.onnxMask.labels
+    }
     if (d.mode === modes[4] && s.spheroid) {
       return v.wasmSnap?.spheroidMask ?? q.regions?.labels
     }
@@ -2097,6 +2670,40 @@ export function Workbench({
     }
     return v.wasmSnap?.segmentation?.nucleiLabels ?? q.regions?.labels
   }, [d.mode, s.spheroid, s.scoring, v, q.regions?.labels])
+
+  const showMaskProofread = proofreadVisible ?? Boolean(activeLabels)
+
+  const resolvedRenderModelCatalogModal =
+    extensions?.renderModelCatalogModal ??
+    (({ open, onClose, v: session }) => <ModelZooModal v={session} open={open} onClose={onClose} />)
+
+  const resolvedRenderSpatialOmicsPanel =
+    extensions?.renderSpatialOmicsPanel ??
+    ((session: Session) => <SpatialOmicsPanel v={session} />)
+
+  const resolvedRenderMaskProofreadToolbar =
+    extensions?.renderMaskProofreadToolbar ??
+    ((session: Session) =>
+      showMaskProofread ? (
+        <div style={{ padding: '6px 10px', borderBottom: '1px solid var(--line)' }}>
+          <MaskProofreadToolbar
+            v={session}
+            maskLabels={activeLabels ?? null}
+            width={d.width}
+            height={d.height}
+            initialTool={proofreadInitialTool}
+            onMaskUpdated={(next, editedCount) => {
+              session.applyProofreadLabels(next, editedCount)
+            }}
+            onRetrainFromMask={() => {
+              session.setTab('Analysis')
+              if (d.mode === modes[2] && s.subMode !== 'classifier') {
+                change({ subMode: 'classifier' })
+              }
+            }}
+          />
+        </div>
+      ) : null)
 
   const tools: [Tool, typeof Square][] = [
     ['Select', MousePointer2],
@@ -2296,6 +2903,35 @@ export function Workbench({
             </button>
           </>
         )}
+        <button
+          type="button"
+          data-testid="ribbon-study-workspace"
+          title="Save or open .pixelogy-study workspace"
+          onClick={() => setStudyDialogOpen(true)}
+        >
+          <Save size={14} />
+          Study
+        </button>
+        <button
+          type="button"
+          data-testid="ribbon-mask-proofread"
+          className={showMaskProofread ? 'active' : ''}
+          aria-pressed={showMaskProofread}
+          title="Toggle interactive mask proofreading & SAM2 toolbar"
+          onClick={() => setProofreadVisible(!showMaskProofread)}
+        >
+          <Pencil size={14} />
+          Proofread
+        </button>
+        <button
+          type="button"
+          data-testid="ribbon-model-catalog"
+          title="Open local model catalog"
+          onClick={() => setModelCatalogOpen(true)}
+        >
+          <Cpu size={14} />
+          Models
+        </button>
         <button onClick={() => u.setPanel('Reviewer #2')}>
           <ShieldCheck />
           Reviewer #2
@@ -2312,6 +2948,8 @@ export function Workbench({
         />
       </div>
       <div className="center">
+        {/* Extension slot: interactive mask proofreading toolbar */}
+        {resolvedRenderMaskProofreadToolbar(v)}
         <Viewport
           v={v}
           labels={activeLabels}
@@ -2402,7 +3040,7 @@ export function Workbench({
             {v.tab === 'Display' ? (
               <Display v={v} />
             ) : v.tab === 'Analysis' ? (
-              <Analysis v={v} q={q} />
+              <Analysis v={v} q={q} renderSpatialOmicsPanel={resolvedRenderSpatialOmicsPanel} />
             ) : (
               <RoiManager v={v} q={q} />
             )}
@@ -2412,6 +3050,17 @@ export function Workbench({
           </div>
         </aside>
       )}
+      <StudyWorkspaceDialog
+        v={v}
+        open={studyDialogOpen}
+        onClose={() => setStudyDialogOpen(false)}
+      />
+      {/* Extension slot: optional model catalog modal */}
+      {resolvedRenderModelCatalogModal({
+        open: modelCatalogOpen,
+        onClose: () => setModelCatalogOpen(false),
+        v,
+      })}
     </main>
   )
 }

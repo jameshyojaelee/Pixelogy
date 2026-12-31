@@ -141,6 +141,7 @@ import {
 import { assertWorkspacePathAllowed } from './security.js';
 import type { RegisteredTool, ToolHandlerRuntime } from './tools.js';
 import { createPathologyAiMcpTools } from './v2-pathology-ai-tools.js';
+import { createV3AuditedMcpTools } from './v3-tools.js';
 import type { JsonSchemaObject } from './types.js';
 
 export const V2_RUO_NOTICE = 'Research Use Only — Not for Clinical Diagnosis (RUO)' as const;
@@ -4142,6 +4143,7 @@ export function createV2Tools(): RegisteredTool[] {
       },
     },
     ...createPathologyAiMcpTools(),
+    ...createV3AuditedMcpTools(),
   ];
 
   // Attach explicit structured `metrologyQc` metadata across all V2 analysis tools
@@ -4149,7 +4151,14 @@ export function createV2Tools(): RegisteredTool[] {
   return rawTools.map((tool) => {
     const isModelCatalogTool =
       tool.descriptor.name === 'pixelogy_models_list' ||
-      tool.descriptor.name === 'pixelogy_models_inspect';
+      tool.descriptor.name === 'pixelogy_models_inspect' ||
+      tool.descriptor.name === 'pixelogy_models_verify' ||
+      tool.descriptor.name === 'pixelogy_models_run' ||
+      tool.descriptor.name === 'pixelogy_study_inspect' ||
+      tool.descriptor.name === 'pixelogy_study_query' ||
+      tool.descriptor.name === 'pixelogy_study_verify' ||
+      tool.descriptor.name === 'pixelogy_spatial_omics_inspect' ||
+      tool.descriptor.name === 'pixelogy_spatial_omics_query_gene';
     return {
       ...tool,
       handler: async (args, runtime) => {

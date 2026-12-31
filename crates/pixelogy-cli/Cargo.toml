@@ -15,8 +15,12 @@ path = "src/main.rs"
 pixelogy-codecs = { path = "../pixelogy-codecs" }
 pixelogy-engine = { path = "../pixelogy-engine" }
 pixelogy-export = { path = "../pixelogy-export" }
+pixelogy-ort = { version = "0.2.4", path = "../pixelogy-ort" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+sha2.workspace = true
+blake3.workspace = true
+zip.workspace = true
 clap = { version = "4", features = ["derive"] }
 rayon = "1.12"

@@ -334,6 +334,132 @@ export const invokeInstallOnnxModelFromUrl = (url: string, manifest: Record<stri
 export const invokeListInstalledOnnxModels = () =>
   isOsiMobileHost() ? Promise.resolve(null) : invoke<Array<Record<string, unknown>>>('list_installed_onnx_models')
 
+export interface OnnxDownloadProgressEvent {
+  download_id: string
+  phase: string
+  downloaded_bytes: number
+  total_bytes?: number | null
+  message?: string | null
+}
+
+export const listenOnnxDownloadProgress = (handler: (ev: OnnxDownloadProgressEvent) => void) =>
+  isOsiMobileHost()
+    ? Promise.resolve(() => {})
+    : listenOsiEvent<OnnxDownloadProgressEvent>('onnx-download-progress', handler)
+
+export const invokeInstallCatalogModel = (params: {
+  modelId: string
+  url: string
+  expectedSha256: string
+  manifestJson: string
+}) =>
+  isOsiMobileHost()
+    ? Promise.resolve(null)
+    : invoke<Record<string, unknown>>('install_catalog_model', params)
+
+export const invokeRemoveInstalledModel = (modelId: string) =>
+  isOsiMobileHost() ? Promise.resolve(null) : invoke<boolean>('remove_installed_model', { modelId })
+
+export const invokeCancelOnnxDownload = (downloadId: string) =>
+  isOsiMobileHost() ? Promise.resolve(null) : invoke<boolean>('cancel_onnx_download', { downloadId })
+
+export const invokeInstallOrtRuntime = (url: string, expectedSha256: string) =>
+  isOsiMobileHost()
+    ? Promise.resolve(null)
+    : invoke<Record<string, unknown>>('install_ort_runtime', { url, expectedSha256 })
+
+export interface Sam2EncodeReply {
+  embedding_handle: string
+  model_id: string
+  height: number
+  width: number
+  backend: string
+}
+
+export interface Sam2PromptPointInput {
+  x: number
+  y: number
+  positive: boolean
+}
+
+export interface Sam2PromptBoxInput {
+  x0: number
+  y0: number
+  x1: number
+  y1: number
+}
+
+export const invokeEncodeSam2Plane = (params: {
+  modelId: string
+  planeF32: number[]
+  height: number
+  width: number
+}) =>
+  isOsiMobileHost()
+    ? Promise.resolve(null)
+    : invoke<Sam2EncodeReply>('encode_sam2_plane', params)
+
+export const invokePredictSam2Prompt = (params: {
+  modelId: string
+  embeddingHandle: string
+  points: Sam2PromptPointInput[]
+  boxPrompt?: Sam2PromptBoxInput | null
+  targetHeight: number
+  targetWidth: number
+}) =>
+  isOsiMobileHost()
+    ? Promise.resolve(null)
+    : invoke<Record<string, unknown>>('predict_sam2_prompt', {
+        ...params,
+        boxPrompt: params.boxPrompt ?? null,
+      })
+
+export const invokeRunOnnx3dVolume = (params: {
+  modelId: string
+  task: string
+  volumeF32: number[]
+  depth: number
+  height: number
+  width: number
+  voxelSizeUm: [number, number, number]
+  paramsJson?: string | null
+}) =>
+  isOsiMobileHost()
+    ? Promise.resolve(null)
+    : invoke<Record<string, unknown>>('run_onnx_3d_volume', {
+        ...params,
+        paramsJson: params.paramsJson ?? null,
+      })
+
+export const invokeImportBioimageioPackage = (path: string, allowResearchOnly = false) =>
+  isOsiMobileHost()
+    ? Promise.resolve(null)
+    : invoke<Record<string, unknown>>('import_bioimageio_package', { path, allowResearchOnly })
+
+export const invokeSavePixelogyStudy = (dirPath: string, studyPayloadJson: string) =>
+  isOsiMobileHost()
+    ? Promise.resolve(null)
+    : invoke<Record<string, unknown>>('save_pixelogy_study', { dirPath, studyPayloadJson })
+
+export const invokeOpenPixelogyStudy = (dirPath: string) =>
+  isOsiMobileHost()
+    ? Promise.resolve(null)
+    : invoke<Record<string, unknown>>('open_pixelogy_study', { dirPath })
+
+export const invokeInspectSpatialOmics = (path: string) =>
+  isOsiMobileHost()
+    ? Promise.resolve(null)
+    : invoke<Record<string, unknown>>('inspect_spatial_omics', { path })
+
+export const invokeQuerySpatialOmicsGene = (path: string, gene: string, layer?: string | null) =>
+  isOsiMobileHost()
+    ? Promise.resolve(null)
+    : invoke<Record<string, unknown>>('query_spatial_omics_gene', {
+        path,
+        gene,
+        layer: layer ?? null,
+      })
+
 // Shared desktop + mobile studio plugin commands (`plugin:pixelogy|*` under OSI host)
 export const invokeOpenImagePath = (path: string) =>
   invoke<LoadedAssetResponse>('open_image_path', { path })

@@ -7,18 +7,37 @@
 //!   with permanent RUO notices preserved on DNA-FISH, Pathology, and Preclinical outputs.
 
 use crate::exit_codes::{CliError, EXIT_INTEGRITY_BLOCKER, EXIT_OK};
+use crate::models_cli::{
+    default_models_dir, execute_onnx_ncdhw_with_backend, execute_onnx_nchw_with_backend,
+    import_bioimageio_package_cli, install_ort_runtime_cli, is_model_installed_locally,
+    list_catalog_and_installed_models, parse_all_onnx_task_name, pull_model_cli,
+    remove_installed_model_cli, resolve_and_verify_model_for_assay, run_all_onnx_task_cli,
+    run_neural_gel_bands_2d, run_neural_nuclei_25d_volume, run_neural_nuclei_2d_tiled,
+    run_neural_nuclei_3d_volume, run_neural_restore_2d_tiled, run_neural_restore_3d_tiled,
+    run_neural_scratch_frame_2d, verify_installed_model_cli, AnalysisEngine, OnnxBackendChoice,
+    DEFAULT_ORT_VERSION,
+};
 use crate::quantify::{
     check_wsi_downsample_guard, extract_channel_planes_at,
     load_input_image as load_raw_input_image, nullify_uncalibrated_physical_fields,
     plane_to_grayscale_f64, validate_um_per_px,
 };
+use crate::study_cli::{run_spatial_omics_action, SpatialOmicsAction};
 use clap::{Subcommand, ValueEnum};
 use pixelogy_codecs::encode_tiff_f32;
 use pixelogy_codecs::tiff_io::{encode_tiff_pages, TiffWritePage, COMPRESSION_NONE};
 use pixelogy_codecs::types::{DecodedImage, ImagePlane, PixelBuffer};
+use pixelogy_engine::assays::{
+    quantify_clonogenic_plate_with_mask, quantify_scratch_wound_series_with_masks,
+    quantify_spheroid, ColonyAssayParams, ScratchWoundParams,
+};
 use pixelogy_engine::biophysics::{
     analyze_flim_phasor, analyze_smlm_dbscan, compute_smlm_frc, fit_flim_decay, FlimDecayParams,
     FlimPhasorParams, SmlmDbscanParams, SmlmFrcParams, SmlmLocalization,
+};
+use pixelogy_engine::blot::{
+    deconvolve_lane_peaks, detect_blot_polarity, estimate_lane_width_px,
+    sliding_paraboloid_background, track_curved_lanes, LaneTrackingParams, PeakDeconvParams,
 };
 use pixelogy_engine::cellbio::{
     analyze_comet_assay, analyze_fish_dots, analyze_frap_stack, analyze_frap_traces,
@@ -51,14 +70,13 @@ use pixelogy_engine::molbio::{
     analyze_2d_page_dige, analyze_cytokine_array, analyze_emsa, analyze_tlc_plate,
     CytokineArrayParams, DigeParams, EmsaParams, TlcParams,
 };
-use pixelogy_engine::objects3d::{hash_u32_labels_sha256, segment_and_measure_3d, Objects3dParams};
+use pixelogy_engine::objects3d::{
+    hash_u32_labels_sha256, measure_objects_3d, segment_and_measure_3d, Objects3dParams,
+};
 use pixelogy_engine::onnx::{
-    constant_time_eq, run_boundary_watershed_2d_onnx, run_image_to_image_2d_onnx,
-    run_instanseg_2d_onnx, run_microsam_onnx, run_onnx_f32_nchw, run_onnx_segmentation_from_bytes,
-    run_spotiflow_2d_onnx, run_stardist_2d_onnx, validate_model_manifest,
-    verify_model_manifest_and_bytes, BoundaryWatershed2DParams, InstanSeg2DParams, MicroSamParams,
-    OnnxModelManifest, OnnxSegmentationParams, OnnxSegmentationTask, Spotiflow2DParams,
-    StarDist2DParams,
+    decode_spotiflow_2d_with_params, decode_spotiflow_3d, validate_model_manifest,
+    verify_model_manifest_and_bytes, Nuclei3dBoundaryOffsetParams, OnnxModelManifest,
+    OnnxSegmentationTask, OrthoStitchParams, Spotiflow2DParams, Spotiflow3dParams,
 };
 use pixelogy_engine::pathology::{
     analyze_brightfield_stain, analyze_ihc_scoring, analyze_stereology_cavalieri,
@@ -114,10 +132,11 @@ pub struct ScanManuscriptOutput {
     pub report: ManuscriptScanReport,
 }
 
-/// Global CLI runtime options forwarded into V2 assays (e.g. unified `--um-per-px`).
+/// Global CLI runtime options forwarded into V2 assays (e.g. unified `--um-per-px`, `--airgapped`).
 #[derive(Debug, Clone, Default)]
 pub struct V2RuntimeOptions {
     pub um_per_px: Option<f64>,
+    pub airgapped: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +216,29 @@ pub enum BiophysicsAssayKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum AssaysKind {
+    Scratch,
+    Colony,
+    Spheroid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestoreMode {
+    #[value(name = "denoise-2d", alias = "denoise_2d", alias = "image-to-image-2d")]
+    Denoise2d,
+    #[value(name = "denoise-3d", alias = "denoise_3d", alias = "image-to-image-3d")]
+    Denoise3d,
+    #[value(
+        name = "virtual-stain",
+        alias = "virtual_stain",
+        alias = "virtual-dapi"
+    )]
+    VirtualStain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum OnnxRunMode {
     Raw,
     #[value(name = "stardist2d", alias = "stardist_2d", alias = "stardist-2d")]
@@ -225,11 +267,126 @@ pub enum OnnxRunMode {
         alias = "panseg2d"
     )]
     BoundaryWatershed2d,
+    #[value(
+        name = "nuclei-25d-ortho-stitch",
+        alias = "nuclei_25d_ortho_stitch",
+        alias = "nuclei25d"
+    )]
+    Nuclei25dOrthoStitch,
+    #[value(
+        name = "nuclei-3d-boundary-offset",
+        alias = "nuclei_3d_boundary_offset",
+        alias = "nuclei3d"
+    )]
+    Nuclei3dBoundaryOffset,
+    #[value(name = "spotiflow-3d", alias = "spotiflow_3d", alias = "spotiflow3d")]
+    Spotiflow3d,
+    #[value(
+        name = "image-to-image-3d",
+        alias = "image_to_image_3d",
+        alias = "careamics_3d",
+        alias = "careamics-3d"
+    )]
+    ImageToImage3d,
+    #[value(
+        name = "sam2-interactive-prompt",
+        alias = "sam2_interactive_prompt",
+        alias = "sam2"
+    )]
+    Sam2InteractivePrompt,
+    #[value(name = "gel-bands-2d", alias = "gel_bands_2d", alias = "gel-bands")]
+    GelBands2d,
+    #[value(
+        name = "scratch-wound-2d",
+        alias = "scratch_wound_2d",
+        alias = "scratch-wound"
+    )]
+    ScratchWound2d,
+    #[value(
+        name = "virtual-stain-2d",
+        alias = "virtual_stain_2d",
+        alias = "virtual-stain"
+    )]
+    VirtualStain2d,
+    #[value(
+        name = "trackastra-link",
+        alias = "trackastra_link",
+        alias = "trackastra"
+    )]
+    TrackastraLink,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum ModelsAction {
-    /// List available Tier A built-in and Tier B opt-in ONNX runtimes in ~/.pixelogy/runtimes.
+    /// List curated MIT first-party & verified permissive models plus local installation status.
+    List {
+        /// Override local models directory (defaults to ~/.pixelogy/models).
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+    },
+    /// Download and SHA-256-verify a curated or BYO ONNX model over HTTPS (blocked in --airgapped).
+    Pull {
+        /// Model ID (e.g. pixelogy-nuclei-2d-fluo).
+        id: String,
+        /// Optional explicit allowlisted HTTPS URL override.
+        #[arg(long)]
+        url: Option<String>,
+        /// Pinned 64-char hex SHA-256 digest required before atomic install.
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Optional manifest JSON string or file path (required for custom non-catalog IDs).
+        #[arg(long)]
+        manifest: Option<String>,
+        /// Override local models directory (defaults to ~/.pixelogy/models).
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+    },
+    /// Verify constant-time SHA-256 and SPDX firewall compliance of a locally installed model.
+    Verify {
+        /// Model ID installed in ~/.pixelogy/models/.
+        id: String,
+        /// Override local models directory (defaults to ~/.pixelogy/models).
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+    },
+    /// Safely remove a locally installed ONNX model and its manifest.
+    Remove {
+        /// Model ID installed in ~/.pixelogy/models/.
+        id: String,
+        /// Override local models directory (defaults to ~/.pixelogy/models).
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+    },
+    /// Stage & SHA-256-verify official Microsoft ONNX Runtime shared library in ~/.pixelogy/runtimes/.
+    InstallRuntime {
+        /// Optional explicit allowlisted HTTPS download URL.
+        #[arg(long)]
+        url: Option<String>,
+        /// Mandatory 64-char hex SHA-256 digest of the downloaded runtime artifact.
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Official ONNX Runtime release version (default 1.20.1).
+        #[arg(long, default_value = DEFAULT_ORT_VERSION)]
+        version: String,
+        /// Override runtimes directory (defaults to ~/.pixelogy/runtimes).
+        #[arg(long)]
+        runtimes_dir: Option<PathBuf>,
+    },
+    /// Parse, validate, and optionally install a BioImage.IO `rdf.yaml` or `.zip` package.
+    ImportBioimageio {
+        /// Path to local `rdf.yaml` or BioImage.IO `.zip` model archive.
+        path: PathBuf,
+        /// Permit non-commercial research-only models (default: false; copyleft still unconditionally blocked).
+        #[arg(long)]
+        allow_research_only: bool,
+        /// Install verified local/embedded ONNX weights into ~/.pixelogy/models/.
+        #[arg(long)]
+        install: bool,
+        /// Override local models directory (defaults to ~/.pixelogy/models).
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+    },
+    /// List available built-in (`tract-onnx`) and opt-in (`pixelogy-ort`) ONNX runtimes.
     ListRuntimes {
         /// Override runtimes directory (defaults to ~/.pixelogy/runtimes).
         #[arg(long)]
@@ -241,7 +398,7 @@ pub enum ModelsAction {
         #[arg(long)]
         manifest: String,
     },
-    /// Execute a verified local ONNX model for any Tier A 2D task via pure-Rust tract-onnx.
+    /// Execute a verified local ONNX model for any of the 15 supported 2D/3D/interactive ONNX tasks.
     Run {
         /// Path to local `.onnx` binary.
         #[arg(long)]
@@ -249,24 +406,33 @@ pub enum ModelsAction {
         /// Path to manifest JSON file or inline JSON string.
         #[arg(long)]
         manifest: String,
-        /// Task: stardist_2d, microsam, instanseg_2d, spotiflow_2d, image_to_image_2d, boundary_watershed_2d.
+        /// Task name (any of the 15 OnnxSegmentationTask variants).
         #[arg(long)]
         task: String,
-        /// Optional input image path or synthetic fixture ID.
+        /// Optional input image/stack path or synthetic fixture ID.
         #[arg(long)]
         input: Option<String>,
-        /// Optional explicit JSON tensor (`{ "shape": [N,C,H,W], "data": [...] }`).
+        /// Optional explicit JSON tensor (`{ "shape": [N,C,H,W] or [N,C,D,H,W], "data": [...] }`).
         #[arg(long)]
         tensor: Option<String>,
         /// Optional task-specific parameters JSON string or `.json` file path.
         #[arg(long)]
         params: Option<String>,
-        /// Optional target height (micro-SAM upsampling).
+        /// Optional target height (micro-SAM / SAM2 upsampling).
         #[arg(long)]
         target_height: Option<usize>,
-        /// Optional target width (micro-SAM upsampling).
+        /// Optional target width (micro-SAM / SAM2 upsampling).
         #[arg(long)]
         target_width: Option<usize>,
+        /// Optional 3D voxel size `dx,dy,dz` in micrometers (for 3D tasks).
+        #[arg(long)]
+        voxel_size_um: Option<String>,
+        /// Execution backend (`auto`, `ort`, `tract`).
+        #[arg(long, value_enum, default_value_t = OnnxBackendChoice::Auto)]
+        backend: OnnxBackendChoice,
+        /// Optional runtimes directory override for `pixelogy-ort`.
+        #[arg(long)]
+        runtimes_dir: Option<PathBuf>,
     },
 }
 
@@ -326,9 +492,21 @@ pub enum V2AssayCommand {
         /// Optional explicit 3D voxel size in micrometers as `dx,dy,dz` (e.g. `0.5,0.5,2.0`).
         #[arg(long)]
         voxel_size_um: Option<String>,
-        /// Optional `Objects3dParams` JSON string or `.json` file path.
+        /// Optional `Objects3dParams` / `OrthoStitchParams` / `Nuclei3dBoundaryOffsetParams` JSON string or file path.
         #[arg(long)]
         params: Option<String>,
+        /// Segmentation engine (`classical`, `neural-25d`, `neural-3d`, `auto`).
+        #[arg(long, value_enum, default_value_t = AnalysisEngine::Classical)]
+        engine: AnalysisEngine,
+        /// Optional neural model ID or `.onnx` file path.
+        #[arg(long)]
+        model: Option<String>,
+        /// Override local models directory (defaults to ~/.pixelogy/models).
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+        /// ONNX runtime backend (`auto`, `ort`, `tract`).
+        #[arg(long, value_enum, default_value_t = OnnxBackendChoice::Auto)]
+        backend: OnnxBackendChoice,
     },
     /// Multi-scale 2D/3D Frangi vesselness / tubeness filter.
     Vesselness {
@@ -431,9 +609,21 @@ pub enum V2AssayCommand {
         /// Optional secondary probe image path (e.g. CEP17 / 3' break-apart probe).
         #[arg(long)]
         secondary: Option<String>,
-        /// Optional `FishDotsParams` JSON string or `.json` file path.
+        /// Optional `FishDotsParams` / `Spotiflow2DParams` / `Spotiflow3dParams` JSON string or file path.
         #[arg(long)]
         params: Option<String>,
+        /// Spot detection engine (`classical`, `neural`, `neural-3d`, `auto`).
+        #[arg(long, value_enum, default_value_t = AnalysisEngine::Classical)]
+        engine: AnalysisEngine,
+        /// Optional neural model ID (`spotiflow-2d` / `spotiflow-3d`) or `.onnx` path.
+        #[arg(long)]
+        model: Option<String>,
+        /// Override local models directory (defaults to ~/.pixelogy/models).
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+        /// ONNX runtime backend (`auto`, `ort`, `tract`).
+        #[arg(long, value_enum, default_value_t = OnnxBackendChoice::Auto)]
+        backend: OnnxBackendChoice,
     },
     /// Single-cell Comet assay (% Tail DNA, Tail Length, Olive Tail Moment).
     Comet {
@@ -498,6 +688,18 @@ pub enum V2AssayCommand {
         /// Optional assay params JSON string or `.json` file path.
         #[arg(long)]
         params: Option<String>,
+        /// Nuclear segmentation engine for `--assay ihc` (`classical`, `neural`, `auto`).
+        #[arg(long, value_enum, default_value_t = AnalysisEngine::Classical)]
+        engine: AnalysisEngine,
+        /// Optional neural nuclei model ID (`pixelogy-nuclei-2d-brightfield`) or `.onnx` path.
+        #[arg(long)]
+        model: Option<String>,
+        /// Override local models directory (defaults to ~/.pixelogy/models).
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+        /// ONNX runtime backend (`auto`, `ort`, `tract`).
+        #[arg(long, value_enum, default_value_t = OnnxBackendChoice::Auto)]
+        backend: OnnxBackendChoice,
     },
     /// Electron microscopy (TEM/SEM) suite: mitochondria/ER-mito, myelin g-ratio, vesicles/NP, FFT d-spacing.
     Em {
@@ -566,7 +768,7 @@ pub enum V2AssayCommand {
         #[arg(long)]
         params: Option<String>,
     },
-    /// Run a license-cleared, SHA-256-verified local ONNX model via pure-Rust `tract-onnx`.
+    /// Run a license-cleared, SHA-256-verified local ONNX model via `pixelogy-ort` or `tract-onnx`.
     OnnxRun {
         /// Path to local `.onnx` model binary.
         #[arg(long)]
@@ -574,24 +776,104 @@ pub enum V2AssayCommand {
         /// Path or inline JSON for `OnnxModelManifest` (SPDX + expected SHA-256 required).
         #[arg(long)]
         manifest: String,
-        /// Optional image path / fixture ID converted to `[1, C, H, W]` float32 NCHW tensor.
+        /// Optional image/stack path or fixture ID converted to float32 NCHW / NCDHW tensor.
         #[arg(long)]
         input: Option<String>,
-        /// Optional explicit JSON tensor (`{ shape: [N,C,H,W], data: [...] }`).
+        /// Optional explicit JSON tensor (`{ shape: [N,C,H,W] or [N,C,D,H,W], data: [...] }`).
         #[arg(long)]
         tensor: Option<String>,
-        /// Execution/post-processing mode (`raw`, `stardist2d`, `microsam`, `instanseg2d`, `spotiflow2d`, `image-to-image-2d`, `boundary-watershed-2d`).
+        /// Execution/post-processing mode across raw + all 15 ONNX tasks.
         #[arg(long, value_enum, default_value_t = OnnxRunMode::Raw)]
         mode: OnnxRunMode,
-        /// Optional post-processor params JSON (`StarDist2DParams`, `MicroSamParams`, `InstanSeg2DParams`, `Spotiflow2DParams`, `BoundaryWatershed2DParams`).
+        /// Optional post-processor params JSON string or file path.
         #[arg(long)]
         params: Option<String>,
-        /// Optional target height (micro-SAM upsampling).
+        /// Optional target height (micro-SAM / SAM2 upsampling).
         #[arg(long)]
         target_height: Option<usize>,
-        /// Optional target width (micro-SAM upsampling).
+        /// Optional target width (micro-SAM / SAM2 upsampling).
         #[arg(long)]
         target_width: Option<usize>,
+        /// Optional 3D voxel spacing `dx,dy,dz` in micrometers.
+        #[arg(long)]
+        voxel_size_um: Option<String>,
+        /// Execution backend (`auto`, `ort`, `tract`).
+        #[arg(long, value_enum, default_value_t = OnnxBackendChoice::Auto)]
+        backend: OnnxBackendChoice,
+        /// Optional runtimes directory override for `pixelogy-ort`.
+        #[arg(long)]
+        runtimes_dir: Option<PathBuf>,
+    },
+    /// Bio-assays suite (`scratch`, `colony`, `spheroid`) with optional neural segmentation.
+    Assays {
+        /// Assay kind (`scratch`, `colony`, `spheroid`).
+        #[arg(long, value_enum)]
+        assay: AssaysKind,
+        /// Input image/stack path or fixture ID.
+        input: String,
+        /// Engine (`classical`, `neural`, `auto`).
+        #[arg(long, value_enum, default_value_t = AnalysisEngine::Classical)]
+        engine: AnalysisEngine,
+        /// Optional neural model ID (`pixelogy-scratch-2d`) or `.onnx` path.
+        #[arg(long)]
+        model: Option<String>,
+        /// Override local models directory (defaults to ~/.pixelogy/models).
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+        /// ONNX runtime backend (`auto`, `ort`, `tract`).
+        #[arg(long, value_enum, default_value_t = OnnxBackendChoice::Auto)]
+        backend: OnnxBackendChoice,
+        /// Optional assay params JSON string or `.json` file path.
+        #[arg(long)]
+        params: Option<String>,
+    },
+    /// Western blot & gel densitometry with optional neural band detection (`pixelogy-gel-bands-2d`).
+    Blot {
+        /// Input gel/blot image path or fixture ID.
+        input: String,
+        /// Engine (`classical`, `neural`, `auto`).
+        #[arg(long, value_enum, default_value_t = AnalysisEngine::Classical)]
+        engine: AnalysisEngine,
+        /// Optional neural model ID (`pixelogy-gel-bands-2d`) or `.onnx` path.
+        #[arg(long)]
+        model: Option<String>,
+        /// Override local models directory (defaults to ~/.pixelogy/models).
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+        /// ONNX runtime backend (`auto`, `ort`, `tract`).
+        #[arg(long, value_enum, default_value_t = OnnxBackendChoice::Auto)]
+        backend: OnnxBackendChoice,
+        /// Optional params JSON string or `.json` file path.
+        #[arg(long)]
+        params: Option<String>,
+    },
+    /// Neural image restoration (2D/3D denoising) and virtual DAPI staining (`virtual_stain_2d`).
+    Restore {
+        /// Input image/stack path or fixture ID.
+        input: String,
+        /// Restoration mode (`denoise-2d`, `denoise-3d`, `virtual-stain`).
+        #[arg(long, alias = "task", value_enum, default_value_t = RestoreMode::Denoise2d)]
+        mode: RestoreMode,
+        /// Optional model ID (`pixelogy-denoise-2d`, `pixelogy-denoise-3d`, `pixelogy-virtual-dapi-2d`) or `.onnx` path.
+        #[arg(long)]
+        model: Option<String>,
+        /// Override local models directory (defaults to ~/.pixelogy/models).
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+        /// ONNX runtime backend (`auto`, `ort`, `tract`).
+        #[arg(long, value_enum, default_value_t = OnnxBackendChoice::Auto)]
+        backend: OnnxBackendChoice,
+        /// Optional runtimes directory override for `pixelogy-ort`.
+        #[arg(long)]
+        runtimes_dir: Option<PathBuf>,
+        /// Optional output TIFF path for the restored float32 plane/volume.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Spatial omics inspection and gene expression queries (Visium CytAssist, `.h5ad`, SpatialData `.zarr`).
+    SpatialOmics {
+        #[command(subcommand)]
+        action: SpatialOmicsAction,
     },
     /// Extract multi-scale tissue patch embeddings & run 1-click morphology search ("Find Similar Tissue").
     SimilarTissue {
@@ -894,6 +1176,7 @@ fn f32_slice_sha256(vals: &[f32]) -> String {
     hash_bytes_sha256(&bytes)
 }
 
+#[allow(dead_code)]
 fn u32_slice_sha256(vals: &[u32]) -> String {
     let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     hash_bytes_sha256(&bytes)
@@ -1701,7 +1984,7 @@ struct FlimPhasorDataInput {
 
 #[derive(Debug, Deserialize)]
 struct OnnxTensorInput {
-    shape: [usize; 4],
+    shape: Vec<usize>,
     data: Vec<f32>,
 }
 
@@ -1898,6 +2181,10 @@ pub fn run_v2_command_with_options(
             input,
             voxel_size_um,
             params,
+            engine,
+            model,
+            models_dir,
+            backend,
         } => {
             let (img, _, prov, _) = load_input_image(&input)?;
             let cli_vox = parse_voxel_size_um_arg(voxel_size_um.as_deref())?;
@@ -1917,29 +2204,108 @@ pub fn run_v2_command_with_options(
                 p.voxel_size_um = vox;
             } else if let Some([dx_um, _]) = resolved.xy_um_per_px {
                 if dx_um.is_finite() && dx_um > 0.0 && (d as f64) * dx_um >= 3.0 * p.h_maxima_h_um {
-                    // Preserve physical lateral scale for internal H-maxima / EDT / min-volume
-                    // defaults on deep 3D stacks lacking embedded Z spacing, while still keeping
-                    // `resolved.calibrated = false` and nullifying all physical output fields.
                     p.voxel_size_um = [dx_um, dx_um, dx_um];
                 } else {
                     p.voxel_size_um = [1.0, 1.0, 1.0];
                 }
             } else {
-                // Keep pure isotropic voxel units when 3D calibration (or Z spacing) is missing;
-                // never fabricate dz = dx.
                 p.voxel_size_um = [1.0, 1.0, 1.0];
             }
-            let res = segment_and_measure_3d(&vol, w, h, d, &p)?;
+
+            let chosen_engine = match engine {
+                AnalysisEngine::Auto => {
+                    if is_model_installed_locally(
+                        model.as_deref(),
+                        "pixelogy-nuclei-3d-fluo",
+                        models_dir.as_deref(),
+                    ) {
+                        AnalysisEngine::Neural3d
+                    } else if is_model_installed_locally(
+                        model.as_deref(),
+                        "pixelogy-nuclei-2d-fluo",
+                        models_dir.as_deref(),
+                    ) {
+                        AnalysisEngine::Neural25d
+                    } else {
+                        AnalysisEngine::Classical
+                    }
+                }
+                AnalysisEngine::Neural => AnalysisEngine::Neural25d,
+                other => other,
+            };
+
+            let (labels, object_count, objects, threshold_used, engine_name, neural_meta) =
+                match chosen_engine {
+                    AnalysisEngine::Neural25d => {
+                        let loaded = resolve_and_verify_model_for_assay(
+                            model.as_deref(),
+                            "pixelogy-nuclei-2d-fluo",
+                            models_dir.as_deref(),
+                        )?;
+                        let stitch_p: OrthoStitchParams =
+                            parse_json_arg_or_default(params.as_deref())?;
+                        let vol_f32: Vec<f32> = vol.iter().map(|&v| v as f32).collect();
+                        let (lbls, cnt, used_backend) = run_neural_nuclei_25d_volume(
+                            &vol_f32, w, h, d, &loaded, backend, None, &stitch_p,
+                        )?;
+                        let objs = measure_objects_3d(&lbls, Some(&vol), w, h, d, p.voxel_size_um)?;
+                        let meta = serde_json::json!({
+                            "model_id": loaded.verified.model_id,
+                            "model_sha256": loaded.verified.sha256,
+                            "backend": used_backend,
+                        });
+                        (lbls, cnt as usize, objs, 0.0, "neural-25d", Some(meta))
+                    }
+                    AnalysisEngine::Neural3d => {
+                        let loaded = resolve_and_verify_model_for_assay(
+                            model.as_deref(),
+                            "pixelogy-nuclei-3d-fluo",
+                            models_dir.as_deref(),
+                        )?;
+                        let n3_p: Nuclei3dBoundaryOffsetParams =
+                            parse_json_arg_or_default(params.as_deref())?;
+                        let vol_f32: Vec<f32> = vol.iter().map(|&v| v as f32).collect();
+                        let (lbls, cnt, used_backend) = run_neural_nuclei_3d_volume(
+                            &vol_f32,
+                            w,
+                            h,
+                            d,
+                            p.voxel_size_um,
+                            &loaded,
+                            backend,
+                            None,
+                            &n3_p,
+                        )?;
+                        let objs = measure_objects_3d(&lbls, Some(&vol), w, h, d, p.voxel_size_um)?;
+                        let meta = serde_json::json!({
+                            "model_id": loaded.verified.model_id,
+                            "model_sha256": loaded.verified.sha256,
+                            "backend": used_backend,
+                        });
+                        (lbls, cnt as usize, objs, 0.0, "neural-3d", Some(meta))
+                    }
+                    AnalysisEngine::Classical | AnalysisEngine::Auto | AnalysisEngine::Neural => {
+                        let res = segment_and_measure_3d(&vol, w, h, d, &p)?;
+                        (
+                            res.labels,
+                            res.object_count as usize,
+                            res.objects,
+                            res.threshold_used,
+                            "classical",
+                            None,
+                        )
+                    }
+                };
             drop(vol);
-            let labels_sha256 = hash_u32_labels_sha256(&res.labels);
-            let mut objects_json = serde_json::to_value(&res.objects)?;
+            let labels_sha256 = hash_u32_labels_sha256(&labels);
+            let mut objects_json = serde_json::to_value(&objects)?;
             if !resolved.calibrated {
                 nullify_uncalibrated_physical_fields(&mut objects_json);
             }
             let physical_metrics = if resolved.calibrated {
                 serde_json::json!({
                     "status": "measured",
-                    "voxel_size_um": res.voxel_size_um,
+                    "voxel_size_um": p.voxel_size_um,
                     "calibration_source": resolved.calibration_source,
                 })
             } else {
@@ -1950,25 +2316,32 @@ pub fn run_v2_command_with_options(
                     "z_spacing_um": null,
                 })
             };
+            let mut result_val = serde_json::json!({
+                "engine": engine_name,
+                "width": w,
+                "height": h,
+                "depth": d,
+                "calibrated": resolved.calibrated,
+                "calibration_source": resolved.calibration_source,
+                "voxel_size_um": if resolved.calibrated { serde_json::to_value(p.voxel_size_um)? } else { serde_json::Value::Null },
+                "physical_metrics": physical_metrics,
+                "threshold_used": threshold_used,
+                "object_count": object_count,
+                "objects": objects_json,
+                "labels_sha256": labels_sha256,
+            });
+            if let Some(nm) = neural_meta {
+                if let Some(obj) = result_val.as_object_mut() {
+                    obj.insert("neural".to_string(), nm);
+                }
+            }
             Ok(V2CommandOutput {
                 assay: "objects3d".to_string(),
-                sub_assay: None,
+                sub_assay: Some(engine_name.to_string()),
                 inputs: vec![input],
                 provenance: Some(prov),
                 ruo_notice: None,
-                result: serde_json::json!({
-                    "width": res.width,
-                    "height": res.height,
-                    "depth": res.depth,
-                    "calibrated": resolved.calibrated,
-                    "calibration_source": resolved.calibration_source,
-                    "voxel_size_um": if resolved.calibrated { serde_json::to_value(res.voxel_size_um)? } else { serde_json::Value::Null },
-                    "physical_metrics": physical_metrics,
-                    "threshold_used": res.threshold_used,
-                    "object_count": res.object_count,
-                    "objects": objects_json,
-                    "labels_sha256": labels_sha256,
-                }),
+                result: result_val,
             })
         }
 
@@ -2346,8 +2719,91 @@ pub fn run_v2_command_with_options(
             mask,
             secondary,
             params,
+            engine,
+            model,
+            models_dir,
+            backend,
         } => {
             let (img, _, prov, _) = load_input_image(&input)?;
+            let use_neural_3d = matches!(engine, AnalysisEngine::Neural3d)
+                || (matches!(engine, AnalysisEngine::Neural) && img.size_z > 1);
+            let use_neural_2d =
+                matches!(engine, AnalysisEngine::Neural | AnalysisEngine::Neural25d)
+                    && img.size_z <= 1;
+            let auto_neural = matches!(engine, AnalysisEngine::Auto)
+                && is_model_installed_locally(
+                    model.as_deref(),
+                    if img.size_z > 1 {
+                        "spotiflow-3d"
+                    } else {
+                        "spotiflow-2d"
+                    },
+                    models_dir.as_deref(),
+                );
+
+            if use_neural_3d || (auto_neural && img.size_z > 1) {
+                let loaded = resolve_and_verify_model_for_assay(
+                    model.as_deref(),
+                    "spotiflow-3d",
+                    models_dir.as_deref(),
+                )?;
+                let (w, h, d, vol_f64) = extract_z_volume_f64(&img, 0, 0)?;
+                let vol_f32: Vec<f32> = vol_f64.into_iter().map(|v| v as f32).collect();
+                let sp3: Spotiflow3dParams = parse_json_arg_or_default(params.as_deref())?;
+                let (used_backend, verified, outs) = execute_onnx_ncdhw_with_backend(
+                    &loaded.model_bytes,
+                    &loaded.manifest,
+                    &vol_f32,
+                    [1, 1, d, h, w],
+                    backend,
+                    None,
+                )?;
+                let dhw = d * h * w;
+                let (prob, flow): (Vec<f32>, Vec<f32>) = if outs.len() >= 2
+                    && outs[0].data.len() == dhw
+                    && outs[1].data.len() == 4 * dhw
+                {
+                    (outs[0].data.clone(), outs[1].data.clone())
+                } else if let Some(out0) = outs.first() {
+                    if out0.data.len() == 5 * dhw {
+                        (out0.data[..dhw].to_vec(), out0.data[dhw..5 * dhw].to_vec())
+                    } else {
+                        let mut fl = vec![0.0f32; 4 * dhw];
+                        for v in &mut fl[..dhw] {
+                            *v = 1.0;
+                        }
+                        (out0.data[..dhw.min(out0.data.len())].to_vec(), fl)
+                    }
+                } else {
+                    return Err(CliError::FormatOrIo(
+                        "spotiflow-3d model produced zero outputs".to_string(),
+                    ));
+                };
+                let det = decode_spotiflow_3d(&prob, &flow, d, h, w, &sp3)?;
+                return Ok(V2CommandOutput {
+                    assay: "fish".to_string(),
+                    sub_assay: Some("neural-spotiflow-3d".to_string()),
+                    inputs: vec![input],
+                    provenance: Some(prov),
+                    ruo_notice: Some(CELLBIO_RUO_NOTICE.to_string()),
+                    result: serde_json::json!({
+                        "engine": "neural-3d",
+                        "width": w,
+                        "height": h,
+                        "depth": d,
+                        "spot_count": det.spot_count,
+                        "total_primary_dots_in_cells": det.spot_count,
+                        "spots": det.spots,
+                        "neural": {
+                            "model_id": verified.model_id,
+                            "model_sha256": verified.sha256,
+                            "backend": used_backend,
+                        },
+                        "ruo_notice": CELLBIO_RUO_NOTICE,
+                    }),
+                });
+            }
+
             let chs = extract_channel_planes_at(&img, 0, 0);
             let (w, h, primary_f32, auto_seg_src, auto_secondary_f32) = if chs.len() >= 2 {
                 let (_, w0, h0, ref c0) = chs[0];
@@ -2392,6 +2848,92 @@ pub fn run_v2_command_with_options(
                     labels
                 }
             };
+
+            if use_neural_2d || (auto_neural && img.size_z <= 1) {
+                let loaded = resolve_and_verify_model_for_assay(
+                    model.as_deref(),
+                    "spotiflow-2d",
+                    models_dir.as_deref(),
+                )?;
+                let sp2: Spotiflow2DParams = parse_json_arg_or_default(params.as_deref())?;
+                let (used_backend, verified, outs) = execute_onnx_nchw_with_backend(
+                    &loaded.model_bytes,
+                    &loaded.manifest,
+                    &primary_f32,
+                    [1, 1, h, w],
+                    backend,
+                    None,
+                )?;
+                let hw = h * w;
+                let (prob, flow): (Vec<f32>, Vec<f32>) = if outs.len() >= 2
+                    && outs[0].data.len() == hw
+                    && outs[1].data.len() == 3 * hw
+                {
+                    (outs[0].data.clone(), outs[1].data.clone())
+                } else if let Some(out0) = outs.first() {
+                    if out0.data.len() == 4 * hw {
+                        (out0.data[..hw].to_vec(), out0.data[hw..4 * hw].to_vec())
+                    } else {
+                        let mut fl = vec![0.0f32; 3 * hw];
+                        for v in &mut fl[..hw] {
+                            *v = 1.0;
+                        }
+                        (out0.data[..hw.min(out0.data.len())].to_vec(), fl)
+                    }
+                } else {
+                    return Err(CliError::FormatOrIo(
+                        "spotiflow-2d model produced zero outputs".to_string(),
+                    ));
+                };
+                let det = decode_spotiflow_2d_with_params(
+                    &prob,
+                    &flow[0..hw],
+                    &flow[hw..2 * hw],
+                    &flow[2 * hw..3 * hw],
+                    h,
+                    w,
+                    &sp2,
+                )?;
+                let mut cell_counts: BTreeMap<u32, usize> = BTreeMap::new();
+                for &lbl in &label_mask {
+                    if lbl > 0 {
+                        cell_counts.entry(lbl).or_insert(0);
+                    }
+                }
+                let mut dots_in_cells = 0usize;
+                for spot in &det.spots {
+                    let sx = spot.x.round().clamp(0.0, (w.saturating_sub(1)) as f64) as usize;
+                    let sy = spot.y.round().clamp(0.0, (h.saturating_sub(1)) as f64) as usize;
+                    let cid = label_mask[sy * w + sx];
+                    if cid > 0 {
+                        *cell_counts.entry(cid).or_insert(0) += 1;
+                        dots_in_cells += 1;
+                    }
+                }
+                return Ok(V2CommandOutput {
+                    assay: "fish".to_string(),
+                    sub_assay: Some("neural-spotiflow-2d".to_string()),
+                    inputs: vec![input],
+                    provenance: Some(prov),
+                    ruo_notice: Some(CELLBIO_RUO_NOTICE.to_string()),
+                    result: serde_json::json!({
+                        "engine": "neural",
+                        "width": w,
+                        "height": h,
+                        "cell_count": cell_counts.len(),
+                        "spot_count": det.spot_count,
+                        "total_primary_dots_in_cells": dots_in_cells,
+                        "dots_per_cell": cell_counts,
+                        "spots": det.spots,
+                        "neural": {
+                            "model_id": verified.model_id,
+                            "model_sha256": verified.sha256,
+                            "backend": used_backend,
+                        },
+                        "ruo_notice": CELLBIO_RUO_NOTICE,
+                    }),
+                });
+            }
 
             let secondary_buf = match secondary {
                 Some(ref sec_path) => {
@@ -2801,6 +3343,10 @@ pub fn run_v2_command_with_options(
             sections,
             mask,
             params,
+            engine,
+            model,
+            models_dir,
+            backend,
         } => {
             let params_val = parse_json_value_arg(params.as_deref())?;
             let (sub_name, inputs, prov, val) = match assay {
@@ -2812,9 +3358,49 @@ pub fn run_v2_command_with_options(
                     })?;
                     let (img, _, prov, _) = load_input_image(&in_path)?;
                     let rgb = extract_rgb_f32(&img)?;
-                    let nuclei_mask = match mask {
-                        Some(ref m) => Some(load_u32_mask(m, rgb.width * rgb.height)?),
-                        None => None,
+                    let use_neural = mask.is_none()
+                        && match engine {
+                            AnalysisEngine::Neural
+                            | AnalysisEngine::Neural25d
+                            | AnalysisEngine::Neural3d => true,
+                            AnalysisEngine::Auto => is_model_installed_locally(
+                                model.as_deref(),
+                                "pixelogy-nuclei-2d-brightfield",
+                                models_dir.as_deref(),
+                            ),
+                            AnalysisEngine::Classical => false,
+                        };
+                    let (nuclei_mask, engine_label, neural_meta) = if let Some(ref m) = mask {
+                        (
+                            Some(load_u32_mask(m, rgb.width * rgb.height)?),
+                            "external_mask",
+                            None,
+                        )
+                    } else if use_neural {
+                        let loaded = resolve_and_verify_model_for_assay(
+                            model.as_deref(),
+                            "pixelogy-nuclei-2d-brightfield",
+                            models_dir.as_deref(),
+                        )?;
+                        let neural_out = run_neural_nuclei_2d_tiled(
+                            &[rgb.r.clone(), rgb.g.clone(), rgb.b.clone()],
+                            rgb.width,
+                            rgb.height,
+                            &loaded,
+                            backend,
+                            None,
+                            None,
+                        )?;
+                        let meta = serde_json::json!({
+                            "model_id": neural_out.verified.model_id,
+                            "model_sha256": neural_out.verified.sha256,
+                            "backend": neural_out.backend,
+                            "tile_count": neural_out.tile_count,
+                            "neural_nuclei_count": neural_out.object_count,
+                        });
+                        (Some(neural_out.labels), "neural", Some(meta))
+                    } else {
+                        (None, "classical", None)
                     };
                     let mut p: IhcScoringParams = parse_json_arg_or_default(params.as_deref())?;
                     if let Some(um) = resolve_2d_um_override(
@@ -2839,9 +3425,16 @@ pub fn run_v2_command_with_options(
                     let mut v = serde_json::to_value(rep)?;
                     if let Some(obj) = v.as_object_mut() {
                         obj.insert(
+                            "engine".to_string(),
+                            serde_json::Value::String(engine_label.to_string()),
+                        );
+                        obj.insert(
                             "calibrated".to_string(),
                             serde_json::Value::Bool(calibrated),
                         );
+                        if let Some(nm) = neural_meta {
+                            obj.insert("neural".to_string(), nm);
+                        }
                     }
                     ("ihc", vec![in_path], Some(prov), v)
                 }
@@ -3655,6 +4248,9 @@ pub fn run_v2_command_with_options(
             params,
             target_height,
             target_width,
+            voxel_size_um,
+            backend,
+            runtimes_dir,
         } => {
             let model_bytes = fs::read(&model).map_err(|e| {
                 CliError::FormatOrIo(format!(
@@ -3667,22 +4263,59 @@ pub fn run_v2_command_with_options(
                     CliError::UsageOrSchema("Invalid ONNX --manifest JSON".to_string())
                 })?;
 
-            // Explicit mandatory SPDX + constant-time SHA-256 verification before inference.
-            // License or hash tampering triggers EXIT_INTEGRITY_BLOCKER (4).
             verify_model_manifest_and_bytes(&manifest_obj, &model_bytes)
                 .map_err(|e| CliError::IntegrityBlocker(e.to_string()))?;
 
-            let loaded = load_onnx_tensor_or_image(input, tensor)?;
-            let shape = loaded.shape;
-            let input_nchw = loaded.data;
+            let vox = parse_voxel_size_um_arg(voxel_size_um.as_deref())?.unwrap_or([1.0, 1.0, 1.0]);
+            let prefer_3d = matches!(
+                mode,
+                OnnxRunMode::Nuclei25dOrthoStitch
+                    | OnnxRunMode::Nuclei3dBoundaryOffset
+                    | OnnxRunMode::Spotiflow3d
+                    | OnnxRunMode::ImageToImage3d
+            );
+            let loaded = load_onnx_tensor_or_image_nd(input, tensor, prefer_3d)?;
             let prov_opt = loaded.provenance;
             let input_label = loaded.label;
 
             let (sub_name, val) = match mode {
                 OnnxRunMode::Raw => {
-                    let exec = run_onnx_f32_nchw(&model_bytes, &manifest_obj, &input_nchw, shape)?;
-                    let output_summaries: Vec<serde_json::Value> = exec
-                        .outputs
+                    let (used_backend, verified, outputs) = if loaded.shape.len() == 5 {
+                        execute_onnx_ncdhw_with_backend(
+                            &model_bytes,
+                            &manifest_obj,
+                            &loaded.data,
+                            [
+                                loaded.shape[0],
+                                loaded.shape[1],
+                                loaded.shape[2],
+                                loaded.shape[3],
+                                loaded.shape[4],
+                            ],
+                            backend,
+                            runtimes_dir.as_deref(),
+                        )?
+                    } else if loaded.shape.len() == 4 {
+                        execute_onnx_nchw_with_backend(
+                            &model_bytes,
+                            &manifest_obj,
+                            &loaded.data,
+                            [
+                                loaded.shape[0],
+                                loaded.shape[1],
+                                loaded.shape[2],
+                                loaded.shape[3],
+                            ],
+                            backend,
+                            runtimes_dir.as_deref(),
+                        )?
+                    } else {
+                        return Err(CliError::UsageOrSchema(format!(
+                            "Raw ONNX execution expects 4D or 5D tensor shape, got {:?}",
+                            loaded.shape
+                        )));
+                    };
+                    let output_summaries: Vec<serde_json::Value> = outputs
                         .iter()
                         .map(|o| {
                             let (min, max) = if o.data.is_empty() {
@@ -3713,142 +4346,76 @@ pub fn run_v2_command_with_options(
                     (
                         "raw",
                         serde_json::json!({
-                            "verified": exec.verified,
-                            "input_shape": exec.input_shape,
+                            "backend": used_backend,
+                            "verified": verified,
+                            "input_shape": loaded.shape,
                             "outputs": output_summaries,
                         }),
                     )
                 }
-                OnnxRunMode::Stardist2d => {
-                    let p: StarDist2DParams = parse_json_arg_or_default(params.as_deref())?;
-                    let res =
-                        run_stardist_2d_onnx(&model_bytes, &manifest_obj, &input_nchw, shape, &p)?;
-                    let labels_sha256 = u32_slice_sha256(&res.segmentation.labels);
-                    (
-                        "stardist2d",
-                        serde_json::json!({
-                            "verified": res.verified,
-                            "width": res.segmentation.width,
-                            "height": res.segmentation.height,
-                            "object_count": res.segmentation.object_count,
-                            "n_rays": res.segmentation.n_rays,
-                            "instances": res.segmentation.instances,
-                            "labels_sha256": labels_sha256,
-                        }),
-                    )
-                }
-                OnnxRunMode::Microsam => {
-                    let p: MicroSamParams = parse_json_arg_or_default(params.as_deref())?;
-                    let res = run_microsam_onnx(
+                other_mode => {
+                    let (sub, task) = match other_mode {
+                        OnnxRunMode::Raw => unreachable!(),
+                        OnnxRunMode::Stardist2d => ("stardist2d", OnnxSegmentationTask::StarDist2d),
+                        OnnxRunMode::Microsam => ("microsam", OnnxSegmentationTask::MicroSamMask),
+                        OnnxRunMode::InstanSeg2d => {
+                            ("instanseg2d", OnnxSegmentationTask::InstanSeg2d)
+                        }
+                        OnnxRunMode::Spotiflow2d => {
+                            ("spotiflow2d", OnnxSegmentationTask::Spotiflow2d)
+                        }
+                        OnnxRunMode::ImageToImage2d => {
+                            ("image-to-image-2d", OnnxSegmentationTask::ImageToImage2d)
+                        }
+                        OnnxRunMode::BoundaryWatershed2d => (
+                            "boundary-watershed-2d",
+                            OnnxSegmentationTask::BoundaryWatershed2d,
+                        ),
+                        OnnxRunMode::Nuclei25dOrthoStitch => (
+                            "nuclei-25d-ortho-stitch",
+                            OnnxSegmentationTask::Nuclei25dOrthoStitch,
+                        ),
+                        OnnxRunMode::Nuclei3dBoundaryOffset => (
+                            "nuclei-3d-boundary-offset",
+                            OnnxSegmentationTask::Nuclei3dBoundaryOffset,
+                        ),
+                        OnnxRunMode::Spotiflow3d => {
+                            ("spotiflow-3d", OnnxSegmentationTask::Spotiflow3d)
+                        }
+                        OnnxRunMode::ImageToImage3d => {
+                            ("image-to-image-3d", OnnxSegmentationTask::ImageToImage3d)
+                        }
+                        OnnxRunMode::Sam2InteractivePrompt => (
+                            "sam2-interactive-prompt",
+                            OnnxSegmentationTask::Sam2InteractivePrompt,
+                        ),
+                        OnnxRunMode::GelBands2d => {
+                            ("gel-bands-2d", OnnxSegmentationTask::GelBands2d)
+                        }
+                        OnnxRunMode::ScratchWound2d => {
+                            ("scratch-wound-2d", OnnxSegmentationTask::ScratchWound2d)
+                        }
+                        OnnxRunMode::VirtualStain2d => {
+                            ("virtual-stain-2d", OnnxSegmentationTask::VirtualStain2d)
+                        }
+                        OnnxRunMode::TrackastraLink => {
+                            ("trackastra-link", OnnxSegmentationTask::TrackastraLink)
+                        }
+                    };
+                    let res = run_all_onnx_task_cli(
                         &model_bytes,
                         &manifest_obj,
-                        &input_nchw,
-                        shape,
-                        target_height.unwrap_or(shape[2]),
-                        target_width.unwrap_or(shape[3]),
-                        &p,
+                        task,
+                        &loaded.data,
+                        &loaded.shape,
+                        params.as_deref(),
+                        target_height,
+                        target_width,
+                        vox,
+                        backend,
+                        runtimes_dir.as_deref(),
                     )?;
-                    let mask_sha256 = hash_bytes_sha256(&res.segmentation.mask);
-                    (
-                        "microsam",
-                        serde_json::json!({
-                            "verified": res.verified,
-                            "width": res.segmentation.width,
-                            "height": res.segmentation.height,
-                            "object_count": res.segmentation.object_count,
-                            "area_px": res.segmentation.area_px,
-                            "centroid_x": res.segmentation.centroid_x,
-                            "centroid_y": res.segmentation.centroid_y,
-                            "bbox": res.segmentation.bbox,
-                            "iou_confidence": res.segmentation.iou_confidence,
-                            "mask_sha256": mask_sha256,
-                        }),
-                    )
-                }
-                OnnxRunMode::InstanSeg2d => {
-                    let p: InstanSeg2DParams = parse_json_arg_or_default(params.as_deref())?;
-                    let res =
-                        run_instanseg_2d_onnx(&model_bytes, &manifest_obj, &input_nchw, shape, &p)?;
-                    let labels_sha256 = u32_slice_sha256(&res.segmentation.labels);
-                    (
-                        "instanseg2d",
-                        serde_json::json!({
-                            "task": "instanseg_2d",
-                            "verified": res.verified,
-                            "width": res.segmentation.width,
-                            "height": res.segmentation.height,
-                            "object_count": res.segmentation.object_count,
-                            "cell_object_count": res.segmentation.cell_object_count,
-                            "instances": res.segmentation.instances,
-                            "labels_sha256": labels_sha256,
-                        }),
-                    )
-                }
-                OnnxRunMode::Spotiflow2d => {
-                    let p: Spotiflow2DParams = parse_json_arg_or_default(params.as_deref())?;
-                    let res =
-                        run_spotiflow_2d_onnx(&model_bytes, &manifest_obj, &input_nchw, shape, &p)?;
-                    let labels_sha256 = u32_slice_sha256(&res.detection.labels);
-                    (
-                        "spotiflow2d",
-                        serde_json::json!({
-                            "task": "spotiflow_2d",
-                            "verified": res.verified,
-                            "width": res.detection.width,
-                            "height": res.detection.height,
-                            "object_count": res.detection.spot_count,
-                            "spot_count": res.detection.spot_count,
-                            "spots": res.detection.spots,
-                            "labels_sha256": labels_sha256,
-                        }),
-                    )
-                }
-                OnnxRunMode::ImageToImage2d => {
-                    validate_image_to_image_params(params.as_deref())?;
-                    let res = run_image_to_image_2d_onnx(
-                        &model_bytes,
-                        &manifest_obj,
-                        &input_nchw,
-                        shape,
-                    )?;
-                    let restored_sha256 = f32_slice_sha256(&res.restored_plane);
-                    (
-                        "image-to-image-2d",
-                        serde_json::json!({
-                            "task": "image_to_image_2d",
-                            "verified": res.verified,
-                            "width": res.width,
-                            "height": res.height,
-                            "object_count": 0,
-                            "restored_plane": res.restored_plane,
-                            "restored_snr_delta_db": res.restored_snr_delta_db,
-                            "restored_sha256": restored_sha256,
-                        }),
-                    )
-                }
-                OnnxRunMode::BoundaryWatershed2d => {
-                    let p: BoundaryWatershed2DParams =
-                        parse_json_arg_or_default(params.as_deref())?;
-                    let res = run_boundary_watershed_2d_onnx(
-                        &model_bytes,
-                        &manifest_obj,
-                        &input_nchw,
-                        shape,
-                        &p,
-                    )?;
-                    let labels_sha256 = u32_slice_sha256(&res.segmentation.labels);
-                    (
-                        "boundary-watershed-2d",
-                        serde_json::json!({
-                            "task": "boundary_watershed_2d",
-                            "verified": res.verified,
-                            "width": res.segmentation.width,
-                            "height": res.segmentation.height,
-                            "object_count": res.segmentation.object_count,
-                            "instances": res.segmentation.instances,
-                            "labels_sha256": labels_sha256,
-                        }),
-                    )
+                    (sub, res)
                 }
             };
 
@@ -3859,6 +4426,426 @@ pub fn run_v2_command_with_options(
                 provenance: prov_opt,
                 ruo_notice: None,
                 result: val,
+            })
+        }
+        V2AssayCommand::Assays {
+            assay,
+            input,
+            engine,
+            model,
+            models_dir,
+            backend,
+            params,
+        } => {
+            let (img, companions, prov, _) = load_input_image(&input)?;
+            match assay {
+                AssaysKind::Scratch => {
+                    let target_img = if img.size_t <= 1 && !companions.is_empty() {
+                        &companions[0]
+                    } else {
+                        &img
+                    };
+                    let mid_z = target_img.size_z / 2;
+                    let mut series_planes: Vec<&ImagePlane> = target_img
+                        .planes
+                        .iter()
+                        .filter(|p| p.c == 0 && p.z == mid_z)
+                        .collect();
+                    if series_planes.is_empty() {
+                        series_planes = target_img.planes.iter().filter(|p| p.c == 0).collect();
+                    }
+                    series_planes.sort_by_key(|p| p.t);
+                    if series_planes.is_empty() {
+                        return Err(CliError::UsageOrSchema(
+                            "assays --assay scratch requires >= 1 frame".to_string(),
+                        ));
+                    }
+                    let fw = series_planes[0].width as usize;
+                    let fh = series_planes[0].height as usize;
+                    let use_neural = match engine {
+                        AnalysisEngine::Neural
+                        | AnalysisEngine::Neural25d
+                        | AnalysisEngine::Neural3d => true,
+                        AnalysisEngine::Auto => is_model_installed_locally(
+                            model.as_deref(),
+                            "pixelogy-scratch-2d",
+                            models_dir.as_deref(),
+                        ),
+                        AnalysisEngine::Classical => false,
+                    };
+                    if use_neural {
+                        let loaded = resolve_and_verify_model_for_assay(
+                            model.as_deref(),
+                            "pixelogy-scratch-2d",
+                            models_dir.as_deref(),
+                        )?;
+                        let params_val = parse_json_value_arg(params.as_deref())?;
+                        let thresh = params_val
+                            .as_ref()
+                            .and_then(|v| v.get("prob_thresh").and_then(|x| x.as_f64()))
+                            .unwrap_or(0.5) as f32;
+                        let mut timepoints = Vec::with_capacity(series_planes.len());
+                        let mut used_backend = "tract-onnx".to_string();
+                        let mut t0_area: Option<f64> = None;
+                        for (idx, pl) in series_planes.iter().enumerate() {
+                            let f32_plane: Vec<f32> =
+                                plane_to_grayscale_f64(&pl.pixels, fw, fh, pl.samples_per_pixel)
+                                    .into_iter()
+                                    .map(|v| v as f32)
+                                    .collect();
+                            let (mask, b) = run_neural_scratch_frame_2d(
+                                &f32_plane, fw, fh, &loaded, backend, None, thresh,
+                            )?;
+                            used_backend = b;
+                            let area_px = mask.iter().filter(|&&v| v > 0).count();
+                            let open_pct = 100.0 * (area_px as f64) / ((fw * fh).max(1) as f64);
+                            let base = *t0_area.get_or_insert((area_px as f64).max(1.0));
+                            let closure_pct =
+                                (100.0 * (1.0 - (area_px as f64) / base)).clamp(0.0, 100.0);
+                            timepoints.push(serde_json::json!({
+                                "frame_index": idx,
+                                "wound_area_px": area_px,
+                                "open_area_pct": open_pct,
+                                "closure_pct": closure_pct,
+                                "mask_sha256": hash_bytes_sha256(&mask),
+                            }));
+                        }
+                        return Ok(V2CommandOutput {
+                            assay: "assays".to_string(),
+                            sub_assay: Some("scratch".to_string()),
+                            inputs: vec![input],
+                            provenance: Some(prov),
+                            ruo_notice: None,
+                            result: serde_json::json!({
+                                "engine": "neural",
+                                "width": fw,
+                                "height": fh,
+                                "frame_count": timepoints.len(),
+                                "timepoints": timepoints,
+                                "neural": {
+                                    "model_id": loaded.verified.model_id,
+                                    "model_sha256": loaded.verified.sha256,
+                                    "backend": used_backend,
+                                },
+                            }),
+                        });
+                    }
+                    let frames: Vec<Vec<f64>> = series_planes
+                        .iter()
+                        .map(|pl| plane_to_grayscale_f64(&pl.pixels, fw, fh, pl.samples_per_pixel))
+                        .collect();
+                    let slices: Vec<&[f64]> = frames.iter().map(Vec::as_slice).collect();
+                    let mut wp: ScratchWoundParams = parse_json_arg_or_default(params.as_deref())?;
+                    if let Some(um) = cli_um_per_px {
+                        wp.pixel_size_um = um;
+                    }
+                    let (rep, _) = quantify_scratch_wound_series_with_masks(&slices, fw, fh, &wp)?;
+                    let mut val = serde_json::to_value(rep)?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "engine".to_string(),
+                            serde_json::Value::String("classical".to_string()),
+                        );
+                    }
+                    Ok(V2CommandOutput {
+                        assay: "assays".to_string(),
+                        sub_assay: Some("scratch".to_string()),
+                        inputs: vec![input],
+                        provenance: Some(prov),
+                        ruo_notice: None,
+                        result: val,
+                    })
+                }
+                AssaysKind::Colony => {
+                    let (w, h, gray) = extract_plane0_f64(&img)?;
+                    let p: ColonyAssayParams = parse_json_arg_or_default(params.as_deref())?;
+                    let (rep, _) = quantify_clonogenic_plate_with_mask(&gray, w, h, &[], &p)?;
+                    let mut val = serde_json::to_value(rep)?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "engine".to_string(),
+                            serde_json::Value::String("classical".to_string()),
+                        );
+                    }
+                    Ok(V2CommandOutput {
+                        assay: "assays".to_string(),
+                        sub_assay: Some("colony".to_string()),
+                        inputs: vec![input],
+                        provenance: Some(prov),
+                        ruo_notice: None,
+                        result: val,
+                    })
+                }
+                AssaysKind::Spheroid => {
+                    let (w, h, gray) = extract_plane0_f64(&img)?;
+                    let scale = cli_um_per_px.unwrap_or(1.0);
+                    let rep = quantify_spheroid(&gray, None, None, w, h, scale)?;
+                    let mut val = serde_json::to_value(rep)?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "engine".to_string(),
+                            serde_json::Value::String("classical".to_string()),
+                        );
+                    }
+                    Ok(V2CommandOutput {
+                        assay: "assays".to_string(),
+                        sub_assay: Some("spheroid".to_string()),
+                        inputs: vec![input],
+                        provenance: Some(prov),
+                        ruo_notice: None,
+                        result: val,
+                    })
+                }
+            }
+        }
+        V2AssayCommand::Blot {
+            input,
+            engine,
+            model,
+            models_dir,
+            backend,
+            params,
+        } => {
+            let (img, _, prov, _) = load_input_image(&input)?;
+            let (w, h, gray) = extract_plane0_f64(&img)?;
+            let polarity = detect_blot_polarity(&gray, w, h)?;
+            let bg_radius = (w.min(h) as f64 * 0.12).clamp(15.0, 40.0);
+            let (corrected, _bg) = sliding_paraboloid_background(
+                &gray,
+                w,
+                h,
+                bg_radius,
+                polarity.light_background,
+                true,
+            )?;
+            let mut lane_params: LaneTrackingParams = parse_json_arg_or_default(params.as_deref())?;
+            if lane_params.lane_width_px <= 0.0 {
+                lane_params.lane_width_px = estimate_lane_width_px(&corrected, w, h);
+            }
+            let use_neural = match engine {
+                AnalysisEngine::Neural | AnalysisEngine::Neural25d | AnalysisEngine::Neural3d => {
+                    true
+                }
+                AnalysisEngine::Auto => is_model_installed_locally(
+                    model.as_deref(),
+                    "pixelogy-gel-bands-2d",
+                    models_dir.as_deref(),
+                ),
+                AnalysisEngine::Classical => false,
+            };
+            let (signal_img, engine_label, neural_meta) = if use_neural {
+                let loaded = resolve_and_verify_model_for_assay(
+                    model.as_deref(),
+                    "pixelogy-gel-bands-2d",
+                    models_dir.as_deref(),
+                )?;
+                let gray_f32: Vec<f32> = gray.iter().map(|&v| v as f32).collect();
+                let (prob_map, used_backend) =
+                    run_neural_gel_bands_2d(&gray_f32, w, h, &loaded, backend, None)?;
+                let band_pixels = prob_map.iter().filter(|&&p| p >= 0.5).count();
+                let prob_sha = f32_slice_sha256(&prob_map);
+                // Weight background-corrected intensities by neural band probabilities for clean peak integration.
+                let weighted: Vec<f64> = corrected
+                    .iter()
+                    .zip(prob_map.iter())
+                    .map(|(&c, &p)| c * f64::from(p))
+                    .collect();
+                let meta = serde_json::json!({
+                    "model_id": loaded.verified.model_id,
+                    "model_sha256": loaded.verified.sha256,
+                    "backend": used_backend,
+                    "band_pixel_count": band_pixels,
+                    "band_prob_sha256": prob_sha,
+                });
+                (weighted, "neural", Some(meta))
+            } else {
+                (corrected, "classical", None)
+            };
+            let lanes = track_curved_lanes(&signal_img, w, h, &lane_params)?;
+            let peak_params = PeakDeconvParams::default();
+            let mut lane_summaries = Vec::with_capacity(lanes.len());
+            for lane in lanes {
+                let peaks = deconvolve_lane_peaks(&lane.profile, &peak_params)?;
+                let total_area: f64 = peaks.iter().map(|pk| pk.area).sum();
+                lane_summaries.push(serde_json::json!({
+                    "lane_index": lane.lane_index,
+                    "peak_count": peaks.len(),
+                    "total_integrated_area": total_area,
+                    "peaks": peaks,
+                }));
+            }
+            let mut val = serde_json::json!({
+                "engine": engine_label,
+                "width": w,
+                "height": h,
+                "lane_count": lane_summaries.len(),
+                "lanes": lane_summaries,
+            });
+            if let Some(nm) = neural_meta {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("neural".to_string(), nm);
+                }
+            }
+            Ok(V2CommandOutput {
+                assay: "blot".to_string(),
+                sub_assay: Some(engine_label.to_string()),
+                inputs: vec![input],
+                provenance: Some(prov),
+                ruo_notice: None,
+                result: val,
+            })
+        }
+        V2AssayCommand::Restore {
+            input,
+            mode,
+            model,
+            models_dir,
+            backend,
+            runtimes_dir,
+            out,
+        } => {
+            let (img, _, prov, _) = load_input_image(&input)?;
+            let default_id = match mode {
+                RestoreMode::Denoise2d => "pixelogy-denoise-2d",
+                RestoreMode::Denoise3d => "pixelogy-denoise-3d",
+                RestoreMode::VirtualStain => "pixelogy-virtual-dapi-2d",
+            };
+            let loaded = resolve_and_verify_model_for_assay(
+                model.as_deref(),
+                default_id,
+                models_dir.as_deref(),
+            )?;
+
+            match mode {
+                RestoreMode::Denoise3d => {
+                    let (w, h, d, vol_f64) = extract_z_volume_f64(&img, 0, 0)?;
+                    let vol_f32: Vec<f32> = vol_f64.into_iter().map(|v| v as f32).collect();
+                    let (restored, snr_delta, used_backend) = run_neural_restore_3d_tiled(
+                        &vol_f32,
+                        w,
+                        h,
+                        d,
+                        &loaded,
+                        backend,
+                        runtimes_dir.as_deref(),
+                    )?;
+                    let mut written_path = None;
+                    if let Some(out_path) = out {
+                        if let Some(parent) =
+                            out_path.parent().filter(|p| !p.as_os_str().is_empty())
+                        {
+                            fs::create_dir_all(parent)?;
+                        }
+                        let plane_len = w * h;
+                        let mut pages = Vec::with_capacity(d);
+                        for z in 0..d {
+                            let mut raw = Vec::with_capacity(plane_len * 4);
+                            for &v in &restored[z * plane_len..(z + 1) * plane_len] {
+                                raw.extend_from_slice(&v.to_le_bytes());
+                            }
+                            pages.push(TiffWritePage {
+                                width: w as u32,
+                                height: h as u32,
+                                bits_per_sample: 32,
+                                samples_per_pixel: 1,
+                                sample_format: 3,
+                                photometric: 1,
+                                compression: COMPRESSION_NONE,
+                                predictor: 1,
+                                description: Some(format!("pixelogy_restore_3d z={z}/{d}")),
+                                raw_strip_data: raw,
+                                tile_size: None,
+                                tiles: None,
+                                extra_tags: BTreeMap::new(),
+                                sub_ifds: Vec::new(),
+                            });
+                        }
+                        fs::write(&out_path, encode_tiff_pages(&pages, false)?)?;
+                        written_path = Some(out_path.to_string_lossy().to_string());
+                    }
+                    Ok(V2CommandOutput {
+                        assay: "restore".to_string(),
+                        sub_assay: Some("denoise-3d".to_string()),
+                        inputs: vec![input],
+                        provenance: Some(prov),
+                        ruo_notice: None,
+                        result: serde_json::json!({
+                            "task": "image_to_image_3d",
+                            "model_id": loaded.verified.model_id,
+                            "model_sha256": loaded.verified.sha256,
+                            "backend": used_backend,
+                            "width": w,
+                            "height": h,
+                            "depth": d,
+                            "restored_snr_delta_db": snr_delta,
+                            "restored_sha256": f32_slice_sha256(&restored),
+                            "written_tiff_path": written_path,
+                        }),
+                    })
+                }
+                RestoreMode::Denoise2d | RestoreMode::VirtualStain => {
+                    let (w, h, plane_f32) = extract_plane0_f32(&img)?;
+                    let (restored, snr_delta, used_backend) = run_neural_restore_2d_tiled(
+                        &plane_f32,
+                        w,
+                        h,
+                        &loaded,
+                        backend,
+                        runtimes_dir.as_deref(),
+                    )?;
+                    let mut written_path = None;
+                    if let Some(out_path) = out {
+                        if let Some(parent) =
+                            out_path.parent().filter(|p| !p.as_os_str().is_empty())
+                        {
+                            fs::create_dir_all(parent)?;
+                        }
+                        let tiff = encode_tiff_f32(
+                            w as u32,
+                            h as u32,
+                            1,
+                            &restored,
+                            Some("pixelogy_restore_2d"),
+                        )?;
+                        fs::write(&out_path, tiff)?;
+                        written_path = Some(out_path.to_string_lossy().to_string());
+                    }
+                    let (sub_name, task_name) = if mode == RestoreMode::VirtualStain {
+                        ("virtual-stain", "virtual_stain_2d")
+                    } else {
+                        ("denoise-2d", "image_to_image_2d")
+                    };
+                    Ok(V2CommandOutput {
+                        assay: "restore".to_string(),
+                        sub_assay: Some(sub_name.to_string()),
+                        inputs: vec![input],
+                        provenance: Some(prov),
+                        ruo_notice: None,
+                        result: serde_json::json!({
+                            "task": task_name,
+                            "model_id": loaded.verified.model_id,
+                            "model_sha256": loaded.verified.sha256,
+                            "backend": used_backend,
+                            "width": w,
+                            "height": h,
+                            "depth": 1,
+                            "restored_snr_delta_db": snr_delta,
+                            "restored_sha256": f32_slice_sha256(&restored),
+                            "written_tiff_path": written_path,
+                        }),
+                    })
+                }
+            }
+        }
+        V2AssayCommand::SpatialOmics { action } => {
+            let (sub_name, inputs, result) = run_spatial_omics_action(action)?;
+            Ok(V2CommandOutput {
+                assay: "spatial-omics".to_string(),
+                sub_assay: Some(sub_name),
+                inputs,
+                provenance: None,
+                ruo_notice: None,
+                result,
             })
         }
         V2AssayCommand::SimilarTissue {
@@ -4082,21 +5069,22 @@ fn valid_physical_calibration_um(
     Some((dx, dy, dz))
 }
 
-struct LoadedOnnxInput {
-    shape: [usize; 4],
+struct LoadedOnnxInputNd {
+    shape: Vec<usize>,
     data: Vec<f32>,
     provenance: Option<RawProvenance>,
     label: String,
 }
 
-fn load_onnx_tensor_or_image(
+fn load_onnx_tensor_or_image_nd(
     input: Option<String>,
     tensor: Option<String>,
-) -> Result<LoadedOnnxInput, CliError> {
+    prefer_3d: bool,
+) -> Result<LoadedOnnxInputNd, CliError> {
     if let Some(t_arg) = tensor {
         let t: OnnxTensorInput = parse_json_arg(Some(&t_arg))?
             .ok_or_else(|| CliError::UsageOrSchema("Invalid ONNX --tensor JSON".to_string()))?;
-        return Ok(LoadedOnnxInput {
+        return Ok(LoadedOnnxInputNd {
             shape: t.shape,
             data: t.data,
             provenance: None,
@@ -4105,6 +5093,16 @@ fn load_onnx_tensor_or_image(
     }
     if let Some(in_path) = input {
         let (img, _, prov, _) = load_input_image(&in_path)?;
+        if prefer_3d {
+            let (w, h, d, vol_f64) = extract_z_volume_f64(&img, 0, 0)?;
+            let data: Vec<f32> = vol_f64.into_iter().map(|v| v as f32).collect();
+            return Ok(LoadedOnnxInputNd {
+                shape: vec![1, 1, d, h, w],
+                data,
+                provenance: Some(prov),
+                label: in_path,
+            });
+        }
         let chs = extract_channel_planes_at(&img, 0, 0);
         let (c, h, w, data): (usize, usize, usize, Vec<f32>) = if chs.is_empty() {
             let (w0, h0, g0) = extract_plane0_f32(&img)?;
@@ -4134,8 +5132,8 @@ fn load_onnx_tensor_or_image(
             }
             (matching.len(), h0, w0, nchw)
         };
-        return Ok(LoadedOnnxInput {
-            shape: [1, c, h, w],
+        return Ok(LoadedOnnxInputNd {
+            shape: vec![1, c, h, w],
             data,
             provenance: Some(prov),
             label: in_path,
@@ -4146,102 +5144,27 @@ fn load_onnx_tensor_or_image(
     ))
 }
 
-fn validate_image_to_image_params(params_raw: Option<&str>) -> Result<(), CliError> {
-    if let Some(raw) = params_raw {
-        let txt = read_text_arg(raw)?;
-        let val: serde_json::Value = serde_json::from_str(&txt)?;
-        if !val.is_object() {
-            return Err(CliError::UsageOrSchema(
-                "image_to_image_2d --params must be a valid JSON object".to_string(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn parse_models_task_name(raw: &str) -> Result<OnnxSegmentationTask, CliError> {
-    let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
-    match normalized.as_str() {
-        "stardist_2d" | "stardist2d" => Ok(OnnxSegmentationTask::StarDist2d),
-        "microsam" | "microsam_mask" | "micro_sam_mask" => Ok(OnnxSegmentationTask::MicroSamMask),
-        "instanseg_2d" | "instanseg2d" => Ok(OnnxSegmentationTask::InstanSeg2d),
-        "spotiflow_2d" | "spotiflow2d" => Ok(OnnxSegmentationTask::Spotiflow2d),
-        "image_to_image_2d" | "careamics_2d" | "careamics2d" => {
-            Ok(OnnxSegmentationTask::ImageToImage2d)
-        }
-        "boundary_watershed_2d" | "panseg_2d" | "panseg2d" => {
-            Ok(OnnxSegmentationTask::BoundaryWatershed2d)
-        }
-        other => Err(CliError::UsageOrSchema(format!(
-            "Unsupported ONNX task '{other}'. Expected one of: stardist_2d, microsam, instanseg_2d, spotiflow_2d, image_to_image_2d, boundary_watershed_2d"
-        ))),
-    }
-}
-
 fn default_runtimes_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".pixelogy").join("runtimes");
-    }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        return PathBuf::from(profile).join(".pixelogy").join("runtimes");
-    }
-    PathBuf::from(".pixelogy").join("runtimes")
-}
-
-fn platform_ort_candidates() -> &'static [&'static str] {
-    #[cfg(target_os = "macos")]
-    {
-        &["libonnxruntime.dylib"]
-    }
-    #[cfg(target_os = "linux")]
-    {
-        &["libonnxruntime.so"]
-    }
-    #[cfg(target_os = "windows")]
-    {
-        &["onnxruntime.dll", "libonnxruntime.dll"]
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        &[
-            "libonnxruntime.so",
-            "libonnxruntime.dylib",
-            "onnxruntime.dll",
-        ]
-    }
-}
-
-fn platform_ort_providers() -> Vec<String> {
-    #[cfg(target_os = "macos")]
-    {
-        vec!["CoreML".to_string(), "CPU".to_string()]
-    }
-    #[cfg(target_os = "windows")]
-    {
-        vec![
-            "DirectML".to_string(),
-            "CUDA".to_string(),
-            "CPU".to_string(),
-        ]
-    }
-    #[cfg(target_os = "linux")]
-    {
-        vec!["CUDA".to_string(), "CPU".to_string()]
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        vec!["CPU".to_string()]
-    }
+    pixelogy_ort::default_runtimes_dir()
 }
 
 pub fn inspect_cli_runtimes(runtimes_dir: &Path) -> Vec<CliRuntimeDescriptor> {
-    let tier_a_tasks = vec![
+    let all_tasks = vec![
         "stardist_2d".to_string(),
         "microsam".to_string(),
         "instanseg_2d".to_string(),
         "spotiflow_2d".to_string(),
         "image_to_image_2d".to_string(),
         "boundary_watershed_2d".to_string(),
+        "nuclei_25d_ortho_stitch".to_string(),
+        "nuclei_3d_boundary_offset".to_string(),
+        "spotiflow_3d".to_string(),
+        "image_to_image_3d".to_string(),
+        "sam2_interactive_prompt".to_string(),
+        "gel_bands_2d".to_string(),
+        "scratch_wound_2d".to_string(),
+        "virtual_stain_2d".to_string(),
+        "trackastra_link".to_string(),
     ];
     let tract = CliRuntimeDescriptor {
         id: "tract_onnx_cpu".to_string(),
@@ -4250,155 +5173,174 @@ pub fn inspect_cli_runtimes(runtimes_dir: &Path) -> Vec<CliRuntimeDescriptor> {
         license: "Apache-2.0 / MIT".to_string(),
         available: true,
         execution_providers: vec!["CPU".to_string()],
-        supported_tasks: tier_a_tasks.clone(),
+        supported_tasks: all_tasks.clone(),
         library_path: None,
         library_sha256: None,
         sha256_verified: None,
-        notes: "Built-in pure-Rust ONNX runtime supporting all Tier A 2D CNN tasks.".to_string(),
+        notes: "Built-in pure-Rust ONNX runtime with automatic fallback.".to_string(),
     };
 
-    let mut tier_b_tasks = tier_a_tasks;
-    tier_b_tasks.push("sam2_hvit_t".to_string());
-    tier_b_tasks.push("cellseg3d_wnet3d".to_string());
-
-    let mut lib_path = None;
-    let mut lib_sha = None;
-    let mut verified = None;
-    let mut available = false;
-    let mut notes = format!(
-        "Opt-in external ONNX Runtime not found in {}.",
-        runtimes_dir.display()
-    );
-
-    if runtimes_dir.is_dir() {
-        for &cand in platform_ort_candidates() {
-            let p = runtimes_dir.join(cand);
-            if !p.is_file() {
-                continue;
-            }
-            if let Ok(bytes) = fs::read(&p) {
-                let actual_sha = hash_bytes_sha256(&bytes);
-                lib_path = Some(p.to_string_lossy().to_string());
-                lib_sha = Some(actual_sha.clone());
-                let sidecar = [
-                    runtimes_dir.join(format!("{cand}.sha256")),
-                    runtimes_dir.join("onnxruntime.sha256"),
-                ]
-                .into_iter()
-                .find_map(|s| fs::read_to_string(s).ok())
-                .and_then(|txt| {
-                    txt.split_whitespace()
-                        .next()
-                        .map(|tok| tok.trim().to_ascii_lowercase())
-                })
-                .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-
-                match sidecar {
-                    Some(expected)
-                        if constant_time_eq(actual_sha.as_bytes(), expected.as_bytes()) =>
-                    {
-                        verified = Some(true);
-                        available = true;
-                        notes = format!("Verified external ONNX Runtime ({cand}) available.");
-                    }
-                    Some(_) => {
-                        verified = Some(false);
-                        available = false;
-                        notes =
-                            format!("Blocked external ONNX Runtime ({cand}): SHA-256 mismatch.");
-                    }
-                    None => {
-                        verified = Some(false);
-                        available = false;
-                        notes = format!(
-                            "Detected external ONNX Runtime ({cand}) without .sha256 sidecar."
-                        );
-                    }
-                }
-                break;
-            }
-        }
-    }
-
+    let ort_probe = pixelogy_ort::probe_ort_runtime(Some(runtimes_dir));
     let ort = CliRuntimeDescriptor {
         id: "ort_dynamic_gpu".to_string(),
-        name: "ONNX Runtime (Opt-in External GPU/CPU)".to_string(),
+        name: "ONNX Runtime (Verified Dynamic GPU/CPU via pixelogy-ort)".to_string(),
         tier: "tier_b_opt_in".to_string(),
         license: "MIT".to_string(),
-        available,
-        execution_providers: platform_ort_providers(),
-        supported_tasks: tier_b_tasks,
-        library_path: lib_path,
-        library_sha256: lib_sha,
-        sha256_verified: verified,
-        notes,
+        available: ort_probe.available && ort_probe.verified,
+        execution_providers: ort_probe.execution_providers,
+        supported_tasks: all_tasks,
+        library_path: ort_probe.dylib_path,
+        library_sha256: ort_probe.sha256,
+        sha256_verified: Some(ort_probe.verified),
+        notes: ort_probe.message,
     };
 
     vec![tract, ort]
-}
-
-fn build_models_task_params(
-    task: OnnxSegmentationTask,
-    params_raw: Option<&str>,
-    target_height: Option<usize>,
-    target_width: Option<usize>,
-) -> Result<OnnxSegmentationParams, CliError> {
-    let mut bundle = OnnxSegmentationParams {
-        target_height,
-        target_width,
-        ..OnnxSegmentationParams::default()
-    };
-    let Some(raw) = params_raw else {
-        return Ok(bundle);
-    };
-    let txt = read_text_arg(raw)?;
-    match task {
-        OnnxSegmentationTask::StarDist2d => {
-            bundle.stardist = Some(serde_json::from_str::<StarDist2DParams>(&txt)?);
-        }
-        OnnxSegmentationTask::MicroSamMask => {
-            bundle.microsam = Some(serde_json::from_str::<MicroSamParams>(&txt)?);
-        }
-        OnnxSegmentationTask::InstanSeg2d => {
-            bundle.instanseg = Some(serde_json::from_str::<InstanSeg2DParams>(&txt)?);
-        }
-        OnnxSegmentationTask::Spotiflow2d => {
-            bundle.spotiflow = Some(serde_json::from_str::<Spotiflow2DParams>(&txt)?);
-        }
-        OnnxSegmentationTask::BoundaryWatershed2d => {
-            bundle.boundary_watershed =
-                Some(serde_json::from_str::<BoundaryWatershed2DParams>(&txt)?);
-        }
-        OnnxSegmentationTask::ImageToImage2d => {
-            let val: serde_json::Value = serde_json::from_str(&txt)?;
-            if !val.is_object() {
-                return Err(CliError::UsageOrSchema(
-                    "image_to_image_2d --params must be a valid JSON object".to_string(),
-                ));
-            }
-        }
-        OnnxSegmentationTask::Nuclei25dOrthoStitch
-        | OnnxSegmentationTask::Nuclei3dBoundaryOffset
-        | OnnxSegmentationTask::Spotiflow3d
-        | OnnxSegmentationTask::ImageToImage3d
-        | OnnxSegmentationTask::Sam2InteractivePrompt
-        | OnnxSegmentationTask::GelBands2d
-        | OnnxSegmentationTask::ScratchWound2d
-        | OnnxSegmentationTask::VirtualStain2d
-        | OnnxSegmentationTask::TrackastraLink => {
-            return Err(CliError::UsageOrSchema(format!(
-                "ONNX task '{task:?}' is not supported by the 2D `models run` parameter bundle; use its dedicated 3D/interactive/specialist pipeline"
-            )));
-        }
-    }
-    Ok(bundle)
 }
 
 pub fn run_models_command(
     action: ModelsAction,
     json_mode: bool,
 ) -> Result<(String, i32), CliError> {
+    run_models_command_with_airgapped(action, json_mode, false)
+}
+
+pub fn run_models_command_with_airgapped(
+    action: ModelsAction,
+    json_mode: bool,
+    airgapped: bool,
+) -> Result<(String, i32), CliError> {
     match action {
+        ModelsAction::List { models_dir } => {
+            let dir = models_dir.unwrap_or_else(default_models_dir);
+            let items = list_catalog_and_installed_models(&dir);
+            let text = if json_mode {
+                serde_json::to_string_pretty(&items)?
+            } else {
+                items
+                    .iter()
+                    .map(|it| {
+                        format!(
+                            "{:<36} spdx={:<12} task={:<26} installed={}",
+                            it.entry.id, it.entry.spdx_id, it.entry.task, it.installed
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            Ok((text, EXIT_OK))
+        }
+        ModelsAction::Pull {
+            id,
+            url,
+            sha256,
+            manifest,
+            models_dir,
+        } => {
+            let dir = models_dir.unwrap_or_else(default_models_dir);
+            let parsed_manifest: Option<OnnxModelManifest> = parse_json_arg(manifest.as_deref())?;
+            let payload = pull_model_cli(
+                &id,
+                url.as_deref(),
+                sha256.as_deref(),
+                parsed_manifest.as_ref(),
+                &dir,
+                airgapped,
+            )?;
+            let text = if json_mode {
+                serde_json::to_string_pretty(&payload)?
+            } else {
+                format!(
+                    "Installed model '{}' ({} bytes, sha256={}) -> {}",
+                    id,
+                    payload["byte_len"].as_u64().unwrap_or(0),
+                    payload["sha256"].as_str().unwrap_or(""),
+                    payload["onnx_path"].as_str().unwrap_or("")
+                )
+            };
+            Ok((text, EXIT_OK))
+        }
+        ModelsAction::Verify { id, models_dir } => {
+            let dir = models_dir.unwrap_or_else(default_models_dir);
+            let (report, code) = verify_installed_model_cli(&id, &dir)?;
+            let text = if json_mode {
+                serde_json::to_string_pretty(&report)?
+            } else if report.valid {
+                format!(
+                    "Model '{}' VERIFIED (spdx={}, sha256={}, bytes={}).",
+                    report.model_id, report.spdx_id, report.sha256, report.byte_len
+                )
+            } else {
+                format!(
+                    "Model '{}' FAILED verification: {}",
+                    report.model_id,
+                    report.reasons.join("; ")
+                )
+            };
+            Ok((text, code))
+        }
+        ModelsAction::Remove { id, models_dir } => {
+            let dir = models_dir.unwrap_or_else(default_models_dir);
+            let payload = remove_installed_model_cli(&id, &dir)?;
+            let text = if json_mode {
+                serde_json::to_string_pretty(&payload)?
+            } else {
+                format!(
+                    "Model '{}' removed={}",
+                    id,
+                    payload["removed"].as_bool().unwrap_or(false)
+                )
+            };
+            Ok((text, EXIT_OK))
+        }
+        ModelsAction::InstallRuntime {
+            url,
+            sha256,
+            version,
+            runtimes_dir,
+        } => {
+            let dir = runtimes_dir.unwrap_or_else(default_runtimes_dir);
+            let payload = install_ort_runtime_cli(
+                url.as_deref(),
+                sha256.as_deref(),
+                &version,
+                &dir,
+                airgapped,
+            )?;
+            let text = if json_mode {
+                serde_json::to_string_pretty(&payload)?
+            } else {
+                format!(
+                    "Installed verified ONNX Runtime -> {} (sha256={})",
+                    payload["dylib_path"].as_str().unwrap_or(""),
+                    payload["sha256"].as_str().unwrap_or("")
+                )
+            };
+            Ok((text, EXIT_OK))
+        }
+        ModelsAction::ImportBioimageio {
+            path,
+            allow_research_only,
+            install,
+            models_dir,
+        } => {
+            let install_dir = if install {
+                Some(models_dir.unwrap_or_else(default_models_dir))
+            } else {
+                None
+            };
+            let out =
+                import_bioimageio_package_cli(&path, allow_research_only, install_dir.as_deref())?;
+            let text = if json_mode {
+                serde_json::to_string_pretty(&out)?
+            } else {
+                format!(
+                    "Imported BioImage.IO '{}' (license={}, tier={}, installed={})",
+                    out.summary.id, out.summary.license, out.summary.provenance_tier, out.installed
+                )
+            };
+            Ok((text, EXIT_OK))
+        }
         ModelsAction::ListRuntimes { runtimes_dir } => {
             let dir = runtimes_dir.unwrap_or_else(default_runtimes_dir);
             let runtimes = inspect_cli_runtimes(&dir);
@@ -4452,8 +5394,11 @@ pub fn run_models_command(
             params,
             target_height,
             target_width,
+            voxel_size_um,
+            backend,
+            runtimes_dir,
         } => {
-            let parsed_task = parse_models_task_name(&task)?;
+            let parsed_task = parse_all_onnx_task_name(&task)?;
             let model_bytes = fs::read(&model).map_err(|e| {
                 CliError::FormatOrIo(format!(
                     "Failed to read ONNX model '{}': {e}",
@@ -4466,34 +5411,38 @@ pub fn run_models_command(
             verify_model_manifest_and_bytes(&manifest_obj, &model_bytes)
                 .map_err(|e| CliError::IntegrityBlocker(e.to_string()))?;
 
-            let loaded = load_onnx_tensor_or_image(input, tensor)?;
-            let bundle = build_models_task_params(
+            let vox = parse_voxel_size_um_arg(voxel_size_um.as_deref())?.unwrap_or([1.0, 1.0, 1.0]);
+            let prefer_3d = matches!(
                 parsed_task,
-                params.as_deref(),
-                target_height,
-                target_width,
-            )?;
-            let result = run_onnx_segmentation_from_bytes(
+                OnnxSegmentationTask::Nuclei25dOrthoStitch
+                    | OnnxSegmentationTask::Nuclei3dBoundaryOffset
+                    | OnnxSegmentationTask::Spotiflow3d
+                    | OnnxSegmentationTask::ImageToImage3d
+            );
+            let loaded = load_onnx_tensor_or_image_nd(input, tensor, prefer_3d)?;
+            let result = run_all_onnx_task_cli(
                 &model_bytes,
                 &manifest_obj,
                 parsed_task,
                 &loaded.data,
-                loaded.shape,
-                &bundle,
+                &loaded.shape,
+                params.as_deref(),
+                target_height,
+                target_width,
+                vox,
+                backend,
+                runtimes_dir.as_deref(),
             )?;
 
             let text = if json_mode {
                 serde_json::to_string_pretty(&result)?
             } else {
                 format!(
-                    "ONNX task={:?} model={} ({}x{}): objects={} spots={} restored={}",
-                    result.task,
-                    result.verified.model_id,
-                    result.width,
-                    result.height,
-                    result.object_count,
-                    result.spots.len(),
-                    result.restored_plane.is_some()
+                    "ONNX task={} backend={} model={} objects={}",
+                    result["task"].as_str().unwrap_or(&task),
+                    result["backend"].as_str().unwrap_or("tract-onnx"),
+                    result["verified"]["model_id"].as_str().unwrap_or("unknown"),
+                    result["object_count"].as_u64().unwrap_or(0),
                 )
             };
             Ok((text, EXIT_OK))
