@@ -63,16 +63,16 @@ It reads and writes Fiji `.roi`/`.zip` and QuPath `.geojson` regions, includes a
 
 ## Benchmarks
 
-Evaluated with default CLI flags and zero bundled ML weights across strictly permissive public ground-truth datasets (`BBBC039v1`, `BBBC038v1`, `BBBC024`, DeepLIIF Ki-67 *(RUO)*, ADEL HER2 *(RUO)*, and multi-modality forensics suites). For dense or mixed-stain histology requiring higher instance precision, Pixelogy also supports opt-in local **BYO-ONNX** deep learning (`tract-onnx`) or external `--mask` inputs; full per-dataset tables, `T1a` vs. `T1b` scope boundaries, and known limits are in the [public dataset verification report](docs/PUBLIC_DATASET_VERIFICATION.md) and [31-codec × 14-domain validation matrix](docs/VALIDATION_MATRIX.md).
+Evaluated head-to-head on identical public ground-truth cohorts with default CLI flags, `1` CPU thread, and zero bundled ML weights (`BBBC039v1`, `BBBC038v1`, `BBBC024`, DeepLIIF Ki-67 *(RUO)*, multi-modality forensics suites, and Python reference libraries). For dense or mixed-stain histology requiring higher instance precision, Pixelogy also supports opt-in local **BYO-ONNX** deep learning (`tract-onnx`) or external `--mask` inputs; full per-dataset tables, `T1a` vs. `T1b` scope boundaries, and known limits are in the [public dataset verification report](docs/PUBLIC_DATASET_VERIFICATION.md) and [31-codec × 14-domain validation matrix](docs/VALIDATION_MATRIX.md).
 
 <p align="center">
-  <img src="docs/benchmarks/pixelogy-accuracy-benchmarks.png" alt="Pixelogy 2D and 3D nuclear segmentation accuracy, DeepLIIF Ki-67 IHC MAE, and ADEL HER2 418-slide grading benchmarks" width="100%" /><br/>
-  <sub>2D/3D nuclear segmentation accuracy (zero bundled ML), DeepLIIF Ki-67 IHC error (RUO), and ADEL HER2 grading across 418 slides (RUO).</sub>
+  <img src="docs/benchmarks/pixelogy-accuracy-benchmarks.png" alt="Pixelogy vs StarDist, Cellpose, QuPath, SimpleITK, and scikit-image across 2D nuclear segmentation, DeepLIIF Ki-67 IHC (RUO), and BBBC024 3D volumetric segmentation on 1 CPU thread" width="100%" /><br/>
+  <sub>Matched 1-thread CPU benchmarks vs. StarDist, Cellpose, QuPath, SimpleITK, and scikit-image across 2D nuclear segmentation (923 images), DeepLIIF Ki-67 IHC (RUO, breast &amp; cross-organ), and BBBC024 3D LZW stacks.</sub>
 </p>
 
 <p align="center">
-  <img src="docs/benchmarks/pixelogy-forensics-and-speed.png" alt="Pixelogy manuscript forensics false-positive rate, duplicate and splice recall, and single-thread CPU latency across 2D, scanner, and 3D workloads" width="100%" /><br/>
-  <sub>Local manuscript forensics false-positive rates, duplicate/splice recall, and single-thread CPU latency &amp; peak RAM vs. previous builds and reference tools.</sub>
+  <img src="docs/benchmarks/pixelogy-forensics-and-speed.png" alt="Pixelogy vs pHash, OpenCV ORB+RANSAC, and scikit-image SSIM on 453 manuscript forensics figures, plus single-task 1-thread CPU speedup and numerical parity vs SciPy, scikit-image, scikit-learn, and SimpleITK" width="100%" /><br/>
+  <sub>Local manuscript forensics (238 clean + 215 manipulated figures) vs. pHash, OpenCV ORB+RANSAC, and SSIM, plus single-task 1-thread CPU speedup and numerical parity against Python reference libraries.</sub>
 </p>
 
 ## CLI and AI agents
