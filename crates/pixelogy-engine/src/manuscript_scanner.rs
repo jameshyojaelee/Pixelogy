@@ -32,8 +32,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{EngineError, EngineResult};
 use crate::math::{
-    det_cos, det_fabs, det_floor, det_ln, det_sqrt, mad_sigma_f64, median_f64, NeumaierSum, PI,
-    SQRT_2,
+    det_cos, det_fabs, det_floor, det_ln, det_sqrt, mad_sigma_f64, median_f64, percentile_f64,
+    NeumaierSum, PI, SQRT_2,
 };
 use crate::provenance::bytes_to_hex;
 
@@ -1482,13 +1482,18 @@ fn segment_composite_subpanels(pixels: &[f64], w: usize, h: usize) -> Vec<BBox2D
         .iter()
         .filter(|&&v| det_fabs(v - edge_bg) <= tol)
         .count();
-    if border_match * 100 < border_vals.len() * 92 {
-        return Vec::new();
-    }
     let is_bright_bg = edge_bg >= min_v + 0.92 * range;
     let is_dark_bg = edge_bg <= min_v + 0.08 * range;
-    if !is_bright_bg && !is_dark_bg {
-        return Vec::new();
+
+    // Fast path for unpadded multi-panel composites (e.g., 6px white gutters without an outer
+    // page border, or 0px-gutter abutting regular grids such as 1x3, 1x4, 2x2, 2x3).
+    if border_match * 100 < border_vals.len() * 92 || (!is_bright_bg && !is_dark_bg) {
+        let unpadded =
+            segment_unpadded_internal_gutter_subpanels(pixels, w, h, min_v, max_v, range);
+        if unpadded.len() >= 2 {
+            return unpadded;
+        }
+        return segment_zero_gutter_grid_subpanels(pixels, w, h, min_v, range);
     }
 
     let is_gutter_row = |x0: usize, x1: usize, y: usize| -> bool {
@@ -1593,7 +1598,12 @@ fn segment_composite_subpanels(pixels: &[f64], w: usize, h: usize) -> Vec<BBox2D
         };
 
     let Some(root) = trim_outer(BBox2D::new(0, 0, w, h)) else {
-        return Vec::new();
+        let unpadded =
+            segment_unpadded_internal_gutter_subpanels(pixels, w, h, min_v, max_v, range);
+        if unpadded.len() >= 2 {
+            return unpadded;
+        }
+        return segment_zero_gutter_grid_subpanels(pixels, w, h, min_v, range);
     };
 
     let mut queue = VecDeque::new();
@@ -1633,7 +1643,12 @@ fn segment_composite_subpanels(pixels: &[f64], w: usize, h: usize) -> Vec<BBox2D
     }
 
     if leaves.len() < 2 {
-        return Vec::new();
+        let unpadded =
+            segment_unpadded_internal_gutter_subpanels(pixels, w, h, min_v, max_v, range);
+        if unpadded.len() >= 2 {
+            return unpadded;
+        }
+        return segment_zero_gutter_grid_subpanels(pixels, w, h, min_v, range);
     }
 
     // Peel optional 1-2px solid frame border lines tightly around each sub-panel and validate
@@ -1727,7 +1742,8 @@ fn segment_composite_subpanels(pixels: &[f64], w: usize, h: usize) -> Vec<BBox2D
                 }
             }
             if edge_non_bg * 100 < edge_tot * 65 {
-                return Vec::new();
+                valid_subs.clear();
+                break;
             }
         }
 
@@ -1759,8 +1775,478 @@ fn segment_composite_subpanels(pixels: &[f64], w: usize, h: usize) -> Vec<BBox2D
         valid_subs.sort();
         valid_subs
     } else {
+        let unpadded =
+            segment_unpadded_internal_gutter_subpanels(pixels, w, h, min_v, max_v, range);
+        if unpadded.len() >= 2 {
+            return unpadded;
+        }
+        segment_zero_gutter_grid_subpanels(pixels, w, h, min_v, range)
+    }
+}
+
+/// Split unpadded multi-panel composites (e.g., 3–12 px flat bright/white gutters separating
+/// panels without an outer white page border) into their constituent sub-panel bounding boxes.
+fn segment_unpadded_internal_gutter_subpanels(
+    pixels: &[f64],
+    w: usize,
+    h: usize,
+    min_v: f64,
+    _max_v: f64,
+    range: f64,
+) -> Vec<BBox2D> {
+    if w < 200 || h < 200 || w.max(h) < 360 || range < 10.0 {
+        return Vec::new();
+    }
+    let bright_floor = min_v + 0.80 * range;
+    let tol = (0.015 * range).clamp(1.5, 4.0);
+    let d_tol = (0.008 * range).clamp(0.75, 2.0);
+
+    let flat_bright_row_val = |x0: usize, x1: usize, y: usize| -> Option<f64> {
+        let len = x1.saturating_sub(x0);
+        if len < 32 {
+            return None;
+        }
+        let r = y * w;
+        let ref_v = median_f64(&pixels[r + x0..r + x1]).unwrap_or(0.0);
+        if ref_v < bright_floor {
+            return None;
+        }
+        let mut flat_cnt = 0usize;
+        let mut smooth_cnt = 0usize;
+        for x in x0..x1 {
+            if det_fabs(pixels[r + x] - ref_v) <= tol {
+                flat_cnt += 1;
+            }
+            if x > x0 && det_fabs(pixels[r + x] - pixels[r + x - 1]) <= d_tol {
+                smooth_cnt += 1;
+            }
+        }
+        if flat_cnt * 100 >= len * 98 && smooth_cnt * 100 >= (len - 1) * 98 {
+            Some(ref_v)
+        } else {
+            None
+        }
+    };
+
+    let flat_bright_col_val = |y0: usize, y1: usize, x: usize| -> Option<f64> {
+        let len = y1.saturating_sub(y0);
+        if len < 32 {
+            return None;
+        }
+        let mut vals = Vec::with_capacity(len);
+        for y in y0..y1 {
+            vals.push(pixels[y * w + x]);
+        }
+        let ref_v = median_f64(&vals).unwrap_or(0.0);
+        if ref_v < bright_floor {
+            return None;
+        }
+        let mut flat_cnt = 0usize;
+        let mut smooth_cnt = 0usize;
+        for (i, &v) in vals.iter().enumerate() {
+            if det_fabs(v - ref_v) <= tol {
+                flat_cnt += 1;
+            }
+            if i > 0 && det_fabs(v - vals[i - 1]) <= d_tol {
+                smooth_cnt += 1;
+            }
+        }
+        if flat_cnt * 100 >= len * 98 && smooth_cnt * 100 >= (len - 1) * 98 {
+            Some(ref_v)
+        } else {
+            None
+        }
+    };
+
+    let split_mask = |mask: &[Option<f64>],
+                      base: usize,
+                      min_seg: usize,
+                      min_gap: usize|
+     -> Vec<(usize, usize)> {
+        let n = mask.len();
+        let mut segs = Vec::new();
+        let mut cur_start: Option<usize> = None;
+        let mut i = 0usize;
+        while i < n {
+            let Some(g_ref) = mask[i] else {
+                if cur_start.is_none() {
+                    cur_start = Some(i);
+                }
+                i += 1;
+                continue;
+            };
+            let g0 = i;
+            while i < n {
+                if let Some(v) = mask[i] {
+                    if det_fabs(v - g_ref) <= tol {
+                        i += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if i - g0 >= min_gap {
+                if let Some(s0) = cur_start.take() {
+                    if g0.saturating_sub(s0) >= min_seg {
+                        segs.push((base + s0, base + g0));
+                    }
+                }
+            } else if cur_start.is_none() {
+                cur_start = Some(g0);
+            }
+        }
+        if let Some(s0) = cur_start {
+            if n.saturating_sub(s0) >= min_seg {
+                segs.push((base + s0, base + n));
+            }
+        }
+        segs
+    };
+
+    let mut queue = VecDeque::new();
+    queue.push_back((BBox2D::new(0, 0, w, h), 0usize));
+    let mut leaves = Vec::new();
+    while let Some((cur, depth)) = queue.pop_front() {
+        if depth >= 4 || leaves.len() >= 16 {
+            leaves.push(cur);
+            continue;
+        }
+        let row_mask: Vec<Option<f64>> = (cur.y..cur.y1())
+            .map(|y| flat_bright_row_val(cur.x, cur.x1(), y))
+            .collect();
+        let y_segs = split_mask(&row_mask, cur.y, 64, 3);
+        if y_segs.len() >= 2 {
+            for (sy0, sy1) in y_segs {
+                queue.push_back((BBox2D::new(cur.x, sy0, cur.width, sy1 - sy0), depth + 1));
+            }
+            continue;
+        }
+        let col_mask: Vec<Option<f64>> = (cur.x..cur.x1())
+            .map(|x| flat_bright_col_val(cur.y, cur.y1(), x))
+            .collect();
+        let x_segs = split_mask(&col_mask, cur.x, 64, 3);
+        if x_segs.len() >= 2 {
+            for (sx0, sx1) in x_segs {
+                queue.push_back((BBox2D::new(sx0, cur.y, sx1 - sx0, cur.height), depth + 1));
+            }
+            continue;
+        }
+        leaves.push(cur);
+    }
+
+    if leaves.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut valid = Vec::new();
+    for sub in leaves {
+        if sub.width < 64 || sub.height < 64 {
+            continue;
+        }
+        let n = (sub.width * sub.height) as f64;
+        let mut sum = 0.0;
+        for y in sub.y..sub.y1() {
+            let r = y * w;
+            for x in sub.x..sub.x1() {
+                sum += pixels[r + x];
+            }
+        }
+        let mean = sum / n;
+        let mut ss = 0.0;
+        for y in sub.y..sub.y1() {
+            let r = y * w;
+            for x in sub.x..sub.x1() {
+                let d = pixels[r + x] - mean;
+                ss += d * d;
+            }
+        }
+        if det_sqrt((ss / n).max(0.0)) >= 0.25_f64.min(0.005 * range) {
+            valid.push(sub);
+        }
+    }
+    if valid.len() >= 2 {
+        valid.sort();
+        valid
+    } else {
         Vec::new()
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AbutmentEvidence {
+    strong: bool,
+    extreme: bool,
+    mirror: bool,
+    dark_pair: bool,
+}
+
+fn evaluate_zero_gutter_line(
+    pixels: &[f64],
+    w: usize,
+    h: usize,
+    pos: usize,
+    vertical: bool,
+    min_v: f64,
+    range: f64,
+) -> AbutmentEvidence {
+    let axis_len = if vertical { w } else { h };
+    let span_len = if vertical { h } else { w };
+    if pos < 8 || pos + 8 >= axis_len || span_len < 64 {
+        return AbutmentEvidence {
+            strong: false,
+            extreme: false,
+            mirror: false,
+            dark_pair: false,
+        };
+    }
+
+    let get_px = |a: usize, s: usize| -> f64 {
+        if vertical {
+            pixels[s * w + a]
+        } else {
+            pixels[a * w + s]
+        }
+    };
+
+    // Check ±1 px around exact grid division to tolerate 1-px rounding
+    let mut best = AbutmentEvidence {
+        strong: false,
+        extreme: false,
+        mirror: false,
+        dark_pair: false,
+    };
+    let mut diffs = Vec::with_capacity(span_len);
+    let mut left_vals = Vec::with_capacity(span_len);
+    let mut right_vals = Vec::with_capacity(span_len);
+
+    for cand in [pos, pos - 1, pos + 1] {
+        if cand < 7 || cand + 7 >= axis_len {
+            continue;
+        }
+        let mut meds = [0.0_f64; 13];
+        let mut means = [0.0_f64; 13];
+        let mut p85s = [0.0_f64; 13];
+        for (idx, cx) in ((cand - 6)..=(cand + 6)).enumerate() {
+            diffs.clear();
+            let mut sum = 0.0;
+            for s in 0..span_len {
+                let d = det_fabs(get_px(cx, s) - get_px(cx - 1, s));
+                diffs.push(d);
+                sum += d;
+            }
+            meds[idx] = median_f64(&diffs).unwrap_or(0.0);
+            means[idx] = sum / (span_len as f64);
+            p85s[idx] = percentile_f64(&diffs, 85.0).unwrap_or(0.0);
+        }
+
+        let center = 6usize;
+        let mut flank_med_v = Vec::with_capacity(10);
+        let mut flank_mean_v = Vec::with_capacity(10);
+        let mut flank_p85_v = Vec::with_capacity(10);
+        for idx in 0usize..13 {
+            if idx.abs_diff(center) >= 2 {
+                flank_med_v.push(meds[idx]);
+                flank_mean_v.push(means[idx]);
+                flank_p85_v.push(p85s[idx]);
+            }
+        }
+        let flank_med = median_f64(&flank_med_v).unwrap_or(0.0);
+        let flank_mean = median_f64(&flank_mean_v).unwrap_or(0.0);
+        let flank_p85 = median_f64(&flank_p85_v).unwrap_or(0.0);
+
+        let adj_med = meds[center - 1].max(meds[center + 1]);
+        let adj_mean = means[center - 1].max(means[center + 1]);
+        let adj_p85 = p85s[center - 1].max(p85s[center + 1]);
+
+        let sharp_med = meds[center] >= 1.5
+            && meds[center] >= 2.0 * adj_med.max(0.25)
+            && meds[center] >= 2.2 * flank_med.max(0.25);
+        let sharp_mean = means[center] >= (0.005 * range).max(0.9)
+            && means[center] >= 1.75 * adj_mean.max(0.25)
+            && means[center] >= 1.95 * flank_mean.max(0.25);
+        let sharp_p85 = p85s[center] >= (0.018 * range).max(3.5)
+            && p85s[center] >= 2.0 * adj_p85.max(0.25)
+            && p85s[center] >= 2.2 * flank_p85.max(0.25);
+
+        // Quartile persistence along the full height/width so an isolated bright cell never fakes a panel border
+        let mut q_ok = 0usize;
+        for q in 0..4 {
+            let s0 = (q * span_len) / 4;
+            let s1 = (((q + 1) * span_len) / 4).max(s0 + 1).min(span_len);
+            let qlen = (s1 - s0) as f64;
+            let mut q_peak = 0.0;
+            for s in s0..s1 {
+                q_peak += det_fabs(get_px(cand, s) - get_px(cand - 1, s));
+            }
+            q_peak /= qlen;
+            let mut q_flank_vals = [0.0_f64; 6];
+            for (fi, &off) in [-4isize, -3, -2, 2, 3, 4].iter().enumerate() {
+                let cx = (cand as isize + off) as usize;
+                let mut qf = 0.0;
+                for s in s0..s1 {
+                    qf += det_fabs(get_px(cx, s) - get_px(cx - 1, s));
+                }
+                q_flank_vals[fi] = qf / qlen;
+            }
+            let q_flank = median_f64(&q_flank_vals).unwrap_or(0.0);
+            if q_peak >= 1.5 * q_flank.max(0.20) && q_peak >= 0.6 {
+                q_ok += 1;
+            }
+        }
+
+        let strong = (sharp_med || sharp_mean || sharp_p85) && q_ok >= 2;
+        let extreme =
+            means[center] >= 8.0 * adj_mean.max(0.25) && means[center] >= 0.15 * range && q_ok >= 3;
+
+        // Exact mirror-symmetry seam (e.g., A | FlipH(A) directly abutting with 0-px gutter)
+        let mut mir1_sum = 0.0;
+        let mut mir2_sum = 0.0;
+        left_vals.clear();
+        right_vals.clear();
+        for s in 0..span_len {
+            let l0 = get_px(cand - 1, s);
+            let r0 = get_px(cand, s);
+            left_vals.push(l0);
+            right_vals.push(r0);
+            mir1_sum += det_fabs(l0 - r0);
+            mir2_sum += det_fabs(get_px(cand - 2, s) - get_px(cand + 1, s));
+        }
+        let mir1 = mir1_sum / (span_len as f64);
+        let mir2 = mir2_sum / (span_len as f64);
+        let mirror = flank_mean >= 0.8 && mir1 <= 0.15 * flank_mean && mir2 <= 0.35 * flank_mean;
+
+        let l_med = median_f64(&left_vals).unwrap_or(0.0);
+        let r_med = median_f64(&right_vals).unwrap_or(0.0);
+        let dark_pair = l_med <= min_v + 0.08 * range && r_med <= min_v + 0.08 * range;
+
+        if strong || extreme || mirror || dark_pair {
+            best.strong |= strong;
+            best.extreme |= extreme;
+            best.mirror |= mirror;
+            best.dark_pair |= dark_pair;
+        }
+        if best.strong && best.extreme {
+            break;
+        }
+    }
+    best
+}
+
+/// Split 0-px-gutter abutting multi-panel regular grids (`1x3`, `1x4`, `3x1`, `4x1`, `2x2`,
+/// `2x3`, `3x2`, `2x4`, `4x2` with `rows * cols >= 3`, sub-panels `>= 128x128` and near-square
+/// aspect ratio) so clean panel borders never trigger false Western blot splice seams and
+/// cross-panel rescale/duplicate detection runs cleanly across all constituent panels.
+fn segment_zero_gutter_grid_subpanels(
+    pixels: &[f64],
+    w: usize,
+    h: usize,
+    min_v: f64,
+    range: f64,
+) -> Vec<BBox2D> {
+    if w < 256 || h < 128 || w.max(h) < 384 || range < 10.0 {
+        return Vec::new();
+    }
+
+    const CANDIDATE_GRIDS: &[(usize, usize)] = &[
+        (1, 3),
+        (1, 4),
+        (3, 1),
+        (4, 1),
+        (2, 2),
+        (2, 3),
+        (3, 2),
+        (2, 4),
+        (4, 2),
+    ];
+
+    for &(rows, cols) in CANDIDATE_GRIDS {
+        let sub_w = w / cols;
+        let sub_h = h / rows;
+        if sub_w < 128 || sub_h < 128 {
+            continue;
+        }
+        let w_rem = w % cols;
+        let h_rem = h % rows;
+        if w_rem > 2 && w_rem + 2 < cols {
+            continue;
+        }
+        if h_rem > 2 && h_rem + 2 < rows {
+            continue;
+        }
+        let aspect = (sub_w as f64) / (sub_h as f64);
+        if !(0.65..=1.65).contains(&aspect) {
+            continue;
+        }
+
+        let mut evidences = Vec::with_capacity((cols - 1) + (rows - 1));
+        for c in 1..cols {
+            let x = (c * w) / cols;
+            evidences.push(evaluate_zero_gutter_line(
+                pixels, w, h, x, true, min_v, range,
+            ));
+        }
+        for r in 1..rows {
+            let y = (r * h) / rows;
+            evidences.push(evaluate_zero_gutter_line(
+                pixels, w, h, y, false, min_v, range,
+            ));
+        }
+
+        let any_strong = evidences.iter().any(|e| e.strong);
+        let any_extreme = evidences.iter().any(|e| e.extreme);
+        let near_square = (0.85..=1.18).contains(&aspect);
+        let all_supported = any_strong
+            && evidences
+                .iter()
+                .all(|e| e.strong || e.mirror || (e.dark_pair && any_extreme && near_square));
+
+        if !all_supported {
+            continue;
+        }
+
+        let mut subs = Vec::with_capacity(rows * cols);
+        let mut all_textured = true;
+        for r in 0..rows {
+            let y0 = (r * h) / rows;
+            let y1 = ((r + 1) * h) / rows;
+            for c in 0..cols {
+                let x0 = (c * w) / cols;
+                let x1 = ((c + 1) * w) / cols;
+                let sb = BBox2D::new(x0, y0, x1 - x0, y1 - y0);
+                let n = (sb.width * sb.height) as f64;
+                let mut sum = 0.0;
+                for y in sb.y..sb.y1() {
+                    let row = y * w;
+                    for x in sb.x..sb.x1() {
+                        sum += pixels[row + x];
+                    }
+                }
+                let mean = sum / n;
+                let mut ss = 0.0;
+                for y in sb.y..sb.y1() {
+                    let row = y * w;
+                    for x in sb.x..sb.x1() {
+                        let d = pixels[row + x] - mean;
+                        ss += d * d;
+                    }
+                }
+                if det_sqrt((ss / n).max(0.0)) < 0.25_f64.min(0.005 * range) {
+                    all_textured = false;
+                    break;
+                }
+                subs.push(sb);
+            }
+            if !all_textured {
+                break;
+            }
+        }
+        if all_textured && subs.len() == rows * cols {
+            subs.sort();
+            return subs;
+        }
+    }
+
+    Vec::new()
 }
 
 /// Full region verification combining standard 3×3 high-pass verification with:

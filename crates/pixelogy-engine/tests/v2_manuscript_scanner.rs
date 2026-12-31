@@ -1178,3 +1178,108 @@ fn test_splice_detector_rejects_thin_box_line_and_saturated_band_shoulder() {
         seams_sat
     );
 }
+
+#[test]
+fn test_zero_gutter_and_unpadded_narrow_gutter_3panel_mixed_composites() {
+    let (pw, ph) = (200, 200);
+    // Brightfield-like panel (high background ~205) and dark fluorescence panels (8-bit [0..255])
+    let p_fl_a: Vec<f64> = make_microscopy_panel(pw, ph, 14001)
+        .into_iter()
+        .map(|v| v.clamp(0.0, 255.0))
+        .collect();
+    let p_fl_b: Vec<f64> = make_microscopy_panel(pw, ph, 14002)
+        .into_iter()
+        .map(|v| v.clamp(0.0, 255.0))
+        .collect();
+    let p_bf_c: Vec<f64> = make_microscopy_panel(pw, ph, 14003)
+        .into_iter()
+        .map(|v| (235.0 - 0.55 * v).clamp(40.0, 240.0))
+        .collect();
+
+    let concat_horiz = |panels: [&[f64]; 3], gutter: usize| -> (Vec<f64>, usize, usize) {
+        let fw = 3 * pw + 2 * gutter;
+        let mut canvas = vec![255.0_f64; fw * ph];
+        for (idx, p) in panels.iter().enumerate() {
+            let x0 = idx * (pw + gutter);
+            for y in 0..ph {
+                for x in 0..pw {
+                    canvas[y * fw + x0 + x] = p[y * pw + x];
+                }
+            }
+        }
+        (canvas, fw, ph)
+    };
+
+    // 1. Clean 0-px-gutter 3-panel mixed-modality (Fluo | Fluo | Brightfield): 0 matches & 0 splice seams!
+    let (clean_0px, w0, h0) = concat_horiz([&p_fl_a, &p_fl_b, &p_bf_c], 0);
+    let rep_clean_0px = scan_manuscript_panels(
+        &[ManuscriptPanelInput::new("clean_0px", w0, h0, clean_0px)],
+        &ManuscriptScanParams::default(),
+    )
+    .unwrap();
+    assert!(
+        rep_clean_0px.summary.clean,
+        "clean 0-px-gutter mixed-modality 3-panel composite must have 0 FPs, got matches={:?} seams={:?}",
+        rep_clean_0px.matches, rep_clean_0px.splice_seams
+    );
+
+    // 2. Clean 6-px white gutter with NO outer white border: 0 matches & 0 splice seams!
+    let (clean_6px, w6, h6) = concat_horiz([&p_fl_a, &p_fl_b, &p_bf_c], 6);
+    let rep_clean_6px = scan_manuscript_panels(
+        &[ManuscriptPanelInput::new(
+            "clean_6px_nopad",
+            w6,
+            h6,
+            clean_6px,
+        )],
+        &ManuscriptScanParams::default(),
+    )
+    .unwrap();
+    assert!(
+        rep_clean_6px.summary.clean,
+        "clean unpadded 6-px-gutter 3-panel composite must have 0 FPs, got matches={:?} seams={:?}",
+        rep_clean_6px.matches, rep_clean_6px.splice_seams
+    );
+
+    // 3. Manipulated 0-px-gutter 3-panel with FlipH abutting A|FlipH(A)|C (zero seam diff at x=pw!)
+    let (p_fl_a_fliph, _, _) =
+        apply_dihedral_transform(&p_fl_a, pw, ph, DihedralTransform::FlipH).unwrap();
+    let (dup_fliph_0px, wd, hd) = concat_horiz([&p_fl_a, &p_fl_a_fliph, &p_bf_c], 0);
+    let rep_fliph = scan_manuscript_panels(
+        &[ManuscriptPanelInput::new(
+            "dup_fliph_0px",
+            wd,
+            hd,
+            dup_fliph_0px,
+        )],
+        &ManuscriptScanParams::default(),
+    )
+    .unwrap();
+    assert!(
+        !rep_fliph.matches.is_empty() && rep_fliph.splice_seams.is_empty(),
+        "0-px-gutter FlipH duplicate must be detected with 0 false splice seams: matches={:?} seams={:?}",
+        rep_fliph.matches, rep_fliph.splice_seams
+    );
+    assert_eq!(rep_fliph.matches[0].transform, DihedralTransform::FlipH);
+
+    // 4. Manipulated unpadded 6-px-gutter 3-panel with Rot90 duplicate
+    let (p_fl_a_rot90, _, _) =
+        apply_dihedral_transform(&p_fl_a, pw, ph, DihedralTransform::Rot90).unwrap();
+    let (dup_rot_6px, wr, hr) = concat_horiz([&p_fl_a, &p_fl_a_rot90, &p_bf_c], 6);
+    let rep_rot = scan_manuscript_panels(
+        &[ManuscriptPanelInput::new(
+            "dup_rot90_6px",
+            wr,
+            hr,
+            dup_rot_6px,
+        )],
+        &ManuscriptScanParams::default(),
+    )
+    .unwrap();
+    assert!(
+        !rep_rot.matches.is_empty() && rep_rot.splice_seams.is_empty(),
+        "unpadded 6-px-gutter Rot90 duplicate must be detected with 0 false splice seams: matches={:?} seams={:?}",
+        rep_rot.matches, rep_rot.splice_seams
+    );
+    assert_eq!(rep_rot.matches[0].transform, DihedralTransform::Rot90);
+}

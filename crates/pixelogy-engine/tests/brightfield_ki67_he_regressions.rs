@@ -402,3 +402,114 @@ fn bug_b_touching_large_he_nuclei_split_cleanly() {
         res.report.nuclei_count
     );
 }
+
+#[test]
+fn bug_a_black_clipped_dab_cores_preserve_blue_nuclei_and_reject_tiny_dab_specks() {
+    // Reproduces the held-out DeepLIIF bc_train failure mode (slides 17, 18, 19, 32, 38, 39,
+    // 42, 639, 658, 727, 9): ~1% of pixels inside intense DAB+ nuclei clip to 8-bit R=0/G=0
+    // (e.g. [0, 0, 16] and [0, 2, 1]). Previously, `-log10(1e-3/wp)=5.34` caused Ruifrok DAB to
+    // clamp to 0 while orthogonal H spiked to ~9.0, hijacking Otsu to t_h~1.05 and wiping out
+    // 100% of blue Hematoxylin nuclei. Also verifies tiny 16-px DAB debris specks are rejected
+    // relative to large R=10 px nuclei via scale-adaptive minimum nuclear area.
+    let (hdab, _) = stain_vectors(StainPreset::HDab);
+    let wp = [223.0, 219.0, 210.0];
+    let w = 256usize;
+    let h = 256usize;
+    let mut r64 = vec![wp[0]; w * h];
+    let mut g64 = vec![wp[1]; w * h];
+    let mut b64 = vec![wp[2]; w * h];
+
+    // 12 nuclei (radius 10 px, area ~314 px): 4 dark DAB+ with R=0/G=0 clipped cores + 8 pale blue H-only
+    let mut centers = Vec::with_capacity(12);
+    for row in 0..3usize {
+        for col in 0..4usize {
+            centers.push((38.0 + (col as f64) * 60.0, 44.0 + (row as f64) * 82.0));
+        }
+    }
+    // 4 tiny 2x2 / radius-2.2 cytoplasmic DAB specks (area ~15 px each) in stroma
+    let specks = [(14.0, 14.0), (240.0, 14.0), (14.0, 240.0), (240.0, 240.0)];
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if x < 10 && y < 10 {
+                continue;
+            }
+            let mut pr = 205.0;
+            let mut pg = 202.0;
+            let mut pb = 194.0;
+            let mut hit = false;
+            for (ci, &(cx, cy)) in centers.iter().enumerate() {
+                let d = det_hypot((x as f64) - cx, (y as f64) - cy);
+                if d <= 10.0 {
+                    if ci < 4 {
+                        if d <= 5.5 {
+                            // 8-bit R=0/G=0 clipped dark-DAB core (exact bc_train failure pixels)
+                            pr = 0.0;
+                            pg = if (x + y) % 2 == 0 { 0.0 } else { 2.0 };
+                            pb = if (x + y) % 2 == 0 { 16.0 } else { 1.0 };
+                        } else {
+                            let (rr, gg, bb) = synth_pixel(&hdab, wp, 0.15, 1.45, 0.0);
+                            pr = rr;
+                            pg = gg;
+                            pb = bb;
+                        }
+                    } else {
+                        // Realistic pale Hematoxylin negative nucleus
+                        pr = 148.0;
+                        pg = 156.0;
+                        pb = 168.0;
+                    }
+                    hit = true;
+                    break;
+                }
+            }
+            if !hit {
+                for &(sx, sy) in &specks {
+                    if det_hypot((x as f64) - sx, (y as f64) - sy) <= 2.2 {
+                        let (rr, gg, bb) = synth_pixel(&hdab, wp, 0.10, 0.90, 0.0);
+                        pr = rr;
+                        pg = gg;
+                        pb = bb;
+                        break;
+                    }
+                }
+            }
+            r64[idx] = pr;
+            g64[idx] = pg;
+            b64[idx] = pb;
+        }
+    }
+
+    let r32: Vec<f32> = r64.iter().map(|&v| v as f32).collect();
+    let g32: Vec<f32> = g64.iter().map(|&v| v as f32).collect();
+    let b32: Vec<f32> = b64.iter().map(|&v| v as f32).collect();
+
+    let rep = analyze_ihc_scoring(
+        &r32,
+        &g32,
+        &b32,
+        w,
+        h,
+        None,
+        None,
+        &IhcScoringParams {
+            mode: IhcAssayMode::Ki67,
+            ..IhcScoringParams::default()
+        },
+    )
+    .expect("ihc ki67 must succeed");
+
+    let neg_cells = rep.total_cells.saturating_sub(rep.positive_cell_count);
+    assert_eq!(
+        rep.total_cells, 12,
+        "expected exactly 12 true nuclei (4 brown + 8 blue, 4 tiny specks filtered), got {} (pos={}, neg={})",
+        rep.total_cells, rep.positive_cell_count, neg_cells
+    );
+    assert_eq!(
+        rep.positive_cell_count, 4,
+        "expected 4 positive nuclei, got {}",
+        rep.positive_cell_count
+    );
+    assert_eq!(neg_cells, 8, "expected 8 blue nuclei, got {neg_cells}");
+}

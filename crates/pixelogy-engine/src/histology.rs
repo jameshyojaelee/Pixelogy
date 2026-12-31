@@ -928,7 +928,7 @@ pub(crate) fn segment_brightfield_foreground_watershed(
     height: usize,
     h_maxima_h: f64,
     min_nucleus_area_px: usize,
-    adaptive_min_area: bool,
+    adaptive_min_area_frac: f64,
 ) -> (Vec<u32>, usize) {
     let n = width * height;
     if n == 0 || !fg_raw.iter().any(|&v| v) {
@@ -1011,8 +1011,8 @@ pub(crate) fn segment_brightfield_foreground_watershed(
         }
     }
     let mut eff_min_area = min_a;
-    if adaptive_min_area && char_r > 6.5 {
-        let rel = det_round(0.06 * PI * char_r * char_r) as usize;
+    if adaptive_min_area_frac > 0.0 && char_r > 6.5 {
+        let rel = det_round(adaptive_min_area_frac * PI * char_r * char_r) as usize;
         eff_min_area = eff_min_area.max(rel);
     }
 
@@ -1054,14 +1054,20 @@ fn orthogonal_hematoxylin_od(
     };
     let row0 = inv_rows[0];
     let n = r.len();
+    // Scale-invariant physical sensor floor (0.4% of white point -> OD <= 2.40, matching
+    // 8-bit max(I, 1) when wp ~ 250) so black-clipped R=0/G=0 pixels never jump by +3 OD
+    // to 5.35 and hijack Hematoxylin Otsu calibration on dark-DAB IHC slides.
+    let floor_r = (wp[0] * 0.004).max(1e-3);
+    let floor_g = (wp[1] * 0.004).max(1e-3);
+    let floor_b = (wp[2] * 0.004).max(1e-3);
     let mut out = vec![0.0_f64; n];
     for i in 0..n {
         let rv = if r[i].is_finite() { r[i] } else { wp[0] };
         let gv = if g[i].is_finite() { g[i] } else { wp[1] };
         let bv = if b[i].is_finite() { b[i] } else { wp[2] };
-        let od_r = (-det_log10((rv.max(1e-3) / wp[0]).clamp(1e-6, 10.0))).max(0.0);
-        let od_g = (-det_log10((gv.max(1e-3) / wp[1]).clamp(1e-6, 10.0))).max(0.0);
-        let od_b = (-det_log10((bv.max(1e-3) / wp[2]).clamp(1e-6, 10.0))).max(0.0);
+        let od_r = (-det_log10((rv.max(floor_r) / wp[0]).clamp(1e-6, 10.0))).max(0.0);
+        let od_g = (-det_log10((gv.max(floor_g) / wp[1]).clamp(1e-6, 10.0))).max(0.0);
+        let od_b = (-det_log10((bv.max(floor_b) / wp[2]).clamp(1e-6, 10.0))).max(0.0);
         out[i] = (row0[0] * od_r + row0[1] * od_g + row0[2] * od_b).max(0.0);
     }
     out
@@ -1099,13 +1105,21 @@ pub(crate) fn segment_ihc_nuclei(
     let dab_gate = tier_1_od.max(0.05);
     let min_a = min_nucleus_area_px.max(1);
 
-    // 1. Hematoxylin nuclear foreground (`fg_h`): calibrate Otsu strictly on non-DAB pixels
-    // (`dab_od < dab_gate`) so brown DAB nuclei and halos never inflate the blue-nucleus threshold.
+    // 1. Hematoxylin nuclear foreground (`fg_h`): calibrate Otsu strictly on non-DAB,
+    // non-saturated-black pixels so dark brown DAB cores (where 8-bit R=0/G=0 clipping makes
+    // Ruifrok DAB <= 0 while orthogonal H spikes) never hijack the blue-nucleus threshold.
     let mut h_non_dab_all = Vec::with_capacity(n);
     let mut h_non_dab_tiss = Vec::new();
     let mut h_max_tiss = 0.0_f64;
+    let dark_r = 0.08 * wp[0];
+    let dark_g = 0.08 * wp[1];
+    let dark_b = 0.12 * wp[2];
     for i in 0..n {
-        if dab_od[i] < dab_gate {
+        let rv = if r[i].is_finite() { r[i] } else { wp[0] };
+        let gv = if g[i].is_finite() { g[i] } else { wp[1] };
+        let bv = if b[i].is_finite() { b[i] } else { wp[2] };
+        let is_saturated_dark = rv < dark_r && gv < dark_g && bv < dark_b;
+        if dab_od[i] < dab_gate && !is_saturated_dark {
             let v = h_seg[i];
             h_non_dab_all.push(v);
             if tissue_mask[i] {
@@ -1132,11 +1146,11 @@ pub(crate) fn segment_ihc_nuclei(
         };
         let h_floor = 0.06_f64.max(h_stroma_base + 0.035);
         if h_max_tiss >= h_floor {
-            let h_p995 = percentile_f64(&h_non_dab_all, 99.5).unwrap_or(h_max_tiss);
-            let h_cap = if h_p995 >= h_floor {
-                h_p995.min(2.2)
+            let h_p990 = percentile_f64(&h_non_dab_all, 99.0).unwrap_or(h_max_tiss);
+            let h_cap = if h_p990 >= h_floor {
+                h_p990.min(1.2)
             } else {
-                h_max_tiss.min(2.2)
+                h_max_tiss.min(1.2)
             };
             let h_clamped: Vec<f64> = h_non_dab_all.iter().map(|&v| v.min(h_cap)).collect();
             let t_h = threshold_otsu(&h_clamped).unwrap_or(h_floor).max(h_floor);
@@ -1189,13 +1203,14 @@ pub(crate) fn segment_ihc_nuclei(
     }
 
     let fg_raw: Vec<bool> = (0..n).map(|i| fg_h[i] || fg_dab[i]).collect();
+    let adaptive_frac = if nuclear_channel_only { 0.0 } else { 0.08 };
     segment_brightfield_foreground_watershed(
         &fg_raw,
         width,
         height,
         h_maxima_h,
         min_nucleus_area_px,
-        false,
+        adaptive_frac,
     )
 }
 
@@ -1269,7 +1284,7 @@ fn segment_he_nuclei(
         height,
         h_maxima_h,
         min_nucleus_area_px,
-        true,
+        0.06,
     )
 }
 

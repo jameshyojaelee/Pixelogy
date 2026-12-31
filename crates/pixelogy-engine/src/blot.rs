@@ -156,9 +156,16 @@ fn box_smooth_3x3(image: &[f64], width: usize, height: usize) -> Vec<f64> {
     out
 }
 
-/// Exact 1D lower parabolic envelope in $O(N)$ (Felzenszwalb-Huttenlocher):
+/// Exact 1D lower parabolic envelope in $O(N)$ (Felzenszwalb-Huttenlocher) using caller-provided
+/// scratch buffers (`v.len() >= f.len()`, `z.len() >= f.len() + 1`):
 /// `out[q] = min_p (f[p] + c * (q - p)^2)` for `c > 0`.
-pub(crate) fn parabolic_envelope_1d_min(f: &[f64], c: f64, out: &mut [f64]) {
+pub(crate) fn parabolic_envelope_1d_min_with_scratch(
+    f: &[f64],
+    c: f64,
+    out: &mut [f64],
+    v: &mut [usize],
+    z: &mut [f64],
+) {
     let n = f.len();
     debug_assert_eq!(n, out.len());
     if n == 0 {
@@ -168,9 +175,8 @@ pub(crate) fn parabolic_envelope_1d_min(f: &[f64], c: f64, out: &mut [f64]) {
         out.copy_from_slice(f);
         return;
     }
+    debug_assert!(v.len() >= n && z.len() > n);
 
-    let mut v = vec![0usize; n];
-    let mut z = vec![0.0_f64; n + 1];
     let mut k: usize = 0;
     v[0] = 0;
     z[0] = f64::NEG_INFINITY;
@@ -178,10 +184,11 @@ pub(crate) fn parabolic_envelope_1d_min(f: &[f64], c: f64, out: &mut [f64]) {
 
     for q in 1..n {
         let qf = q as f64;
+        let fq_term = f[q] + c * qf * qf;
         loop {
             let r = v[k];
             let rf = r as f64;
-            let s = ((f[q] + c * qf * qf) - (f[r] + c * rf * rf)) / (2.0 * c * (qf - rf));
+            let s = (fq_term - (f[r] + c * rf * rf)) / (2.0 * c * (qf - rf));
             if s <= z[k] {
                 if k == 0 {
                     v[0] = q;
@@ -209,6 +216,23 @@ pub(crate) fn parabolic_envelope_1d_min(f: &[f64], c: f64, out: &mut [f64]) {
         let d = qf - (r as f64);
         *dst = f[r] + c * d * d;
     }
+}
+
+/// Exact 1D lower parabolic envelope in $O(N)$ (Felzenszwalb-Huttenlocher):
+/// `out[q] = min_p (f[p] + c * (q - p)^2)` for `c > 0`.
+pub(crate) fn parabolic_envelope_1d_min(f: &[f64], c: f64, out: &mut [f64]) {
+    let n = f.len();
+    debug_assert_eq!(n, out.len());
+    if n == 0 {
+        return;
+    }
+    if n == 1 || c <= 0.0 {
+        out.copy_from_slice(f);
+        return;
+    }
+    let mut v = vec![0usize; n];
+    let mut z = vec![0.0_f64; n + 1];
+    parabolic_envelope_1d_min_with_scratch(f, c, out, &mut v, &mut z);
 }
 
 /// Exact 1D upper parabolic envelope: `out[q] = max_p (f[p] - c * (q - p)^2)`.

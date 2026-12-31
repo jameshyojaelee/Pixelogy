@@ -1932,7 +1932,10 @@ fn build_norm_hist(values: &[f64], bins: usize) -> Option<(Vec<f64>, f64, f64)> 
         let robust_lo = finite[k];
         let robust_hi = finite[count - 1 - k];
         let robust_span = robust_hi - robust_lo;
-        if robust_span > 0.0 && robust_span.is_finite() {
+        // Do not clamp away genuine sparse foreground (< 0.4% area) when the central 99.2%
+        // of pixels is still flat background (e.g. a single bright nucleus on an 8-bit dark field).
+        let sparse_bg_only = (max_v - min_v) >= 16.0 && robust_span <= 4.0;
+        if robust_span > 0.0 && robust_span.is_finite() && !sparse_bg_only {
             if (max_v - robust_lo) > 8.0 * robust_span {
                 eff_max = robust_hi;
             }
@@ -2250,7 +2253,7 @@ pub fn euclidean_distance_transform_2d(mask: &[bool], width: usize, height: usiz
 }
 
 /// Morphological geodesic reconstruction by dilation of `marker <= mask` (8-connected)
-/// via iterative forward/backward raster scans until exact convergence.
+/// via Vincent (1993) hybrid raster + FIFO queue propagation until exact convergence.
 pub fn morphological_reconstruction_dilation(
     marker: &[f64],
     mask: &[f64],
@@ -2265,61 +2268,121 @@ pub fn morphological_reconstruction_dilation(
     if width == 0 || height == 0 {
         return rec;
     }
+    let n = width * height;
+    const EPS: f64 = 1e-12;
 
-    for _iter in 0..512 {
-        let mut changed = false;
-        // Forward raster scan
-        for y in 0..height {
-            for x in 0..width {
-                let idx = y * width + x;
-                let mut m = rec[idx];
+    // Pass 1: forward raster scan over N+ (W, NW, N, NE)
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let idx = row + x;
+            let mut m = rec[idx];
+            if x > 0 {
+                m = m.max(rec[idx - 1]);
+            }
+            if y > 0 {
+                let up = idx - width;
+                m = m.max(rec[up]);
                 if x > 0 {
-                    m = m.max(rec[idx - 1]);
+                    m = m.max(rec[up - 1]);
                 }
-                if y > 0 {
-                    let up = idx - width;
-                    m = m.max(rec[up]);
-                    if x > 0 {
-                        m = m.max(rec[up - 1]);
-                    }
-                    if x + 1 < width {
-                        m = m.max(rec[up + 1]);
-                    }
-                }
-                let nv = m.min(mask[idx]);
-                if nv > rec[idx] + 1e-12 {
-                    rec[idx] = nv;
-                    changed = true;
-                }
-            }
-        }
-        // Backward raster scan
-        for y in (0..height).rev() {
-            for x in (0..width).rev() {
-                let idx = y * width + x;
-                let mut m = rec[idx];
                 if x + 1 < width {
-                    m = m.max(rec[idx + 1]);
-                }
-                if y + 1 < height {
-                    let dn = idx + width;
-                    m = m.max(rec[dn]);
-                    if x > 0 {
-                        m = m.max(rec[dn - 1]);
-                    }
-                    if x + 1 < width {
-                        m = m.max(rec[dn + 1]);
-                    }
-                }
-                let nv = m.min(mask[idx]);
-                if nv > rec[idx] + 1e-12 {
-                    rec[idx] = nv;
-                    changed = true;
+                    m = m.max(rec[up + 1]);
                 }
             }
+            let nv = m.min(mask[idx]);
+            if nv > rec[idx] {
+                rec[idx] = nv;
+            }
         }
-        if !changed {
+    }
+
+    // Pass 2: backward raster scan over N- (E, SW, S, SE) + seed FIFO queue
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut in_queue = vec![false; n];
+    for y in (0..height).rev() {
+        let row = y * width;
+        for x in (0..width).rev() {
+            let idx = row + x;
+            let mut m = rec[idx];
+            if x + 1 < width {
+                m = m.max(rec[idx + 1]);
+            }
+            if y + 1 < height {
+                let dn = idx + width;
+                m = m.max(rec[dn]);
+                if x > 0 {
+                    m = m.max(rec[dn - 1]);
+                }
+                if x + 1 < width {
+                    m = m.max(rec[dn + 1]);
+                }
+            }
+            let nv = m.min(mask[idx]);
+            if nv > rec[idx] {
+                rec[idx] = nv;
+            }
+
+            let cur = rec[idx];
+            let mut needs_prop = false;
+            if x + 1 < width {
+                let q = idx + 1;
+                if rec[q] + EPS < cur && rec[q] + EPS < mask[q] {
+                    needs_prop = true;
+                }
+            }
+            if !needs_prop && y + 1 < height {
+                let dn = idx + width;
+                let center_needs = rec[dn] + EPS < cur && rec[dn] + EPS < mask[dn];
+                let left_needs =
+                    x > 0 && rec[dn - 1] + EPS < cur && rec[dn - 1] + EPS < mask[dn - 1];
+                let right_needs =
+                    x + 1 < width && rec[dn + 1] + EPS < cur && rec[dn + 1] + EPS < mask[dn + 1];
+                if center_needs || left_needs || right_needs {
+                    needs_prop = true;
+                }
+            }
+            if needs_prop && !in_queue[idx] {
+                in_queue[idx] = true;
+                queue.push_back(idx);
+            }
+        }
+    }
+
+    // Pass 3: exact 8-connected FIFO propagation
+    let max_pops = n.saturating_mul(64);
+    let mut pops = 0usize;
+    while let Some(p) = queue.pop_front() {
+        in_queue[p] = false;
+        pops += 1;
+        if pops > max_pops {
             break;
+        }
+        let rp = rec[p];
+        let px = p % width;
+        let py = p / width;
+        let y0 = py.saturating_sub(1);
+        let y1 = (py + 1).min(height - 1);
+        let x0 = px.saturating_sub(1);
+        let x1 = (px + 1).min(width - 1);
+        for ny in y0..=y1 {
+            let nrow = ny * width;
+            for nx in x0..=x1 {
+                let q = nrow + nx;
+                if q == p {
+                    continue;
+                }
+                if rec[q] + EPS < rp && rec[q] + EPS < mask[q] {
+                    let nv = rp.min(mask[q]);
+                    if nv > rec[q] + EPS {
+                        rec[q] = nv;
+                        if !in_queue[q] {
+                            in_queue[q] = true;
+                            queue.push_back(q);
+                        }
+                    }
+                }
+            }
         }
     }
     rec
@@ -2541,57 +2604,108 @@ impl Default for NucleiWatershedParams {
     }
 }
 
+#[inline]
+fn quantile_from_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let pos = (p / 100.0).clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
+    let lo = det_floor(pos) as usize;
+    let hi = det_ceil(pos) as usize;
+    let frac = pos - (lo as f64);
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+/// Estimate background noise sigma from the lower intensity half while guarding against
+/// 8-bit integer quantization collapse (`p50 == p25 == p10`).
+#[inline]
+fn robust_bg_sigma(p10: f64, p25: f64, p50: f64, total_span: f64) -> f64 {
+    let mut s = (1.4826 * (p50 - p25).max(0.0)).max(0.78 * (p50 - p10).max(0.0));
+    if total_span >= 16.0 {
+        s = s.max(1.0);
+    } else {
+        s = s.max(1e-3 * total_span).max(1e-6);
+    }
+    s
+}
+
+/// Detect pure background / blank fluorescence fields (symmetric camera noise or smooth
+/// flat-field shading with no upper-tail biological signal).
+fn is_blank_fluorescence_field(sorted: &[f64]) -> bool {
+    if sorted.len() < 64 {
+        return false;
+    }
+    let gmin = sorted[0];
+    let gmax = sorted[sorted.len() - 1];
+    if gmax <= gmin {
+        return true;
+    }
+    let p10 = quantile_from_sorted(sorted, 10.0);
+    let p25 = quantile_from_sorted(sorted, 25.0);
+    let p50 = quantile_from_sorted(sorted, 50.0);
+    let p999 = quantile_from_sorted(sorted, 99.9);
+    let lower_sigma = robust_bg_sigma(p10, p25, p50, gmax - gmin);
+    let upper_asym = (p999 - p50) / (p50 - p10).max(1e-6);
+    let snr_999 = (p999 - p50) / lower_sigma;
+    let snr_max = (gmax - p50) / lower_sigma;
+    snr_999 < 4.5 && upper_asym < 2.2 && snr_max < 8.0
+}
+
+/// Compute a sparse-safe upper clamp for hyper-bright fluorescence debris outliers
+/// (`< 1%` saturated dust specks/blobs) without clipping genuine sparse nuclei (`1–7` cells).
+fn compute_safe_debris_cap(sorted: &[f64]) -> Option<f64> {
+    if sorted.len() < 16 {
+        return None;
+    }
+    let min_val = sorted[0];
+    let max_val = sorted[sorted.len() - 1];
+    let p10 = quantile_from_sorted(sorted, 10.0);
+    let p25 = quantile_from_sorted(sorted, 25.0);
+    let p50 = quantile_from_sorted(sorted, 50.0);
+    let p95 = quantile_from_sorted(sorted, 95.0);
+    let p98 = quantile_from_sorted(sorted, 98.0);
+    let p99 = quantile_from_sorted(sorted, 99.0);
+    let p995 = quantile_from_sorted(sorted, 99.5);
+
+    let bg_sigma = robust_bg_sigma(p10, p25, p50, max_val - min_val);
+    let signal_floor = (5.0 * bg_sigma).max(1e-6);
+    let d95 = p95 - p50;
+    let d98 = p98 - p50;
+    let d99 = p99 - p50;
+    let d995 = p995 - p50;
+    let dmax = max_val - p50;
+
+    let mut cap: Option<f64> = None;
+    // Sparse (< 0.5%) hyper-bright speck: require p98 is already genuine foreground.
+    if d98 > signal_floor
+        && d995 > signal_floor
+        && dmax > 1.5 * d995
+        && (max_val - p995) > 6.0 * bg_sigma
+    {
+        cap = Some(p995);
+    }
+    // Larger (0.5%–1.0%) saturated debris blob: require p95 and p99 are genuine foreground.
+    if d95 > signal_floor && d99 > signal_floor && d995 > 1.5 * d99 {
+        cap = Some(match cap {
+            Some(c) => c.min(p99),
+            None => p99,
+        });
+    }
+    cap
+}
+
 /// Compute an auto-threshold guarded against extreme sparse bright debris outliers
 /// (e.g., hyper-bright fluorescence dust specks occupying `< 1%` of pixels).
 ///
 /// Never mutates `image`; only allocates a temporary clamped copy for threshold
-/// estimation when an extreme upper-tail spike is detected above genuine foreground:
-/// 1. Sparse `< 0.5%` bright speck: `p99.5` is already signal (`d995 > max(4 * bg_sigma, 1e-6)`)
-///    and `max` exceeds `1.5x` the `p99.5` contrast above `p50` -> clamp copy at `p99.5`.
-/// 2. Saturated `0.5%–1.0%` debris blob: `p95` is already signal (`d95 > max(4 * bg_sigma, 1e-6)`)
-///    and `p99.5` contrast jumps `> 1.5x` above `p99` contrast -> clamp copy at `p99`.
+/// estimation when an extreme upper-tail spike is detected above genuine foreground.
 fn robust_auto_threshold(image: &[f64], method: ThresholdMethod) -> EngineResult<f64> {
     let mut sorted: Vec<f64> = image.iter().copied().filter(|v| v.is_finite()).collect();
     if sorted.len() < 16 {
         return auto_threshold(image, method);
     }
     sorted.sort_by(|a, b| a.total_cmp(b));
-    let quantile = |p: f64| -> f64 {
-        let pos = (p / 100.0) * ((sorted.len() - 1) as f64);
-        let lo = det_floor(pos) as usize;
-        let hi = det_ceil(pos) as usize;
-        let frac = pos - (lo as f64);
-        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-    };
-
-    let p25 = quantile(25.0);
-    let p50 = quantile(50.0);
-    let p95 = quantile(95.0);
-    let p99 = quantile(99.0);
-    let p995 = quantile(99.5);
-    let max_val = sorted[sorted.len() - 1];
-
-    // Estimate background noise scale solely from the lower half so high cell
-    // confluency never inflates `bg_sigma`.
-    let bg_sigma = 1.4826 * (p50 - p25).max(0.0);
-    let signal_floor = (4.0 * bg_sigma).max(1e-6);
-    let d95 = p95 - p50;
-    let d99 = p99 - p50;
-    let d995 = p995 - p50;
-    let dmax = max_val - p50;
-
-    let mut cap: Option<f64> = None;
-    if d995 > signal_floor && dmax > 1.5 * d995 && (max_val - p995) > 6.0 * bg_sigma {
-        cap = Some(p995);
-    }
-    if d95 > signal_floor && d99 > 0.0 && d995 > 1.5 * d99 {
-        cap = Some(match cap {
-            Some(c) => c.min(p99),
-            None => p99,
-        });
-    }
-
-    match cap {
+    match compute_safe_debris_cap(&sorted) {
         Some(hi) => {
             let clamped: Vec<f64> = image
                 .iter()
@@ -2601,6 +2715,369 @@ fn robust_auto_threshold(image: &[f64], method: ThresholdMethod) -> EngineResult
         }
         None => auto_threshold(image, method),
     }
+}
+
+/// Exact `O(W * H)` separable 2D rectangular sliding-window minimum or maximum (`2*rad+1` square).
+fn sliding_extrema_2d(
+    src: &[f64],
+    width: usize,
+    height: usize,
+    rad: usize,
+    is_max: bool,
+) -> Vec<f64> {
+    let n = width * height;
+    if n == 0 || rad == 0 {
+        return src.to_vec();
+    }
+    let mut tmp = vec![0.0_f64; n];
+    let mut dq: VecDeque<usize> = VecDeque::with_capacity(2 * rad + 2);
+
+    for y in 0..height {
+        let row = y * width;
+        dq.clear();
+        let init_end = rad.min(width - 1);
+        for x in 0..=init_end {
+            let v = src[row + x];
+            while let Some(&back) = dq.back() {
+                let b = src[row + back];
+                if (is_max && b <= v) || (!is_max && b >= v) {
+                    dq.pop_back();
+                } else {
+                    break;
+                }
+            }
+            dq.push_back(x);
+        }
+        for x in 0..width {
+            let add_x = x + rad;
+            if add_x > init_end && add_x < width {
+                let v = src[row + add_x];
+                while let Some(&back) = dq.back() {
+                    let b = src[row + back];
+                    if (is_max && b <= v) || (!is_max && b >= v) {
+                        dq.pop_back();
+                    } else {
+                        break;
+                    }
+                }
+                dq.push_back(add_x);
+            }
+            let min_x = x.saturating_sub(rad);
+            while let Some(&front) = dq.front() {
+                if front < min_x {
+                    dq.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if let Some(&front) = dq.front() {
+                tmp[row + x] = src[row + front];
+            }
+        }
+    }
+
+    let mut out = vec![0.0_f64; n];
+    for x in 0..width {
+        dq.clear();
+        let init_end = rad.min(height - 1);
+        for y in 0..=init_end {
+            let v = tmp[y * width + x];
+            while let Some(&back) = dq.back() {
+                let b = tmp[back * width + x];
+                if (is_max && b <= v) || (!is_max && b >= v) {
+                    dq.pop_back();
+                } else {
+                    break;
+                }
+            }
+            dq.push_back(y);
+        }
+        for y in 0..height {
+            let add_y = y + rad;
+            if add_y > init_end && add_y < height {
+                let v = tmp[add_y * width + x];
+                while let Some(&back) = dq.back() {
+                    let b = tmp[back * width + x];
+                    if (is_max && b <= v) || (!is_max && b >= v) {
+                        dq.pop_back();
+                    } else {
+                        break;
+                    }
+                }
+                dq.push_back(add_y);
+            }
+            let min_y = y.saturating_sub(rad);
+            while let Some(&front) = dq.front() {
+                if front < min_y {
+                    dq.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if let Some(&front) = dq.front() {
+                out[y * width + x] = tmp[front * width + x];
+            }
+        }
+    }
+    out
+}
+
+/// Detect strong spatial background non-uniformity (e.g. uneven illumination or cytoplasmic
+/// autofluorescence halos) on a 6×6 tile grid and flatten via fast 2×-downsampled `O(W * H)`
+/// morphological white top-hat. Leaves uniform-background images untouched.
+fn maybe_flatten_uneven_background(
+    image: &[f64],
+    width: usize,
+    height: usize,
+    sorted_full: &[f64],
+) -> Option<Vec<f64>> {
+    if width < 64 || height < 64 || sorted_full.len() < 64 {
+        return None;
+    }
+    let p10 = quantile_from_sorted(sorted_full, 10.0);
+    let p99 = quantile_from_sorted(sorted_full, 99.0);
+    let dyn_span = (p99 - p10).max(1.0);
+
+    let gh = (height / 6).max(1);
+    let gw = (width / 6).max(1);
+    let mut tile_min = f64::INFINITY;
+    let mut tile_max = f64::NEG_INFINITY;
+    let mut patch = Vec::with_capacity(gh * gw);
+    for ty in 0..6 {
+        let y0 = ty * gh;
+        let y1 = ((ty + 1) * gh).min(height);
+        for tx in 0..6 {
+            let x0 = tx * gw;
+            let x1 = ((tx + 1) * gw).min(width);
+            patch.clear();
+            for y in y0..y1 {
+                let row = y * width;
+                for x in x0..x1 {
+                    let v = image[row + x];
+                    if v.is_finite() {
+                        patch.push(v);
+                    }
+                }
+            }
+            if !patch.is_empty() {
+                patch.sort_by(|a, b| a.total_cmp(b));
+                let tp15 = quantile_from_sorted(&patch, 15.0);
+                if tp15 < tile_min {
+                    tile_min = tp15;
+                }
+                if tp15 > tile_max {
+                    tile_max = tp15;
+                }
+            }
+        }
+    }
+    if !tile_min.is_finite() || !tile_max.is_finite() {
+        return None;
+    }
+    let bg_nu = (tile_max - tile_min) / dyn_span;
+    if bg_nu < 0.22 {
+        return None;
+    }
+
+    // 2× downsampled separable grey opening (radius = 10 -> 20 px full-res) + smooth Gaussian
+    let sw = width.div_ceil(2);
+    let sh = height.div_ceil(2);
+    let mut small = vec![0.0_f64; sw * sh];
+    for sy in 0..sh {
+        let y = (sy * 2).min(height - 1);
+        for sx in 0..sw {
+            let x = (sx * 2).min(width - 1);
+            let v = image[y * width + x];
+            small[sy * sw + sx] = if v.is_finite() { v } else { 0.0 };
+        }
+    }
+    let rad = 10usize.min(sw.min(sh) / 3).max(4);
+    let eroded = sliding_extrema_2d(&small, sw, sh, rad, false);
+    let opened = sliding_extrema_2d(&eroded, sw, sh, rad, true);
+    let k_bg = gaussian_kernel_1d((rad as f64) * 0.5);
+    let bg_s = convolve_separable_2d(&opened, sw, sh, &k_bg, &k_bg);
+
+    // Bilinear upsample back to (width, height) and subtract
+    let scale_x = if width > 1 {
+        ((sw - 1) as f64) / ((width - 1) as f64)
+    } else {
+        0.0
+    };
+    let scale_y = if height > 1 {
+        ((sh - 1) as f64) / ((height - 1) as f64)
+    } else {
+        0.0
+    };
+    let mut out = vec![0.0_f64; width * height];
+    for y in 0..height {
+        let fy = (y as f64) * scale_y;
+        let y0 = (det_floor(fy) as usize).min(sh - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = fy - (y0 as f64);
+        let row_out = y * width;
+        let row0 = y0 * sw;
+        let row1 = y1 * sw;
+        for x in 0..width {
+            let fx = (x as f64) * scale_x;
+            let x0 = (det_floor(fx) as usize).min(sw - 1);
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = fx - (x0 as f64);
+            let bg_val = (bg_s[row0 + x0] * (1.0 - wx) + bg_s[row0 + x1] * wx) * (1.0 - wy)
+                + (bg_s[row1 + x0] * (1.0 - wx) + bg_s[row1 + x1] * wx) * wy;
+            let raw = image[row_out + x];
+            out[row_out + x] = if raw.is_finite() {
+                (raw - bg_val).max(0.0)
+            } else {
+                0.0
+            };
+        }
+    }
+    Some(out)
+}
+
+/// Fast 512-bin histogram-accelerated Li minimum cross-entropy threshold with an explicit
+/// positive pedestal offset `pedestal` above `base` (stabilizes zero-pedestal 8-bit images).
+fn threshold_li_with_pedestal(values: &[f64], base: f64, pedestal: f64) -> Option<f64> {
+    const BINS: usize = 512;
+    let mut max_s = 0.0_f64;
+    let mut count = 0usize;
+    for &v in values {
+        if v.is_finite() {
+            let s = (v - base).max(0.0);
+            if s > max_s {
+                max_s = s;
+            }
+            count += 1;
+        }
+    }
+    if count == 0 || max_s <= 0.0 {
+        return None;
+    }
+    let mut hist = [0.0_f64; BINS];
+    let inv_span = (BINS as f64) / max_s;
+    let mut total_sum = 0.0;
+    for &v in values {
+        if v.is_finite() {
+            let s = (v - base).max(0.0);
+            let idx = (det_floor(s * inv_span) as usize).min(BINS - 1);
+            hist[idx] += 1.0;
+            total_sum += s + pedestal;
+        }
+    }
+    let bin_w = max_s / (BINS as f64);
+    let mut centers = [0.0_f64; BINS];
+    for (i, c) in centers.iter_mut().enumerate() {
+        *c = pedestal + ((i as f64) + 0.5) * bin_w;
+    }
+
+    let mut t = total_sum / (count as f64);
+    let tol = 1e-4 * max_s;
+    let min_sep = (1e-12 * max_s).max(1e-15);
+    for _ in 0..100 {
+        let mut s_bg = 0.0;
+        let mut n_bg = 0.0;
+        let mut s_fg = 0.0;
+        let mut n_fg = 0.0;
+        for i in 0..BINS {
+            let c = hist[i];
+            if c == 0.0 {
+                continue;
+            }
+            let x = centers[i];
+            if x <= t {
+                s_bg += c * x;
+                n_bg += c;
+            } else {
+                s_fg += c * x;
+                n_fg += c;
+            }
+        }
+        if n_bg <= 0.0 || n_fg <= 0.0 {
+            break;
+        }
+        let mu_bg = s_bg / n_bg;
+        let mu_fg = s_fg / n_fg;
+        if mu_fg <= mu_bg + min_sep {
+            break;
+        }
+        let next_t = (mu_fg - mu_bg) / (det_ln(mu_fg) - det_ln(mu_bg));
+        if det_fabs(next_t - t) <= tol {
+            t = next_t;
+            break;
+        }
+        t = next_t;
+    }
+    Some(base + (t - pedestal))
+}
+
+/// 4-connected interior binary hole-filling via border flood-fill (`O(W * H)`).
+fn fill_holes_2d(mask: &[bool], width: usize, height: usize) -> Vec<bool> {
+    let n = width * height;
+    if width < 3 || height < 3 || mask.len() != n {
+        return mask.to_vec();
+    }
+    let mut outside = vec![false; n];
+    let mut queue = VecDeque::new();
+
+    for x in 0..width {
+        let top = x;
+        if !mask[top] && !outside[top] {
+            outside[top] = true;
+            queue.push_back(top);
+        }
+        let bot = (height - 1) * width + x;
+        if !mask[bot] && !outside[bot] {
+            outside[bot] = true;
+            queue.push_back(bot);
+        }
+    }
+    for y in 1..height.saturating_sub(1) {
+        let left = y * width;
+        if !mask[left] && !outside[left] {
+            outside[left] = true;
+            queue.push_back(left);
+        }
+        let right = left + width - 1;
+        if !mask[right] && !outside[right] {
+            outside[right] = true;
+            queue.push_back(right);
+        }
+    }
+
+    while let Some(cur) = queue.pop_front() {
+        let cx = cur % width;
+        let cy = cur / width;
+        if cx > 0 {
+            let ni = cur - 1;
+            if !mask[ni] && !outside[ni] {
+                outside[ni] = true;
+                queue.push_back(ni);
+            }
+        }
+        if cx + 1 < width {
+            let ni = cur + 1;
+            if !mask[ni] && !outside[ni] {
+                outside[ni] = true;
+                queue.push_back(ni);
+            }
+        }
+        if cy > 0 {
+            let ni = cur - width;
+            if !mask[ni] && !outside[ni] {
+                outside[ni] = true;
+                queue.push_back(ni);
+            }
+        }
+        if cy + 1 < height {
+            let ni = cur + width;
+            if !mask[ni] && !outside[ni] {
+                outside[ni] = true;
+                queue.push_back(ni);
+            }
+        }
+    }
+
+    (0..n).map(|i| mask[i] || !outside[i]).collect()
 }
 
 /// Output of 8-connected magic-wand flood-fill region growing with Moore-neighbor outer contour.
@@ -2770,34 +3247,273 @@ pub fn magic_wand_flood_fill(
 }
 
 /// Complete H-maxima distance-transform watershed nuclear segmentation returning `(labels, object_count)`.
+///
+/// When called with default automatic parameters (`manual_threshold: None`, `ThresholdMethod::Otsu`,
+/// `h_maxima_h == 1.5`, `edt_smooth_sigma == 1.0`), activates adaptive fluorescence hardening:
+/// - Blank / background-only field rejection (avoids thresholding camera noise on empty wells)
+/// - Conditional 2×-downsampled morphological white top-hat when background varies strongly spatially
+/// - Sparse-safe hyper-bright debris capping + skewness-adaptive Otsu / pedestal-Li thresholding
+///   with background-flood protection
+/// - 4-connected interior hole filling + scale-adaptive EDT smoothing & H-maxima prominence
+///   with log-compressed intensity modulation and isolated-component peak fallback
+///
+/// Explicit `manual_threshold`, non-Otsu `threshold_method`, or custom `h_maxima_h` /
+/// `edt_smooth_sigma` values are strictly honored.
 pub fn segment_nuclei_watershed(
     image: &[f64],
     width: usize,
     height: usize,
     params: &NucleiWatershedParams,
 ) -> EngineResult<(Vec<u32>, u32)> {
-    if width == 0 || height == 0 || width.checked_mul(height) != Some(image.len()) {
+    let Some(n) = width.checked_mul(height) else {
+        return Err(EngineError::DimensionMismatch {
+            expected: format!("{}x{} (overflow)", width, height),
+            actual: image.len().to_string(),
+        });
+    };
+    if width == 0 || height == 0 || image.len() != n {
         return Err(EngineError::DimensionMismatch {
             expected: format!("{}x{}", width, height),
             actual: image.len().to_string(),
         });
     }
-    let thresh = match params.manual_threshold {
-        Some(t) => t,
-        None => robust_auto_threshold(image, params.threshold_method)?,
-    };
-    let mask: Vec<bool> = image.iter().map(|&v| v > thresh).collect();
-    let dist = euclidean_distance_transform_2d(&mask, width, height);
-    let dist_smooth = if params.edt_smooth_sigma > 0.1 {
-        let k = gaussian_kernel_1d(params.edt_smooth_sigma);
-        convolve_separable_2d(&dist, width, height, &k, &k)
+
+    let default_params = NucleiWatershedParams::default();
+    let use_smart_auto_thresh =
+        params.manual_threshold.is_none() && params.threshold_method == ThresholdMethod::Otsu;
+    let use_adaptive_watershed = params.manual_threshold.is_none()
+        && det_fabs(params.h_maxima_h - default_params.h_maxima_h) < 1e-9
+        && det_fabs(params.edt_smooth_sigma - default_params.edt_smooth_sigma) < 1e-9;
+
+    let mut work_owned: Option<Vec<f64>> = None;
+    let mut work_cap_owned: Option<Vec<f64>> = None;
+
+    let thresh = if let Some(t) = params.manual_threshold {
+        t
+    } else if use_smart_auto_thresh {
+        let mut sorted_raw: Vec<f64> = image.iter().copied().filter(|v| v.is_finite()).collect();
+        if sorted_raw.is_empty() {
+            return Err(EngineError::EmptyData(
+                "cannot threshold empty or non-finite data".into(),
+            ));
+        }
+        sorted_raw.sort_by(|a, b| a.total_cmp(b));
+        if sorted_raw[0] >= sorted_raw[sorted_raw.len() - 1] {
+            return Err(EngineError::EmptyData(
+                "cannot threshold empty or constant data".into(),
+            ));
+        }
+        if is_blank_fluorescence_field(&sorted_raw) {
+            return Ok((vec![0u32; n], 0));
+        }
+
+        let bg_flat = if let Some(flat) =
+            maybe_flatten_uneven_background(image, width, height, &sorted_raw)
+        {
+            work_owned = Some(flat);
+            true
+        } else {
+            false
+        };
+        let work_slice: &[f64] = work_owned.as_deref().unwrap_or(image);
+
+        let mut sorted_work: Vec<f64> = if bg_flat {
+            let mut v: Vec<f64> = work_slice
+                .iter()
+                .copied()
+                .filter(|x| x.is_finite())
+                .collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            v
+        } else {
+            sorted_raw
+        };
+        if sorted_work.is_empty() || sorted_work[0] >= sorted_work[sorted_work.len() - 1] {
+            return Ok((vec![0u32; n], 0));
+        }
+
+        let cap = compute_safe_debris_cap(&sorted_work);
+        if let Some(hi) = cap {
+            work_cap_owned = Some(
+                work_slice
+                    .iter()
+                    .map(|&v| if v.is_finite() { v.min(hi) } else { v })
+                    .collect(),
+            );
+            for v in &mut sorted_work {
+                if *v > hi {
+                    *v = hi;
+                }
+            }
+        }
+        let work_cap_slice: &[f64] = work_cap_owned.as_deref().unwrap_or(work_slice);
+
+        let wmin = sorted_work[0];
+        let wmax = sorted_work[sorted_work.len() - 1];
+        let p10 = quantile_from_sorted(&sorted_work, 10.0);
+        let p25 = quantile_from_sorted(&sorted_work, 25.0);
+        let p50 = quantile_from_sorted(&sorted_work, 50.0);
+        let p99 = quantile_from_sorted(&sorted_work, 99.0);
+        let bg_sigma = robust_bg_sigma(p10, p25, p50, wmax - wmin);
+        let span = (p99 - p10).max(0.5 * (wmax - p10)).max(1e-6);
+        let ped = (0.15 * span).max(2.0 * bg_sigma);
+
+        let t_o = threshold_otsu(work_cap_slice)?;
+        let t_l = threshold_li_with_pedestal(work_cap_slice, p10, ped).unwrap_or(t_o);
+
+        let inv_n = 1.0 / (sorted_work.len() as f64);
+        let fg_o_cnt = sorted_work.partition_point(|&v| v <= t_o);
+        let fg_l_cnt = sorted_work.partition_point(|&v| v <= t_l);
+        let fg_o_len = sorted_work.len().saturating_sub(fg_o_cnt);
+        let fg_o = (fg_o_len as f64) * inv_n;
+        let fg_l = (sorted_work.len().saturating_sub(fg_l_cnt) as f64) * inv_n;
+        let flood_ratio = fg_l / fg_o.max(1e-5);
+
+        // Genuine high-DR dim-nuclei rescue: when linear Otsu only captures the brightest
+        // ~1% mitotic nuclei while Li sits cleanly (> 12 sigma) above background median and
+        // recovers a realistic (>= 2.5%, <= 25%) nuclear population without background flooding.
+        let clean_high_dr_rescue =
+            !bg_flat && t_l > p50 + 12.0 * bg_sigma && (0.025..=0.25).contains(&fg_l);
+        let mut w_li = if (fg_o < 0.015 || flood_ratio > 3.0) && !clean_high_dr_rescue {
+            0.0
+        } else if clean_high_dr_rescue && (fg_o < 0.015 || flood_ratio > 2.5) {
+            1.0
+        } else {
+            let fg_slice = &sorted_work[fg_o_cnt..];
+            let mut w = if fg_slice.len() >= 32 {
+                let fg_p50 = quantile_from_sorted(fg_slice, 50.0);
+                let fg_p95 = quantile_from_sorted(fg_slice, 95.0);
+                let skew = (fg_p95 - t_o) / (fg_p50 - t_o).max(1e-6);
+                ((skew - 1.3) / 1.5).clamp(0.60, 1.0)
+            } else {
+                0.60
+            };
+            if flood_ratio > 2.0 && !clean_high_dr_rescue {
+                w *= ((3.0 - flood_ratio) / 1.0).max(0.0);
+            }
+            if bg_flat {
+                w = w.min(0.40);
+            }
+            w
+        };
+        if !w_li.is_finite() {
+            w_li = 0.0;
+        }
+        w_li * t_l + (1.0 - w_li) * t_o
     } else {
-        dist
+        robust_auto_threshold(image, params.threshold_method)?
     };
-    let seeds_mask = h_maxima_2d(&dist_smooth, width, height, params.h_maxima_h);
-    let (markers, _) = connected_components_2d(&seeds_mask, width, height);
-    let neg_dist: Vec<f64> = dist_smooth.iter().map(|&d| -d).collect();
-    let raw_labels = watershed_2d(&neg_dist, &markers, &mask, width, height);
+
+    let work_slice: &[f64] = work_owned.as_deref().unwrap_or(image);
+    let raw_mask: Vec<bool> = work_slice
+        .iter()
+        .map(|&v| v.is_finite() && v > thresh)
+        .collect();
+    if !raw_mask.iter().any(|&m| m) {
+        return Ok((vec![0u32; n], 0));
+    }
+
+    let mask = if use_adaptive_watershed {
+        fill_holes_2d(&raw_mask, width, height)
+    } else {
+        raw_mask
+    };
+
+    let dist = euclidean_distance_transform_2d(&mask, width, height);
+
+    let (surface, h_eff) = if use_adaptive_watershed {
+        let mut dist_fg: Vec<f64> = (0..n).filter(|&i| mask[i]).map(|i| dist[i]).collect();
+        dist_fg.sort_by(|a, b| a.total_cmp(b));
+        let char_r = (2.0 * quantile_from_sorted(&dist_fg, 75.0)).clamp(2.0, 40.0);
+        let sigma = (0.07 * char_r).clamp(0.4, 2.5);
+        let h_base = (0.075 * char_r).clamp(0.35, 3.0);
+
+        let k_edt = gaussian_kernel_1d(sigma);
+        let dist_smooth = convolve_separable_2d(&dist, width, height, &k_edt, &k_edt);
+
+        // Log-compressed intensity modulation deepens valleys between touching fluorescent nuclei
+        // while remaining a no-op on flat uniform synthetic masks (`ip95 <= ip10 + 1e-6`).
+        let work_cap_slice: &[f64] = work_cap_owned.as_deref().unwrap_or(work_slice);
+        let mut fg_int: Vec<f64> = (0..n)
+            .filter(|&i| mask[i] && work_cap_slice[i].is_finite())
+            .map(|i| work_cap_slice[i])
+            .collect();
+        fg_int.sort_by(|a, b| a.total_cmp(b));
+        let ip10 = quantile_from_sorted(&fg_int, 10.0);
+        let ip95 = quantile_from_sorted(&fg_int, 95.0);
+        let ispan = ip95 - ip10;
+
+        if ispan > 1e-6 {
+            let ibeta = 0.55_f64;
+            let inv_ln6 = 1.0 / det_ln(6.0);
+            let mut inorm = vec![0.0_f64; n];
+            for i in 0..n {
+                let v = work_cap_slice[i];
+                if v.is_finite() {
+                    let u = ((v - ip10) / ispan).clamp(0.0, 1.0);
+                    inorm[i] = det_ln(1.0 + 5.0 * u) * inv_ln6;
+                }
+            }
+            let k_int = gaussian_kernel_1d(sigma.max(0.7));
+            let inorm_s = convolve_separable_2d(&inorm, width, height, &k_int, &k_int);
+            let mut surf = vec![0.0_f64; n];
+            for i in 0..n {
+                surf[i] = dist_smooth[i] * (1.0 + ibeta * inorm_s[i]);
+            }
+            (surf, h_base * (1.0 + 0.35 * ibeta))
+        } else {
+            (dist_smooth, h_base)
+        }
+    } else {
+        let dist_smooth = if params.edt_smooth_sigma > 0.1 {
+            let k = gaussian_kernel_1d(params.edt_smooth_sigma);
+            convolve_separable_2d(&dist, width, height, &k, &k)
+        } else {
+            dist
+        };
+        (dist_smooth, params.h_maxima_h)
+    };
+
+    let mut seeds_mask = h_maxima_2d(&surface, width, height, h_eff);
+    if use_adaptive_watershed {
+        for i in 0..n {
+            if !mask[i] {
+                seeds_mask[i] = false;
+            }
+        }
+    }
+    let (mut markers, mut next_m) = connected_components_2d(&seeds_mask, width, height);
+
+    // Guarantee every isolated foreground component with area >= min_area_px receives at least
+    // one peak marker so tiny nuclei with peak EDT < h_eff are never silently dropped.
+    if use_adaptive_watershed {
+        let (cc_labels, cc_count) = connected_components_2d(&mask, width, height);
+        let cc_n = cc_count as usize;
+        let mut cc_has_seed = vec![false; cc_n + 1];
+        let mut cc_area = vec![0usize; cc_n + 1];
+        let mut cc_peak: Vec<(usize, f64)> = vec![(usize::MAX, f64::NEG_INFINITY); cc_n + 1];
+        for i in 0..n {
+            let c = cc_labels[i] as usize;
+            if c > 0 {
+                cc_area[c] += 1;
+                if markers[i] > 0 {
+                    cc_has_seed[c] = true;
+                }
+                if surface[i] > cc_peak[c].1 {
+                    cc_peak[c] = (i, surface[i]);
+                }
+            }
+        }
+        for c in 1..=cc_n {
+            if !cc_has_seed[c] && cc_area[c] >= params.min_area_px && cc_peak[c].0 != usize::MAX {
+                next_m += 1;
+                markers[cc_peak[c].0] = next_m;
+            }
+        }
+    }
+
+    let neg_surface: Vec<f64> = surface.iter().map(|&d| -d).collect();
+    let raw_labels = watershed_2d(&neg_surface, &markers, &mask, width, height);
 
     // Filter tiny objects and compact label IDs to 1..=K
     let mut areas: BTreeMap<u32, usize> = BTreeMap::new();

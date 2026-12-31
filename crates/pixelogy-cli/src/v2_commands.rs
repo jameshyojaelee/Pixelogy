@@ -14,7 +14,7 @@ use crate::quantify::{
 use clap::{Subcommand, ValueEnum};
 use pixelogy_codecs::encode_tiff_f32;
 use pixelogy_codecs::tiff_io::{encode_tiff_pages, TiffWritePage, COMPRESSION_NONE};
-use pixelogy_codecs::types::{DecodedImage, ImagePlane};
+use pixelogy_codecs::types::{DecodedImage, ImagePlane, PixelBuffer};
 use pixelogy_engine::biophysics::{
     analyze_flim_phasor, analyze_smlm_dbscan, compute_smlm_frc, fit_flim_decay, FlimDecayParams,
     FlimPhasorParams, SmlmDbscanParams, SmlmFrcParams, SmlmLocalization,
@@ -50,7 +50,7 @@ use pixelogy_engine::molbio::{
     analyze_2d_page_dige, analyze_cytokine_array, analyze_emsa, analyze_tlc_plate,
     CytokineArrayParams, DigeParams, EmsaParams, TlcParams,
 };
-use pixelogy_engine::objects3d::{segment_and_measure_3d, Objects3dParams};
+use pixelogy_engine::objects3d::{hash_u32_labels_sha256, segment_and_measure_3d, Objects3dParams};
 use pixelogy_engine::onnx::{
     constant_time_eq, run_boundary_watershed_2d_onnx, run_image_to_image_2d_onnx,
     run_instanseg_2d_onnx, run_microsam_onnx, run_onnx_f32_nchw, run_onnx_segmentation_from_bytes,
@@ -712,6 +712,55 @@ fn extract_plane0_f32(img: &DecodedImage) -> Result<(usize, usize, Vec<f32>), Cl
     Ok((w, h, g.into_iter().map(|v| v as f32).collect()))
 }
 
+fn extract_z_volume_f64_direct(
+    img: &DecodedImage,
+    channel: usize,
+    t: usize,
+) -> Result<(usize, usize, usize, Vec<f64>), CliError> {
+    let mut slices: Vec<&ImagePlane> = img
+        .planes
+        .iter()
+        .filter(|p| p.c == channel && p.t == t)
+        .collect();
+    if slices.is_empty() {
+        slices = img.planes.iter().filter(|p| p.t == 0).collect();
+    }
+    if slices.is_empty() {
+        return Err(CliError::FormatOrIo(
+            "Decoded image has zero planes for 3D volume extraction".to_string(),
+        ));
+    }
+    slices.sort_by_key(|p| p.z);
+    let w = slices[0].width as usize;
+    let h = slices[0].height as usize;
+    let d = slices.len();
+    let mut vol = Vec::with_capacity(w * h * d);
+    for pl in slices {
+        if pl.width as usize != w || pl.height as usize != h {
+            return Err(CliError::UsageOrSchema(format!(
+                "Mismatched slice dimensions in 3D stack: expected {w}x{h}, got {}x{}",
+                pl.width, pl.height
+            )));
+        }
+        if pl.samples_per_pixel <= 1 {
+            match &pl.pixels {
+                PixelBuffer::U8(v) => vol.extend(v.iter().map(|&x| f64::from(x))),
+                PixelBuffer::U16(v) => vol.extend(v.iter().map(|&x| f64::from(x))),
+                PixelBuffer::I16(v) => vol.extend(v.iter().map(|&x| f64::from(x))),
+                PixelBuffer::F32(v) => vol.extend(v.iter().map(|&x| f64::from(x))),
+            }
+        } else {
+            vol.extend(plane_to_grayscale_f64(
+                &pl.pixels,
+                w,
+                h,
+                pl.samples_per_pixel,
+            ));
+        }
+    }
+    Ok((w, h, d, vol))
+}
+
 fn extract_z_volume_f64(
     img: &DecodedImage,
     channel: usize,
@@ -1340,14 +1389,15 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
 
         V2AssayCommand::Objects3d { input, params } => {
             let (img, _, prov, _) = load_input_image(&input)?;
-            let (w, h, d, vol) = extract_z_volume_f64(&img, 0, 0)?;
+            let cal_um = valid_physical_calibration_um(&img.calibration);
+            let (w, h, d, vol) = extract_z_volume_f64_direct(&img, 0, 0)?;
+            drop(img);
             let explicit_voxel_um = params.as_deref().is_some_and(|raw| {
                 serde_json::from_str::<serde_json::Value>(raw)
                     .ok()
                     .and_then(|v| v.get("voxel_size_um").cloned())
                     .is_some()
             });
-            let cal_um = valid_physical_calibration_um(&img.calibration);
             let is_calibrated = explicit_voxel_um || cal_um.is_some();
             let mut p: Objects3dParams = parse_json_arg_or_default(params.as_deref())?;
             if !explicit_voxel_um {
@@ -1358,7 +1408,8 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                 }
             }
             let res = segment_and_measure_3d(&vol, w, h, d, &p)?;
-            let labels_sha256 = u32_slice_sha256(&res.labels);
+            drop(vol);
+            let labels_sha256 = hash_u32_labels_sha256(&res.labels);
             let mut objects_json = serde_json::to_value(&res.objects)?;
             if !is_calibrated {
                 nullify_uncalibrated_physical_fields(&mut objects_json);
