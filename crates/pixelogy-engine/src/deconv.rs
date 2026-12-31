@@ -1,8 +1,10 @@
 //! Pure-Rust, `libm`-deterministic 2D & 3D Richardson–Lucy Deconvolution Engine.
 //!
 //! Features:
-//! - Deterministic 1D / 2D / 3D FFT (precomputed `libm` twiddle radix-2 + Bluestein arbitrary-length)
-//!   guaranteeing 0-bit drift between native and `wasm32-unknown-unknown`.
+//! - Deterministic 1D / 2D / 3D FFT (precomputed `libm` twiddle mixed-radix `{2, 3, 4, 5}`
+//!   Stockham auto-sort FFT + Bluestein arbitrary-length fallback + real-input Hermitian
+//!   `r2c`/`c2r` 3D convolution engine) guaranteeing 0-bit drift between native and
+//!   `wasm32-unknown-unknown`.
 //! - Analytical 2D & 3D Gaussian PSF generators.
 //! - Analytical 3D Gibson–Lanni scalar optical diffraction PSF generator (NA, emission wavelength,
 //!   immersion/coverslip/specimen refractive indices, fluorophore depth, anisotropic voxel pitch)
@@ -13,6 +15,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -20,17 +23,45 @@ use crate::error::{EngineError, EngineResult};
 use crate::math::{det_cos, det_exp, det_fabs, det_sin, det_sqrt, NeumaierSum, PI, TAU};
 
 // ---------------------------------------------------------------------------
-// 1. Deterministic `libm` 1D / 2D / 3D FFT (Radix-2 + Bluestein)
+// 1. Deterministic `libm` 1D / 2D / 3D FFT (Mixed-Radix {2,3,4,5} + Bluestein + R2C/C2R)
 // ---------------------------------------------------------------------------
 
 const MAX_PSF_AXIS: usize = 513;
 const MAX_PSF_VOXELS: usize = 16_777_216;
 const MAX_FFT_VOXELS: usize = 134_217_728;
 const FFT_TILE: usize = 16;
+const BATCH_LANES: usize = 8;
 #[cfg(not(target_arch = "wasm32"))]
 const Z_TRANSPOSE_Y_SLAB: usize = 32;
 #[cfg(not(target_arch = "wasm32"))]
 const PARALLEL_MIN_VOXELS: usize = 32_768;
+
+/// Global optional override capping worker threads spawned by 3D deconvolution kernels.
+/// `0` denotes unset (fall back to `RAYON_NUM_THREADS` env var, then `available_parallelism().clamp(1, 16)`).
+static DECONV_MAX_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Configure an explicit thread cap for 3D deconvolution FFT and TV kernels.
+///
+/// Passing `Some(1)` enforces strictly single-threaded execution without requiring external CPU
+/// pinning (`taskset`). Passing `None` clears the override so `RAYON_NUM_THREADS` (or host
+/// parallelism clamped to `1..=16`) applies.
+pub fn set_deconv_max_threads(max_threads: Option<usize>) {
+    let val = match max_threads {
+        Some(n) => n.max(1),
+        None => 0,
+    };
+    DECONV_MAX_THREADS.store(val, Ordering::Relaxed);
+}
+
+/// Return the currently configured explicit thread cap for 3D deconvolution, or `None` if automatic.
+pub fn get_deconv_max_threads() -> Option<usize> {
+    let val = DECONV_MAX_THREADS.load(Ordering::Relaxed);
+    if val == 0 {
+        None
+    } else {
+        Some(val)
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
@@ -38,123 +69,1095 @@ fn worker_count_for_voxels(voxels: usize) -> usize {
     if voxels < PARALLEL_MIN_VOXELS {
         return 1;
     }
+    let explicit = DECONV_MAX_THREADS.load(Ordering::Relaxed);
+    if explicit > 0 {
+        return explicit.clamp(1, 64);
+    }
+    if let Ok(raw) = std::env::var("RAYON_NUM_THREADS") {
+        if let Ok(parsed) = raw.trim().parse::<usize>() {
+            if parsed > 0 {
+                return parsed.clamp(1, 64);
+            }
+        }
+    }
     std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 16))
         .unwrap_or(1)
 }
 
-struct Radix2Plan {
-    n: usize,
-    inverse: bool,
-    bitrev_pairs: Vec<(u32, u32)>,
-    stage_tw_re: Vec<f64>,
-    stage_tw_im: Vec<f64>,
+/// Return `true` iff `n >= 1` factors exclusively into primes `{2, 3, 5}`.
+#[inline]
+fn is_smooth_235(mut n: usize) -> bool {
+    if n == 0 {
+        return false;
+    }
+    while (n & 1) == 0 {
+        n >>= 1;
+    }
+    while n % 3 == 0 {
+        n /= 3;
+    }
+    while n % 5 == 0 {
+        n /= 5;
+    }
+    n == 1
 }
 
-impl Radix2Plan {
+/// Smallest `{2, 3, 5}`-smooth length `>= min_len` (optionally required to be even for R2C/C2R).
+fn next_smooth_235(min_len: usize, require_even: bool) -> Option<usize> {
+    if min_len <= 1 {
+        return Some(if require_even { 2 } else { 1 });
+    }
+    let mut best: Option<usize> = None;
+    let mut p5 = 1usize;
+    loop {
+        let mut p35 = p5;
+        loop {
+            let cand_opt = if p35 >= min_len {
+                Some(p35)
+            } else {
+                let q = min_len.div_ceil(p35);
+                q.checked_next_power_of_two()
+                    .and_then(|p2| p35.checked_mul(p2))
+            };
+            if let Some(mut cand) = cand_opt {
+                if require_even && (cand & 1) != 0 {
+                    cand = match cand.checked_mul(2) {
+                        Some(v) => v,
+                        None => {
+                            if p35 >= min_len {
+                                break;
+                            }
+                            match p35.checked_mul(3) {
+                                Some(next) => {
+                                    p35 = next;
+                                    continue;
+                                }
+                                None => break,
+                            }
+                        }
+                    };
+                }
+                if best.is_none_or(|b| cand < b) {
+                    best = Some(cand);
+                }
+            }
+            if p35 >= min_len {
+                break;
+            }
+            match p35.checked_mul(3) {
+                Some(next) => p35 = next,
+                None => break,
+            }
+        }
+        if p5 >= min_len {
+            break;
+        }
+        match p5.checked_mul(5) {
+            Some(next) => p5 = next,
+            None => break,
+        }
+    }
+    best
+}
+
+struct StockhamStage {
+    radix: u8,
+    m: usize,
+    q: usize,
+    tw_offset: usize,
+}
+
+/// Deterministic mixed-radix `{2, 3, 4, 5}` Stockham auto-sort FFT plan using precomputed
+/// `libm::{cos, sin}` twiddles (zero bit-reversal permutation, unit-stride inner loops).
+struct StockhamPlan {
+    n: usize,
+    inverse: bool,
+    stages: Vec<StockhamStage>,
+    tw_re: Vec<f64>,
+    tw_im: Vec<f64>,
+    s3: f64,
+    c51: f64,
+    s51: f64,
+    c52: f64,
+    s52: f64,
+}
+
+impl StockhamPlan {
     fn new(n: usize, inverse: bool) -> Self {
-        debug_assert!(n.is_power_of_two());
-        let half = n / 2;
+        debug_assert!(is_smooth_235(n));
+        let mut radices = Vec::new();
+        let mut rem = n;
+        while rem % 4 == 0 {
+            radices.push(4u8);
+            rem /= 4;
+        }
+        if rem % 2 == 0 {
+            radices.push(2u8);
+            rem /= 2;
+        }
+        while rem % 3 == 0 {
+            radices.push(3u8);
+            rem /= 3;
+        }
+        while rem % 5 == 0 {
+            radices.push(5u8);
+            rem /= 5;
+        }
+        debug_assert_eq!(rem, 1);
+
         let sign = if inverse { 1.0 } else { -1.0 };
-        let mut twiddle_re = Vec::with_capacity(half);
-        let mut twiddle_im = Vec::with_capacity(half);
-        let inv_n = if n > 0 { 1.0 / (n as f64) } else { 0.0 };
-        for j in 0..half {
-            let ang = sign * TAU * (j as f64) * inv_n;
-            twiddle_re.push(det_cos(ang));
-            twiddle_im.push(det_sin(ang));
-        }
+        let mut stages = Vec::with_capacity(radices.len());
+        let mut tw_re = Vec::new();
+        let mut tw_im = Vec::new();
+        let mut m = 1usize;
 
-        let mut bitrev_pairs = Vec::with_capacity(half);
-        if n > 1 {
-            let mut j = 0usize;
-            for i in 1..n {
-                let mut bit = n >> 1;
-                while (j & bit) != 0 {
-                    j ^= bit;
-                    bit >>= 1;
-                }
-                j ^= bit;
-                if i < j {
-                    bitrev_pairs.push((i as u32, j as u32));
+        for r in radices {
+            let ru = r as usize;
+            let q = n / (m * ru);
+            let tw_offset = tw_re.len();
+            if m > 1 {
+                let step = sign * TAU / ((ru * m) as f64);
+                tw_re.reserve((ru - 1) * m);
+                tw_im.reserve((ru - 1) * m);
+                for p in 1..ru {
+                    for j in 0..m {
+                        let ang = step * ((j * p) as f64);
+                        tw_re.push(det_cos(ang));
+                        tw_im.push(det_sin(ang));
+                    }
                 }
             }
+            stages.push(StockhamStage {
+                radix: r,
+                m,
+                q,
+                tw_offset,
+            });
+            m *= ru;
         }
 
-        let total_stage_tw = n.saturating_sub(1);
-        let mut stage_tw_re = Vec::with_capacity(total_stage_tw);
-        let mut stage_tw_im = Vec::with_capacity(total_stage_tw);
-        let mut len = 2usize;
-        while len <= n {
-            let st_half = len >> 1;
-            let stride = n / len;
-            for k in 0..st_half {
-                let tw = k * stride;
-                stage_tw_re.push(twiddle_re[tw]);
-                stage_tw_im.push(twiddle_im[tw]);
-            }
-            len <<= 1;
-        }
+        let s3 = sign * det_sin(TAU / 3.0);
+        let c51 = det_cos(TAU / 5.0);
+        let s51 = sign * det_sin(TAU / 5.0);
+        let c52 = det_cos(2.0 * TAU / 5.0);
+        let s52 = sign * det_sin(2.0 * TAU / 5.0);
 
         Self {
             n,
             inverse,
-            bitrev_pairs,
-            stage_tw_re,
-            stage_tw_im,
+            stages,
+            tw_re,
+            tw_im,
+            s3,
+            c51,
+            s51,
+            c52,
+            s52,
         }
     }
 
-    fn execute(&self, re: &mut [f64], im: &mut [f64]) {
+    #[allow(clippy::too_many_arguments)]
+    fn run_stage(
+        &self,
+        stage: &StockhamStage,
+        src_re: &[f64],
+        src_im: &[f64],
+        dst_re: &mut [f64],
+        dst_im: &mut [f64],
+    ) {
+        let m = stage.m;
+        let q = stage.q;
+        let qm = q * m;
+        let tw_off = stage.tw_offset;
+        match stage.radix {
+            2 => {
+                if m == 1 {
+                    let (s0r, s1r) = src_re.split_at(q);
+                    let (s0i, s1i) = src_im.split_at(q);
+                    for k in 0..q {
+                        let a0r = s0r[k];
+                        let a0i = s0i[k];
+                        let a1r = s1r[k];
+                        let a1i = s1i[k];
+                        let d = k * 2;
+                        dst_re[d] = a0r + a1r;
+                        dst_im[d] = a0i + a1i;
+                        dst_re[d + 1] = a0r - a1r;
+                        dst_im[d + 1] = a0i - a1i;
+                    }
+                } else {
+                    let w1r = &self.tw_re[tw_off..tw_off + m];
+                    let w1i = &self.tw_im[tw_off..tw_off + m];
+                    for k in 0..q {
+                        let km = k * m;
+                        let s0r = &src_re[km..km + m];
+                        let s0i = &src_im[km..km + m];
+                        let s1r = &src_re[qm + km..qm + km + m];
+                        let s1i = &src_im[qm + km..qm + km + m];
+                        let d0 = k * 2 * m;
+                        let (d0r, d1r) = dst_re[d0..d0 + 2 * m].split_at_mut(m);
+                        let (d0i, d1i) = dst_im[d0..d0 + 2 * m].split_at_mut(m);
+                        for j in 0..m {
+                            let wr = w1r[j];
+                            let wi = w1i[j];
+                            let r1 = s1r[j];
+                            let i1 = s1i[j];
+                            let a1r = wr * r1 - wi * i1;
+                            let a1i = wr * i1 + wi * r1;
+                            let a0r = s0r[j];
+                            let a0i = s0i[j];
+                            d0r[j] = a0r + a1r;
+                            d0i[j] = a0i + a1i;
+                            d1r[j] = a0r - a1r;
+                            d1i[j] = a0i - a1i;
+                        }
+                    }
+                }
+            }
+            4 => {
+                let sign_i = if self.inverse { 1.0 } else { -1.0 };
+                if m == 1 {
+                    let s0r = &src_re[..q];
+                    let s1r = &src_re[q..2 * q];
+                    let s2r = &src_re[2 * q..3 * q];
+                    let s3r = &src_re[3 * q..4 * q];
+                    let s0i = &src_im[..q];
+                    let s1i = &src_im[q..2 * q];
+                    let s2i = &src_im[2 * q..3 * q];
+                    let s3i = &src_im[3 * q..4 * q];
+                    for k in 0..q {
+                        let t0r = s0r[k] + s2r[k];
+                        let t0i = s0i[k] + s2i[k];
+                        let t1r = s0r[k] - s2r[k];
+                        let t1i = s0i[k] - s2i[k];
+                        let t2r = s1r[k] + s3r[k];
+                        let t2i = s1i[k] + s3i[k];
+                        let t3r = s1r[k] - s3r[k];
+                        let t3i = s1i[k] - s3i[k];
+                        // sign_i * i * t3 = (-sign_i * t3i, sign_i * t3r)
+                        let jt3r = -sign_i * t3i;
+                        let jt3i = sign_i * t3r;
+                        let d = k * 4;
+                        dst_re[d] = t0r + t2r;
+                        dst_im[d] = t0i + t2i;
+                        dst_re[d + 1] = t1r + jt3r;
+                        dst_im[d + 1] = t1i + jt3i;
+                        dst_re[d + 2] = t0r - t2r;
+                        dst_im[d + 2] = t0i - t2i;
+                        dst_re[d + 3] = t1r - jt3r;
+                        dst_im[d + 3] = t1i - jt3i;
+                    }
+                } else {
+                    let w1r = &self.tw_re[tw_off..tw_off + m];
+                    let w1i = &self.tw_im[tw_off..tw_off + m];
+                    let w2r = &self.tw_re[tw_off + m..tw_off + 2 * m];
+                    let w2i = &self.tw_im[tw_off + m..tw_off + 2 * m];
+                    let w3r = &self.tw_re[tw_off + 2 * m..tw_off + 3 * m];
+                    let w3i = &self.tw_im[tw_off + 2 * m..tw_off + 3 * m];
+                    let qm2 = 2 * qm;
+                    let qm3 = 3 * qm;
+                    for k in 0..q {
+                        let km = k * m;
+                        let s0r = &src_re[km..km + m];
+                        let s0i = &src_im[km..km + m];
+                        let s1r = &src_re[qm + km..qm + km + m];
+                        let s1i = &src_im[qm + km..qm + km + m];
+                        let s2r = &src_re[qm2 + km..qm2 + km + m];
+                        let s2i = &src_im[qm2 + km..qm2 + km + m];
+                        let s3r = &src_re[qm3 + km..qm3 + km + m];
+                        let s3i = &src_im[qm3 + km..qm3 + km + m];
+                        let d0 = k * 4 * m;
+                        let (d0r, rem_r) = dst_re[d0..d0 + 4 * m].split_at_mut(m);
+                        let (d1r, rem_r) = rem_r.split_at_mut(m);
+                        let (d2r, d3r) = rem_r.split_at_mut(m);
+                        let (d0i, rem_i) = dst_im[d0..d0 + 4 * m].split_at_mut(m);
+                        let (d1i, rem_i) = rem_i.split_at_mut(m);
+                        let (d2i, d3i) = rem_i.split_at_mut(m);
+                        for j in 0..m {
+                            let a0r = s0r[j];
+                            let a0i = s0i[j];
+                            let r1 = s1r[j];
+                            let i1 = s1i[j];
+                            let a1r = w1r[j] * r1 - w1i[j] * i1;
+                            let a1i = w1r[j] * i1 + w1i[j] * r1;
+                            let r2 = s2r[j];
+                            let i2 = s2i[j];
+                            let a2r = w2r[j] * r2 - w2i[j] * i2;
+                            let a2i = w2r[j] * i2 + w2i[j] * r2;
+                            let r3 = s3r[j];
+                            let i3 = s3i[j];
+                            let a3r = w3r[j] * r3 - w3i[j] * i3;
+                            let a3i = w3r[j] * i3 + w3i[j] * r3;
+
+                            let t0r = a0r + a2r;
+                            let t0i = a0i + a2i;
+                            let t1r = a0r - a2r;
+                            let t1i = a0i - a2i;
+                            let t2r = a1r + a3r;
+                            let t2i = a1i + a3i;
+                            let t3r = a1r - a3r;
+                            let t3i = a1i - a3i;
+                            let jt3r = -sign_i * t3i;
+                            let jt3i = sign_i * t3r;
+
+                            d0r[j] = t0r + t2r;
+                            d0i[j] = t0i + t2i;
+                            d1r[j] = t1r + jt3r;
+                            d1i[j] = t1i + jt3i;
+                            d2r[j] = t0r - t2r;
+                            d2i[j] = t0i - t2i;
+                            d3r[j] = t1r - jt3r;
+                            d3i[j] = t1i - jt3i;
+                        }
+                    }
+                }
+            }
+            3 => {
+                let s3 = self.s3;
+                if m == 1 {
+                    let s0r = &src_re[..q];
+                    let s1r = &src_re[q..2 * q];
+                    let s2r = &src_re[2 * q..3 * q];
+                    let s0i = &src_im[..q];
+                    let s1i = &src_im[q..2 * q];
+                    let s2i = &src_im[2 * q..3 * q];
+                    for k in 0..q {
+                        let a0r = s0r[k];
+                        let a0i = s0i[k];
+                        let t1r = s1r[k] + s2r[k];
+                        let t1i = s1i[k] + s2i[k];
+                        let t2r = s1r[k] - s2r[k];
+                        let t2i = s1i[k] - s2i[k];
+                        let m1r = a0r - 0.5 * t1r;
+                        let m1i = a0i - 0.5 * t1i;
+                        let m2r = -s3 * t2i;
+                        let m2i = s3 * t2r;
+                        let d = k * 3;
+                        dst_re[d] = a0r + t1r;
+                        dst_im[d] = a0i + t1i;
+                        dst_re[d + 1] = m1r + m2r;
+                        dst_im[d + 1] = m1i + m2i;
+                        dst_re[d + 2] = m1r - m2r;
+                        dst_im[d + 2] = m1i - m2i;
+                    }
+                } else {
+                    let w1r = &self.tw_re[tw_off..tw_off + m];
+                    let w1i = &self.tw_im[tw_off..tw_off + m];
+                    let w2r = &self.tw_re[tw_off + m..tw_off + 2 * m];
+                    let w2i = &self.tw_im[tw_off + m..tw_off + 2 * m];
+                    let qm2 = 2 * qm;
+                    for k in 0..q {
+                        let km = k * m;
+                        let s0r = &src_re[km..km + m];
+                        let s0i = &src_im[km..km + m];
+                        let s1r = &src_re[qm + km..qm + km + m];
+                        let s1i = &src_im[qm + km..qm + km + m];
+                        let s2r = &src_re[qm2 + km..qm2 + km + m];
+                        let s2i = &src_im[qm2 + km..qm2 + km + m];
+                        let d0 = k * 3 * m;
+                        let (d0r, rem_r) = dst_re[d0..d0 + 3 * m].split_at_mut(m);
+                        let (d1r, d2r) = rem_r.split_at_mut(m);
+                        let (d0i, rem_i) = dst_im[d0..d0 + 3 * m].split_at_mut(m);
+                        let (d1i, d2i) = rem_i.split_at_mut(m);
+                        for j in 0..m {
+                            let a0r = s0r[j];
+                            let a0i = s0i[j];
+                            let r1 = s1r[j];
+                            let i1 = s1i[j];
+                            let a1r = w1r[j] * r1 - w1i[j] * i1;
+                            let a1i = w1r[j] * i1 + w1i[j] * r1;
+                            let r2 = s2r[j];
+                            let i2 = s2i[j];
+                            let a2r = w2r[j] * r2 - w2i[j] * i2;
+                            let a2i = w2r[j] * i2 + w2i[j] * r2;
+
+                            let t1r = a1r + a2r;
+                            let t1i = a1i + a2i;
+                            let t2r = a1r - a2r;
+                            let t2i = a1i - a2i;
+                            let m1r = a0r - 0.5 * t1r;
+                            let m1i = a0i - 0.5 * t1i;
+                            let m2r = -s3 * t2i;
+                            let m2i = s3 * t2r;
+
+                            d0r[j] = a0r + t1r;
+                            d0i[j] = a0i + t1i;
+                            d1r[j] = m1r + m2r;
+                            d1i[j] = m1i + m2i;
+                            d2r[j] = m1r - m2r;
+                            d2i[j] = m1i - m2i;
+                        }
+                    }
+                }
+            }
+            5 => {
+                let c51 = self.c51;
+                let s51 = self.s51;
+                let c52 = self.c52;
+                let s52 = self.s52;
+                if m == 1 {
+                    let s0r = &src_re[..q];
+                    let s1r = &src_re[q..2 * q];
+                    let s2r = &src_re[2 * q..3 * q];
+                    let s3r = &src_re[3 * q..4 * q];
+                    let s4r = &src_re[4 * q..5 * q];
+                    let s0i = &src_im[..q];
+                    let s1i = &src_im[q..2 * q];
+                    let s2i = &src_im[2 * q..3 * q];
+                    let s3i = &src_im[3 * q..4 * q];
+                    let s4i = &src_im[4 * q..5 * q];
+                    for k in 0..q {
+                        let a0r = s0r[k];
+                        let a0i = s0i[k];
+                        let t1r = s1r[k] + s4r[k];
+                        let t1i = s1i[k] + s4i[k];
+                        let t2r = s2r[k] + s3r[k];
+                        let t2i = s2i[k] + s3i[k];
+                        let t3r = s1r[k] - s4r[k];
+                        let t3i = s1i[k] - s4i[k];
+                        let t4r = s2r[k] - s3r[k];
+                        let t4i = s2i[k] - s3i[k];
+
+                        let m1r = a0r + c51 * t1r + c52 * t2r;
+                        let m1i = a0i + c51 * t1i + c52 * t2i;
+                        let m2r = a0r + c52 * t1r + c51 * t2r;
+                        let m2i = a0i + c52 * t1i + c51 * t2i;
+                        let n1r = -(s51 * t3i + s52 * t4i);
+                        let n1i = s51 * t3r + s52 * t4r;
+                        let n2r = -(s52 * t3i - s51 * t4i);
+                        let n2i = s52 * t3r - s51 * t4r;
+
+                        let d = k * 5;
+                        dst_re[d] = a0r + t1r + t2r;
+                        dst_im[d] = a0i + t1i + t2i;
+                        dst_re[d + 1] = m1r + n1r;
+                        dst_im[d + 1] = m1i + n1i;
+                        dst_re[d + 2] = m2r + n2r;
+                        dst_im[d + 2] = m2i + n2i;
+                        dst_re[d + 3] = m2r - n2r;
+                        dst_im[d + 3] = m2i - n2i;
+                        dst_re[d + 4] = m1r - n1r;
+                        dst_im[d + 4] = m1i - n1i;
+                    }
+                } else {
+                    let w1r = &self.tw_re[tw_off..tw_off + m];
+                    let w1i = &self.tw_im[tw_off..tw_off + m];
+                    let w2r = &self.tw_re[tw_off + m..tw_off + 2 * m];
+                    let w2i = &self.tw_im[tw_off + m..tw_off + 2 * m];
+                    let w3r = &self.tw_re[tw_off + 2 * m..tw_off + 3 * m];
+                    let w3i = &self.tw_im[tw_off + 2 * m..tw_off + 3 * m];
+                    let w4r = &self.tw_re[tw_off + 3 * m..tw_off + 4 * m];
+                    let w4i = &self.tw_im[tw_off + 3 * m..tw_off + 4 * m];
+                    let qm2 = 2 * qm;
+                    let qm3 = 3 * qm;
+                    let qm4 = 4 * qm;
+                    for k in 0..q {
+                        let km = k * m;
+                        let s0r = &src_re[km..km + m];
+                        let s0i = &src_im[km..km + m];
+                        let s1r = &src_re[qm + km..qm + km + m];
+                        let s1i = &src_im[qm + km..qm + km + m];
+                        let s2r = &src_re[qm2 + km..qm2 + km + m];
+                        let s2i = &src_im[qm2 + km..qm2 + km + m];
+                        let s3r = &src_re[qm3 + km..qm3 + km + m];
+                        let s3i = &src_im[qm3 + km..qm3 + km + m];
+                        let s4r = &src_re[qm4 + km..qm4 + km + m];
+                        let s4i = &src_im[qm4 + km..qm4 + km + m];
+                        let d0 = k * 5 * m;
+                        let (d0r, rem_r) = dst_re[d0..d0 + 5 * m].split_at_mut(m);
+                        let (d1r, rem_r) = rem_r.split_at_mut(m);
+                        let (d2r, rem_r) = rem_r.split_at_mut(m);
+                        let (d3r, d4r) = rem_r.split_at_mut(m);
+                        let (d0i, rem_i) = dst_im[d0..d0 + 5 * m].split_at_mut(m);
+                        let (d1i, rem_i) = rem_i.split_at_mut(m);
+                        let (d2i, rem_i) = rem_i.split_at_mut(m);
+                        let (d3i, d4i) = rem_i.split_at_mut(m);
+                        for j in 0..m {
+                            let a0r = s0r[j];
+                            let a0i = s0i[j];
+                            let r1 = s1r[j];
+                            let i1 = s1i[j];
+                            let a1r = w1r[j] * r1 - w1i[j] * i1;
+                            let a1i = w1r[j] * i1 + w1i[j] * r1;
+                            let r2 = s2r[j];
+                            let i2 = s2i[j];
+                            let a2r = w2r[j] * r2 - w2i[j] * i2;
+                            let a2i = w2r[j] * i2 + w2i[j] * r2;
+                            let r3 = s3r[j];
+                            let i3 = s3i[j];
+                            let a3r = w3r[j] * r3 - w3i[j] * i3;
+                            let a3i = w3r[j] * i3 + w3i[j] * r3;
+                            let r4 = s4r[j];
+                            let i4 = s4i[j];
+                            let a4r = w4r[j] * r4 - w4i[j] * i4;
+                            let a4i = w4r[j] * i4 + w4i[j] * r4;
+
+                            let t1r = a1r + a4r;
+                            let t1i = a1i + a4i;
+                            let t2r = a2r + a3r;
+                            let t2i = a2i + a3i;
+                            let t3r = a1r - a4r;
+                            let t3i = a1i - a4i;
+                            let t4r = a2r - a3r;
+                            let t4i = a2i - a3i;
+
+                            let m1r = a0r + c51 * t1r + c52 * t2r;
+                            let m1i = a0i + c51 * t1i + c52 * t2i;
+                            let m2r = a0r + c52 * t1r + c51 * t2r;
+                            let m2i = a0i + c52 * t1i + c51 * t2i;
+                            let n1r = -(s51 * t3i + s52 * t4i);
+                            let n1i = s51 * t3r + s52 * t4r;
+                            let n2r = -(s52 * t3i - s51 * t4i);
+                            let n2i = s52 * t3r - s51 * t4r;
+
+                            d0r[j] = a0r + t1r + t2r;
+                            d0i[j] = a0i + t1i + t2i;
+                            d1r[j] = m1r + n1r;
+                            d1i[j] = m1i + n1i;
+                            d2r[j] = m2r + n2r;
+                            d2i[j] = m2i + n2i;
+                            d3r[j] = m2r - n2r;
+                            d3i[j] = m2i - n2i;
+                            d4r[j] = m1r - n1r;
+                            d4i[j] = m1i - n1i;
+                        }
+                    }
+                }
+            }
+            _ => unreachable!("StockhamPlan only uses radices 2, 3, 4, 5"),
+        }
+    }
+
+    fn execute(&self, re: &mut [f64], im: &mut [f64], work_re: &mut [f64], work_im: &mut [f64]) {
         let n = self.n;
         debug_assert_eq!(re.len(), n);
         debug_assert_eq!(im.len(), n);
         if n <= 1 {
             return;
         }
-
-        for &(i, j) in &self.bitrev_pairs {
-            let iu = i as usize;
-            let ju = j as usize;
-            re.swap(iu, ju);
-            im.swap(iu, ju);
+        let wr = &mut work_re[..n];
+        let wi = &mut work_im[..n];
+        let mut in_primary = true;
+        for stage in &self.stages {
+            if in_primary {
+                self.run_stage(stage, re, im, wr, wi);
+            } else {
+                self.run_stage(stage, wr, wi, re, im);
+            }
+            in_primary = !in_primary;
         }
+        if !in_primary {
+            if self.inverse {
+                let inv_n = 1.0 / (n as f64);
+                for i in 0..n {
+                    re[i] = wr[i] * inv_n;
+                    im[i] = wi[i] * inv_n;
+                }
+            } else {
+                re.copy_from_slice(wr);
+                im.copy_from_slice(wi);
+            }
+        } else if self.inverse {
+            let inv_n = 1.0 / (n as f64);
+            for i in 0..n {
+                re[i] *= inv_n;
+                im[i] *= inv_n;
+            }
+        }
+    }
 
-        let mut len = 2usize;
-        let mut tw_off = 0usize;
-        while len <= n {
-            let half = len >> 1;
-            let tw_re = &self.stage_tw_re[tw_off..tw_off + half];
-            let tw_im = &self.stage_tw_im[tw_off..tw_off + half];
-            for (chunk_re, chunk_im) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
-                let (re_lo, re_hi) = chunk_re.split_at_mut(half);
-                let (im_lo, im_hi) = chunk_im.split_at_mut(half);
-                for k in 0..half {
-                    let wr = tw_re[k];
-                    let wi = tw_im[k];
-                    let r2 = re_hi[k];
-                    let i2 = im_hi[k];
-                    let tr = wr * r2 - wi * i2;
-                    let ti = wr * i2 + wi * r2;
-                    let r1 = re_lo[k];
-                    let i1 = im_lo[k];
-                    re_hi[k] = r1 - tr;
-                    im_hi[k] = i1 - ti;
-                    re_lo[k] = r1 + tr;
-                    im_lo[k] = i1 + ti;
+    #[allow(clippy::too_many_arguments)]
+    fn run_stage_batched8(
+        &self,
+        stage: &StockhamStage,
+        src_re: &[f64],
+        src_im: &[f64],
+        dst_re: &mut [f64],
+        dst_im: &mut [f64],
+    ) {
+        const L: usize = BATCH_LANES;
+        let m = stage.m;
+        let q = stage.q;
+        let qm = q * m;
+        let tw_off = stage.tw_offset;
+        match stage.radix {
+            2 => {
+                if m == 1 {
+                    for k in 0..q {
+                        let s0 = k * L;
+                        let s1 = (q + k) * L;
+                        let d0 = (k * 2) * L;
+                        let d1 = (k * 2 + 1) * L;
+                        let a0r: &[f64; L] = src_re[s0..s0 + L].try_into().unwrap();
+                        let a0i: &[f64; L] = src_im[s0..s0 + L].try_into().unwrap();
+                        let a1r: &[f64; L] = src_re[s1..s1 + L].try_into().unwrap();
+                        let a1i: &[f64; L] = src_im[s1..s1 + L].try_into().unwrap();
+                        let (dr0, dr1) = dst_re[d0..d1 + L].split_at_mut(L);
+                        let (di0, di1) = dst_im[d0..d1 + L].split_at_mut(L);
+                        for l in 0..L {
+                            dr0[l] = a0r[l] + a1r[l];
+                            di0[l] = a0i[l] + a1i[l];
+                            dr1[l] = a0r[l] - a1r[l];
+                            di1[l] = a0i[l] - a1i[l];
+                        }
+                    }
+                } else {
+                    let w1r = &self.tw_re[tw_off..tw_off + m];
+                    let w1i = &self.tw_im[tw_off..tw_off + m];
+                    for k in 0..q {
+                        let km = k * m;
+                        let dbase = k * 2 * m;
+                        for j in 0..m {
+                            let wr = w1r[j];
+                            let wi = w1i[j];
+                            let s0 = (km + j) * L;
+                            let s1 = (qm + km + j) * L;
+                            let d0 = (dbase + j) * L;
+                            let d1 = (dbase + m + j) * L;
+                            let a0r: &[f64; L] = src_re[s0..s0 + L].try_into().unwrap();
+                            let a0i: &[f64; L] = src_im[s0..s0 + L].try_into().unwrap();
+                            let r1: &[f64; L] = src_re[s1..s1 + L].try_into().unwrap();
+                            let i1: &[f64; L] = src_im[s1..s1 + L].try_into().unwrap();
+                            let mut o0r = [0.0_f64; L];
+                            let mut o0i = [0.0_f64; L];
+                            let mut o1r = [0.0_f64; L];
+                            let mut o1i = [0.0_f64; L];
+                            for l in 0..L {
+                                let a1r = wr * r1[l] - wi * i1[l];
+                                let a1i = wr * i1[l] + wi * r1[l];
+                                o0r[l] = a0r[l] + a1r;
+                                o0i[l] = a0i[l] + a1i;
+                                o1r[l] = a0r[l] - a1r;
+                                o1i[l] = a0i[l] - a1i;
+                            }
+                            dst_re[d0..d0 + L].copy_from_slice(&o0r);
+                            dst_im[d0..d0 + L].copy_from_slice(&o0i);
+                            dst_re[d1..d1 + L].copy_from_slice(&o1r);
+                            dst_im[d1..d1 + L].copy_from_slice(&o1i);
+                        }
+                    }
                 }
             }
-            tw_off += half;
-            len <<= 1;
-        }
-
-        if self.inverse {
-            let inv_n = 1.0 / (n as f64);
-            for v in re.iter_mut() {
-                *v *= inv_n;
+            4 => {
+                let sign_i = if self.inverse { 1.0 } else { -1.0 };
+                let qm2 = 2 * qm;
+                let qm3 = 3 * qm;
+                if m == 1 {
+                    for k in 0..q {
+                        let s0 = k * L;
+                        let s1 = (q + k) * L;
+                        let s2 = (2 * q + k) * L;
+                        let s3 = (3 * q + k) * L;
+                        let a0r: &[f64; L] = src_re[s0..s0 + L].try_into().unwrap();
+                        let a0i: &[f64; L] = src_im[s0..s0 + L].try_into().unwrap();
+                        let a1r: &[f64; L] = src_re[s1..s1 + L].try_into().unwrap();
+                        let a1i: &[f64; L] = src_im[s1..s1 + L].try_into().unwrap();
+                        let a2r: &[f64; L] = src_re[s2..s2 + L].try_into().unwrap();
+                        let a2i: &[f64; L] = src_im[s2..s2 + L].try_into().unwrap();
+                        let a3r: &[f64; L] = src_re[s3..s3 + L].try_into().unwrap();
+                        let a3i: &[f64; L] = src_im[s3..s3 + L].try_into().unwrap();
+                        let d0 = k * 4 * L;
+                        let (dr0, rem_r) = dst_re[d0..d0 + 4 * L].split_at_mut(L);
+                        let (dr1, rem_r) = rem_r.split_at_mut(L);
+                        let (dr2, dr3) = rem_r.split_at_mut(L);
+                        let (di0, rem_i) = dst_im[d0..d0 + 4 * L].split_at_mut(L);
+                        let (di1, rem_i) = rem_i.split_at_mut(L);
+                        let (di2, di3) = rem_i.split_at_mut(L);
+                        for l in 0..L {
+                            let t0r = a0r[l] + a2r[l];
+                            let t0i = a0i[l] + a2i[l];
+                            let t1r = a0r[l] - a2r[l];
+                            let t1i = a0i[l] - a2i[l];
+                            let t2r = a1r[l] + a3r[l];
+                            let t2i = a1i[l] + a3i[l];
+                            let t3r = a1r[l] - a3r[l];
+                            let t3i = a1i[l] - a3i[l];
+                            let jt3r = -sign_i * t3i;
+                            let jt3i = sign_i * t3r;
+                            dr0[l] = t0r + t2r;
+                            di0[l] = t0i + t2i;
+                            dr1[l] = t1r + jt3r;
+                            di1[l] = t1i + jt3i;
+                            dr2[l] = t0r - t2r;
+                            di2[l] = t0i - t2i;
+                            dr3[l] = t1r - jt3r;
+                            di3[l] = t1i - jt3i;
+                        }
+                    }
+                } else {
+                    let w1r = &self.tw_re[tw_off..tw_off + m];
+                    let w1i = &self.tw_im[tw_off..tw_off + m];
+                    let w2r = &self.tw_re[tw_off + m..tw_off + 2 * m];
+                    let w2i = &self.tw_im[tw_off + m..tw_off + 2 * m];
+                    let w3r = &self.tw_re[tw_off + 2 * m..tw_off + 3 * m];
+                    let w3i = &self.tw_im[tw_off + 2 * m..tw_off + 3 * m];
+                    for k in 0..q {
+                        let km = k * m;
+                        let dbase = k * 4 * m;
+                        for j in 0..m {
+                            let (c1, s1w) = (w1r[j], w1i[j]);
+                            let (c2, s2w) = (w2r[j], w2i[j]);
+                            let (c3, s3w) = (w3r[j], w3i[j]);
+                            let s0 = (km + j) * L;
+                            let s1 = (qm + km + j) * L;
+                            let s2 = (qm2 + km + j) * L;
+                            let s3 = (qm3 + km + j) * L;
+                            let a0r: &[f64; L] = src_re[s0..s0 + L].try_into().unwrap();
+                            let a0i: &[f64; L] = src_im[s0..s0 + L].try_into().unwrap();
+                            let r1: &[f64; L] = src_re[s1..s1 + L].try_into().unwrap();
+                            let i1: &[f64; L] = src_im[s1..s1 + L].try_into().unwrap();
+                            let r2: &[f64; L] = src_re[s2..s2 + L].try_into().unwrap();
+                            let i2: &[f64; L] = src_im[s2..s2 + L].try_into().unwrap();
+                            let r3: &[f64; L] = src_re[s3..s3 + L].try_into().unwrap();
+                            let i3: &[f64; L] = src_im[s3..s3 + L].try_into().unwrap();
+                            let mut o0r = [0.0_f64; L];
+                            let mut o0i = [0.0_f64; L];
+                            let mut o1r = [0.0_f64; L];
+                            let mut o1i = [0.0_f64; L];
+                            let mut o2r = [0.0_f64; L];
+                            let mut o2i = [0.0_f64; L];
+                            let mut o3r = [0.0_f64; L];
+                            let mut o3i = [0.0_f64; L];
+                            for l in 0..L {
+                                let a1r = c1 * r1[l] - s1w * i1[l];
+                                let a1i = c1 * i1[l] + s1w * r1[l];
+                                let a2r = c2 * r2[l] - s2w * i2[l];
+                                let a2i = c2 * i2[l] + s2w * r2[l];
+                                let a3r = c3 * r3[l] - s3w * i3[l];
+                                let a3i = c3 * i3[l] + s3w * r3[l];
+                                let t0r = a0r[l] + a2r;
+                                let t0i = a0i[l] + a2i;
+                                let t1r = a0r[l] - a2r;
+                                let t1i = a0i[l] - a2i;
+                                let t2r = a1r + a3r;
+                                let t2i = a1i + a3i;
+                                let t3r = a1r - a3r;
+                                let t3i = a1i - a3i;
+                                let jt3r = -sign_i * t3i;
+                                let jt3i = sign_i * t3r;
+                                o0r[l] = t0r + t2r;
+                                o0i[l] = t0i + t2i;
+                                o1r[l] = t1r + jt3r;
+                                o1i[l] = t1i + jt3i;
+                                o2r[l] = t0r - t2r;
+                                o2i[l] = t0i - t2i;
+                                o3r[l] = t1r - jt3r;
+                                o3i[l] = t1i - jt3i;
+                            }
+                            let d0 = (dbase + j) * L;
+                            let d1 = (dbase + m + j) * L;
+                            let d2 = (dbase + 2 * m + j) * L;
+                            let d3 = (dbase + 3 * m + j) * L;
+                            dst_re[d0..d0 + L].copy_from_slice(&o0r);
+                            dst_im[d0..d0 + L].copy_from_slice(&o0i);
+                            dst_re[d1..d1 + L].copy_from_slice(&o1r);
+                            dst_im[d1..d1 + L].copy_from_slice(&o1i);
+                            dst_re[d2..d2 + L].copy_from_slice(&o2r);
+                            dst_im[d2..d2 + L].copy_from_slice(&o2i);
+                            dst_re[d3..d3 + L].copy_from_slice(&o3r);
+                            dst_im[d3..d3 + L].copy_from_slice(&o3i);
+                        }
+                    }
+                }
             }
-            for v in im.iter_mut() {
-                *v *= inv_n;
+            3 => {
+                let s3 = self.s3;
+                let qm2 = 2 * qm;
+                if m == 1 {
+                    for k in 0..q {
+                        let s0 = k * L;
+                        let s1 = (q + k) * L;
+                        let s2 = (2 * q + k) * L;
+                        let a0r: &[f64; L] = src_re[s0..s0 + L].try_into().unwrap();
+                        let a0i: &[f64; L] = src_im[s0..s0 + L].try_into().unwrap();
+                        let a1r: &[f64; L] = src_re[s1..s1 + L].try_into().unwrap();
+                        let a1i: &[f64; L] = src_im[s1..s1 + L].try_into().unwrap();
+                        let a2r: &[f64; L] = src_re[s2..s2 + L].try_into().unwrap();
+                        let a2i: &[f64; L] = src_im[s2..s2 + L].try_into().unwrap();
+                        let d0 = k * 3 * L;
+                        let (dr0, rem_r) = dst_re[d0..d0 + 3 * L].split_at_mut(L);
+                        let (dr1, dr2) = rem_r.split_at_mut(L);
+                        let (di0, rem_i) = dst_im[d0..d0 + 3 * L].split_at_mut(L);
+                        let (di1, di2) = rem_i.split_at_mut(L);
+                        for l in 0..L {
+                            let t1r = a1r[l] + a2r[l];
+                            let t1i = a1i[l] + a2i[l];
+                            let t2r = a1r[l] - a2r[l];
+                            let t2i = a1i[l] - a2i[l];
+                            let m1r = a0r[l] - 0.5 * t1r;
+                            let m1i = a0i[l] - 0.5 * t1i;
+                            let m2r = -s3 * t2i;
+                            let m2i = s3 * t2r;
+                            dr0[l] = a0r[l] + t1r;
+                            di0[l] = a0i[l] + t1i;
+                            dr1[l] = m1r + m2r;
+                            di1[l] = m1i + m2i;
+                            dr2[l] = m1r - m2r;
+                            di2[l] = m1i - m2i;
+                        }
+                    }
+                } else {
+                    let w1r = &self.tw_re[tw_off..tw_off + m];
+                    let w1i = &self.tw_im[tw_off..tw_off + m];
+                    let w2r = &self.tw_re[tw_off + m..tw_off + 2 * m];
+                    let w2i = &self.tw_im[tw_off + m..tw_off + 2 * m];
+                    for k in 0..q {
+                        let km = k * m;
+                        let dbase = k * 3 * m;
+                        for j in 0..m {
+                            let (c1, s1w) = (w1r[j], w1i[j]);
+                            let (c2, s2w) = (w2r[j], w2i[j]);
+                            let s0 = (km + j) * L;
+                            let s1 = (qm + km + j) * L;
+                            let s2 = (qm2 + km + j) * L;
+                            let a0r: &[f64; L] = src_re[s0..s0 + L].try_into().unwrap();
+                            let a0i: &[f64; L] = src_im[s0..s0 + L].try_into().unwrap();
+                            let r1: &[f64; L] = src_re[s1..s1 + L].try_into().unwrap();
+                            let i1: &[f64; L] = src_im[s1..s1 + L].try_into().unwrap();
+                            let r2: &[f64; L] = src_re[s2..s2 + L].try_into().unwrap();
+                            let i2: &[f64; L] = src_im[s2..s2 + L].try_into().unwrap();
+                            let mut o0r = [0.0_f64; L];
+                            let mut o0i = [0.0_f64; L];
+                            let mut o1r = [0.0_f64; L];
+                            let mut o1i = [0.0_f64; L];
+                            let mut o2r = [0.0_f64; L];
+                            let mut o2i = [0.0_f64; L];
+                            for l in 0..L {
+                                let a1r = c1 * r1[l] - s1w * i1[l];
+                                let a1i = c1 * i1[l] + s1w * r1[l];
+                                let a2r = c2 * r2[l] - s2w * i2[l];
+                                let a2i = c2 * i2[l] + s2w * r2[l];
+                                let t1r = a1r + a2r;
+                                let t1i = a1i + a2i;
+                                let t2r = a1r - a2r;
+                                let t2i = a1i - a2i;
+                                let m1r = a0r[l] - 0.5 * t1r;
+                                let m1i = a0i[l] - 0.5 * t1i;
+                                let m2r = -s3 * t2i;
+                                let m2i = s3 * t2r;
+                                o0r[l] = a0r[l] + t1r;
+                                o0i[l] = a0i[l] + t1i;
+                                o1r[l] = m1r + m2r;
+                                o1i[l] = m1i + m2i;
+                                o2r[l] = m1r - m2r;
+                                o2i[l] = m1i - m2i;
+                            }
+                            let d0 = (dbase + j) * L;
+                            let d1 = (dbase + m + j) * L;
+                            let d2 = (dbase + 2 * m + j) * L;
+                            dst_re[d0..d0 + L].copy_from_slice(&o0r);
+                            dst_im[d0..d0 + L].copy_from_slice(&o0i);
+                            dst_re[d1..d1 + L].copy_from_slice(&o1r);
+                            dst_im[d1..d1 + L].copy_from_slice(&o1i);
+                            dst_re[d2..d2 + L].copy_from_slice(&o2r);
+                            dst_im[d2..d2 + L].copy_from_slice(&o2i);
+                        }
+                    }
+                }
+            }
+            5 => {
+                let c51 = self.c51;
+                let s51 = self.s51;
+                let c52 = self.c52;
+                let s52 = self.s52;
+                let qm2 = 2 * qm;
+                let qm3 = 3 * qm;
+                let qm4 = 4 * qm;
+                if m == 1 {
+                    for k in 0..q {
+                        let s0 = k * L;
+                        let s1 = (q + k) * L;
+                        let s2 = (2 * q + k) * L;
+                        let s3 = (3 * q + k) * L;
+                        let s4 = (4 * q + k) * L;
+                        let a0r: &[f64; L] = src_re[s0..s0 + L].try_into().unwrap();
+                        let a0i: &[f64; L] = src_im[s0..s0 + L].try_into().unwrap();
+                        let a1r: &[f64; L] = src_re[s1..s1 + L].try_into().unwrap();
+                        let a1i: &[f64; L] = src_im[s1..s1 + L].try_into().unwrap();
+                        let a2r: &[f64; L] = src_re[s2..s2 + L].try_into().unwrap();
+                        let a2i: &[f64; L] = src_im[s2..s2 + L].try_into().unwrap();
+                        let a3r: &[f64; L] = src_re[s3..s3 + L].try_into().unwrap();
+                        let a3i: &[f64; L] = src_im[s3..s3 + L].try_into().unwrap();
+                        let a4r: &[f64; L] = src_re[s4..s4 + L].try_into().unwrap();
+                        let a4i: &[f64; L] = src_im[s4..s4 + L].try_into().unwrap();
+                        let d0 = k * 5 * L;
+                        let (dr0, rem_r) = dst_re[d0..d0 + 5 * L].split_at_mut(L);
+                        let (dr1, rem_r) = rem_r.split_at_mut(L);
+                        let (dr2, rem_r) = rem_r.split_at_mut(L);
+                        let (dr3, dr4) = rem_r.split_at_mut(L);
+                        let (di0, rem_i) = dst_im[d0..d0 + 5 * L].split_at_mut(L);
+                        let (di1, rem_i) = rem_i.split_at_mut(L);
+                        let (di2, rem_i) = rem_i.split_at_mut(L);
+                        let (di3, di4) = rem_i.split_at_mut(L);
+                        for l in 0..L {
+                            let t1r = a1r[l] + a4r[l];
+                            let t1i = a1i[l] + a4i[l];
+                            let t2r = a2r[l] + a3r[l];
+                            let t2i = a2i[l] + a3i[l];
+                            let t3r = a1r[l] - a4r[l];
+                            let t3i = a1i[l] - a4i[l];
+                            let t4r = a2r[l] - a3r[l];
+                            let t4i = a2i[l] - a3i[l];
+                            let m1r = a0r[l] + c51 * t1r + c52 * t2r;
+                            let m1i = a0i[l] + c51 * t1i + c52 * t2i;
+                            let m2r = a0r[l] + c52 * t1r + c51 * t2r;
+                            let m2i = a0i[l] + c52 * t1i + c51 * t2i;
+                            let n1r = -(s51 * t3i + s52 * t4i);
+                            let n1i = s51 * t3r + s52 * t4r;
+                            let n2r = -(s52 * t3i - s51 * t4i);
+                            let n2i = s52 * t3r - s51 * t4r;
+                            dr0[l] = a0r[l] + t1r + t2r;
+                            di0[l] = a0i[l] + t1i + t2i;
+                            dr1[l] = m1r + n1r;
+                            di1[l] = m1i + n1i;
+                            dr2[l] = m2r + n2r;
+                            di2[l] = m2i + n2i;
+                            dr3[l] = m2r - n2r;
+                            di3[l] = m2i - n2i;
+                            dr4[l] = m1r - n1r;
+                            di4[l] = m1i - n1i;
+                        }
+                    }
+                } else {
+                    let w1r = &self.tw_re[tw_off..tw_off + m];
+                    let w1i = &self.tw_im[tw_off..tw_off + m];
+                    let w2r = &self.tw_re[tw_off + m..tw_off + 2 * m];
+                    let w2i = &self.tw_im[tw_off + m..tw_off + 2 * m];
+                    let w3r = &self.tw_re[tw_off + 2 * m..tw_off + 3 * m];
+                    let w3i = &self.tw_im[tw_off + 2 * m..tw_off + 3 * m];
+                    let w4r = &self.tw_re[tw_off + 3 * m..tw_off + 4 * m];
+                    let w4i = &self.tw_im[tw_off + 3 * m..tw_off + 4 * m];
+                    for k in 0..q {
+                        let km = k * m;
+                        let dbase = k * 5 * m;
+                        for j in 0..m {
+                            let (c1, s1w) = (w1r[j], w1i[j]);
+                            let (c2, s2w) = (w2r[j], w2i[j]);
+                            let (c3, s3w) = (w3r[j], w3i[j]);
+                            let (c4, s4w) = (w4r[j], w4i[j]);
+                            let s0 = (km + j) * L;
+                            let s1 = (qm + km + j) * L;
+                            let s2 = (qm2 + km + j) * L;
+                            let s3 = (qm3 + km + j) * L;
+                            let s4 = (qm4 + km + j) * L;
+                            let a0r: &[f64; L] = src_re[s0..s0 + L].try_into().unwrap();
+                            let a0i: &[f64; L] = src_im[s0..s0 + L].try_into().unwrap();
+                            let r1: &[f64; L] = src_re[s1..s1 + L].try_into().unwrap();
+                            let i1: &[f64; L] = src_im[s1..s1 + L].try_into().unwrap();
+                            let r2: &[f64; L] = src_re[s2..s2 + L].try_into().unwrap();
+                            let i2: &[f64; L] = src_im[s2..s2 + L].try_into().unwrap();
+                            let r3: &[f64; L] = src_re[s3..s3 + L].try_into().unwrap();
+                            let i3: &[f64; L] = src_im[s3..s3 + L].try_into().unwrap();
+                            let r4: &[f64; L] = src_re[s4..s4 + L].try_into().unwrap();
+                            let i4: &[f64; L] = src_im[s4..s4 + L].try_into().unwrap();
+                            let mut o0r = [0.0_f64; L];
+                            let mut o0i = [0.0_f64; L];
+                            let mut o1r = [0.0_f64; L];
+                            let mut o1i = [0.0_f64; L];
+                            let mut o2r = [0.0_f64; L];
+                            let mut o2i = [0.0_f64; L];
+                            let mut o3r = [0.0_f64; L];
+                            let mut o3i = [0.0_f64; L];
+                            let mut o4r = [0.0_f64; L];
+                            let mut o4i = [0.0_f64; L];
+                            for l in 0..L {
+                                let a1r = c1 * r1[l] - s1w * i1[l];
+                                let a1i = c1 * i1[l] + s1w * r1[l];
+                                let a2r = c2 * r2[l] - s2w * i2[l];
+                                let a2i = c2 * i2[l] + s2w * r2[l];
+                                let a3r = c3 * r3[l] - s3w * i3[l];
+                                let a3i = c3 * i3[l] + s3w * r3[l];
+                                let a4r = c4 * r4[l] - s4w * i4[l];
+                                let a4i = c4 * i4[l] + s4w * r4[l];
+                                let t1r = a1r + a4r;
+                                let t1i = a1i + a4i;
+                                let t2r = a2r + a3r;
+                                let t2i = a2i + a3i;
+                                let t3r = a1r - a4r;
+                                let t3i = a1i - a4i;
+                                let t4r = a2r - a3r;
+                                let t4i = a2i - a3i;
+                                let m1r = a0r[l] + c51 * t1r + c52 * t2r;
+                                let m1i = a0i[l] + c51 * t1i + c52 * t2i;
+                                let m2r = a0r[l] + c52 * t1r + c51 * t2r;
+                                let m2i = a0i[l] + c52 * t1i + c51 * t2i;
+                                let n1r = -(s51 * t3i + s52 * t4i);
+                                let n1i = s51 * t3r + s52 * t4r;
+                                let n2r = -(s52 * t3i - s51 * t4i);
+                                let n2i = s52 * t3r - s51 * t4r;
+                                o0r[l] = a0r[l] + t1r + t2r;
+                                o0i[l] = a0i[l] + t1i + t2i;
+                                o1r[l] = m1r + n1r;
+                                o1i[l] = m1i + n1i;
+                                o2r[l] = m2r + n2r;
+                                o2i[l] = m2i + n2i;
+                                o3r[l] = m2r - n2r;
+                                o3i[l] = m2i - n2i;
+                                o4r[l] = m1r - n1r;
+                                o4i[l] = m1i - n1i;
+                            }
+                            let d0 = (dbase + j) * L;
+                            let d1 = (dbase + m + j) * L;
+                            let d2 = (dbase + 2 * m + j) * L;
+                            let d3 = (dbase + 3 * m + j) * L;
+                            let d4 = (dbase + 4 * m + j) * L;
+                            dst_re[d0..d0 + L].copy_from_slice(&o0r);
+                            dst_im[d0..d0 + L].copy_from_slice(&o0i);
+                            dst_re[d1..d1 + L].copy_from_slice(&o1r);
+                            dst_im[d1..d1 + L].copy_from_slice(&o1i);
+                            dst_re[d2..d2 + L].copy_from_slice(&o2r);
+                            dst_im[d2..d2 + L].copy_from_slice(&o2i);
+                            dst_re[d3..d3 + L].copy_from_slice(&o3r);
+                            dst_im[d3..d3 + L].copy_from_slice(&o3i);
+                            dst_re[d4..d4 + L].copy_from_slice(&o4r);
+                            dst_im[d4..d4 + L].copy_from_slice(&o4i);
+                        }
+                    }
+                }
+            }
+            _ => unreachable!("StockhamPlan only uses radices 2, 3, 4, 5"),
+        }
+    }
+
+    fn execute_batched8(
+        &self,
+        re: &mut [f64],
+        im: &mut [f64],
+        work_re: &mut [f64],
+        work_im: &mut [f64],
+    ) {
+        let len = self.n * BATCH_LANES;
+        if self.n <= 1 {
+            return;
+        }
+        let wr = &mut work_re[..len];
+        let wi = &mut work_im[..len];
+        let mut in_primary = true;
+        for stage in &self.stages {
+            if in_primary {
+                self.run_stage_batched8(stage, &re[..len], &im[..len], wr, wi);
+            } else {
+                self.run_stage_batched8(stage, wr, wi, &mut re[..len], &mut im[..len]);
+            }
+            in_primary = !in_primary;
+        }
+        if !in_primary {
+            if self.inverse {
+                let inv_n = 1.0 / (self.n as f64);
+                for i in 0..len {
+                    re[i] = wr[i] * inv_n;
+                    im[i] = wi[i] * inv_n;
+                }
+            } else {
+                re[..len].copy_from_slice(wr);
+                im[..len].copy_from_slice(wi);
+            }
+        } else if self.inverse {
+            let inv_n = 1.0 / (self.n as f64);
+            for i in 0..len {
+                re[i] *= inv_n;
+                im[i] *= inv_n;
             }
         }
     }
@@ -163,7 +1166,7 @@ impl Radix2Plan {
 #[allow(clippy::large_enum_variant)]
 enum Fft1dPlan {
     Trivial,
-    Radix2(Radix2Plan),
+    Stockham(StockhamPlan),
     Bluestein {
         n: usize,
         m: usize,
@@ -172,8 +1175,8 @@ enum Fft1dPlan {
         chirp_im: Vec<f64>,
         b_fft_re: Vec<f64>,
         b_fft_im: Vec<f64>,
-        fwd_m: Radix2Plan,
-        inv_m: Radix2Plan,
+        fwd_m: StockhamPlan,
+        inv_m: StockhamPlan,
     },
 }
 
@@ -182,11 +1185,12 @@ impl Fft1dPlan {
         if n <= 1 {
             return Self::Trivial;
         }
-        if n.is_power_of_two() {
-            return Self::Radix2(Radix2Plan::new(n, inverse));
+        if is_smooth_235(n) {
+            return Self::Stockham(StockhamPlan::new(n, inverse));
         }
 
-        let m = (2 * n - 1).next_power_of_two();
+        let m =
+            next_smooth_235(2 * n - 1, false).unwrap_or_else(|| (2 * n - 1).next_power_of_two());
         let sign = if inverse { 1.0 } else { -1.0 };
         let mut chirp_re = vec![0.0_f64; n];
         let mut chirp_im = vec![0.0_f64; n];
@@ -208,9 +1212,11 @@ impl Fft1dPlan {
             b_fft_im[m - k] = -chirp_im[k];
         }
 
-        let fwd_m = Radix2Plan::new(m, false);
-        let inv_m = Radix2Plan::new(m, true);
-        fwd_m.execute(&mut b_fft_re, &mut b_fft_im);
+        let fwd_m = StockhamPlan::new(m, false);
+        let inv_m = StockhamPlan::new(m, true);
+        let mut tmp_re = vec![0.0_f64; m];
+        let mut tmp_im = vec![0.0_f64; m];
+        fwd_m.execute(&mut b_fft_re, &mut b_fft_im, &mut tmp_re, &mut tmp_im);
 
         Self::Bluestein {
             n,
@@ -234,7 +1240,7 @@ impl Fft1dPlan {
     ) {
         match self {
             Self::Trivial => {}
-            Self::Radix2(plan) => plan.execute(re, im),
+            Self::Stockham(plan) => plan.execute(re, im, scratch_re, scratch_im),
             Self::Bluestein {
                 n,
                 m,
@@ -246,22 +1252,22 @@ impl Fft1dPlan {
                 fwd_m,
                 inv_m,
             } => {
-                let a_re = &mut scratch_re[..*m];
-                let a_im = &mut scratch_im[..*m];
+                let (a_re, w_re) = scratch_re[..2 * *m].split_at_mut(*m);
+                let (a_im, w_im) = scratch_im[..2 * *m].split_at_mut(*m);
                 a_re.fill(0.0);
                 a_im.fill(0.0);
                 for k in 0..*n {
                     a_re[k] = re[k] * chirp_re[k] - im[k] * chirp_im[k];
                     a_im[k] = re[k] * chirp_im[k] + im[k] * chirp_re[k];
                 }
-                fwd_m.execute(a_re, a_im);
+                fwd_m.execute(a_re, a_im, w_re, w_im);
                 for i in 0..*m {
                     let tr = a_re[i] * b_fft_re[i] - a_im[i] * b_fft_im[i];
                     let ti = a_re[i] * b_fft_im[i] + a_im[i] * b_fft_re[i];
                     a_re[i] = tr;
                     a_im[i] = ti;
                 }
-                inv_m.execute(a_re, a_im);
+                inv_m.execute(a_re, a_im, w_re, w_im);
                 let scale = if *inverse { 1.0 / (*n as f64) } else { 1.0 };
                 for k in 0..*n {
                     let tr = a_re[k] * chirp_re[k] - a_im[k] * chirp_im[k];
@@ -275,13 +1281,244 @@ impl Fft1dPlan {
 
     fn scratch_len(&self) -> usize {
         match self {
-            Self::Bluestein { m, .. } => *m,
-            _ => 0,
+            Self::Trivial => 0,
+            Self::Stockham(plan) => plan.n,
+            Self::Bluestein { m, .. } => 2 * *m,
+        }
+    }
+
+    #[inline]
+    fn as_stockham(&self) -> Option<&StockhamPlan> {
+        match self {
+            Self::Stockham(plan) => Some(plan),
+            _ => None,
         }
     }
 }
 
-/// Deterministic 1D FFT (radix-2 + Bluestein arbitrary length) using `libm::{sin, cos}`.
+/// Real-to-Complex (`r2c`) and Complex-to-Real (`c2r`) 1D Hermitian FFT plan.
+///
+/// For any even length `N = 2M` (all padded deconvolution X axes), packs the real input into
+/// an `M`-point complex FFT and unpacks the `M + 1` non-redundant Hermitian frequency bins,
+/// cutting both arithmetic and downstream Y/Z FFT work by ~2x with 0-bit native <-> WASM parity.
+struct RealFft1dPlan {
+    n: usize,
+    half_len: usize,
+    is_even: bool,
+    fwd_inner: Fft1dPlan,
+    inv_inner: Fft1dPlan,
+    tw_re: Vec<f64>,
+    tw_im: Vec<f64>,
+}
+
+impl RealFft1dPlan {
+    fn new(n: usize) -> Self {
+        let half_len = n / 2 + 1;
+        if n <= 1 {
+            return Self {
+                n,
+                half_len,
+                is_even: false,
+                fwd_inner: Fft1dPlan::Trivial,
+                inv_inner: Fft1dPlan::Trivial,
+                tw_re: Vec::new(),
+                tw_im: Vec::new(),
+            };
+        }
+        if n % 2 == 0 {
+            let m = n / 2;
+            let pair_end = (m - 1) / 2;
+            let mut tw_re = Vec::with_capacity(pair_end + 1);
+            let mut tw_im = Vec::with_capacity(pair_end + 1);
+            let step = PI / (m as f64);
+            for k in 0..=pair_end {
+                let ang = step * (k as f64);
+                tw_re.push(det_cos(ang));
+                tw_im.push(-det_sin(ang));
+            }
+            Self {
+                n,
+                half_len,
+                is_even: true,
+                fwd_inner: Fft1dPlan::new(m, false),
+                inv_inner: Fft1dPlan::new(m, true),
+                tw_re,
+                tw_im,
+            }
+        } else {
+            Self {
+                n,
+                half_len,
+                is_even: false,
+                fwd_inner: Fft1dPlan::new(n, false),
+                inv_inner: Fft1dPlan::new(n, true),
+                tw_re: Vec::new(),
+                tw_im: Vec::new(),
+            }
+        }
+    }
+
+    fn buf_len(&self) -> usize {
+        if self.n <= 1 {
+            1
+        } else if self.is_even {
+            self.n / 2
+        } else {
+            self.n
+        }
+    }
+
+    fn scratch_len(&self) -> usize {
+        self.fwd_inner
+            .scratch_len()
+            .max(self.inv_inner.scratch_len())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_r2c(
+        &self,
+        real_in: &[f64],
+        out_re: &mut [f64],
+        out_im: &mut [f64],
+        z_re: &mut [f64],
+        z_im: &mut [f64],
+        s_re: &mut [f64],
+        s_im: &mut [f64],
+    ) {
+        let n = self.n;
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            out_re[0] = real_in[0];
+            out_im[0] = 0.0;
+            return;
+        }
+        if self.is_even {
+            let m = n / 2;
+            let zr = &mut z_re[..m];
+            let zi = &mut z_im[..m];
+            for j in 0..m {
+                zr[j] = real_in[2 * j];
+                zi[j] = real_in[2 * j + 1];
+            }
+            self.fwd_inner.execute(zr, zi, s_re, s_im);
+
+            out_re[0] = zr[0] + zi[0];
+            out_im[0] = 0.0;
+            out_re[m] = zr[0] - zi[0];
+            out_im[m] = 0.0;
+
+            let pair_end = (m - 1) / 2;
+            for k in 1..=pair_end {
+                let mk = m - k;
+                let zkr = zr[k];
+                let zki = zi[k];
+                let zmkr = zr[mk];
+                let zmki = zi[mk];
+                let er = 0.5 * (zkr + zmkr);
+                let ei = 0.5 * (zki - zmki);
+                let or = 0.5 * (zki + zmki);
+                let oi = -0.5 * (zkr - zmkr);
+                let wr = self.tw_re[k];
+                let wi = self.tw_im[k];
+                let tr = wr * or - wi * oi;
+                let ti = wr * oi + wi * or;
+                out_re[k] = er + tr;
+                out_im[k] = ei + ti;
+                out_re[mk] = er - tr;
+                out_im[mk] = -ei + ti;
+            }
+            if m % 2 == 0 {
+                let hm = m / 2;
+                out_re[hm] = zr[hm];
+                out_im[hm] = -zi[hm];
+            }
+        } else {
+            let zr = &mut z_re[..n];
+            let zi = &mut z_im[..n];
+            zr.copy_from_slice(real_in);
+            zi.fill(0.0);
+            self.fwd_inner.execute(zr, zi, s_re, s_im);
+            out_re[..self.half_len].copy_from_slice(&zr[..self.half_len]);
+            out_im[..self.half_len].copy_from_slice(&zi[..self.half_len]);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inverse_c2r(
+        &self,
+        in_re: &[f64],
+        in_im: &[f64],
+        real_out: &mut [f64],
+        z_re: &mut [f64],
+        z_im: &mut [f64],
+        s_re: &mut [f64],
+        s_im: &mut [f64],
+    ) {
+        let n = self.n;
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            real_out[0] = in_re[0];
+            return;
+        }
+        if self.is_even {
+            let m = n / 2;
+            let zr = &mut z_re[..m];
+            let zi = &mut z_im[..m];
+            zr[0] = 0.5 * (in_re[0] + in_re[m]);
+            zi[0] = 0.5 * (in_re[0] - in_re[m]);
+
+            let pair_end = (m - 1) / 2;
+            for k in 1..=pair_end {
+                let mk = m - k;
+                let xkr = in_re[k];
+                let xki = in_im[k];
+                let xmkr = in_re[mk];
+                let xmki = in_im[mk];
+                let er = 0.5 * (xkr + xmkr);
+                let ei = 0.5 * (xki - xmki);
+                let dr = 0.5 * (xkr - xmkr);
+                let di = 0.5 * (xki + xmki);
+                let wr = self.tw_re[k];
+                let wi = self.tw_im[k];
+                let or = wr * dr + wi * di;
+                let oi = wr * di - wi * dr;
+                zr[k] = er - oi;
+                zi[k] = ei + or;
+                zr[mk] = er + oi;
+                zi[mk] = -ei + or;
+            }
+            if m % 2 == 0 {
+                let hm = m / 2;
+                zr[hm] = in_re[hm];
+                zi[hm] = -in_im[hm];
+            }
+
+            self.inv_inner.execute(zr, zi, s_re, s_im);
+            for j in 0..m {
+                real_out[2 * j] = zr[j];
+                real_out[2 * j + 1] = zi[j];
+            }
+        } else {
+            let zr = &mut z_re[..n];
+            let zi = &mut z_im[..n];
+            zr[..self.half_len].copy_from_slice(&in_re[..self.half_len]);
+            zi[..self.half_len].copy_from_slice(&in_im[..self.half_len]);
+            for k in 1..self.half_len {
+                zr[n - k] = in_re[k];
+                zi[n - k] = -in_im[k];
+            }
+            self.inv_inner.execute(zr, zi, s_re, s_im);
+            real_out.copy_from_slice(zr);
+        }
+    }
+}
+
+/// Deterministic 1D FFT (mixed-radix `{2, 3, 4, 5}` Stockham + Bluestein arbitrary length)
+/// using `libm::{sin, cos}`.
 pub fn fft_1d(re: &mut [f64], im: &mut [f64], inverse: bool) -> EngineResult<()> {
     if re.len() != im.len() {
         return Err(EngineError::DimensionMismatch {
@@ -695,6 +1932,605 @@ impl Fft3dWorkspace {
                     x0 += bw;
                 }
             }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_y_columns_slice(
+    freq_re_slice: &mut [f64],
+    freq_im_slice: &mut [f64],
+    half_x: usize,
+    h: usize,
+    plan_y: &Fft1dPlan,
+    tile_re: &mut [f64],
+    tile_im: &mut [f64],
+    s_re: &mut [f64],
+    s_im: &mut [f64],
+) {
+    if h <= 1 {
+        return;
+    }
+    let mut x0 = 0usize;
+    if let Some(stockham) = plan_y.as_stockham() {
+        let blen = h * BATCH_LANES;
+        let (buf_re, work_re) = tile_re[..2 * blen].split_at_mut(blen);
+        let (buf_im, work_im) = tile_im[..2 * blen].split_at_mut(blen);
+        while x0 + BATCH_LANES <= half_x {
+            for y in 0..h {
+                let row = y * half_x + x0;
+                let dst = y * BATCH_LANES;
+                buf_re[dst..dst + BATCH_LANES]
+                    .copy_from_slice(&freq_re_slice[row..row + BATCH_LANES]);
+                buf_im[dst..dst + BATCH_LANES]
+                    .copy_from_slice(&freq_im_slice[row..row + BATCH_LANES]);
+            }
+            stockham.execute_batched8(buf_re, buf_im, work_re, work_im);
+            for y in 0..h {
+                let row = y * half_x + x0;
+                let src = y * BATCH_LANES;
+                freq_re_slice[row..row + BATCH_LANES]
+                    .copy_from_slice(&buf_re[src..src + BATCH_LANES]);
+                freq_im_slice[row..row + BATCH_LANES]
+                    .copy_from_slice(&buf_im[src..src + BATCH_LANES]);
+            }
+            x0 += BATCH_LANES;
+        }
+    }
+    while x0 < half_x {
+        let bw = (half_x - x0).min(FFT_TILE);
+        for y in 0..h {
+            let row = y * half_x + x0;
+            for bx in 0..bw {
+                tile_re[bx * h + y] = freq_re_slice[row + bx];
+                tile_im[bx * h + y] = freq_im_slice[row + bx];
+            }
+        }
+        for bx in 0..bw {
+            let off = bx * h;
+            plan_y.execute(
+                &mut tile_re[off..off + h],
+                &mut tile_im[off..off + h],
+                s_re,
+                s_im,
+            );
+        }
+        for y in 0..h {
+            let row = y * half_x + x0;
+            for bx in 0..bw {
+                freq_re_slice[row + bx] = tile_re[bx * h + y];
+                freq_im_slice[row + bx] = tile_im[bx * h + y];
+            }
+        }
+        x0 += bw;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_xy_slice_r2c(
+    real_slice: &[f64],
+    freq_re_slice: &mut [f64],
+    freq_im_slice: &mut [f64],
+    w: usize,
+    half_x: usize,
+    h: usize,
+    plan_x: &RealFft1dPlan,
+    plan_y: &Fft1dPlan,
+    z_re: &mut [f64],
+    z_im: &mut [f64],
+    tile_re: &mut [f64],
+    tile_im: &mut [f64],
+    s_re: &mut [f64],
+    s_im: &mut [f64],
+) {
+    for y in 0..h {
+        let r_off = y * w;
+        let f_off = y * half_x;
+        plan_x.forward_r2c(
+            &real_slice[r_off..r_off + w],
+            &mut freq_re_slice[f_off..f_off + half_x],
+            &mut freq_im_slice[f_off..f_off + half_x],
+            z_re,
+            z_im,
+            s_re,
+            s_im,
+        );
+    }
+    execute_y_columns_slice(
+        freq_re_slice,
+        freq_im_slice,
+        half_x,
+        h,
+        plan_y,
+        tile_re,
+        tile_im,
+        s_re,
+        s_im,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_xy_slice_c2r(
+    freq_re_slice: &mut [f64],
+    freq_im_slice: &mut [f64],
+    real_slice: &mut [f64],
+    w: usize,
+    half_x: usize,
+    h: usize,
+    plan_x: &RealFft1dPlan,
+    plan_y: &Fft1dPlan,
+    z_re: &mut [f64],
+    z_im: &mut [f64],
+    tile_re: &mut [f64],
+    tile_im: &mut [f64],
+    s_re: &mut [f64],
+    s_im: &mut [f64],
+) {
+    execute_y_columns_slice(
+        freq_re_slice,
+        freq_im_slice,
+        half_x,
+        h,
+        plan_y,
+        tile_re,
+        tile_im,
+        s_re,
+        s_im,
+    );
+    for y in 0..h {
+        let r_off = y * w;
+        let f_off = y * half_x;
+        plan_x.inverse_c2r(
+            &freq_re_slice[f_off..f_off + half_x],
+            &freq_im_slice[f_off..f_off + half_x],
+            &mut real_slice[r_off..r_off + w],
+            z_re,
+            z_im,
+            s_re,
+            s_im,
+        );
+    }
+}
+
+/// Reusable 3D Hermitian `r2c` / `c2r` FFT workspace for convolution & iterative Richardson–Lucy.
+///
+/// Exploits real-input Hermitian symmetry along the innermost X axis (`half_x = width / 2 + 1`),
+/// cutting frequency-domain memory and Y/Z FFT work by ~2x with zero per-iteration allocations
+/// and 0-bit native <-> `wasm32-unknown-unknown` determinism.
+struct R2cFft3dWorkspace {
+    width: usize,
+    half_x: usize,
+    height: usize,
+    depth: usize,
+    plan_x: RealFft1dPlan,
+    fwd_y: Fft1dPlan,
+    inv_y: Fft1dPlan,
+    fwd_z: Fft1dPlan,
+    inv_z: Fft1dPlan,
+    #[cfg(not(target_arch = "wasm32"))]
+    max_scratch: usize,
+    z_re: Vec<f64>,
+    z_im: Vec<f64>,
+    tile_re: Vec<f64>,
+    tile_im: Vec<f64>,
+    s_re: Vec<f64>,
+    s_im: Vec<f64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    z_slab_re: Vec<f64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    z_slab_im: Vec<f64>,
+}
+
+impl R2cFft3dWorkspace {
+    fn new(width: usize, height: usize, depth: usize) -> Self {
+        let half_x = width / 2 + 1;
+        let plan_x = RealFft1dPlan::new(width);
+        let fwd_y = Fft1dPlan::new(height, false);
+        let inv_y = Fft1dPlan::new(height, true);
+        let fwd_z = Fft1dPlan::new(depth, false);
+        let inv_z = Fft1dPlan::new(depth, true);
+        let max_scratch = plan_x
+            .scratch_len()
+            .max(fwd_y.scratch_len())
+            .max(inv_y.scratch_len())
+            .max(fwd_z.scratch_len())
+            .max(inv_z.scratch_len());
+        let tile_len = FFT_TILE * height.max(depth).max(1);
+        let x_buf_len = plan_x.buf_len();
+        #[cfg(not(target_arch = "wasm32"))]
+        let slab_len = {
+            let slab_rows = if depth > 1 {
+                height.min(Z_TRANSPOSE_Y_SLAB)
+            } else {
+                0
+            };
+            slab_rows * depth * half_x
+        };
+        Self {
+            width,
+            half_x,
+            height,
+            depth,
+            plan_x,
+            fwd_y,
+            inv_y,
+            fwd_z,
+            inv_z,
+            #[cfg(not(target_arch = "wasm32"))]
+            max_scratch,
+            z_re: vec![0.0_f64; x_buf_len],
+            z_im: vec![0.0_f64; x_buf_len],
+            tile_re: vec![0.0_f64; tile_len],
+            tile_im: vec![0.0_f64; tile_len],
+            s_re: vec![0.0_f64; max_scratch],
+            s_im: vec![0.0_f64; max_scratch],
+            #[cfg(not(target_arch = "wasm32"))]
+            z_slab_re: vec![0.0_f64; slab_len],
+            #[cfg(not(target_arch = "wasm32"))]
+            z_slab_im: vec![0.0_f64; slab_len],
+        }
+    }
+
+    #[inline]
+    fn freq_len(&self) -> usize {
+        self.half_x * self.height * self.depth
+    }
+
+    fn execute_z_axis(&mut self, re: &mut [f64], im: &mut [f64], inverse: bool) {
+        let d = self.depth;
+        if d <= 1 {
+            return;
+        }
+        let w = self.half_x;
+        let h = self.height;
+        let slice_stride = w * h;
+        let plan_z = if inverse { &self.inv_z } else { &self.fwd_z };
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_scratch = self.max_scratch;
+        #[cfg(not(target_arch = "wasm32"))]
+        let workers = worker_count_for_voxels(self.width * h * d);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if workers > 1 && h >= 4 {
+            let row_slab_stride = d * w;
+            let mut y_base = 0usize;
+            while y_base < h {
+                let slab_h = (h - y_base).min(Z_TRANSPOSE_Y_SLAB);
+                let active_len = slab_h * row_slab_stride;
+                let slab_re = &mut self.z_slab_re[..active_len];
+                let slab_im = &mut self.z_slab_im[..active_len];
+
+                {
+                    let re_ref: &[f64] = re;
+                    let im_ref: &[f64] = im;
+                    let rows_per_worker = slab_h.div_ceil(workers).max(1);
+                    let chunk_len = rows_per_worker * row_slab_stride;
+                    std::thread::scope(|scope| {
+                        for (chunk_idx, (sr_ch, si_ch)) in slab_re
+                            .chunks_mut(chunk_len)
+                            .zip(slab_im.chunks_mut(chunk_len))
+                            .enumerate()
+                        {
+                            let ly_start = chunk_idx * rows_per_worker;
+                            scope.spawn(move || {
+                                let mut t_re = vec![0.0_f64; FFT_TILE * d];
+                                let mut t_im = vec![0.0_f64; FFT_TILE * d];
+                                let mut scr_re = vec![0.0_f64; max_scratch];
+                                let mut scr_im = vec![0.0_f64; max_scratch];
+                                for (off_y, (dst_r_row, dst_i_row)) in sr_ch
+                                    .chunks_exact_mut(row_slab_stride)
+                                    .zip(si_ch.chunks_exact_mut(row_slab_stride))
+                                    .enumerate()
+                                {
+                                    let y = y_base + ly_start + off_y;
+                                    let y_off = y * w;
+                                    let mut x0 = 0usize;
+                                    while x0 < w {
+                                        let bw = (w - x0).min(FFT_TILE);
+                                        for z in 0..d {
+                                            let src_row = z * slice_stride + y_off + x0;
+                                            for bx in 0..bw {
+                                                t_re[bx * d + z] = re_ref[src_row + bx];
+                                                t_im[bx * d + z] = im_ref[src_row + bx];
+                                            }
+                                        }
+                                        for bx in 0..bw {
+                                            let p_off = bx * d;
+                                            plan_z.execute(
+                                                &mut t_re[p_off..p_off + d],
+                                                &mut t_im[p_off..p_off + d],
+                                                &mut scr_re,
+                                                &mut scr_im,
+                                            );
+                                        }
+                                        for z in 0..d {
+                                            let dst_off = z * w + x0;
+                                            for bx in 0..bw {
+                                                dst_r_row[dst_off + bx] = t_re[bx * d + z];
+                                                dst_i_row[dst_off + bx] = t_im[bx * d + z];
+                                            }
+                                        }
+                                        x0 += bw;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+
+                {
+                    let sr_ref: &[f64] = slab_re;
+                    let si_ref: &[f64] = slab_im;
+                    let z_per_worker = d.div_ceil(workers).max(1);
+                    let z_chunk_elems = z_per_worker * slice_stride;
+                    std::thread::scope(|scope| {
+                        for (chunk_idx, (re_zch, im_zch)) in re
+                            .chunks_mut(z_chunk_elems)
+                            .zip(im.chunks_mut(z_chunk_elems))
+                            .enumerate()
+                        {
+                            let z_start = chunk_idx * z_per_worker;
+                            scope.spawn(move || {
+                                for (dz, (re_sl, im_sl)) in re_zch
+                                    .chunks_exact_mut(slice_stride)
+                                    .zip(im_zch.chunks_exact_mut(slice_stride))
+                                    .enumerate()
+                                {
+                                    let z = z_start + dz;
+                                    for ly in 0..slab_h {
+                                        let src_off = (ly * d + z) * w;
+                                        let dst_off = (y_base + ly) * w;
+                                        re_sl[dst_off..dst_off + w]
+                                            .copy_from_slice(&sr_ref[src_off..src_off + w]);
+                                        im_sl[dst_off..dst_off + w]
+                                            .copy_from_slice(&si_ref[src_off..src_off + w]);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+
+                y_base += slab_h;
+            }
+            return;
+        }
+
+        let blen = d * BATCH_LANES;
+        for y in 0..h {
+            let y_base = y * w;
+            let mut x0 = 0usize;
+            if let Some(stockham) = plan_z.as_stockham() {
+                let (buf_re, work_re) = self.tile_re[..2 * blen].split_at_mut(blen);
+                let (buf_im, work_im) = self.tile_im[..2 * blen].split_at_mut(blen);
+                while x0 + BATCH_LANES <= w {
+                    for z in 0..d {
+                        let row = z * slice_stride + y_base + x0;
+                        let dst = z * BATCH_LANES;
+                        buf_re[dst..dst + BATCH_LANES].copy_from_slice(&re[row..row + BATCH_LANES]);
+                        buf_im[dst..dst + BATCH_LANES].copy_from_slice(&im[row..row + BATCH_LANES]);
+                    }
+                    stockham.execute_batched8(buf_re, buf_im, work_re, work_im);
+                    for z in 0..d {
+                        let row = z * slice_stride + y_base + x0;
+                        let src = z * BATCH_LANES;
+                        re[row..row + BATCH_LANES].copy_from_slice(&buf_re[src..src + BATCH_LANES]);
+                        im[row..row + BATCH_LANES].copy_from_slice(&buf_im[src..src + BATCH_LANES]);
+                    }
+                    x0 += BATCH_LANES;
+                }
+            }
+            while x0 < w {
+                let bw = (w - x0).min(FFT_TILE);
+                for z in 0..d {
+                    let row = z * slice_stride + y_base + x0;
+                    for bx in 0..bw {
+                        self.tile_re[bx * d + z] = re[row + bx];
+                        self.tile_im[bx * d + z] = im[row + bx];
+                    }
+                }
+                for bx in 0..bw {
+                    let off = bx * d;
+                    plan_z.execute(
+                        &mut self.tile_re[off..off + d],
+                        &mut self.tile_im[off..off + d],
+                        &mut self.s_re,
+                        &mut self.s_im,
+                    );
+                }
+                for z in 0..d {
+                    let row = z * slice_stride + y_base + x0;
+                    for bx in 0..bw {
+                        re[row + bx] = self.tile_re[bx * d + z];
+                        im[row + bx] = self.tile_im[bx * d + z];
+                    }
+                }
+                x0 += bw;
+            }
+        }
+    }
+
+    fn forward_r2c(&mut self, real_in: &[f64], freq_re: &mut [f64], freq_im: &mut [f64]) {
+        let w = self.width;
+        let half_x = self.half_x;
+        let h = self.height;
+        let d = self.depth;
+        let real_slice_stride = w * h;
+        let freq_slice_stride = half_x * h;
+        #[cfg(not(target_arch = "wasm32"))]
+        let workers = worker_count_for_voxels(w * h * d);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if workers > 1 && d > 1 {
+            let z_per_worker = d.div_ceil(workers);
+            let real_chunk = z_per_worker * real_slice_stride;
+            let freq_chunk = z_per_worker * freq_slice_stride;
+            let plan_x = &self.plan_x;
+            let plan_y = &self.fwd_y;
+            let x_buf_len = plan_x.buf_len();
+            let max_scratch = self.max_scratch;
+            std::thread::scope(|scope| {
+                for ((r_ch, fr_ch), fi_ch) in real_in
+                    .chunks(real_chunk)
+                    .zip(freq_re.chunks_mut(freq_chunk))
+                    .zip(freq_im.chunks_mut(freq_chunk))
+                {
+                    scope.spawn(move || {
+                        let mut zr = vec![0.0_f64; x_buf_len];
+                        let mut zi = vec![0.0_f64; x_buf_len];
+                        let mut t_re = vec![0.0_f64; FFT_TILE * h.max(1)];
+                        let mut t_im = vec![0.0_f64; FFT_TILE * h.max(1)];
+                        let mut sr = vec![0.0_f64; max_scratch];
+                        let mut si = vec![0.0_f64; max_scratch];
+                        for ((rs, frs), fis) in r_ch
+                            .chunks_exact(real_slice_stride)
+                            .zip(fr_ch.chunks_exact_mut(freq_slice_stride))
+                            .zip(fi_ch.chunks_exact_mut(freq_slice_stride))
+                        {
+                            execute_xy_slice_r2c(
+                                rs, frs, fis, w, half_x, h, plan_x, plan_y, &mut zr, &mut zi,
+                                &mut t_re, &mut t_im, &mut sr, &mut si,
+                            );
+                        }
+                    });
+                }
+            });
+        } else {
+            for z in 0..d {
+                let r0 = z * real_slice_stride;
+                let f0 = z * freq_slice_stride;
+                execute_xy_slice_r2c(
+                    &real_in[r0..r0 + real_slice_stride],
+                    &mut freq_re[f0..f0 + freq_slice_stride],
+                    &mut freq_im[f0..f0 + freq_slice_stride],
+                    w,
+                    half_x,
+                    h,
+                    &self.plan_x,
+                    &self.fwd_y,
+                    &mut self.z_re,
+                    &mut self.z_im,
+                    &mut self.tile_re,
+                    &mut self.tile_im,
+                    &mut self.s_re,
+                    &mut self.s_im,
+                );
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        for z in 0..d {
+            let r0 = z * real_slice_stride;
+            let f0 = z * freq_slice_stride;
+            execute_xy_slice_r2c(
+                &real_in[r0..r0 + real_slice_stride],
+                &mut freq_re[f0..f0 + freq_slice_stride],
+                &mut freq_im[f0..f0 + freq_slice_stride],
+                w,
+                half_x,
+                h,
+                &self.plan_x,
+                &self.fwd_y,
+                &mut self.z_re,
+                &mut self.z_im,
+                &mut self.tile_re,
+                &mut self.tile_im,
+                &mut self.s_re,
+                &mut self.s_im,
+            );
+        }
+
+        self.execute_z_axis(freq_re, freq_im, false);
+    }
+
+    fn inverse_c2r(&mut self, freq_re: &mut [f64], freq_im: &mut [f64], real_out: &mut [f64]) {
+        self.execute_z_axis(freq_re, freq_im, true);
+
+        let w = self.width;
+        let half_x = self.half_x;
+        let h = self.height;
+        let d = self.depth;
+        let real_slice_stride = w * h;
+        let freq_slice_stride = half_x * h;
+        #[cfg(not(target_arch = "wasm32"))]
+        let workers = worker_count_for_voxels(w * h * d);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if workers > 1 && d > 1 {
+            let z_per_worker = d.div_ceil(workers);
+            let real_chunk = z_per_worker * real_slice_stride;
+            let freq_chunk = z_per_worker * freq_slice_stride;
+            let plan_x = &self.plan_x;
+            let plan_y = &self.inv_y;
+            let x_buf_len = plan_x.buf_len();
+            let max_scratch = self.max_scratch;
+            std::thread::scope(|scope| {
+                for ((fr_ch, fi_ch), r_ch) in freq_re
+                    .chunks_mut(freq_chunk)
+                    .zip(freq_im.chunks_mut(freq_chunk))
+                    .zip(real_out.chunks_mut(real_chunk))
+                {
+                    scope.spawn(move || {
+                        let mut zr = vec![0.0_f64; x_buf_len];
+                        let mut zi = vec![0.0_f64; x_buf_len];
+                        let mut t_re = vec![0.0_f64; FFT_TILE * h.max(1)];
+                        let mut t_im = vec![0.0_f64; FFT_TILE * h.max(1)];
+                        let mut sr = vec![0.0_f64; max_scratch];
+                        let mut si = vec![0.0_f64; max_scratch];
+                        for ((frs, fis), rs) in fr_ch
+                            .chunks_exact_mut(freq_slice_stride)
+                            .zip(fi_ch.chunks_exact_mut(freq_slice_stride))
+                            .zip(r_ch.chunks_exact_mut(real_slice_stride))
+                        {
+                            execute_xy_slice_c2r(
+                                frs, fis, rs, w, half_x, h, plan_x, plan_y, &mut zr, &mut zi,
+                                &mut t_re, &mut t_im, &mut sr, &mut si,
+                            );
+                        }
+                    });
+                }
+            });
+        } else {
+            for z in 0..d {
+                let r0 = z * real_slice_stride;
+                let f0 = z * freq_slice_stride;
+                execute_xy_slice_c2r(
+                    &mut freq_re[f0..f0 + freq_slice_stride],
+                    &mut freq_im[f0..f0 + freq_slice_stride],
+                    &mut real_out[r0..r0 + real_slice_stride],
+                    w,
+                    half_x,
+                    h,
+                    &self.plan_x,
+                    &self.inv_y,
+                    &mut self.z_re,
+                    &mut self.z_im,
+                    &mut self.tile_re,
+                    &mut self.tile_im,
+                    &mut self.s_re,
+                    &mut self.s_im,
+                );
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        for z in 0..d {
+            let r0 = z * real_slice_stride;
+            let f0 = z * freq_slice_stride;
+            execute_xy_slice_c2r(
+                &mut freq_re[f0..f0 + freq_slice_stride],
+                &mut freq_im[f0..f0 + freq_slice_stride],
+                &mut real_out[r0..r0 + real_slice_stride],
+                w,
+                half_x,
+                h,
+                &self.plan_x,
+                &self.inv_y,
+                &mut self.z_re,
+                &mut self.z_im,
+                &mut self.tile_re,
+                &mut self.tile_im,
+                &mut self.s_re,
+                &mut self.s_im,
+            );
         }
     }
 }
@@ -1169,6 +3005,7 @@ fn compute_pad_axis(
     len: usize,
     psf_len: usize,
     boundary: BoundaryMode,
+    require_even: bool,
 ) -> EngineResult<(usize, usize, usize)> {
     if psf_len > MAX_PSF_AXIS {
         return Err(EngineError::InvalidInput(format!(
@@ -1181,7 +3018,7 @@ fn compute_pad_axis(
     let r = psf_len / 2;
     let padded = len
         .checked_add(2 * r)
-        .and_then(usize::checked_next_power_of_two)
+        .and_then(|min_len| next_smooth_235(min_len, require_even))
         .ok_or_else(|| EngineError::InvalidInput("padded FFT axis overflows usize".into()))?;
     let offset = (padded - len) / 2;
     Ok((padded, offset, r))
@@ -1200,9 +3037,9 @@ impl PadLayout3d {
         psf_dims: [usize; 3],
         boundary: BoundaryMode,
     ) -> EngineResult<Self> {
-        let (pw, off_x, rx) = compute_pad_axis(dims[0], psf_dims[0], boundary)?;
-        let (ph, off_y, ry) = compute_pad_axis(dims[1], psf_dims[1], boundary)?;
-        let (pd, off_z, rz) = compute_pad_axis(dims[2], psf_dims[2], boundary)?;
+        let (pw, off_x, rx) = compute_pad_axis(dims[0], psf_dims[0], boundary, true)?;
+        let (ph, off_y, ry) = compute_pad_axis(dims[1], psf_dims[1], boundary, false)?;
+        let (pd, off_z, rz) = compute_pad_axis(dims[2], psf_dims[2], boundary, false)?;
         let n_pad = pw
             .checked_mul(ph)
             .and_then(|v| v.checked_mul(pd))
@@ -1381,11 +3218,11 @@ fn effective_psf_for_depth<'a>(
     }
 }
 
-fn build_otf_3d(
+fn build_otf_3d_r2c(
     psf: &[f64],
     psf_dims: [usize; 3],
     padded_dims: [usize; 3],
-    ws: &mut Fft3dWorkspace,
+    ws: &mut R2cFft3dWorkspace,
 ) -> EngineResult<(Vec<f64>, Vec<f64>)> {
     let [kw, kh, kd] = psf_dims;
     let [pw, ph, pd] = padded_dims;
@@ -1419,8 +3256,7 @@ fn build_otf_3d(
     let inv_sum = 1.0 / psf_sum;
 
     let n_pad = pw * ph * pd;
-    let mut otf_re = vec![0.0_f64; n_pad];
-    let mut otf_im = vec![0.0_f64; n_pad];
+    let mut psf_pad = vec![0.0_f64; n_pad];
     let cx = (kw / 2) as isize;
     let cy = (kh / 2) as isize;
     let cz = (kd / 2) as isize;
@@ -1435,12 +3271,15 @@ fn build_otf_3d(
             let dst_row = wz * pad_stride + wy * pw;
             for kx in 0..kw {
                 let wx = (kx as isize - cx).rem_euclid(pw as isize) as usize;
-                otf_re[dst_row + wx] += psf[psf_row + kx] * inv_sum;
+                psf_pad[dst_row + wx] += psf[psf_row + kx] * inv_sum;
             }
         }
     }
 
-    ws.execute(&mut otf_re, &mut otf_im, false);
+    let n_freq = ws.freq_len();
+    let mut otf_re = vec![0.0_f64; n_freq];
+    let mut otf_im = vec![0.0_f64; n_freq];
+    ws.forward_r2c(&psf_pad, &mut otf_re, &mut otf_im);
     Ok((otf_re, otf_im))
 }
 
@@ -1500,20 +3339,22 @@ pub fn convolve_3d_fft(
     let [pw, ph, pd] = layout.padded;
     let [off_x, off_y, off_z] = layout.offset;
 
-    let mut ws = Fft3dWorkspace::new(pw, ph, pd);
+    let mut ws = R2cFft3dWorkspace::new(pw, ph, pd);
     let (otf_re, otf_im) =
-        build_otf_3d(&eff_psf, [psf_w, psf_h, eff_psf_d], layout.padded, &mut ws)?;
+        build_otf_3d_r2c(&eff_psf, [psf_w, psf_h, eff_psf_d], layout.padded, &mut ws)?;
 
-    let mut re = fill_padded_volume(&sanitized, &layout, boundary);
-    let mut im = vec![0.0_f64; pw * ph * pd];
-    ws.execute(&mut re, &mut im, false);
-    for i in 0..re.len() {
-        let tr = re[i] * otf_re[i] - im[i] * otf_im[i];
-        let ti = re[i] * otf_im[i] + im[i] * otf_re[i];
-        re[i] = tr;
-        im[i] = ti;
+    let mut real_buf = fill_padded_volume(&sanitized, &layout, boundary);
+    let n_freq = ws.freq_len();
+    let mut freq_re = vec![0.0_f64; n_freq];
+    let mut freq_im = vec![0.0_f64; n_freq];
+    ws.forward_r2c(&real_buf, &mut freq_re, &mut freq_im);
+    for i in 0..n_freq {
+        let tr = freq_re[i] * otf_re[i] - freq_im[i] * otf_im[i];
+        let ti = freq_re[i] * otf_im[i] + freq_im[i] * otf_re[i];
+        freq_re[i] = tr;
+        freq_im[i] = ti;
     }
-    ws.execute(&mut re, &mut im, true);
+    ws.inverse_c2r(&mut freq_re, &mut freq_im, &mut real_buf);
 
     let mut out = vec![0.0_f64; n];
     let dst_stride = width * height;
@@ -1522,7 +3363,7 @@ pub fn convolve_3d_fft(
         for y in 0..height {
             let src_row = (z + off_z) * pad_stride + (y + off_y) * pw + off_x;
             let dst_row = z * dst_stride + y * width;
-            out[dst_row..dst_row + width].copy_from_slice(&re[src_row..src_row + width]);
+            out[dst_row..dst_row + width].copy_from_slice(&real_buf[src_row..src_row + width]);
         }
     }
     Ok(out)
@@ -1906,9 +3747,9 @@ pub fn richardson_lucy_3d(
     )?;
     let [pw, ph, pd] = layout.padded;
     let [off_x, off_y, off_z] = layout.offset;
-    let mut ws = Fft3dWorkspace::new(pw, ph, pd);
+    let mut ws = R2cFft3dWorkspace::new(pw, ph, pd);
     let (otf_re, otf_im) =
-        build_otf_3d(&eff_psf, [psf_w, psf_h, eff_psf_d], layout.padded, &mut ws)?;
+        build_otf_3d_r2c(&eff_psf, [psf_w, psf_h, eff_psf_d], layout.padded, &mut ws)?;
 
     if flux_input <= 0.0 || params.iterations == 0 {
         let final_peak = initial_peak;
@@ -1930,6 +3771,7 @@ pub fn richardson_lucy_3d(
     }
 
     let n_pad = pw * ph * pd;
+    let n_freq = ws.freq_len();
     let y_pad = fill_padded_volume(&y_clean, &layout, params.boundary);
 
     // Uniform positive initialization guarantees no voxel is multiplicatively locked at zero
@@ -1940,8 +3782,8 @@ pub fn richardson_lucy_3d(
 
     let mut x = vec![mean_init; n_pad];
     let mut x_next = vec![0.0_f64; n_pad];
-    let mut buf_re = vec![0.0_f64; n_pad];
-    let mut buf_im = vec![0.0_f64; n_pad];
+    let mut freq_re = vec![0.0_f64; n_freq];
+    let mut freq_im = vec![0.0_f64; n_freq];
     let mut tv_ws = if params.tv_lambda > 0.0 {
         Some(TvWorkspace::new(n_pad))
     } else {
@@ -1955,26 +3797,24 @@ pub fn richardson_lucy_3d(
     let pad_stride = pw * ph;
 
     for iter in 1..=params.iterations {
-        // 1. Forward projection: H * x
-        buf_re.copy_from_slice(&x);
-        buf_im.fill(0.0);
-        ws.execute(&mut buf_re, &mut buf_im, false);
-        for i in 0..n_pad {
-            let tr = buf_re[i] * otf_re[i] - buf_im[i] * otf_im[i];
-            let ti = buf_re[i] * otf_im[i] + buf_im[i] * otf_re[i];
-            buf_re[i] = tr;
-            buf_im[i] = ti;
+        // 1. Forward projection: H * x (reuses `x_next` as real spatial scratch, zero per-iter allocs)
+        ws.forward_r2c(&x, &mut freq_re, &mut freq_im);
+        for i in 0..n_freq {
+            let tr = freq_re[i] * otf_re[i] - freq_im[i] * otf_im[i];
+            let ti = freq_re[i] * otf_im[i] + freq_im[i] * otf_re[i];
+            freq_re[i] = tr;
+            freq_im[i] = ti;
         }
-        ws.execute(&mut buf_re, &mut buf_im, true);
+        ws.inverse_c2r(&mut freq_re, &mut freq_im, &mut x_next);
 
-        // Compute ROI residual L2 and ratio y / max(H * x, eps)
+        // Compute ROI residual L2 and overwrite `x_next` with ratio y / max(H * x, eps)
         let mut res_sq = NeumaierSum::new();
         for z in 0..depth {
             for y in 0..height {
                 let p_row = (z + off_z) * pad_stride + (y + off_y) * pw + off_x;
                 let r_row = z * roi_stride + y * width;
                 for xi in 0..width {
-                    let pred = buf_re[p_row + xi].max(0.0);
+                    let pred = x_next[p_row + xi].max(0.0);
                     let diff = pred - y_clean[r_row + xi];
                     res_sq.add(diff * diff);
                 }
@@ -1983,28 +3823,27 @@ pub fn richardson_lucy_3d(
         let residual_l2 = det_sqrt(res_sq.total() / (n as f64));
 
         for i in 0..n_pad {
-            let hx = buf_re[i];
+            let hx = x_next[i];
             let yi = y_pad[i];
-            buf_re[i] = if hx > eps {
+            x_next[i] = if hx > eps {
                 yi / hx
             } else if yi > 0.0 {
                 yi / eps
             } else {
                 0.0
             };
-            buf_im[i] = 0.0;
         }
 
         // 2. Adjoint back-projection: H^T * (y / (H * x)) using conj(OTF)
-        ws.execute(&mut buf_re, &mut buf_im, false);
-        for i in 0..n_pad {
+        ws.forward_r2c(&x_next, &mut freq_re, &mut freq_im);
+        for i in 0..n_freq {
             // Multiply by conj(otf) = (otf_re, -otf_im)
-            let tr = buf_re[i] * otf_re[i] + buf_im[i] * otf_im[i];
-            let ti = buf_im[i] * otf_re[i] - buf_re[i] * otf_im[i];
-            buf_re[i] = tr;
-            buf_im[i] = ti;
+            let tr = freq_re[i] * otf_re[i] + freq_im[i] * otf_im[i];
+            let ti = freq_im[i] * otf_re[i] - freq_re[i] * otf_im[i];
+            freq_re[i] = tr;
+            freq_im[i] = ti;
         }
-        ws.execute(&mut buf_re, &mut buf_im, true);
+        ws.inverse_c2r(&mut freq_re, &mut freq_im, &mut x_next);
 
         // 3. Optional Total Variation denominator + 4. Multiplicative strictly non-negative update
         if let Some(ref mut tv) = tv_ws {
@@ -2012,7 +3851,7 @@ pub fn richardson_lucy_3d(
             let tv_div = &tv.div;
             let tv_lam = params.tv_lambda;
             for i in 0..n_pad {
-                let corr = buf_re[i].max(0.0);
+                let corr = x_next[i].max(0.0);
                 let denom = (1.0 - tv_lam * tv_div[i]).max(0.25);
                 let updated = x[i] * (corr / denom);
                 x_next[i] = if updated.is_finite() && updated > 0.0 {
@@ -2023,7 +3862,7 @@ pub fn richardson_lucy_3d(
             }
         } else {
             for i in 0..n_pad {
-                let corr = buf_re[i].max(0.0);
+                let corr = x_next[i].max(0.0);
                 let updated = x[i] * corr;
                 x_next[i] = if updated.is_finite() && updated > 0.0 {
                     updated
@@ -2095,14 +3934,12 @@ pub fn richardson_lucy_3d(
     let mut flux_relative_error = det_fabs(flux_output - flux_input) / flux_input.max(1e-15);
     let iterations_run = history.len();
 
-    // Renormalize ROI photon flux when ZeroPad boundary halo leakage or Dey-TV nonlinear
-    // denominator drift alters total ROI photon conservation.
+    // Preserve strict ROI photon flux conservation (< 1e-12) when boundary padding halos
+    // or Dey-TV nonlinear denominator scaling introduce minor ROI-border flux exchange.
     if flux_output > 0.0
         && flux_input > 0.0
-        && (params.boundary == BoundaryMode::ZeroPad
-            || (use_tv
-                && (flux_relative_error > 1e-2
-                    || params.tv_lambda * (iterations_run as f64) >= 0.05)))
+        && (params.boundary != BoundaryMode::Periodic || use_tv)
+        && flux_relative_error > 1e-12
     {
         let scale = flux_input / flux_output;
         let mut renorm_acc = NeumaierSum::new();
@@ -2184,5 +4021,155 @@ pub fn deconvolve_with_psf_spec(
                 volume, width, height, depth, &psf, gl.size_x, gl.size_y, gl.size_z, params,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn naive_dft_1d(re: &[f64], im: &[f64], inverse: bool) -> (Vec<f64>, Vec<f64>) {
+        let n = re.len();
+        let sign = if inverse { 1.0 } else { -1.0 };
+        let scale = if inverse { 1.0 / (n as f64) } else { 1.0 };
+        let mut out_re = vec![0.0; n];
+        let mut out_im = vec![0.0; n];
+        for k in 0..n {
+            let mut ar = 0.0;
+            let mut ai = 0.0;
+            for j in 0..n {
+                let ang = sign * TAU * ((k * j) as f64) / (n as f64);
+                let c = det_cos(ang);
+                let s = det_sin(ang);
+                ar += re[j] * c - im[j] * s;
+                ai += re[j] * s + im[j] * c;
+            }
+            out_re[k] = ar * scale;
+            out_im[k] = ai * scale;
+        }
+        (out_re, out_im)
+    }
+
+    #[test]
+    fn smooth_235_helpers_pick_exact_minimal_lengths() {
+        assert!(is_smooth_235(1));
+        assert!(is_smooth_235(25));
+        assert!(is_smooth_235(36));
+        assert!(is_smooth_235(400));
+        assert!(is_smooth_235(432));
+        assert!(!is_smooth_235(7));
+        assert!(!is_smooth_235(14));
+        assert_eq!(next_smooth_235(25, false), Some(25));
+        assert_eq!(next_smooth_235(25, true), Some(30));
+        assert_eq!(next_smooth_235(33, false), Some(36));
+        assert_eq!(next_smooth_235(400, true), Some(400));
+        assert_eq!(next_smooth_235(410, true), Some(432));
+    }
+
+    #[test]
+    fn stockham_mixed_radix_matches_naive_dft_within_1e12() {
+        for &n in &[
+            2, 3, 4, 5, 6, 8, 9, 10, 12, 15, 16, 18, 24, 25, 30, 36, 45, 60,
+        ] {
+            let re0: Vec<f64> = (0..n).map(|i| det_sin(0.37 * (i as f64) + 0.2)).collect();
+            let im0: Vec<f64> = (0..n).map(|i| det_cos(0.53 * (i as f64) - 0.1)).collect();
+            let (ref_re, ref_im) = naive_dft_1d(&re0, &im0, false);
+
+            let mut re = re0.clone();
+            let mut im = im0.clone();
+            fft_1d(&mut re, &mut im, false).unwrap();
+            let mut max_err = 0.0_f64;
+            for k in 0..n {
+                max_err = max_err
+                    .max((re[k] - ref_re[k]).abs())
+                    .max((im[k] - ref_im[k]).abs());
+            }
+            assert!(
+                max_err < 1e-12,
+                "forward Stockham n={n} max_err={max_err:.3e}"
+            );
+
+            fft_1d(&mut re, &mut im, true).unwrap();
+            let mut rt_err = 0.0_f64;
+            for k in 0..n {
+                rt_err = rt_err
+                    .max((re[k] - re0[k]).abs())
+                    .max((im[k] - im0[k]).abs());
+            }
+            assert!(
+                rt_err < 1e-12,
+                "roundtrip Stockham n={n} rt_err={rt_err:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_fft_r2c_c2r_matches_complex_fft_within_1e12() {
+        for &n in &[1, 2, 3, 4, 5, 6, 10, 12, 15, 18, 24, 25, 30, 36, 60, 72] {
+            let real_in: Vec<f64> = (0..n)
+                .map(|i| 1.5 + det_sin(0.29 * (i as f64) + 0.4) + 0.3 * det_cos(0.71 * (i as f64)))
+                .collect();
+            let mut ref_re = real_in.clone();
+            let mut ref_im = vec![0.0_f64; n];
+            fft_1d(&mut ref_re, &mut ref_im, false).unwrap();
+
+            let plan = RealFft1dPlan::new(n);
+            let half = plan.half_len;
+            let mut out_re = vec![0.0_f64; half];
+            let mut out_im = vec![0.0_f64; half];
+            let mut z_re = vec![0.0_f64; plan.buf_len()];
+            let mut z_im = vec![0.0_f64; plan.buf_len()];
+            let mut s_re = vec![0.0_f64; plan.scratch_len()];
+            let mut s_im = vec![0.0_f64; plan.scratch_len()];
+
+            plan.forward_r2c(
+                &real_in,
+                &mut out_re,
+                &mut out_im,
+                &mut z_re,
+                &mut z_im,
+                &mut s_re,
+                &mut s_im,
+            );
+            let mut max_err = 0.0_f64;
+            for k in 0..half {
+                max_err = max_err
+                    .max((out_re[k] - ref_re[k]).abs())
+                    .max((out_im[k] - ref_im[k]).abs());
+            }
+            assert!(max_err < 1e-12, "r2c n={n} max_err={max_err:.3e}");
+
+            let mut recovered = vec![0.0_f64; n];
+            plan.inverse_c2r(
+                &out_re,
+                &out_im,
+                &mut recovered,
+                &mut z_re,
+                &mut z_im,
+                &mut s_re,
+                &mut s_im,
+            );
+            let mut rt_err = 0.0_f64;
+            for i in 0..n {
+                rt_err = rt_err.max((recovered[i] - real_in[i]).abs());
+            }
+            assert!(rt_err < 1e-12, "c2r n={n} rt_err={rt_err:.3e}");
+        }
+    }
+
+    #[test]
+    fn thread_cap_override_is_honored_by_worker_count() {
+        let prev = get_deconv_max_threads();
+        set_deconv_max_threads(Some(1));
+        assert_eq!(get_deconv_max_threads(), Some(1));
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(worker_count_for_voxels(4_000_000), 1);
+
+        set_deconv_max_threads(Some(4));
+        assert_eq!(get_deconv_max_threads(), Some(4));
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(worker_count_for_voxels(4_000_000), 4);
+
+        set_deconv_max_threads(prev);
     }
 }

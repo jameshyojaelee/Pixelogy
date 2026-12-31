@@ -1114,7 +1114,7 @@ fn bit_exact_native_wasm_parity_golden_digests() {
 
     assert_eq!(
         deconv_sha,
-        "4f09dadb6e4481348e039239341e18515ed7f2c00276fbe5d5812fdc78dd4866"
+        "6e2367233aec5e0b12b21d5484853044a5464b4f97fc7c414fc51a83d3d585a2"
     );
     assert_eq!(
         seg_sha,

@@ -1376,6 +1376,6 @@ fn golden_native_wasm_zero_bit_parity_hashes() {
     );
     assert_eq!(
         frc_rep.report_sha256,
-        "01ea67545bd370d511bc1773f0c43f3622298243a753f6209fd67ba58e491652"
+        "b62ef1f80ed6f06097618b268bbed818b5c29d7c998c91df8f78ed7b42061e8a"
     );
 }

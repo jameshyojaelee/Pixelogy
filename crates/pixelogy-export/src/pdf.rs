@@ -26,9 +26,9 @@ use pixelogy_engine::math::det_hypot;
 use crate::error::{ExportError, ExportResult};
 use crate::scene::{
     compute_scale_bar_layout, format_kda_tick_label, format_panel_label, journal_preset_spec,
-    load_default_system_font, mm_to_pt, parse_hex_rgba, validate_journal_preflight, validate_scene,
-    ExportAssets, ExportOptions, FigureAnnotation, FigureSceneIR, InterpolationMode,
-    PanelLabelCase, SpliceMarkerStyle,
+    load_default_system_font, mm_to_pt, parse_hex_rgba, resolve_inset_callouts,
+    validate_journal_preflight, validate_scene, ExportAssets, ExportOptions, FigureAnnotation,
+    FigureSceneIR, InterpolationMode, PanelLabelCase, SpliceMarkerStyle,
 };
 use crate::vector_font::{stroke_text_polylines, text_advance_width, TextAnchor};
 
@@ -462,6 +462,7 @@ fn render_scene_page(
     fonts: &LoadedFonts,
 ) -> ExportResult<()> {
     validate_scene(scene)?;
+    let inset_callouts = resolve_inset_callouts(scene, assets)?;
     let spec = journal_preset_spec(scene.journal_preset);
     let w_pt = mm_to_pt(scene.width_mm) as f32;
     let h_pt = mm_to_pt(scene.height_mm) as f32;
@@ -668,6 +669,64 @@ fn render_scene_page(
                     true,
                     bar_rgba,
                     TextAnchor::Middle,
+                    editable,
+                );
+            }
+        }
+    }
+
+    // 2b. Crisp vector zoom-inset callout ROI boxes, inset borders, connector lines & labels
+    for callout in &inset_callouts {
+        let rgba = parse_hex_rgba(&callout.border_color_hex);
+        let sw = callout.stroke_width_pt as f32;
+        let stroke = stroke_solid(rgba, sw, false);
+        let r = callout.roi_bounds_mm;
+        draw_rect(
+            &mut surface,
+            mm_to_pt(r.x_mm) as f32,
+            mm_to_pt(r.y_mm) as f32,
+            mm_to_pt(r.width_mm) as f32,
+            mm_to_pt(r.height_mm) as f32,
+            None,
+            Some(stroke.clone()),
+        );
+        let ib = callout.inset_bounds_mm;
+        draw_rect(
+            &mut surface,
+            mm_to_pt(ib.x_mm) as f32,
+            mm_to_pt(ib.y_mm) as f32,
+            mm_to_pt(ib.width_mm) as f32,
+            mm_to_pt(ib.height_mm) as f32,
+            None,
+            Some(stroke.clone()),
+        );
+        if let Some(lines) = callout.connector_lines {
+            for (x1, y1, x2, y2) in lines {
+                draw_line(
+                    &mut surface,
+                    mm_to_pt(x1) as f32,
+                    mm_to_pt(y1) as f32,
+                    mm_to_pt(x2) as f32,
+                    mm_to_pt(y2) as f32,
+                    stroke.clone(),
+                );
+            }
+        }
+        if let Some(ref lbl) = callout.label {
+            if !lbl.trim().is_empty() {
+                let fs = spec.min_font_pt.max(6.0) as f32;
+                let lx = mm_to_pt(r.x_mm) as f32;
+                let ly = (mm_to_pt(r.y_mm) as f32 - 2.2).max(fs + 1.0);
+                draw_label_text_anchored(
+                    &mut surface,
+                    fonts,
+                    lx,
+                    ly,
+                    fs,
+                    lbl,
+                    true,
+                    rgba,
+                    TextAnchor::Start,
                     editable,
                 );
             }

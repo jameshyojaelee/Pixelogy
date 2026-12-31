@@ -347,6 +347,9 @@ pub fn inspect_pyramid_levels_bytes(
         let levels = collect_tiff_pyramid_levels(bytes, &doc)?;
         return Ok(levels.into_iter().map(|(info, _)| info).collect());
     }
+    if crate::ims::is_ims_hdf5(bytes) {
+        return crate::ims::inspect_ims_pyramid_levels(bytes);
+    }
 
     // Fallback for non-TIFF single-resolution formats (PNG, JPEG, GIF, CZI, etc.)
     let decoded = crate::decode_bytes(bytes, filename_hint)?;
@@ -873,7 +876,10 @@ pub fn read_pyramid_tile_bytes(
         });
     }
 
-    // Single-level fallback for non-TIFF formats
+    // Single-level / non-TIFF pyramid formats
+    if crate::ims::is_ims_hdf5(bytes) {
+        return crate::ims::read_ims_pyramid_tile(bytes, level, tile_x, tile_y, tile_size);
+    }
     if level != 0 {
         return Err(CodecError::OutOfBounds);
     }
@@ -1027,7 +1033,7 @@ pub fn read_pyramid_tile_path(
         });
     }
 
-    if level != 0 {
+    if level != 0 && !crate::hdf5::is_hdf5_magic(&magic[..n]) {
         return Err(CodecError::OutOfBounds);
     }
     file.seek(SeekFrom::Start(0))?;

@@ -313,7 +313,7 @@ describe('Wave V2-2 Track 2A — 3D Deconvolution, 3D Objects & Frangi Vesselnes
       { iterations: 6, tv_lambda: 0.005 },
     );
     expect(deconv.report.restored_sha256).toBe(
-      '4f09dadb6e4481348e039239341e18515ed7f2c00276fbe5d5812fdc78dd4866',
+      '6e2367233aec5e0b12b21d5484853044a5464b4f97fc7c414fc51a83d3d585a2',
     );
 
     const seg = await runSegmentObjects3dWasm(vol, w, h, d, {

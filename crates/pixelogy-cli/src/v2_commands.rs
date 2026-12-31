@@ -4377,6 +4377,19 @@ fn build_models_task_params(
                 ));
             }
         }
+        OnnxSegmentationTask::Nuclei25dOrthoStitch
+        | OnnxSegmentationTask::Nuclei3dBoundaryOffset
+        | OnnxSegmentationTask::Spotiflow3d
+        | OnnxSegmentationTask::ImageToImage3d
+        | OnnxSegmentationTask::Sam2InteractivePrompt
+        | OnnxSegmentationTask::GelBands2d
+        | OnnxSegmentationTask::ScratchWound2d
+        | OnnxSegmentationTask::VirtualStain2d
+        | OnnxSegmentationTask::TrackastraLink => {
+            return Err(CliError::UsageOrSchema(format!(
+                "ONNX task '{task:?}' is not supported by the 2D `models run` parameter bundle; use its dedicated 3D/interactive/specialist pipeline"
+            )));
+        }
     }
     Ok(bundle)
 }

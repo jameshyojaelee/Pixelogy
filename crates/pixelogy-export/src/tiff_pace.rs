@@ -372,7 +372,8 @@ pub fn export_lzw_tiff(
             }
         }
 
-        let global_svg = export_global_overlay_svg(scene, use_vector_text_fallback, prepend_fam)?;
+        let global_svg =
+            export_global_overlay_svg(scene, assets, use_vector_text_fallback, prepend_fam)?;
         render_and_composite_overlay_rgba8_onto_rgb16(
             &global_svg,
             &usvg_opt,

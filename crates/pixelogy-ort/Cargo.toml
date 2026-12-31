@@ -1,0 +1,22 @@
+[package]
+name = "pixelogy-ort"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.92"
+license.workspace = true
+repository.workspace = true
+description = "Verified dynamic ONNX Runtime execution provider bridge for Pixelogy (CoreML, DirectML, CUDA, CPU)"
+
+[dependencies]
+pixelogy-engine = { version = "0.2.4", path = "../pixelogy-engine" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+blake3.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-17", "coreml", "directml", "cuda"] }

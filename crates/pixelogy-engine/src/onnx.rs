@@ -38,6 +38,9 @@ pub const MAX_MODEL_ID_LEN: usize = 128;
 /// Maximum target segmentation mask pixel count (`target_height * target_width`) allowed in ONNX decoders.
 pub const MAX_ONNX_TARGET_PIXELS: usize = 64_000_000;
 
+/// Maximum 3D spatial voxel count (`depth * height * width`) allowed in 5D ONNX execution & 3D decoders.
+pub const MAX_ONNX_3D_VOXELS: usize = 33_554_432;
+
 /// Metadata manifest for an opt-in local ONNX model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OnnxModelManifest {
@@ -2425,6 +2428,186 @@ mod native_runtime {
         execute_onnx_f32_4d_guarded(model_bytes, verified, input_nchw, shape, nc, spatial_hw)
     }
 
+    /// Execute a verified ONNX graph on a single 5D `f32` tensor (`NCDHW`) with strict
+    /// pre-execution OOM bounds (`D * H * W <= MAX_ONNX_3D_VOXELS`, `N * C <= MAX_ONNX_BATCH_CHANNELS`),
+    /// single-input / non-empty-output validation, and `catch_unwind` panic trapping.
+    pub(super) fn execute_onnx_f32_5d_guarded(
+        model_bytes: &[u8],
+        verified: VerifiedModelDigest,
+        input_data: &[f32],
+        raw_shape: [usize; 5],
+        nc: usize,
+        spatial_dhw: usize,
+    ) -> EngineResult<OnnxExecutionReport> {
+        let [d0, d1, d2, d3, d4] = raw_shape;
+        if d0 == 0 || d1 == 0 || d2 == 0 || d3 == 0 || d4 == 0 {
+            return Err(EngineError::InvalidInput(format!(
+                "ONNX 5D input shape must have all dimensions > 0, got {:?}",
+                raw_shape
+            )));
+        }
+        if nc > MAX_ONNX_BATCH_CHANNELS {
+            return Err(EngineError::InvalidInput(format!(
+                "ONNX 5D batch*channels n*c={nc} exceeds maximum {MAX_ONNX_BATCH_CHANNELS}"
+            )));
+        }
+        if spatial_dhw > MAX_ONNX_3D_VOXELS {
+            return Err(EngineError::InvalidInput(format!(
+                "ONNX 5D spatial voxel count {spatial_dhw} exceeds maximum {MAX_ONNX_3D_VOXELS}"
+            )));
+        }
+        let expected_len = d0
+            .checked_mul(d1)
+            .and_then(|v| v.checked_mul(d2))
+            .and_then(|v| v.checked_mul(d3))
+            .and_then(|v| v.checked_mul(d4))
+            .ok_or_else(|| EngineError::InvalidInput("ONNX 5D input shape overflow".to_string()))?;
+        if input_data.len() != expected_len {
+            return Err(EngineError::DimensionMismatch {
+                expected: format!("{d0}x{d1}x{d2}x{d3}x{d4} ({expected_len})"),
+                actual: input_data.len().to_string(),
+            });
+        }
+
+        let exec_res = catch_unwind(AssertUnwindSafe(
+            || -> EngineResult<Vec<OnnxTensorOutput>> {
+                let mut cursor = Cursor::new(model_bytes);
+                let parsed = tract_onnx::onnx()
+                    .model_for_read(&mut cursor)
+                    .map_err(|e| {
+                        EngineError::InvalidInput(format!("Failed to parse 5D ONNX graph: {e}"))
+                    })?;
+
+                if parsed.inputs.len() != 1 {
+                    return Err(EngineError::InvalidInput(format!(
+                        "ONNX 5D graph must declare exactly 1 input tensor, found {}",
+                        parsed.inputs.len()
+                    )));
+                }
+                if parsed.outputs.is_empty() {
+                    return Err(EngineError::InvalidInput(
+                        "ONNX 5D graph declares 0 output tensors".to_string(),
+                    ));
+                }
+
+                let output_names: Vec<String> = parsed
+                    .outputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, outlet)| {
+                        let name = parsed.node(outlet.node).name.clone();
+                        if name.is_empty() {
+                            format!("output_{i}")
+                        } else {
+                            name
+                        }
+                    })
+                    .collect();
+
+                let runnable = parsed
+                    .with_input_fact(
+                        0,
+                        InferenceFact::dt_shape(f32::datum_type(), tvec!(d0, d1, d2, d3, d4)),
+                    )
+                    .map_err(|e| {
+                        EngineError::InvalidInput(format!("ONNX 5D input fact error: {e}"))
+                    })?
+                    .into_optimized()
+                    .map_err(|e| {
+                        EngineError::NumericalError(format!(
+                            "ONNX 5D graph optimization failed: {e}"
+                        ))
+                    })?
+                    .into_runnable()
+                    .map_err(|e| {
+                        EngineError::NumericalError(format!(
+                            "ONNX 5D runnable creation failed: {e}"
+                        ))
+                    })?;
+
+                let input_tensor = Tensor::from_shape(&raw_shape, input_data).map_err(|e| {
+                    EngineError::InvalidInput(format!("Failed to construct 5D input tensor: {e}"))
+                })?;
+                let raw_outputs = runnable.run(tvec!(input_tensor.into())).map_err(|e| {
+                    EngineError::NumericalError(format!("ONNX 5D inference failed: {e}"))
+                })?;
+
+                let mut outputs = Vec::with_capacity(raw_outputs.len());
+                for (idx, tv) in raw_outputs.into_iter().enumerate() {
+                    let f32_tensor = tv.cast_to::<f32>().map_err(|e| {
+                        EngineError::NumericalError(format!(
+                            "Failed to cast 5D ONNX output tensor {idx} to f32: {e}"
+                        ))
+                    })?;
+                    let out_shape = f32_tensor.shape().to_vec();
+                    let plain = f32_tensor.try_as_plain_ram().map_err(|e| {
+                        EngineError::NumericalError(format!(
+                            "Failed to materialize 5D ONNX output tensor {idx} in RAM: {e}"
+                        ))
+                    })?;
+                    let data = plain
+                        .as_slice::<f32>()
+                        .map_err(|e| {
+                            EngineError::NumericalError(format!(
+                                "Failed to read 5D ONNX output tensor {idx} slice: {e}"
+                            ))
+                        })?
+                        .to_vec();
+                    let name = output_names
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| format!("output_{idx}"));
+                    outputs.push(OnnxTensorOutput {
+                        name,
+                        shape: out_shape,
+                        data,
+                    });
+                }
+                Ok(outputs)
+            },
+        ));
+
+        let outputs = match exec_res {
+            Ok(inner) => inner?,
+            Err(payload) => {
+                return Err(EngineError::NumericalError(format!(
+                    "ONNX 5D runtime trapped internal panic: {}",
+                    panic_payload_message(payload)
+                )));
+            }
+        };
+
+        Ok(OnnxExecutionReport {
+            verified,
+            input_shape: raw_shape.to_vec(),
+            outputs,
+        })
+    }
+
+    /// Execute a verified ONNX model on a single 5D `f32` `NCDHW` input tensor via pure-Rust
+    /// `tract-onnx`. Enforces mandatory SPDX allowlist + constant-time SHA-256 verification,
+    /// OOM caps (`d * h * w <= MAX_ONNX_3D_VOXELS`, `n * c <= MAX_ONNX_BATCH_CHANNELS`),
+    /// single-input / non-empty-output graph checks, and `catch_unwind` panic safety.
+    pub fn run_onnx_f32_ncdhw(
+        model_bytes: &[u8],
+        manifest: &OnnxModelManifest,
+        input_ncdhw: &[f32],
+        shape: [usize; 5],
+    ) -> EngineResult<OnnxExecutionReport> {
+        let verified = verify_model_manifest_and_bytes(manifest, model_bytes)?;
+        let [n, c, d, h, w] = shape;
+        let nc = n.checked_mul(c).ok_or_else(|| {
+            EngineError::InvalidInput("ONNX 5D batch*channels shape overflow".to_string())
+        })?;
+        let spatial_dhw = d
+            .checked_mul(h)
+            .and_then(|v| v.checked_mul(w))
+            .ok_or_else(|| {
+                EngineError::InvalidInput("ONNX 5D spatial shape overflow".to_string())
+            })?;
+        execute_onnx_f32_5d_guarded(model_bytes, verified, input_ncdhw, shape, nc, spatial_dhw)
+    }
+
     /// Inspect whether a parsed ONNX graph declares a 4D NHWC input `[N, H, W, C]` where the
     /// channel dimension `C` is fixed on axis 3 while axis 1 is dynamic or != `C`.
     fn graph_input_prefers_nhwc(model_bytes: &[u8], channels: usize) -> bool {
@@ -3755,6 +3938,25 @@ mod native_runtime {
                     boundary_watershed: Some(out.segmentation),
                 })
             }
+            OnnxSegmentationTask::Nuclei25dOrthoStitch
+            | OnnxSegmentationTask::Nuclei3dBoundaryOffset
+            | OnnxSegmentationTask::Spotiflow3d
+            | OnnxSegmentationTask::ImageToImage3d => Err(EngineError::InvalidInput(format!(
+                "Task {:?} requires 5D/3D volume execution via run_onnx_f32_ncdhw and its dedicated 3D decoder",
+                task
+            ))),
+            OnnxSegmentationTask::Sam2InteractivePrompt => Err(EngineError::InvalidInput(
+                "Task Sam2InteractivePrompt requires multi-input cached-embedding execution via pixelogy-ort and decode_sam2_prompt".to_string(),
+            )),
+            OnnxSegmentationTask::TrackastraLink => Err(EngineError::InvalidInput(
+                "Task TrackastraLink requires multi-input graph execution via pixelogy-ort".to_string(),
+            )),
+            OnnxSegmentationTask::GelBands2d
+            | OnnxSegmentationTask::ScratchWound2d
+            | OnnxSegmentationTask::VirtualStain2d => Err(EngineError::InvalidInput(format!(
+                "Task {:?} uses dedicated raw ONNX tensor execution via run_onnx_f32_nchw or pixelogy-ort",
+                task
+            ))),
         }
     }
 }
@@ -3762,8 +3964,8 @@ mod native_runtime {
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
 pub use native_runtime::{
     run_boundary_watershed_2d_onnx, run_image_to_image_2d_onnx, run_instanseg_2d_onnx,
-    run_microsam_onnx, run_onnx_f32_nchw, run_onnx_segmentation_from_bytes, run_spotiflow_2d_onnx,
-    run_stardist_2d_onnx,
+    run_microsam_onnx, run_onnx_f32_ncdhw, run_onnx_f32_nchw, run_onnx_segmentation_from_bytes,
+    run_spotiflow_2d_onnx, run_stardist_2d_onnx,
 };
 
 // ---------------------------------------------------------------------------
@@ -5429,7 +5631,7 @@ pub fn decode_boundary_watershed_2d_with_interior(
 // 10. Unified Tier A ONNX Segmentation Task & Result Contracts
 // ---------------------------------------------------------------------------
 
-/// Supported Tier A 2D ONNX segmentation and restoration tasks.
+/// Supported ONNX segmentation, restoration, promptable, and linking tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OnnxSegmentationTask {
@@ -5445,6 +5647,27 @@ pub enum OnnxSegmentationTask {
     ImageToImage2d,
     #[serde(rename = "boundary_watershed_2d", alias = "panseg_2d")]
     BoundaryWatershed2d,
+    #[serde(rename = "nuclei_25d_ortho_stitch", alias = "nuclei25d_ortho_stitch")]
+    Nuclei25dOrthoStitch,
+    #[serde(
+        rename = "nuclei_3d_boundary_offset",
+        alias = "nuclei3d_boundary_offset"
+    )]
+    Nuclei3dBoundaryOffset,
+    #[serde(rename = "spotiflow_3d", alias = "spotiflow3d")]
+    Spotiflow3d,
+    #[serde(rename = "image_to_image_3d", alias = "careamics_3d")]
+    ImageToImage3d,
+    #[serde(rename = "sam2_interactive_prompt", alias = "sam2")]
+    Sam2InteractivePrompt,
+    #[serde(rename = "gel_bands_2d", alias = "gel_bands")]
+    GelBands2d,
+    #[serde(rename = "scratch_wound_2d", alias = "scratch_wound")]
+    ScratchWound2d,
+    #[serde(rename = "virtual_stain_2d", alias = "virtual_stain")]
+    VirtualStain2d,
+    #[serde(rename = "trackastra_link", alias = "trackastra")]
+    TrackastraLink,
 }
 
 /// Unified optional task parameter bundle for `run_onnx_segmentation_from_bytes`.
@@ -5466,7 +5689,7 @@ pub struct OnnxSegmentationParams {
     pub boundary_watershed: Option<BoundaryWatershed2DParams>,
 }
 
-/// Unified output returned by `run_onnx_segmentation_from_bytes` across all 6 Tier A ONNX tasks.
+/// Unified output returned by `run_onnx_segmentation_from_bytes` across 2D ONNX tasks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OnnxSegmentationResult {
     pub task: OnnxSegmentationTask,
@@ -5490,4 +5713,3712 @@ pub struct OnnxSegmentationResult {
     pub instanseg: Option<InstanSeg2DResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundary_watershed: Option<BoundaryWatershed2DResult>,
+}
+
+// ---------------------------------------------------------------------------
+// 11. 3D Overlap-Tile Planning, 3D Instance Stitching & 3D Hann Blending
+// ---------------------------------------------------------------------------
+
+/// Specification for one overlapping 3D tile (`[D, H, W]`) and its disjoint stitched core region.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlapTileSpec3d {
+    pub tile_index: usize,
+    pub tile_z: usize,
+    pub tile_y: usize,
+    pub tile_x: usize,
+    pub z0: usize,
+    pub y0: usize,
+    pub x0: usize,
+    pub depth: usize,
+    pub height: usize,
+    pub width: usize,
+    pub core_z0: usize,
+    pub core_y0: usize,
+    pub core_x0: usize,
+    pub core_z1: usize,
+    pub core_y1: usize,
+    pub core_x1: usize,
+}
+
+/// Per-tile 3D instance segmentation label volume paired with its `OverlapTileSpec3d`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TileInstanceLabels3d {
+    pub tile: OverlapTileSpec3d,
+    pub labels: Vec<u32>,
+}
+
+/// Full-resolution stitched 3D instance label volume produced by `stitch_tile_instances_3d`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StitchedInstances3dResult {
+    pub depth: usize,
+    pub height: usize,
+    pub width: usize,
+    pub labels: Vec<u32>,
+    pub object_count: u32,
+    pub merged_pair_count: usize,
+}
+
+/// Per-tile float32 restored 3D volume paired with its `OverlapTileSpec3d`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageToImageTile3d {
+    pub tile: OverlapTileSpec3d,
+    pub volume: Vec<f32>,
+}
+
+/// Deterministically plan overlapping 3D tiles covering `(depth, height, width)` with
+/// disjoint 3D core partitions for seamless instance-ID stitching and 3D Hann blending.
+pub fn plan_overlap_tiles_3d(
+    depth: usize,
+    height: usize,
+    width: usize,
+    tile_zyx: [usize; 3],
+    overlap_zyx: [usize; 3],
+) -> EngineResult<Vec<OverlapTileSpec3d>> {
+    if depth == 0 || height == 0 || width == 0 {
+        return Err(EngineError::InvalidInput(
+            "3D tile planning requires depth, height, and width > 0".to_string(),
+        ));
+    }
+    for (axis_name, (&t, &ov)) in ["z", "y", "x"]
+        .iter()
+        .zip(tile_zyx.iter().zip(overlap_zyx.iter()))
+    {
+        if t == 0 {
+            return Err(EngineError::InvalidInput(format!(
+                "tile_zyx[{axis_name}] must be > 0"
+            )));
+        }
+        if ov >= t {
+            return Err(EngineError::InvalidInput(format!(
+                "overlap_zyx[{axis_name}] ({ov}) must be strictly less than tile_zyx[{axis_name}] ({t})"
+            )));
+        }
+    }
+
+    let z_intervals = plan_axis_intervals(depth, tile_zyx[0], overlap_zyx[0]);
+    let y_intervals = plan_axis_intervals(height, tile_zyx[1], overlap_zyx[1]);
+    let x_intervals = plan_axis_intervals(width, tile_zyx[2], overlap_zyx[2]);
+
+    let z_cores = axis_core_bounds(&z_intervals, depth);
+    let y_cores = axis_core_bounds(&y_intervals, height);
+    let x_cores = axis_core_bounds(&x_intervals, width);
+
+    let total_tiles = z_intervals
+        .len()
+        .checked_mul(y_intervals.len())
+        .and_then(|v| v.checked_mul(x_intervals.len()))
+        .ok_or_else(|| EngineError::InvalidInput("3D tile count overflow".to_string()))?;
+
+    let mut specs = Vec::with_capacity(total_tiles);
+    let mut tile_index = 0usize;
+    for (tile_z, (&(z0, z1), &(core_z0, core_z1))) in z_intervals.iter().zip(&z_cores).enumerate() {
+        for (tile_y, (&(y0, y1), &(core_y0, core_y1))) in
+            y_intervals.iter().zip(&y_cores).enumerate()
+        {
+            for (tile_x, (&(x0, x1), &(core_x0, core_x1))) in
+                x_intervals.iter().zip(&x_cores).enumerate()
+            {
+                specs.push(OverlapTileSpec3d {
+                    tile_index,
+                    tile_z,
+                    tile_y,
+                    tile_x,
+                    z0,
+                    y0,
+                    x0,
+                    depth: z1 - z0,
+                    height: y1 - y0,
+                    width: x1 - x0,
+                    core_z0,
+                    core_y0,
+                    core_x0,
+                    core_z1,
+                    core_y1,
+                    core_x1,
+                });
+                tile_index += 1;
+            }
+        }
+    }
+    Ok(specs)
+}
+
+/// Stitch overlapping per-tile 3D instance label volumes into a single full-resolution volume
+/// via deterministic 3D border-IoU + centroid-inclusion label linking and 6-connected seam completion.
+pub fn stitch_tile_instances_3d(
+    depth: usize,
+    height: usize,
+    width: usize,
+    tiles: &[TileInstanceLabels3d],
+    iou_match_thresh: f64,
+) -> EngineResult<StitchedInstances3dResult> {
+    if depth == 0 || height == 0 || width == 0 {
+        return Err(EngineError::InvalidInput(
+            "3D stitching requires depth, height, and width > 0".to_string(),
+        ));
+    }
+    if !iou_match_thresh.is_finite() || iou_match_thresh <= 0.0 || iou_match_thresh > 1.0 {
+        return Err(EngineError::InvalidInput(format!(
+            "iou_match_thresh must be finite in (0, 1], got {iou_match_thresh}"
+        )));
+    }
+    let full_hw = height.checked_mul(width).ok_or_else(|| {
+        EngineError::InvalidInput("Full stitched 3D slice size overflow".to_string())
+    })?;
+    let full_dhw = depth.checked_mul(full_hw).ok_or_else(|| {
+        EngineError::InvalidInput("Full stitched 3D volume size overflow".to_string())
+    })?;
+    if full_dhw > MAX_ONNX_3D_VOXELS {
+        return Err(EngineError::InvalidInput(format!(
+            "Full stitched 3D volume {depth}x{height}x{width} ({full_dhw} voxels) exceeds maximum {MAX_ONNX_3D_VOXELS}"
+        )));
+    }
+
+    let mut local_to_global: Vec<BTreeMap<u32, usize>> = Vec::with_capacity(tiles.len());
+    let mut next_gid = 1usize;
+    let mut gid_tile_local: Vec<(usize, u32)> = vec![(0, 0)];
+    let mut gid_full_vol: Vec<usize> = vec![0];
+    let mut gid_core_vol: Vec<usize> = vec![0];
+    let mut gid_touches_interior_border: Vec<bool> = vec![false];
+    let mut gid_min_interior_margin: Vec<usize> = vec![usize::MAX];
+    let mut gid_sum_zyx: Vec<[f64; 3]> = vec![[0.0; 3]];
+
+    for (tile_idx, t) in tiles.iter().enumerate() {
+        let spec = &t.tile;
+        let tile_hw = spec
+            .height
+            .checked_mul(spec.width)
+            .ok_or_else(|| EngineError::InvalidInput("3D tile slice overflow".to_string()))?;
+        let expected_len = spec
+            .depth
+            .checked_mul(tile_hw)
+            .ok_or_else(|| EngineError::InvalidInput("3D tile volume overflow".to_string()))?;
+        if t.labels.len() != expected_len {
+            return Err(EngineError::DimensionMismatch {
+                expected: format!(
+                    "{}x{}x{} ({expected_len})",
+                    spec.depth, spec.height, spec.width
+                ),
+                actual: t.labels.len().to_string(),
+            });
+        }
+        let z1 = spec
+            .z0
+            .checked_add(spec.depth)
+            .ok_or_else(|| EngineError::InvalidInput("3D tile z1 overflow".to_string()))?;
+        let y1 = spec
+            .y0
+            .checked_add(spec.height)
+            .ok_or_else(|| EngineError::InvalidInput("3D tile y1 overflow".to_string()))?;
+        let x1 = spec
+            .x0
+            .checked_add(spec.width)
+            .ok_or_else(|| EngineError::InvalidInput("3D tile x1 overflow".to_string()))?;
+        if z1 > depth || y1 > height || x1 > width {
+            return Err(EngineError::InvalidInput(format!(
+                "3D tile {} bounds ({}..{}, {}..{}, {}..{}) exceed volume {}x{}x{}",
+                spec.tile_index, spec.z0, z1, spec.y0, y1, spec.x0, x1, depth, height, width
+            )));
+        }
+        if spec.core_z0 < spec.z0
+            || spec.core_z1 > z1
+            || spec.core_y0 < spec.y0
+            || spec.core_y1 > y1
+            || spec.core_x0 < spec.x0
+            || spec.core_x1 > x1
+            || spec.core_z0 > spec.core_z1
+            || spec.core_y0 > spec.core_y1
+            || spec.core_x0 > spec.core_x1
+        {
+            return Err(EngineError::InvalidInput(format!(
+                "3D tile {} core bounds fall outside tile extent",
+                spec.tile_index
+            )));
+        }
+
+        let has_z_lo = spec.z0 > 0;
+        let has_z_hi = z1 < depth;
+        let has_y_lo = spec.y0 > 0;
+        let has_y_hi = y1 < height;
+        let has_x_lo = spec.x0 > 0;
+        let has_x_hi = x1 < width;
+
+        let mut map = BTreeMap::new();
+        for lz in 0..spec.depth {
+            let gz = spec.z0 + lz;
+            let in_core_z = gz >= spec.core_z0 && gz < spec.core_z1;
+            let z_off = lz * tile_hw;
+            for ly in 0..spec.height {
+                let gy = spec.y0 + ly;
+                let in_core_zy = in_core_z && gy >= spec.core_y0 && gy < spec.core_y1;
+                let row = z_off + ly * spec.width;
+                for lx in 0..spec.width {
+                    let lbl = t.labels[row + lx];
+                    if lbl == 0 {
+                        continue;
+                    }
+                    let gid = *map.entry(lbl).or_insert_with(|| {
+                        let g = next_gid;
+                        next_gid += 1;
+                        gid_tile_local.push((tile_idx, lbl));
+                        gid_full_vol.push(0);
+                        gid_core_vol.push(0);
+                        gid_touches_interior_border.push(false);
+                        gid_min_interior_margin.push(usize::MAX);
+                        gid_sum_zyx.push([0.0; 3]);
+                        g
+                    });
+                    let gx = spec.x0 + lx;
+                    gid_full_vol[gid] += 1;
+                    gid_sum_zyx[gid][0] += gz as f64;
+                    gid_sum_zyx[gid][1] += gy as f64;
+                    gid_sum_zyx[gid][2] += gx as f64;
+                    if in_core_zy && gx >= spec.core_x0 && gx < spec.core_x1 {
+                        gid_core_vol[gid] += 1;
+                    }
+                    if (has_z_lo && lz == 0)
+                        || (has_z_hi && lz + 1 == spec.depth)
+                        || (has_y_lo && ly == 0)
+                        || (has_y_hi && ly + 1 == spec.height)
+                        || (has_x_lo && lx == 0)
+                        || (has_x_hi && lx + 1 == spec.width)
+                    {
+                        gid_touches_interior_border[gid] = true;
+                    }
+                    let mut m = gid_min_interior_margin[gid];
+                    if has_z_lo {
+                        m = m.min(lz);
+                    }
+                    if has_z_hi {
+                        m = m.min(spec.depth - 1 - lz);
+                    }
+                    if has_y_lo {
+                        m = m.min(ly);
+                    }
+                    if has_y_hi {
+                        m = m.min(spec.height - 1 - ly);
+                    }
+                    if has_x_lo {
+                        m = m.min(lx);
+                    }
+                    if has_x_hi {
+                        m = m.min(spec.width - 1 - lx);
+                    }
+                    gid_min_interior_margin[gid] = m;
+                }
+            }
+        }
+        local_to_global.push(map);
+    }
+
+    let gid_centroid: Vec<[usize; 3]> = (0..next_gid)
+        .map(|g| {
+            let vol = gid_full_vol[g];
+            if vol == 0 {
+                [0, 0, 0]
+            } else {
+                let vf = vol as f64;
+                [
+                    (libm::round(gid_sum_zyx[g][0] / vf) as isize).clamp(0, (depth - 1) as isize)
+                        as usize,
+                    (libm::round(gid_sum_zyx[g][1] / vf) as isize).clamp(0, (height - 1) as isize)
+                        as usize,
+                    (libm::round(gid_sum_zyx[g][2] / vf) as isize).clamp(0, (width - 1) as isize)
+                        as usize,
+                ]
+            }
+        })
+        .collect();
+
+    let mut dsu = DisjointSet::new(next_gid);
+    let mut merged_pair_count = 0usize;
+
+    // Pairwise 3D overlap matching: border-IoU + containment + centroid-inclusion.
+    for i in 0..tiles.len() {
+        let ti = &tiles[i];
+        let si = &ti.tile;
+        let zi1 = si.z0 + si.depth;
+        let yi1 = si.y0 + si.height;
+        let xi1 = si.x0 + si.width;
+        let hw_i = si.height * si.width;
+
+        for j in (i + 1)..tiles.len() {
+            let tj = &tiles[j];
+            let sj = &tj.tile;
+            let zj1 = sj.z0 + sj.depth;
+            let yj1 = sj.y0 + sj.height;
+            let xj1 = sj.x0 + sj.width;
+            let hw_j = sj.height * sj.width;
+
+            let oz0 = si.z0.max(sj.z0);
+            let oz1 = zi1.min(zj1);
+            let oy0 = si.y0.max(sj.y0);
+            let oy1 = yi1.min(yj1);
+            let ox0 = si.x0.max(sj.x0);
+            let ox1 = xi1.min(xj1);
+            if oz0 >= oz1 || oy0 >= oy1 || ox0 >= ox1 {
+                continue;
+            }
+
+            let mut vol_a: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut vol_b: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut inter: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+
+            for z in oz0..oz1 {
+                let zi_off = (z - si.z0) * hw_i;
+                let zj_off = (z - sj.z0) * hw_j;
+                for y in oy0..oy1 {
+                    let row_i = zi_off + (y - si.y0) * si.width;
+                    let row_j = zj_off + (y - sj.y0) * sj.width;
+                    for x in ox0..ox1 {
+                        let li = ti.labels[row_i + (x - si.x0)];
+                        let lj = tj.labels[row_j + (x - sj.x0)];
+                        let gi = if li != 0 { local_to_global[i][&li] } else { 0 };
+                        let gj = if lj != 0 { local_to_global[j][&lj] } else { 0 };
+                        if gi != 0 {
+                            *vol_a.entry(gi).or_insert(0) += 1;
+                        }
+                        if gj != 0 {
+                            *vol_b.entry(gj).or_insert(0) += 1;
+                        }
+                        if gi != 0 && gj != 0 {
+                            *inter.entry((gi, gj)).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+
+            let mut candidates: Vec<(f64, f64, usize, usize)> = Vec::new();
+            for ((gi, gj), ov) in inter {
+                let va = vol_a[&gi];
+                let vb = vol_b[&gj];
+                let union = va + vb - ov;
+                let min_ab = va.min(vb);
+                if union == 0 || min_ab == 0 {
+                    continue;
+                }
+                let iou = (ov as f64) / (union as f64);
+                let containment = (ov as f64) / (min_ab as f64);
+                let border_clipped =
+                    gid_touches_interior_border[gi] || gid_touches_interior_border[gj];
+
+                // Centroid-inclusion check inside the overlap box.
+                let ca = gid_centroid[gi];
+                let cb = gid_centroid[gj];
+                let ca_in_b = ca[0] >= sj.z0
+                    && ca[0] < zj1
+                    && ca[1] >= sj.y0
+                    && ca[1] < yj1
+                    && ca[2] >= sj.x0
+                    && ca[2] < xj1
+                    && {
+                        let lbl = tj.labels
+                            [(ca[0] - sj.z0) * hw_j + (ca[1] - sj.y0) * sj.width + (ca[2] - sj.x0)];
+                        lbl != 0 && local_to_global[j].get(&lbl) == Some(&gj)
+                    };
+                let cb_in_a = cb[0] >= si.z0
+                    && cb[0] < zi1
+                    && cb[1] >= si.y0
+                    && cb[1] < yi1
+                    && cb[2] >= si.x0
+                    && cb[2] < xi1
+                    && {
+                        let lbl = ti.labels
+                            [(cb[0] - si.z0) * hw_i + (cb[1] - si.y0) * si.width + (cb[2] - si.x0)];
+                        lbl != 0 && local_to_global[i].get(&lbl) == Some(&gi)
+                    };
+                let centroid_linked = (ca_in_b || cb_in_a) && ov >= 2 && containment >= 0.45;
+
+                let matched = iou >= iou_match_thresh
+                    || (border_clipped
+                        && containment >= 0.55
+                        && ov >= 2
+                        && iou >= iou_match_thresh * 0.4)
+                    || (containment >= 0.75 && ov >= 4 && iou >= iou_match_thresh * 0.5)
+                    || centroid_linked;
+
+                if matched {
+                    candidates.push((iou, containment, gi, gj));
+                }
+            }
+
+            candidates.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| b.1.total_cmp(&a.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+
+            let mut matched_a = BTreeMap::new();
+            let mut matched_b = BTreeMap::new();
+            for (_iou, _cont, gi, gj) in candidates {
+                if matched_a.contains_key(&gi) || matched_b.contains_key(&gj) {
+                    continue;
+                }
+                if dsu.union(gi, gj) {
+                    merged_pair_count += 1;
+                }
+                matched_a.insert(gi, true);
+                matched_b.insert(gj, true);
+            }
+        }
+    }
+
+    // Pass 1: Paint disjoint tile core regions using unified DSU roots.
+    let mut raw_canvas = vec![0usize; full_dhw];
+    for (idx, t) in tiles.iter().enumerate() {
+        let spec = &t.tile;
+        let tile_hw = spec.height * spec.width;
+        for z in spec.core_z0..spec.core_z1 {
+            let lz_off = (z - spec.z0) * tile_hw;
+            let gz_off = z * full_hw;
+            for y in spec.core_y0..spec.core_y1 {
+                let local_row = lz_off + (y - spec.y0) * spec.width;
+                let full_row = gz_off + y * width;
+                for x in spec.core_x0..spec.core_x1 {
+                    let local_lbl = t.labels[local_row + (x - spec.x0)];
+                    if local_lbl != 0 {
+                        let gid = local_to_global[idx][&local_lbl];
+                        raw_canvas[full_row + x] = dsu.find(gid);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: 6-connected 3D seam completion for seam-crossing instances into unclaimed background.
+    let mut seam_crossers: Vec<usize> = (1..next_gid)
+        .filter(|&gid| gid_core_vol[gid] > 0 && gid_full_vol[gid] > gid_core_vol[gid])
+        .collect();
+    seam_crossers.sort_by(|&a, &b| {
+        gid_touches_interior_border[a]
+            .cmp(&gid_touches_interior_border[b])
+            .then_with(|| gid_min_interior_margin[b].cmp(&gid_min_interior_margin[a]))
+            .then_with(|| gid_full_vol[b].cmp(&gid_full_vol[a]))
+            .then_with(|| gid_tile_local[a].cmp(&gid_tile_local[b]))
+    });
+
+    if !seam_crossers.is_empty() {
+        let mut queue = VecDeque::new();
+        for gid in seam_crossers {
+            let (tile_idx, local_lbl) = gid_tile_local[gid];
+            let t = &tiles[tile_idx];
+            let spec = &t.tile;
+            let root = dsu.find(gid);
+            let tile_hw = spec.height * spec.width;
+            let tile_dhw = spec.depth * tile_hw;
+            let mut visited = vec![false; tile_dhw];
+            queue.clear();
+
+            for gz in spec.core_z0..spec.core_z1 {
+                let lz = gz - spec.z0;
+                let lz_off = lz * tile_hw;
+                for gy in spec.core_y0..spec.core_y1 {
+                    let ly = gy - spec.y0;
+                    let lrow = lz_off + ly * spec.width;
+                    for gx in spec.core_x0..spec.core_x1 {
+                        let lx = gx - spec.x0;
+                        let lidx = lrow + lx;
+                        if t.labels[lidx] == local_lbl {
+                            visited[lidx] = true;
+                            queue.push_back((lz, ly, lx));
+                        }
+                    }
+                }
+            }
+
+            while let Some((lz, ly, lx)) = queue.pop_front() {
+                let nbrs = [
+                    (lz.wrapping_sub(1), ly, lx, lz > 0),
+                    (lz + 1, ly, lx, lz + 1 < spec.depth),
+                    (lz, ly.wrapping_sub(1), lx, ly > 0),
+                    (lz, ly + 1, lx, ly + 1 < spec.height),
+                    (lz, ly, lx.wrapping_sub(1), lx > 0),
+                    (lz, ly, lx + 1, lx + 1 < spec.width),
+                ];
+                for (nz, ny, nx, ok) in nbrs {
+                    if !ok {
+                        continue;
+                    }
+                    let nidx = nz * tile_hw + ny * spec.width + nx;
+                    if visited[nidx] || t.labels[nidx] != local_lbl {
+                        continue;
+                    }
+                    visited[nidx] = true;
+                    let gz = spec.z0 + nz;
+                    let gy = spec.y0 + ny;
+                    let gx = spec.x0 + nx;
+                    let canvas_idx = gz * full_hw + gy * width + gx;
+                    if raw_canvas[canvas_idx] == 0 {
+                        raw_canvas[canvas_idx] = root;
+                        queue.push_back((nz, ny, nx));
+                    } else if raw_canvas[canvas_idx] == root {
+                        queue.push_back((nz, ny, nx));
+                    }
+                }
+            }
+        }
+    }
+
+    // Compact non-zero roots deterministically in (z, y, x) scanline order to 1..=object_count.
+    let mut root_remap: BTreeMap<usize, u32> = BTreeMap::new();
+    let mut labels = vec![0u32; full_dhw];
+    let mut next_final = 1u32;
+    for (i, &root) in raw_canvas.iter().enumerate() {
+        if root != 0 {
+            let id = *root_remap.entry(root).or_insert_with(|| {
+                let assigned = next_final;
+                next_final = next_final.saturating_add(1);
+                assigned
+            });
+            labels[i] = id;
+        }
+    }
+
+    Ok(StitchedInstances3dResult {
+        depth,
+        height,
+        width,
+        labels,
+        object_count: next_final - 1,
+        merged_pair_count,
+    })
+}
+
+/// Deterministically blend overlapping float32 3D image-to-image tiles into a seamless
+/// full-resolution volume using separable 3D raised-cosine Hann window weights.
+pub fn blend_image_to_image_tiles_3d(
+    tiles: &[ImageToImageTile3d],
+    full_d: usize,
+    full_h: usize,
+    full_w: usize,
+) -> EngineResult<Vec<f32>> {
+    if full_d == 0 || full_h == 0 || full_w == 0 {
+        return Err(EngineError::InvalidInput(
+            "blend_image_to_image_tiles_3d requires full_d, full_h, and full_w > 0".to_string(),
+        ));
+    }
+    let full_hw = full_h.checked_mul(full_w).ok_or_else(|| {
+        EngineError::InvalidInput("blend_image_to_image_tiles_3d slice size overflow".to_string())
+    })?;
+    let full_dhw = full_d.checked_mul(full_hw).ok_or_else(|| {
+        EngineError::InvalidInput("blend_image_to_image_tiles_3d volume size overflow".to_string())
+    })?;
+    if full_dhw > MAX_ONNX_3D_VOXELS {
+        return Err(EngineError::InvalidInput(format!(
+            "blend_image_to_image_tiles_3d voxel count {full_d}x{full_h}x{full_w} ({full_dhw}) exceeds maximum {MAX_ONNX_3D_VOXELS}"
+        )));
+    }
+    if tiles.is_empty() {
+        return Err(EngineError::EmptyData(
+            "blend_image_to_image_tiles_3d requires at least one tile".to_string(),
+        ));
+    }
+
+    let mut val_sum = vec![0.0f64; full_dhw];
+    let mut w_sum = vec![0.0f64; full_dhw];
+
+    for t in tiles {
+        let spec = &t.tile;
+        if spec.depth == 0 || spec.height == 0 || spec.width == 0 {
+            return Err(EngineError::InvalidInput(format!(
+                "3D tile {} has zero dimension {}x{}x{}",
+                spec.tile_index, spec.depth, spec.height, spec.width
+            )));
+        }
+        let tile_hw = spec
+            .height
+            .checked_mul(spec.width)
+            .ok_or_else(|| EngineError::InvalidInput("3D tile slice overflow".to_string()))?;
+        let expected_len = spec
+            .depth
+            .checked_mul(tile_hw)
+            .ok_or_else(|| EngineError::InvalidInput("3D tile volume overflow".to_string()))?;
+        if t.volume.len() != expected_len {
+            return Err(EngineError::DimensionMismatch {
+                expected: format!(
+                    "{}x{}x{} ({expected_len})",
+                    spec.depth, spec.height, spec.width
+                ),
+                actual: t.volume.len().to_string(),
+            });
+        }
+        let z1 = spec
+            .z0
+            .checked_add(spec.depth)
+            .ok_or_else(|| EngineError::InvalidInput("3D tile z1 overflow".to_string()))?;
+        let y1 = spec
+            .y0
+            .checked_add(spec.height)
+            .ok_or_else(|| EngineError::InvalidInput("3D tile y1 overflow".to_string()))?;
+        let x1 = spec
+            .x0
+            .checked_add(spec.width)
+            .ok_or_else(|| EngineError::InvalidInput("3D tile x1 overflow".to_string()))?;
+        if z1 > full_d || y1 > full_h || x1 > full_w {
+            return Err(EngineError::InvalidInput(format!(
+                "3D tile {} bounds ({}..{}, {}..{}, {}..{}) exceed volume {}x{}x{}",
+                spec.tile_index, spec.z0, z1, spec.y0, y1, spec.x0, x1, full_d, full_h, full_w
+            )));
+        }
+
+        let wz = hann_axis_weights(spec.z0, spec.depth, full_d);
+        let wy = hann_axis_weights(spec.y0, spec.height, full_h);
+        let wx = hann_axis_weights(spec.x0, spec.width, full_w);
+
+        for (lz, &wz_val) in wz.iter().enumerate() {
+            let gz_off = (spec.z0 + lz) * full_hw;
+            let lz_off = lz * tile_hw;
+            for (ly, &wy_val) in wy.iter().enumerate() {
+                let wzy = wz_val * wy_val;
+                let full_row = gz_off + (spec.y0 + ly) * full_w;
+                let local_row = lz_off + ly * spec.width;
+                for (lx, &wx_val) in wx.iter().enumerate() {
+                    let v = t.volume[local_row + lx];
+                    if !v.is_finite() {
+                        continue;
+                    }
+                    let weight = wzy * wx_val;
+                    let dst = full_row + spec.x0 + lx;
+                    val_sum[dst] += weight * f64::from(v);
+                    w_sum[dst] += weight;
+                }
+            }
+        }
+    }
+
+    let mut out = vec![0.0f32; full_dhw];
+    for i in 0..full_dhw {
+        if w_sum[i] > 0.0 {
+            out[i] = (val_sum[i] / w_sum[i]) as f32;
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 12. 2.5D Ortho-Plane / Z-Stack Stitcher & Probability Fusion
+// ---------------------------------------------------------------------------
+
+/// Configuration parameters for `segment_3d_25d_ortho_stitch`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrthoStitchParams {
+    #[serde(default = "default_ortho_iou_thresh")]
+    pub iou_thresh: f64,
+    #[serde(default = "default_ortho_containment_thresh")]
+    pub containment_thresh: f64,
+    #[serde(default = "default_ortho_min_z_slices")]
+    pub min_z_slices: usize,
+    #[serde(default = "default_ortho_min_voxel_count")]
+    pub min_voxel_count: usize,
+    #[serde(default = "default_ortho_prob_weight")]
+    pub ortho_prob_weight: f64,
+    #[serde(default = "default_ortho_prob_min_support")]
+    pub ortho_prob_min_support: f64,
+}
+
+fn default_ortho_iou_thresh() -> f64 {
+    0.35
+}
+fn default_ortho_containment_thresh() -> f64 {
+    0.55
+}
+fn default_ortho_min_z_slices() -> usize {
+    2
+}
+fn default_ortho_min_voxel_count() -> usize {
+    4
+}
+fn default_ortho_prob_weight() -> f64 {
+    0.25
+}
+fn default_ortho_prob_min_support() -> f64 {
+    0.25
+}
+
+impl Default for OrthoStitchParams {
+    fn default() -> Self {
+        Self {
+            iou_thresh: default_ortho_iou_thresh(),
+            containment_thresh: default_ortho_containment_thresh(),
+            min_z_slices: default_ortho_min_z_slices(),
+            min_voxel_count: default_ortho_min_voxel_count(),
+            ortho_prob_weight: default_ortho_prob_weight(),
+            ortho_prob_min_support: default_ortho_prob_min_support(),
+        }
+    }
+}
+
+/// Complete output of `segment_3d_25d_ortho_stitch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrthoStitchResult {
+    pub depth: usize,
+    pub height: usize,
+    pub width: usize,
+    pub labels: Vec<u32>,
+    pub object_count: u32,
+    pub stitched_links: usize,
+    pub rejected_short_z_objects: usize,
+}
+
+/// Fuse XY foreground probabilities with optional XZ and YZ ortho-plane foreground probabilities
+/// (all in canonical `[D, H, W]` voxel order) using deterministic weighted averaging.
+pub fn fuse_ortho_probabilities_3d(
+    xy_prob: &[f32],
+    xz_prob: Option<&[f32]>,
+    yz_prob: Option<&[f32]>,
+    depth: usize,
+    height: usize,
+    width: usize,
+    weights_xy_xz_yz: [f64; 3],
+) -> EngineResult<Vec<f32>> {
+    if depth == 0 || height == 0 || width == 0 {
+        return Err(EngineError::InvalidInput(
+            "fuse_ortho_probabilities_3d requires depth, height, and width > 0".to_string(),
+        ));
+    }
+    let dhw = depth
+        .checked_mul(height)
+        .and_then(|v| v.checked_mul(width))
+        .ok_or_else(|| {
+            EngineError::InvalidInput("fuse_ortho_probabilities_3d size overflow".to_string())
+        })?;
+    if dhw > MAX_ONNX_3D_VOXELS {
+        return Err(EngineError::InvalidInput(format!(
+            "fuse_ortho_probabilities_3d voxel count {dhw} exceeds maximum {MAX_ONNX_3D_VOXELS}"
+        )));
+    }
+    if xy_prob.len() != dhw {
+        return Err(EngineError::DimensionMismatch {
+            expected: format!("xy_prob: {depth}x{height}x{width} ({dhw})"),
+            actual: xy_prob.len().to_string(),
+        });
+    }
+    if let Some(xz) = xz_prob {
+        if xz.len() != dhw {
+            return Err(EngineError::DimensionMismatch {
+                expected: format!("xz_prob: {depth}x{height}x{width} ({dhw})"),
+                actual: xz.len().to_string(),
+            });
+        }
+    }
+    if let Some(yz) = yz_prob {
+        if yz.len() != dhw {
+            return Err(EngineError::DimensionMismatch {
+                expected: format!("yz_prob: {depth}x{height}x{width} ({dhw})"),
+                actual: yz.len().to_string(),
+            });
+        }
+    }
+    for &w in &weights_xy_xz_yz {
+        if !w.is_finite() || w < 0.0 {
+            return Err(EngineError::InvalidInput(format!(
+                "fuse_ortho_probabilities_3d weights must be finite and >= 0, got {weights_xy_xz_yz:?}"
+            )));
+        }
+    }
+
+    let w_xy = weights_xy_xz_yz[0];
+    let w_xz = if xz_prob.is_some() {
+        weights_xy_xz_yz[1]
+    } else {
+        0.0
+    };
+    let w_yz = if yz_prob.is_some() {
+        weights_xy_xz_yz[2]
+    } else {
+        0.0
+    };
+    let w_total = w_xy + w_xz + w_yz;
+    if w_total <= 0.0 {
+        return Err(EngineError::InvalidInput(
+            "fuse_ortho_probabilities_3d active weight sum must be > 0".to_string(),
+        ));
+    }
+
+    let clean = |v: f32| -> f64 {
+        if v.is_finite() {
+            f64::from(v).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+
+    let mut out = vec![0.0f32; dhw];
+    for i in 0..dhw {
+        let mut acc = w_xy * clean(xy_prob[i]);
+        if let Some(xz) = xz_prob {
+            acc += w_xz * clean(xz[i]);
+        }
+        if let Some(yz) = yz_prob {
+            acc += w_yz * clean(yz[i]);
+        }
+        out[i] = ((acc / w_total).clamp(0.0, 1.0)) as f32;
+    }
+    Ok(out)
+}
+
+/// Exact deterministic Kuhn–Munkres (Hungarian) maximum-weight 1-to-1 bipartite matching
+/// on a rectangular weight matrix `weights` (`n_rows x n_cols`, non-negative weights; `0.0` = no edge).
+/// Returns matched `(row, col)` pairs with strictly positive weight.
+fn hungarian_max_weight_matching(
+    n_rows: usize,
+    n_cols: usize,
+    weights: &[f64],
+) -> Vec<(usize, usize)> {
+    if n_rows == 0 || n_cols == 0 {
+        return Vec::new();
+    }
+    let k = n_rows.max(n_cols);
+    let mut max_w = 0.0f64;
+    for &w in weights {
+        if w.is_finite() && w > max_w {
+            max_w = w;
+        }
+    }
+    if max_w <= 0.0 {
+        return Vec::new();
+    }
+
+    // 1-indexed Kuhn–Munkres potentials minimizing cost = max_w - weight.
+    let mut u = vec![0.0f64; k + 1];
+    let mut v = vec![0.0f64; k + 1];
+    let mut p = vec![0usize; k + 1];
+    let mut way = vec![0usize; k + 1];
+
+    let cost = |r: usize, c: usize| -> f64 {
+        if r < n_rows && c < n_cols {
+            let w = weights[r * n_cols + c];
+            if w.is_finite() && w > 0.0 {
+                max_w - w
+            } else {
+                max_w
+            }
+        } else {
+            max_w
+        }
+    };
+
+    for i in 1..=k {
+        p[0] = i;
+        let mut j0 = 0usize;
+        let mut minv = vec![f64::INFINITY; k + 1];
+        let mut used = vec![false; k + 1];
+        loop {
+            used[j0] = true;
+            let i0 = p[j0];
+            let mut delta = f64::INFINITY;
+            let mut j1 = 0usize;
+            for j in 1..=k {
+                if !used[j] {
+                    let cur = cost(i0 - 1, j - 1) - u[i0] - v[j];
+                    if cur < minv[j] - 1e-12 {
+                        minv[j] = cur;
+                        way[j] = j0;
+                    }
+                    if minv[j] < delta - 1e-12 {
+                        delta = minv[j];
+                        j1 = j;
+                    }
+                }
+            }
+            for j in 0..=k {
+                if used[j] {
+                    u[p[j]] += delta;
+                    v[j] -= delta;
+                } else {
+                    minv[j] -= delta;
+                }
+            }
+            j0 = j1;
+            if p[j0] == 0 {
+                break;
+            }
+        }
+        loop {
+            let j1 = way[j0];
+            p[j0] = p[j1];
+            j0 = j1;
+            if j0 == 0 {
+                break;
+            }
+        }
+    }
+
+    let mut matches = Vec::new();
+    for (j, &i) in p.iter().enumerate().take(k + 1).skip(1) {
+        if i >= 1 && i <= n_rows && j <= n_cols {
+            let r = i - 1;
+            let c = j - 1;
+            if weights[r * n_cols + c] > 0.0 {
+                matches.push((r, c));
+            }
+        }
+    }
+    matches.sort_unstable();
+    matches
+}
+
+/// Deterministic 2.5D ortho-plane / Z-stack instance stitcher:
+/// takes per-Z-slice 2D instance labels `[D, H, W]` plus optional XZ/YZ ortho probability volumes,
+/// performs exact Hungarian optimal 1-to-1 matching across consecutive Z slices
+/// (`IoU >= iou_thresh` or containment `>= containment_thresh`, rejecting Z-merges across splits
+/// or XZ/YZ probability gaps), filters by `min_z_slices` and `min_voxel_count`, and deterministically
+/// relabels surviving 3D objects to `1..=object_count`.
+pub fn segment_3d_25d_ortho_stitch(
+    xy_slice_labels: &[u32],
+    xz_prob_opt: Option<&[f32]>,
+    yz_prob_opt: Option<&[f32]>,
+    depth: usize,
+    height: usize,
+    width: usize,
+    params: &OrthoStitchParams,
+) -> EngineResult<OrthoStitchResult> {
+    if depth == 0 || height == 0 || width == 0 {
+        return Err(EngineError::InvalidInput(
+            "segment_3d_25d_ortho_stitch requires depth, height, and width > 0".to_string(),
+        ));
+    }
+    if !params.iou_thresh.is_finite() || params.iou_thresh <= 0.0 || params.iou_thresh > 1.0 {
+        return Err(EngineError::InvalidInput(format!(
+            "iou_thresh must be finite in (0, 1], got {}",
+            params.iou_thresh
+        )));
+    }
+    if !params.containment_thresh.is_finite()
+        || params.containment_thresh <= 0.0
+        || params.containment_thresh > 1.0
+    {
+        return Err(EngineError::InvalidInput(format!(
+            "containment_thresh must be finite in (0, 1], got {}",
+            params.containment_thresh
+        )));
+    }
+    if !params.ortho_prob_weight.is_finite() || params.ortho_prob_weight < 0.0 {
+        return Err(EngineError::InvalidInput(format!(
+            "ortho_prob_weight must be finite and >= 0, got {}",
+            params.ortho_prob_weight
+        )));
+    }
+    if !params.ortho_prob_min_support.is_finite()
+        || !(0.0..=1.0).contains(&params.ortho_prob_min_support)
+    {
+        return Err(EngineError::InvalidInput(format!(
+            "ortho_prob_min_support must be finite in [0, 1], got {}",
+            params.ortho_prob_min_support
+        )));
+    }
+    let hw = height
+        .checked_mul(width)
+        .ok_or_else(|| EngineError::InvalidInput("2.5D stitch slice size overflow".to_string()))?;
+    let dhw = depth
+        .checked_mul(hw)
+        .ok_or_else(|| EngineError::InvalidInput("2.5D stitch volume size overflow".to_string()))?;
+    if dhw > MAX_ONNX_3D_VOXELS {
+        return Err(EngineError::InvalidInput(format!(
+            "2.5D stitch volume {depth}x{height}x{width} ({dhw} voxels) exceeds maximum {MAX_ONNX_3D_VOXELS}"
+        )));
+    }
+    if xy_slice_labels.len() != dhw {
+        return Err(EngineError::DimensionMismatch {
+            expected: format!("xy_slice_labels: {depth}x{height}x{width} ({dhw})"),
+            actual: xy_slice_labels.len().to_string(),
+        });
+    }
+    if let Some(xz) = xz_prob_opt {
+        if xz.len() != dhw {
+            return Err(EngineError::DimensionMismatch {
+                expected: format!("xz_prob: {depth}x{height}x{width} ({dhw})"),
+                actual: xz.len().to_string(),
+            });
+        }
+    }
+    if let Some(yz) = yz_prob_opt {
+        if yz.len() != dhw {
+            return Err(EngineError::DimensionMismatch {
+                expected: format!("yz_prob: {depth}x{height}x{width} ({dhw})"),
+                actual: yz.len().to_string(),
+            });
+        }
+    }
+
+    // Assign a global node ID to every distinct (z, local_2d_label) present in the stack.
+    let mut slice_maps: Vec<BTreeMap<u32, usize>> = Vec::with_capacity(depth);
+    let mut node_area: Vec<usize> = vec![0];
+    let mut node_z: Vec<usize> = vec![0];
+    let mut next_node = 1usize;
+
+    for z in 0..depth {
+        let mut map = BTreeMap::new();
+        let slice = &xy_slice_labels[z * hw..(z + 1) * hw];
+        for &lbl in slice {
+            if lbl == 0 {
+                continue;
+            }
+            let nid = *map.entry(lbl).or_insert_with(|| {
+                let id = next_node;
+                next_node += 1;
+                node_area.push(0);
+                node_z.push(z);
+                id
+            });
+            node_area[nid] += 1;
+        }
+        slice_maps.push(map);
+    }
+
+    let mut dsu = DisjointSet::new(next_node);
+    let mut stitched_links = 0usize;
+    let has_ortho = xz_prob_opt.is_some() || yz_prob_opt.is_some();
+
+    let ortho_interface_prob = |z: usize, p_idx: usize| -> f64 {
+        let idx0 = z * hw + p_idx;
+        let idx1 = (z + 1) * hw + p_idx;
+        let mut sum = 0.0;
+        let mut cnt = 0.0;
+        if let Some(xz) = xz_prob_opt {
+            let a = if xz[idx0].is_finite() {
+                f64::from(xz[idx0]).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let b = if xz[idx1].is_finite() {
+                f64::from(xz[idx1]).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            sum += 0.5 * (a + b);
+            cnt += 1.0;
+        }
+        if let Some(yz) = yz_prob_opt {
+            let a = if yz[idx0].is_finite() {
+                f64::from(yz[idx0]).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let b = if yz[idx1].is_finite() {
+                f64::from(yz[idx1]).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            sum += 0.5 * (a + b);
+            cnt += 1.0;
+        }
+        if cnt > 0.0 {
+            sum / cnt
+        } else {
+            1.0
+        }
+    };
+
+    for z in 0..depth.saturating_sub(1) {
+        let s0 = &xy_slice_labels[z * hw..(z + 1) * hw];
+        let s1 = &xy_slice_labels[(z + 1) * hw..(z + 2) * hw];
+
+        let mut inter_cnt: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut inter_ortho_sum: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+
+        for p_idx in 0..hw {
+            let l0 = s0[p_idx];
+            let l1 = s1[p_idx];
+            if l0 == 0 || l1 == 0 {
+                continue;
+            }
+            let n0 = slice_maps[z][&l0];
+            let n1 = slice_maps[z + 1][&l1];
+            *inter_cnt.entry((n0, n1)).or_insert(0) += 1;
+            if has_ortho {
+                *inter_ortho_sum.entry((n0, n1)).or_insert(0.0) += ortho_interface_prob(z, p_idx);
+            }
+        }
+
+        // Collect eligible bipartite edges between slice z and slice z+1.
+        let mut edges: Vec<(usize, usize, f64)> = Vec::new();
+        for ((n0, n1), ov) in inter_cnt {
+            let a0 = node_area[n0];
+            let a1 = node_area[n1];
+            let union = a0 + a1 - ov;
+            let min_a = a0.min(a1);
+            if union == 0 || min_a == 0 {
+                continue;
+            }
+            let iou = (ov as f64) / (union as f64);
+            let containment = (ov as f64) / (min_a as f64);
+            let ortho_mean = if has_ortho {
+                inter_ortho_sum.get(&(n0, n1)).copied().unwrap_or(0.0) / (ov as f64)
+            } else {
+                1.0
+            };
+
+            if has_ortho && ortho_mean < params.ortho_prob_min_support {
+                continue;
+            }
+
+            let eligible =
+                iou >= params.iou_thresh || (containment >= params.containment_thresh && ov >= 2);
+            if !eligible {
+                continue;
+            }
+
+            // Combined deterministic weight favoring high IoU, containment, and ortho agreement.
+            let base_score = iou + 0.25 * containment;
+            let score = if has_ortho {
+                base_score * (1.0 + params.ortho_prob_weight * ortho_mean)
+            } else {
+                base_score
+            };
+            edges.push((n0, n1, score));
+        }
+
+        if edges.is_empty() {
+            continue;
+        }
+
+        // Decompose into connected bipartite components so exact Hungarian runs in O(k^3)
+        // on tiny local neighborhoods even for dense tissue slices.
+        let mut adj_l: BTreeMap<usize, Vec<(usize, f64)>> = BTreeMap::new();
+        let mut adj_r: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &(l, r, w) in &edges {
+            adj_l.entry(l).or_default().push((r, w));
+            adj_r.entry(r).or_default().push(l);
+        }
+
+        let mut visited_l: BTreeMap<usize, bool> = BTreeMap::new();
+        let mut visited_r: BTreeMap<usize, bool> = BTreeMap::new();
+        let all_left: Vec<usize> = adj_l.keys().copied().collect();
+
+        for start_l in all_left {
+            if visited_l.contains_key(&start_l) {
+                continue;
+            }
+            let mut comp_l = Vec::new();
+            let mut comp_r = Vec::new();
+            let mut q_l = VecDeque::new();
+            let mut q_r = VecDeque::new();
+            visited_l.insert(start_l, true);
+            q_l.push_back(start_l);
+
+            while !q_l.is_empty() || !q_r.is_empty() {
+                while let Some(l) = q_l.pop_front() {
+                    comp_l.push(l);
+                    if let Some(nbrs) = adj_l.get(&l) {
+                        for &(r, _) in nbrs {
+                            if let std::collections::btree_map::Entry::Vacant(e) =
+                                visited_r.entry(r)
+                            {
+                                e.insert(true);
+                                q_r.push_back(r);
+                            }
+                        }
+                    }
+                }
+                while let Some(r) = q_r.pop_front() {
+                    comp_r.push(r);
+                    if let Some(nbrs) = adj_r.get(&r) {
+                        for &l in nbrs {
+                            if let std::collections::btree_map::Entry::Vacant(e) =
+                                visited_l.entry(l)
+                            {
+                                e.insert(true);
+                                q_l.push_back(l);
+                            }
+                        }
+                    }
+                }
+            }
+
+            comp_l.sort_unstable();
+            comp_r.sort_unstable();
+
+            if comp_l.len().max(comp_r.len()) <= 256 {
+                let mut r_idx_map = BTreeMap::new();
+                for (ci, &r) in comp_r.iter().enumerate() {
+                    r_idx_map.insert(r, ci);
+                }
+                let mut mat = vec![0.0f64; comp_l.len() * comp_r.len()];
+                for (ri, &l) in comp_l.iter().enumerate() {
+                    if let Some(nbrs) = adj_l.get(&l) {
+                        for &(r, w) in nbrs {
+                            let ci = r_idx_map[&r];
+                            mat[ri * comp_r.len() + ci] = w;
+                        }
+                    }
+                }
+                for (ri, ci) in hungarian_max_weight_matching(comp_l.len(), comp_r.len(), &mat) {
+                    if dsu.union(comp_l[ri], comp_r[ci]) {
+                        stitched_links += 1;
+                    }
+                }
+            } else {
+                // Deterministic greedy fallback for unusually giant single components.
+                let mut comp_edges = Vec::new();
+                for &l in &comp_l {
+                    if let Some(nbrs) = adj_l.get(&l) {
+                        for &(r, w) in nbrs {
+                            comp_edges.push((w, l, r));
+                        }
+                    }
+                }
+                comp_edges.sort_by(|a, b| {
+                    b.0.total_cmp(&a.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+                let mut used_l = BTreeMap::new();
+                let mut used_r = BTreeMap::new();
+                for (_w, l, r) in comp_edges {
+                    if used_l.contains_key(&l) || used_r.contains_key(&r) {
+                        continue;
+                    }
+                    used_l.insert(l, true);
+                    used_r.insert(r, true);
+                    if dsu.union(l, r) {
+                        stitched_links += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Aggregate Z-slice persistence & voxel counts per unified 3D root.
+    let mut root_voxels: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut root_z_min: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut root_z_max: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut root_z_count: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut root_z_seen: BTreeMap<(usize, usize), bool> = BTreeMap::new();
+
+    for nid in 1..next_node {
+        let root = dsu.find(nid);
+        *root_voxels.entry(root).or_insert(0) += node_area[nid];
+        let z = node_z[nid];
+        root_z_min
+            .entry(root)
+            .and_modify(|v| *v = (*v).min(z))
+            .or_insert(z);
+        root_z_max
+            .entry(root)
+            .and_modify(|v| *v = (*v).max(z))
+            .or_insert(z);
+        if root_z_seen.insert((root, z), true).is_none() {
+            *root_z_count.entry(root).or_insert(0) += 1;
+        }
+    }
+
+    let mut keep_root: BTreeMap<usize, bool> = BTreeMap::new();
+    let mut rejected_short_z_objects = 0usize;
+    for (&root, &vox) in &root_voxels {
+        let z_slices = root_z_count.get(&root).copied().unwrap_or(0);
+        if z_slices < params.min_z_slices {
+            rejected_short_z_objects += 1;
+            continue;
+        }
+        if vox < params.min_voxel_count {
+            continue;
+        }
+        keep_root.insert(root, true);
+    }
+
+    // Deterministically relabel surviving 3D objects in (z, y, x) scanline order to 1..=object_count.
+    let mut final_remap: BTreeMap<usize, u32> = BTreeMap::new();
+    let mut labels = vec![0u32; dhw];
+    let mut next_final = 1u32;
+
+    for (z, slice_map) in slice_maps.iter().enumerate().take(depth) {
+        let z_off = z * hw;
+        for p in 0..hw {
+            let local = xy_slice_labels[z_off + p];
+            if local == 0 {
+                continue;
+            }
+            let nid = slice_map[&local];
+            let root = dsu.find(nid);
+            if keep_root.contains_key(&root) {
+                let fid = *final_remap.entry(root).or_insert_with(|| {
+                    let assigned = next_final;
+                    next_final = next_final.saturating_add(1);
+                    assigned
+                });
+                labels[z_off + p] = fid;
+            }
+        }
+    }
+
+    Ok(OrthoStitchResult {
+        depth,
+        height,
+        width,
+        labels,
+        object_count: next_final - 1,
+        stitched_links,
+        rejected_short_z_objects,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 13. True 3D Dense-Nuclei Boundary / Offset Decoder (2-ch & 5-ch NCDHW)
+// ---------------------------------------------------------------------------
+
+/// Configuration parameters for `decode_nuclei_3d_boundary_offset`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Nuclei3dBoundaryOffsetParams {
+    #[serde(default = "default_prob_thresh")]
+    pub fg_thresh: f32,
+    #[serde(default = "default_boundary_thresh_f32")]
+    pub boundary_thresh: f32,
+    #[serde(default = "default_nuclei3d_min_voxels")]
+    pub min_voxels: usize,
+    #[serde(default = "default_nuclei3d_max_instances")]
+    pub max_instances: usize,
+    #[serde(default = "default_nuclei3d_seed_prominence")]
+    pub seed_prominence: f64,
+    #[serde(default = "default_nuclei3d_offset_vote_weight")]
+    pub offset_vote_weight: f64,
+    #[serde(default = "default_nuclei3d_min_seed_distance_um")]
+    pub min_seed_distance_um: f64,
+    #[serde(default)]
+    pub connectivity: crate::objects3d::Connectivity3d,
+}
+
+fn default_boundary_thresh_f32() -> f32 {
+    0.5
+}
+fn default_nuclei3d_min_voxels() -> usize {
+    8
+}
+fn default_nuclei3d_max_instances() -> usize {
+    8192
+}
+fn default_nuclei3d_seed_prominence() -> f64 {
+    0.15
+}
+fn default_nuclei3d_offset_vote_weight() -> f64 {
+    0.5
+}
+fn default_nuclei3d_min_seed_distance_um() -> f64 {
+    1.0
+}
+
+impl Default for Nuclei3dBoundaryOffsetParams {
+    fn default() -> Self {
+        Self {
+            fg_thresh: default_prob_thresh(),
+            boundary_thresh: default_boundary_thresh_f32(),
+            min_voxels: default_nuclei3d_min_voxels(),
+            max_instances: default_nuclei3d_max_instances(),
+            seed_prominence: default_nuclei3d_seed_prominence(),
+            offset_vote_weight: default_nuclei3d_offset_vote_weight(),
+            min_seed_distance_um: default_nuclei3d_min_seed_distance_um(),
+            connectivity: crate::objects3d::Connectivity3d::TwentySix,
+        }
+    }
+}
+
+/// Single decoded 3D nucleus instance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Nuclei3dInstance {
+    pub id: u32,
+    pub voxel_count: usize,
+    pub volume_um3: f64,
+    pub centroid_zyx_vox: [f64; 3],
+    pub centroid_zyx_um: [f64; 3],
+    /// `[min_z, min_y, min_x, max_z_excl, max_y_excl, max_x_excl]`
+    pub bbox_zyx: [usize; 6],
+    pub mean_fg_prob: f32,
+}
+
+/// Complete output of `decode_nuclei_3d_boundary_offset`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Nuclei3dResult {
+    pub depth: usize,
+    pub height: usize,
+    pub width: usize,
+    /// Physical voxel spacing `[dx_um, dy_um, dz_um]` matching `crate::objects3d`.
+    pub voxel_size_um: [f64; 3],
+    pub labels: Vec<u32>,
+    pub instances: Vec<Nuclei3dInstance>,
+    pub object_count: u32,
+}
+
+/// Decode dense 3D nuclei from an `[1, 5, D, H, W]` (`[fg_prob, boundary_prob, dz, dy, dx]`)
+/// OR `[1, 2, D, H, W]` (`[fg_prob, boundary_prob]`) ONNX output volume via anisotropic 3D EDT
+/// seed prominence, optional 5-channel offset-convergence voting, anisotropic seed NMS, and
+/// deterministic 3D Meyer watershed from `crate::objects3d::watershed_3d`.
+///
+/// `voxel_size_um` uses `[dx_um, dy_um, dz_um]` (matching `crate::objects3d`).
+pub fn decode_nuclei_3d_boundary_offset(
+    output_ncdhw: &[f32],
+    channels: usize,
+    depth: usize,
+    height: usize,
+    width: usize,
+    voxel_size_um: [f64; 3],
+    params: &Nuclei3dBoundaryOffsetParams,
+) -> EngineResult<Nuclei3dResult> {
+    if channels != 2 && channels != 5 {
+        return Err(EngineError::InvalidInput(format!(
+            "decode_nuclei_3d_boundary_offset supports channels == 2 or 5, got {channels}"
+        )));
+    }
+    if depth == 0 || height == 0 || width == 0 {
+        return Err(EngineError::InvalidInput(
+            "decode_nuclei_3d_boundary_offset requires depth, height, and width > 0".to_string(),
+        ));
+    }
+    for &sp in &voxel_size_um {
+        if !sp.is_finite() || sp <= 0.0 {
+            return Err(EngineError::CalibrationError(format!(
+                "voxel_size_um must be finite and > 0, got {voxel_size_um:?}"
+            )));
+        }
+    }
+    if !params.fg_thresh.is_finite() || !(0.0..=1.0).contains(&params.fg_thresh) {
+        return Err(EngineError::InvalidInput(format!(
+            "fg_thresh must be finite in [0, 1], got {}",
+            params.fg_thresh
+        )));
+    }
+    if !params.boundary_thresh.is_finite() || !(0.0..=1.0).contains(&params.boundary_thresh) {
+        return Err(EngineError::InvalidInput(format!(
+            "boundary_thresh must be finite in [0, 1], got {}",
+            params.boundary_thresh
+        )));
+    }
+    if !params.seed_prominence.is_finite() || !(0.0..=1.0).contains(&params.seed_prominence) {
+        return Err(EngineError::InvalidInput(format!(
+            "seed_prominence must be finite in [0, 1], got {}",
+            params.seed_prominence
+        )));
+    }
+    if !params.offset_vote_weight.is_finite() || !(0.0..=1.0).contains(&params.offset_vote_weight) {
+        return Err(EngineError::InvalidInput(format!(
+            "offset_vote_weight must be finite in [0, 1], got {}",
+            params.offset_vote_weight
+        )));
+    }
+    if !params.min_seed_distance_um.is_finite() || params.min_seed_distance_um < 0.0 {
+        return Err(EngineError::InvalidInput(format!(
+            "min_seed_distance_um must be finite and >= 0, got {}",
+            params.min_seed_distance_um
+        )));
+    }
+
+    let hw = height
+        .checked_mul(width)
+        .ok_or_else(|| EngineError::InvalidInput("3D nuclei slice size overflow".to_string()))?;
+    let dhw = depth
+        .checked_mul(hw)
+        .ok_or_else(|| EngineError::InvalidInput("3D nuclei volume size overflow".to_string()))?;
+    if dhw > MAX_ONNX_3D_VOXELS {
+        return Err(EngineError::InvalidInput(format!(
+            "3D nuclei voxel count {depth}x{height}x{width} ({dhw}) exceeds maximum {MAX_ONNX_3D_VOXELS}"
+        )));
+    }
+    let expected_len = channels.checked_mul(dhw).ok_or_else(|| {
+        EngineError::InvalidInput("3D nuclei tensor total size overflow".to_string())
+    })?;
+    if output_ncdhw.len() != expected_len {
+        return Err(EngineError::DimensionMismatch {
+            expected: format!("[1, {channels}, {depth}, {height}, {width}] ({expected_len})"),
+            actual: output_ncdhw.len().to_string(),
+        });
+    }
+
+    let fg_prob = &output_ncdhw[0..dhw];
+    let boundary_prob = &output_ncdhw[dhw..2 * dhw];
+    let offsets_opt = if channels == 5 {
+        Some((
+            &output_ncdhw[2 * dhw..3 * dhw],
+            &output_ncdhw[3 * dhw..4 * dhw],
+            &output_ncdhw[4 * dhw..5 * dhw],
+        ))
+    } else {
+        None
+    };
+
+    let mut fg_mask = vec![false; dhw];
+    let mut interior_mask = vec![false; dhw];
+    let mut any_fg = false;
+    let mut any_interior = false;
+    for i in 0..dhw {
+        let fp = fg_prob[i];
+        if fp.is_finite() && fp >= params.fg_thresh {
+            fg_mask[i] = true;
+            any_fg = true;
+            let bp = boundary_prob[i];
+            if bp.is_finite() && bp < params.boundary_thresh {
+                interior_mask[i] = true;
+                any_interior = true;
+            }
+        }
+    }
+
+    if !any_fg {
+        return Ok(Nuclei3dResult {
+            depth,
+            height,
+            width,
+            voxel_size_um,
+            labels: vec![0u32; dhw],
+            instances: Vec::new(),
+            object_count: 0,
+        });
+    }
+
+    // 1. Anisotropic 3D EDT on interior_mask (or fg_mask if interior_mask is empty).
+    let edt_source = if any_interior {
+        &interior_mask
+    } else {
+        &fg_mask
+    };
+    let edt = crate::objects3d::euclidean_distance_transform_3d(
+        edt_source,
+        width,
+        height,
+        depth,
+        voxel_size_um,
+    )?;
+    let max_edt = edt.iter().copied().fold(0.0f64, f64::max).max(1e-9);
+    let edt_norm: Vec<f64> = edt.iter().map(|&d| (d / max_edt).clamp(0.0, 1.0)).collect();
+
+    // 2. Optional 5-channel offset-convergence voting with deterministic trilinear splatting.
+    let mut vote_norm = vec![0.0f64; dhw];
+    if let Some((dz_slice, dy_slice, dx_slice)) = offsets_opt {
+        let mut votes = vec![0.0f64; dhw];
+        let max_z = (depth - 1) as f64;
+        let max_y = (height - 1) as f64;
+        let max_x = (width - 1) as f64;
+
+        for z in 0..depth {
+            let z_off = z * hw;
+            for y in 0..height {
+                let row = z_off + y * width;
+                for x in 0..width {
+                    let idx = row + x;
+                    if !fg_mask[idx] {
+                        continue;
+                    }
+                    let dz = dz_slice[idx];
+                    let dy = dy_slice[idx];
+                    let dx = dx_slice[idx];
+                    if !dz.is_finite() || !dy.is_finite() || !dx.is_finite() {
+                        continue;
+                    }
+                    let tz = ((z as f64) + f64::from(dz)).clamp(0.0, max_z);
+                    let ty = ((y as f64) + f64::from(dy)).clamp(0.0, max_y);
+                    let tx = ((x as f64) + f64::from(dx)).clamp(0.0, max_x);
+
+                    let fp = f64::from(fg_prob[idx]).clamp(0.0, 1.0);
+                    let bp = if boundary_prob[idx].is_finite() {
+                        f64::from(boundary_prob[idx]).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let weight = fp * (1.0 - 0.8 * bp);
+
+                    let z0 = libm::floor(tz) as usize;
+                    let y0 = libm::floor(ty) as usize;
+                    let x0 = libm::floor(tx) as usize;
+                    let z1 = (z0 + 1).min(depth - 1);
+                    let y1 = (y0 + 1).min(height - 1);
+                    let x1 = (x0 + 1).min(width - 1);
+                    let fz = tz - (z0 as f64);
+                    let fy = ty - (y0 as f64);
+                    let fx = tx - (x0 as f64);
+
+                    for &(cz, wz) in &[(z0, 1.0 - fz), (z1, fz)] {
+                        if wz <= 0.0 {
+                            continue;
+                        }
+                        let cz_off = cz * hw;
+                        for &(cy, wy) in &[(y0, 1.0 - fy), (y1, fy)] {
+                            if wy <= 0.0 {
+                                continue;
+                            }
+                            let cy_off = cz_off + cy * width;
+                            for &(cx, wx) in &[(x0, 1.0 - fx), (x1, fx)] {
+                                if wx <= 0.0 {
+                                    continue;
+                                }
+                                votes[cy_off + cx] += weight * wz * wy * wx;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Light 3x3x3 box smoothing of votes so off-grid centers form clean unimodal peaks.
+        let mut smoothed = vec![0.0f64; dhw];
+        let mut max_vote = 0.0f64;
+        for z in 0..depth {
+            let z_lo = z.saturating_sub(1);
+            let z_hi = (z + 1).min(depth - 1);
+            for y in 0..height {
+                let y_lo = y.saturating_sub(1);
+                let y_hi = (y + 1).min(height - 1);
+                for x in 0..width {
+                    let idx = z * hw + y * width + x;
+                    if !fg_mask[idx] {
+                        continue;
+                    }
+                    let x_lo = x.saturating_sub(1);
+                    let x_hi = (x + 1).min(width - 1);
+                    let mut sum = 0.0;
+                    for nz in z_lo..=z_hi {
+                        let nz_off = nz * hw;
+                        for ny in y_lo..=y_hi {
+                            let ny_off = nz_off + ny * width;
+                            for nx in x_lo..=x_hi {
+                                let w = if nz == z && ny == y && nx == x {
+                                    4.0
+                                } else {
+                                    1.0
+                                };
+                                sum += w * votes[ny_off + nx];
+                            }
+                        }
+                    }
+                    smoothed[idx] = sum;
+                    if sum > max_vote {
+                        max_vote = sum;
+                    }
+                }
+            }
+        }
+        if max_vote > 1e-12 {
+            for i in 0..dhw {
+                vote_norm[i] = (smoothed[i] / max_vote).clamp(0.0, 1.0);
+            }
+        }
+    }
+
+    // 3. Combined seed prominence score map.
+    let w_vote = if offsets_opt.is_some() {
+        params.offset_vote_weight
+    } else {
+        0.0
+    };
+    let mut seed_score = vec![0.0f64; dhw];
+    for i in 0..dhw {
+        if !fg_mask[i] {
+            continue;
+        }
+        let bp = if boundary_prob[i].is_finite() {
+            f64::from(boundary_prob[i]).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let edt_term = edt_norm[i] * (1.0 - bp);
+        seed_score[i] = (1.0 - w_vote) * edt_term + w_vote * vote_norm[i];
+    }
+
+    // 4. Find 26-connected local maxima of seed_score inside active seed domain.
+    let mut peaks: Vec<(usize, usize, usize, f64)> = Vec::new();
+    for z in 0..depth {
+        let z_lo = z.saturating_sub(1);
+        let z_hi = (z + 1).min(depth - 1);
+        for y in 0..height {
+            let y_lo = y.saturating_sub(1);
+            let y_hi = (y + 1).min(height - 1);
+            for x in 0..width {
+                let idx = z * hw + y * width + x;
+                let eligible = if offsets_opt.is_some() {
+                    fg_mask[idx]
+                } else {
+                    edt_source[idx]
+                };
+                if !eligible {
+                    continue;
+                }
+                let val = seed_score[idx];
+                if val < params.seed_prominence {
+                    continue;
+                }
+                let x_lo = x.saturating_sub(1);
+                let x_hi = (x + 1).min(width - 1);
+                let mut is_max = true;
+                'nbr3d: for nz in z_lo..=z_hi {
+                    let nz_off = nz * hw;
+                    for ny in y_lo..=y_hi {
+                        let ny_off = nz_off + ny * width;
+                        for nx in x_lo..=x_hi {
+                            if nz == z && ny == y && nx == x {
+                                continue;
+                            }
+                            let nv = seed_score[ny_off + nx];
+                            if nv > val || (nv == val && (nz, ny, nx) < (z, y, x)) {
+                                is_max = false;
+                                break 'nbr3d;
+                            }
+                        }
+                    }
+                }
+                if is_max {
+                    peaks.push((z, y, x, val));
+                }
+            }
+        }
+    }
+
+    peaks.sort_by(|a, b| {
+        b.3.total_cmp(&a.3)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    // Anisotropic physical distance NMS across peaks (`voxel_size_um = [dx, dy, dz]`).
+    let min_d2 = params.min_seed_distance_um * params.min_seed_distance_um;
+    let [vx_um, vy_um, vz_um] = voxel_size_um;
+    let mut kept_seeds: Vec<(usize, usize, usize)> = Vec::new();
+    for (pz, py, px, _score) in peaks {
+        if kept_seeds.len() >= params.max_instances {
+            break;
+        }
+        let suppressed = kept_seeds.iter().any(|&(kz, ky, kx)| {
+            let dz_um = ((pz as f64) - (kz as f64)) * vz_um;
+            let dy_um = ((py as f64) - (ky as f64)) * vy_um;
+            let dx_um = ((px as f64) - (kx as f64)) * vx_um;
+            dz_um * dz_um + dy_um * dy_um + dx_um * dx_um < min_d2
+        });
+        if !suppressed {
+            kept_seeds.push((pz, py, px));
+        }
+    }
+
+    let mut markers = vec![0u32; dhw];
+    let mut next_marker = 0u32;
+    for &(sz, sy, sx) in &kept_seeds {
+        next_marker = next_marker.saturating_add(1);
+        markers[sz * hw + sy * width + sx] = next_marker;
+    }
+
+    // 4b. Guarantee every interior component (and any remaining unseeded foreground component)
+    // receives at least one marker at its peak score / foreground voxel.
+    for comp_mask in [edt_source, &fg_mask] {
+        let (comp_labels, comp_count) = crate::objects3d::connected_components_3d(
+            comp_mask,
+            width,
+            height,
+            depth,
+            params.connectivity,
+        )?;
+        let cc = comp_count as usize;
+        if cc == 0 {
+            continue;
+        }
+        let mut comp_has_marker = vec![false; cc + 1];
+        let mut comp_best_idx = vec![usize::MAX; cc + 1];
+        let mut comp_best_score = vec![f64::NEG_INFINITY; cc + 1];
+        for i in 0..dhw {
+            let cid = comp_labels[i] as usize;
+            if cid == 0 {
+                continue;
+            }
+            if markers[i] != 0 {
+                comp_has_marker[cid] = true;
+            }
+            let sc = seed_score[i] + 1e-4 * f64::from(fg_prob[i]);
+            if sc > comp_best_score[cid] || (sc == comp_best_score[cid] && i < comp_best_idx[cid]) {
+                comp_best_score[cid] = sc;
+                comp_best_idx[cid] = i;
+            }
+        }
+        for cid in 1..=cc {
+            if !comp_has_marker[cid]
+                && comp_best_idx[cid] != usize::MAX
+                && (next_marker as usize) < params.max_instances
+            {
+                next_marker = next_marker.saturating_add(1);
+                markers[comp_best_idx[cid]] = next_marker;
+            }
+        }
+    }
+
+    // 5. Build watershed elevation surface (high on boundary walls, low at centers) and run
+    // deterministic 3D Meyer priority-queue watershed via `crate::objects3d::watershed_3d`.
+    let mut elevation = vec![0.0f64; dhw];
+    for i in 0..dhw {
+        if !fg_mask[i] {
+            elevation[i] = 10.0;
+            continue;
+        }
+        let bp = if boundary_prob[i].is_finite() {
+            f64::from(boundary_prob[i]).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let fp = f64::from(fg_prob[i]).clamp(0.0, 1.0);
+        elevation[i] = 2.0 * bp + (1.0 - fp) - 0.5 * edt_norm[i] - 0.5 * w_vote * vote_norm[i];
+    }
+
+    let mut raw_labels = crate::objects3d::watershed_3d(
+        &elevation,
+        &markers,
+        &fg_mask,
+        width,
+        height,
+        depth,
+        params.connectivity,
+    )?;
+
+    // 6. Measure instances, filter by min_voxels & max_instances, and compact IDs to 1..=K.
+    let num_raw = next_marker as usize;
+    let mut vox_counts = vec![0usize; num_raw + 1];
+    let mut sum_z = vec![0.0f64; num_raw + 1];
+    let mut sum_y = vec![0.0f64; num_raw + 1];
+    let mut sum_x = vec![0.0f64; num_raw + 1];
+    let mut sum_fg = vec![0.0f64; num_raw + 1];
+    let mut min_z = vec![depth; num_raw + 1];
+    let mut min_y = vec![height; num_raw + 1];
+    let mut min_x = vec![width; num_raw + 1];
+    let mut max_z = vec![0usize; num_raw + 1];
+    let mut max_y = vec![0usize; num_raw + 1];
+    let mut max_x = vec![0usize; num_raw + 1];
+
+    for z in 0..depth {
+        let z_off = z * hw;
+        for y in 0..height {
+            let row = z_off + y * width;
+            for x in 0..width {
+                let idx = row + x;
+                let lbl = raw_labels[idx] as usize;
+                if lbl != 0 && lbl <= num_raw {
+                    vox_counts[lbl] += 1;
+                    sum_z[lbl] += z as f64;
+                    sum_y[lbl] += y as f64;
+                    sum_x[lbl] += x as f64;
+                    sum_fg[lbl] += f64::from(fg_prob[idx]);
+                    min_z[lbl] = min_z[lbl].min(z);
+                    min_y[lbl] = min_y[lbl].min(y);
+                    min_x[lbl] = min_x[lbl].min(x);
+                    max_z[lbl] = max_z[lbl].max(z + 1);
+                    max_y[lbl] = max_y[lbl].max(y + 1);
+                    max_x[lbl] = max_x[lbl].max(x + 1);
+                }
+            }
+        }
+    }
+
+    let voxel_vol_um3 = vx_um * vy_um * vz_um;
+    let mut remap = vec![0u32; num_raw + 1];
+    let mut instances = Vec::new();
+    let mut next_final = 1u32;
+
+    for raw_id in 1..=num_raw {
+        if instances.len() >= params.max_instances {
+            break;
+        }
+        let vc = vox_counts[raw_id];
+        if vc < params.min_voxels || vc == 0 {
+            continue;
+        }
+        let fid = next_final;
+        next_final = next_final.saturating_add(1);
+        remap[raw_id] = fid;
+        let vf = vc as f64;
+        let cz = sum_z[raw_id] / vf;
+        let cy = sum_y[raw_id] / vf;
+        let cx = sum_x[raw_id] / vf;
+        instances.push(Nuclei3dInstance {
+            id: fid,
+            voxel_count: vc,
+            volume_um3: vf * voxel_vol_um3,
+            centroid_zyx_vox: [cz, cy, cx],
+            centroid_zyx_um: [cz * vz_um, cy * vy_um, cx * vx_um],
+            bbox_zyx: [
+                min_z[raw_id],
+                min_y[raw_id],
+                min_x[raw_id],
+                max_z[raw_id],
+                max_y[raw_id],
+                max_x[raw_id],
+            ],
+            mean_fg_prob: (sum_fg[raw_id] / vf) as f32,
+        });
+    }
+
+    for lbl in &mut raw_labels {
+        let old = *lbl as usize;
+        *lbl = if old < remap.len() { remap[old] } else { 0 };
+    }
+
+    let object_count = instances.len() as u32;
+    Ok(Nuclei3dResult {
+        depth,
+        height,
+        width,
+        voxel_size_um,
+        labels: raw_labels,
+        instances,
+        object_count,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 14. Pure-Rust 3D Spotiflow Decoder (Stereographic S^3 -> R^3 + 3D NMS)
+// ---------------------------------------------------------------------------
+
+/// Configuration parameters for `decode_spotiflow_3d`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Spotiflow3dParams {
+    #[serde(default = "default_prob_thresh")]
+    pub prob_thresh: f32,
+    /// Minimum anisotropic separation `[dz, dy, dx]` in voxels for 3D ellipsoidal NMS.
+    #[serde(default = "default_spotiflow3d_min_distance_zyx")]
+    pub min_distance_zyx: [f64; 3],
+    #[serde(default = "default_spotiflow_flow_sigma")]
+    pub flow_sigma: f64,
+    #[serde(default = "default_spotiflow_max_spots")]
+    pub max_spots: usize,
+}
+
+fn default_spotiflow3d_min_distance_zyx() -> [f64; 3] {
+    [1.5, 2.0, 2.0]
+}
+
+impl Default for Spotiflow3dParams {
+    fn default() -> Self {
+        Self {
+            prob_thresh: default_prob_thresh(),
+            min_distance_zyx: default_spotiflow3d_min_distance_zyx(),
+            flow_sigma: default_spotiflow_flow_sigma(),
+            max_spots: default_spotiflow_max_spots(),
+        }
+    }
+}
+
+/// Single sub-voxel 3D spot detected by `decode_spotiflow_3d`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpotiflowSpot3d {
+    pub z: f64,
+    pub y: f64,
+    pub x: f64,
+    pub probability: f64,
+}
+
+/// Complete output of `decode_spotiflow_3d`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Spotiflow3dResult {
+    pub depth: usize,
+    pub height: usize,
+    pub width: usize,
+    pub spots: Vec<SpotiflowSpot3d>,
+    pub spot_count: u32,
+}
+
+/// Inverse stereographic projection from unit 3-sphere flow `(s0, s1, s2, s3)` to 3D offset
+/// `(dz, dy, dx)`: normalizes `(s0, s1, s2, s3)` onto $S^3$, then computes
+/// `(u1, u2, u3) / (1 + u0)`, safely returning `(0.0, 0.0, 0.0)` near the south pole.
+pub fn flow_to_vector_3d(s0: f32, s1: f32, s2: f32, s3: f32) -> (f64, f64, f64) {
+    if !s0.is_finite() || !s1.is_finite() || !s2.is_finite() || !s3.is_finite() {
+        return (0.0, 0.0, 0.0);
+    }
+    let f0 = f64::from(s0);
+    let f1 = f64::from(s1);
+    let f2 = f64::from(s2);
+    let f3 = f64::from(s3);
+    let norm = libm::sqrt(f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3);
+    if !norm.is_finite() || norm <= 1e-12 {
+        return (0.0, 0.0, 0.0);
+    }
+    let u0 = f0 / norm;
+    let denom = 1.0 + u0;
+    if denom <= 1e-6 {
+        return (0.0, 0.0, 0.0);
+    }
+    let inv = 1.0 / (norm * denom);
+    (f1 * inv, f2 * inv, f3 * inv)
+}
+
+/// Pure-Rust 3D Spotiflow post-processor:
+/// finds 3x3x3 local maxima in `prob` `[D, H, W]` above `prob_thresh`, refines sub-voxel
+/// `(z, y, x)` via stereographic 4-channel flow `flow` `[4, D, H, W]` (`s0, s1, s2, s3`)
+/// scaled by `flow_sigma` and clamped to `[-1.5, 1.5]` voxels per axis, and deduplicates via
+/// deterministic anisotropic ellipsoidal 3D NMS.
+pub fn decode_spotiflow_3d(
+    prob: &[f32],
+    flow: &[f32],
+    depth: usize,
+    height: usize,
+    width: usize,
+    params: &Spotiflow3dParams,
+) -> EngineResult<Spotiflow3dResult> {
+    if depth == 0 || height == 0 || width == 0 {
+        return Err(EngineError::InvalidInput(
+            "decode_spotiflow_3d requires depth, height, and width > 0".to_string(),
+        ));
+    }
+    let hw = height
+        .checked_mul(width)
+        .ok_or_else(|| EngineError::InvalidInput("Spotiflow 3D slice size overflow".to_string()))?;
+    let dhw = depth.checked_mul(hw).ok_or_else(|| {
+        EngineError::InvalidInput("Spotiflow 3D volume size overflow".to_string())
+    })?;
+    if dhw > MAX_ONNX_3D_VOXELS {
+        return Err(EngineError::InvalidInput(format!(
+            "Spotiflow 3D voxel count {depth}x{height}x{width} ({dhw}) exceeds maximum {MAX_ONNX_3D_VOXELS}"
+        )));
+    }
+    if prob.len() != dhw {
+        return Err(EngineError::DimensionMismatch {
+            expected: format!("prob: {depth}x{height}x{width} ({dhw})"),
+            actual: prob.len().to_string(),
+        });
+    }
+    let expected_flow = dhw.checked_mul(4).ok_or_else(|| {
+        EngineError::InvalidInput("Spotiflow 3D flow tensor size overflow".to_string())
+    })?;
+    if flow.len() != expected_flow {
+        return Err(EngineError::DimensionMismatch {
+            expected: format!("flow: 4x{depth}x{height}x{width} ({expected_flow})"),
+            actual: flow.len().to_string(),
+        });
+    }
+    if !params.prob_thresh.is_finite() || !(0.0..=1.0).contains(&params.prob_thresh) {
+        return Err(EngineError::InvalidInput(format!(
+            "prob_thresh must be finite in [0, 1], got {}",
+            params.prob_thresh
+        )));
+    }
+    if !params.flow_sigma.is_finite() || params.flow_sigma < 0.0 {
+        return Err(EngineError::InvalidInput(format!(
+            "flow_sigma must be finite and >= 0, got {}",
+            params.flow_sigma
+        )));
+    }
+    for &d in &params.min_distance_zyx {
+        if !d.is_finite() || d < 0.0 {
+            return Err(EngineError::InvalidInput(format!(
+                "min_distance_zyx entries must be finite and >= 0, got {:?}",
+                params.min_distance_zyx
+            )));
+        }
+    }
+
+    let s0 = &flow[0..dhw];
+    let s1 = &flow[dhw..2 * dhw];
+    let s2 = &flow[2 * dhw..3 * dhw];
+    let s3 = &flow[3 * dhw..4 * dhw];
+
+    let max_z = (depth - 1) as f64;
+    let max_y = (height - 1) as f64;
+    let max_x = (width - 1) as f64;
+
+    let mut candidates = Vec::new();
+    for z in 0..depth {
+        let z_lo = z.saturating_sub(1);
+        let z_hi = (z + 1).min(depth - 1);
+        for y in 0..height {
+            let y_lo = y.saturating_sub(1);
+            let y_hi = (y + 1).min(height - 1);
+            for x in 0..width {
+                let idx = z * hw + y * width + x;
+                let val = prob[idx];
+                if !val.is_finite() || val < params.prob_thresh {
+                    continue;
+                }
+                let x_lo = x.saturating_sub(1);
+                let x_hi = (x + 1).min(width - 1);
+                let mut is_max = true;
+                'nbr: for nz in z_lo..=z_hi {
+                    let nz_off = nz * hw;
+                    for ny in y_lo..=y_hi {
+                        let ny_off = nz_off + ny * width;
+                        for nx in x_lo..=x_hi {
+                            if nz == z && ny == y && nx == x {
+                                continue;
+                            }
+                            let nv = prob[ny_off + nx];
+                            if !nv.is_finite() {
+                                continue;
+                            }
+                            if nv > val || (nv == val && (nz, ny, nx) < (z, y, x)) {
+                                is_max = false;
+                                break 'nbr;
+                            }
+                        }
+                    }
+                }
+                if is_max {
+                    let (raw_dz, raw_dy, raw_dx) =
+                        flow_to_vector_3d(s0[idx], s1[idx], s2[idx], s3[idx]);
+                    let dz = (raw_dz * params.flow_sigma).clamp(-1.5, 1.5);
+                    let dy = (raw_dy * params.flow_sigma).clamp(-1.5, 1.5);
+                    let dx = (raw_dx * params.flow_sigma).clamp(-1.5, 1.5);
+                    candidates.push(SpotiflowSpot3d {
+                        z: ((z as f64) + dz).clamp(0.0, max_z),
+                        y: ((y as f64) + dy).clamp(0.0, max_y),
+                        x: ((x as f64) + dx).clamp(0.0, max_x),
+                        probability: f64::from(val),
+                    });
+                }
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.probability
+            .total_cmp(&a.probability)
+            .then_with(|| a.z.total_cmp(&b.z))
+            .then_with(|| a.y.total_cmp(&b.y))
+            .then_with(|| a.x.total_cmp(&b.x))
+    });
+
+    let [mdz, mdy, mdx] = params.min_distance_zyx;
+    let use_nms = mdz > 0.0 || mdy > 0.0 || mdx > 0.0;
+    let mut kept: Vec<SpotiflowSpot3d> = Vec::new();
+    for cand in candidates {
+        if kept.len() >= params.max_spots {
+            break;
+        }
+        let suppressed = use_nms
+            && kept.iter().any(|k| {
+                let nz = if mdz > 0.0 { (cand.z - k.z) / mdz } else { 0.0 };
+                let ny = if mdy > 0.0 { (cand.y - k.y) / mdy } else { 0.0 };
+                let nx = if mdx > 0.0 { (cand.x - k.x) / mdx } else { 0.0 };
+                nz * nz + ny * ny + nx * nx < 1.0
+            });
+        if !suppressed {
+            kept.push(cand);
+        }
+    }
+
+    let spot_count = kept.len() as u32;
+    Ok(Spotiflow3dResult {
+        depth,
+        height,
+        width,
+        spots: kept,
+        spot_count,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 15. Interactive Cached-Embedding SAM2 Prompt Decoder (< 5 ms target)
+// ---------------------------------------------------------------------------
+
+/// Positive or negative click prompt in target image coordinates for SAM2 decoding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sam2PromptPoint {
+    pub x: f64,
+    pub y: f64,
+    pub positive: bool,
+}
+
+/// Axis-aligned bounding box prompt `[x0, y0, x1, y1]` in target image coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sam2PromptBox {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+}
+
+/// Configuration parameters for `decode_sam2_prompt`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sam2PromptParams {
+    #[serde(default)]
+    pub mask_threshold: f32,
+    #[serde(default = "default_sam2_min_area_px")]
+    pub min_area_px: usize,
+    #[serde(default = "default_true")]
+    pub clip_to_box: bool,
+    #[serde(default = "default_true")]
+    pub keep_prompted_or_largest_component: bool,
+    /// Optional Ramer–Douglas–Peucker polygon simplification tolerance in pixels (`0.0` = exact).
+    #[serde(default)]
+    pub contour_simplify_eps: f64,
+    #[serde(default)]
+    pub points: Vec<Sam2PromptPoint>,
+    #[serde(default)]
+    pub box_prompt: Option<Sam2PromptBox>,
+}
+
+fn default_sam2_min_area_px() -> usize {
+    1
+}
+
+impl Default for Sam2PromptParams {
+    fn default() -> Self {
+        Self {
+            mask_threshold: 0.0,
+            min_area_px: default_sam2_min_area_px(),
+            clip_to_box: true,
+            keep_prompted_or_largest_component: true,
+            contour_simplify_eps: 0.0,
+            points: Vec::new(),
+            box_prompt: None,
+        }
+    }
+}
+
+/// Decoded interactive SAM2 mask + extracted outer polygon contours.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sam2MaskResult {
+    pub width: usize,
+    pub height: usize,
+    pub selected_mask_index: usize,
+    pub selected_iou: f32,
+    /// Binary mask (`0` = background, `1` = foreground).
+    pub mask: Vec<u8>,
+    pub area_px: usize,
+    pub centroid_x: f64,
+    pub centroid_y: f64,
+    /// `[min_x, min_y, max_x_excl, max_y_excl]` when `area_px > 0`.
+    pub bbox: Option<[usize; 4]>,
+    /// Outer polygon contours in target pixel coordinates (each polygon is ordered `[x, y]` vertices).
+    pub contours: Vec<Vec<[f64; 2]>>,
+}
+
+#[inline]
+fn sample_logit_bilinear(
+    plane: &[f32],
+    logit_h: usize,
+    logit_w: usize,
+    target_h: usize,
+    target_w: usize,
+    tx: f64,
+    ty: f64,
+) -> f32 {
+    let sx =
+        ((tx + 0.5) * (logit_w as f64) / (target_w as f64) - 0.5).clamp(0.0, (logit_w - 1) as f64);
+    let sy =
+        ((ty + 0.5) * (logit_h as f64) / (target_h as f64) - 0.5).clamp(0.0, (logit_h - 1) as f64);
+    let x0 = libm::floor(sx) as usize;
+    let y0 = libm::floor(sy) as usize;
+    let x1 = (x0 + 1).min(logit_w - 1);
+    let y1 = (y0 + 1).min(logit_h - 1);
+    let wx = (sx - (x0 as f64)) as f32;
+    let wy = (sy - (y0 as f64)) as f32;
+
+    let clean = |v: f32| if v.is_finite() { v } else { -1e6 };
+    let v00 = clean(plane[y0 * logit_w + x0]);
+    let v01 = clean(plane[y0 * logit_w + x1]);
+    let v10 = clean(plane[y1 * logit_w + x0]);
+    let v11 = clean(plane[y1 * logit_w + x1]);
+    let top = v00 + wx * (v01 - v00);
+    let bot = v10 + wx * (v11 - v10);
+    top + wy * (bot - top)
+}
+
+fn rdp_simplify_open(pts: &[[f64; 2]], eps2: f64, out: &mut Vec<[f64; 2]>) {
+    if pts.len() <= 2 {
+        out.extend_from_slice(pts);
+        return;
+    }
+    let a = pts[0];
+    let b = pts[pts.len() - 1];
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len2 = dx * dx + dy * dy;
+
+    let mut max_d2 = -1.0f64;
+    let mut split_idx = 0usize;
+    for (i, &p) in pts.iter().enumerate().skip(1).take(pts.len() - 2) {
+        let d2 = if len2 <= 1e-18 {
+            let ex = p[0] - a[0];
+            let ey = p[1] - a[1];
+            ex * ex + ey * ey
+        } else {
+            let cross = (p[0] - a[0]) * dy - (p[1] - a[1]) * dx;
+            (cross * cross) / len2
+        };
+        if d2 > max_d2 {
+            max_d2 = d2;
+            split_idx = i;
+        }
+    }
+
+    if max_d2 > eps2 && split_idx > 0 && split_idx + 1 < pts.len() {
+        let mut left = Vec::new();
+        rdp_simplify_open(&pts[..=split_idx], eps2, &mut left);
+        let mut right = Vec::new();
+        rdp_simplify_open(&pts[split_idx..], eps2, &mut right);
+        out.extend_from_slice(&left[..left.len().saturating_sub(1)]);
+        out.extend_from_slice(&right);
+    } else {
+        out.push(a);
+        out.push(b);
+    }
+}
+
+fn rdp_simplify_closed(poly: Vec<[f64; 2]>, eps: f64) -> Vec<[f64; 2]> {
+    if eps <= 0.0 || poly.len() <= 4 {
+        return poly;
+    }
+    let mut closed = Vec::with_capacity(poly.len() + 1);
+    closed.extend_from_slice(&poly);
+    closed.push(poly[0]);
+    let mut simplified = Vec::new();
+    rdp_simplify_open(&closed, eps * eps, &mut simplified);
+    if simplified.len() > 1 && simplified.first() == simplified.last() {
+        simplified.pop();
+    }
+    if simplified.len() >= 3 {
+        simplified
+    } else {
+        poly
+    }
+}
+
+/// Fast O(bbox) marching-contour outer boundary extraction on a binary mask using a compact
+/// 4-bit-per-vertex outgoing-edge grid (`0`=E, `1`=S, `2`=W, `3`=N). Collapses collinear runs
+/// inline and returns outer contours sorted by descending enclosed area.
+#[allow(clippy::too_many_arguments)]
+fn extract_marching_contours_bbox(
+    mask: &[u8],
+    width: usize,
+    height: usize,
+    min_x: usize,
+    min_y: usize,
+    max_x: usize,
+    max_y: usize,
+    simplify_eps: f64,
+) -> Vec<Vec<[f64; 2]>> {
+    if min_x >= max_x || min_y >= max_y {
+        return Vec::new();
+    }
+    let bw = max_x - min_x;
+    let bh = max_y - min_y;
+    let vw = bw + 1;
+    let vh = bh + 1;
+    let mut out_dirs = vec![0u8; vw * vh];
+
+    // Direction bit encoding on pixel-corner grid (image coordinates: x right, y down):
+    // bit 0: East (+1, 0), bit 1: South (0, +1), bit 2: West (-1, 0), bit 3: North (0, -1)
+    for y in min_y..max_y {
+        let ly = y - min_y;
+        let row = y * width;
+        let vrow = ly * vw;
+        let vrow_next = (ly + 1) * vw;
+        for x in min_x..max_x {
+            if mask[row + x] == 0 {
+                continue;
+            }
+            let lx = x - min_x;
+            // Top exposed: (lx, ly) -> (lx+1, ly) East
+            if y == 0 || mask[(y - 1) * width + x] == 0 {
+                out_dirs[vrow + lx] |= 1 << 0;
+            }
+            // Right exposed: (lx+1, ly) -> (lx+1, ly+1) South
+            if x + 1 == width || mask[row + x + 1] == 0 {
+                out_dirs[vrow + lx + 1] |= 1 << 1;
+            }
+            // Bottom exposed: (lx+1, ly+1) -> (lx, ly+1) West
+            if y + 1 == height || mask[(y + 1) * width + x] == 0 {
+                out_dirs[vrow_next + lx + 1] |= 1 << 2;
+            }
+            // Left exposed: (lx, ly+1) -> (lx, ly) North
+            if x == 0 || mask[row + x - 1] == 0 {
+                out_dirs[vrow_next + lx] |= 1 << 3;
+            }
+        }
+    }
+
+    const DIRS: [(isize, isize); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
+    let mut contours_with_area: Vec<(f64, Vec<[f64; 2]>)> = Vec::new();
+    let max_steps = vw * vh * 4 + 4;
+
+    for sy in 0..vh {
+        for sx in 0..vw {
+            let start_idx = sy * vw + sx;
+            while out_dirs[start_idx] != 0 {
+                let first_dir = out_dirs[start_idx].trailing_zeros() as usize;
+                out_dirs[start_idx] &= !(1u8 << first_dir);
+
+                let mut poly: Vec<[f64; 2]> = Vec::with_capacity(64);
+                poly.push([(min_x + sx) as f64, (min_y + sy) as f64]);
+
+                let mut vx = (sx as isize + DIRS[first_dir].0) as usize;
+                let mut vy = (sy as isize + DIRS[first_dir].1) as usize;
+                let mut prev_dir = first_dir;
+                let mut steps = 0usize;
+
+                while (vx != sx || vy != sy) && steps < max_steps {
+                    steps += 1;
+                    let vidx = vy * vw + vx;
+                    let bits = out_dirs[vidx];
+                    if bits == 0 {
+                        break;
+                    }
+                    // Turn preference (right, straight, left, reverse) cleanly decouples
+                    // diagonally touching pixel corners into simple non-crossing polygons.
+                    let candidates = [
+                        (prev_dir + 1) & 3,
+                        prev_dir,
+                        (prev_dir + 3) & 3,
+                        (prev_dir + 2) & 3,
+                    ];
+                    let next_dir = candidates
+                        .into_iter()
+                        .find(|&d| (bits & (1u8 << d)) != 0)
+                        .unwrap_or(0);
+                    out_dirs[vidx] &= !(1u8 << next_dir);
+                    if next_dir != prev_dir {
+                        poly.push([(min_x + vx) as f64, (min_y + vy) as f64]);
+                    }
+                    vx = (vx as isize + DIRS[next_dir].0) as usize;
+                    vy = (vy as isize + DIRS[next_dir].1) as usize;
+                    prev_dir = next_dir;
+                }
+
+                // If the closing segment continues the initial direction, drop redundant start vertex.
+                if poly.len() > 3 && prev_dir == first_dir {
+                    poly.remove(0);
+                }
+
+                if poly.len() >= 3 {
+                    let signed = polygon_signed_area(&poly);
+                    if signed > 0.0 {
+                        let final_poly = rdp_simplify_closed(poly, simplify_eps);
+                        contours_with_area.push((signed, final_poly));
+                    }
+                }
+            }
+        }
+    }
+
+    contours_with_area.sort_by(|a, b| b.0.total_cmp(&a.0));
+    contours_with_area.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Interactive cached-embedding SAM2 prompt decoder:
+/// selects the highest-IoU mask satisfying positive/negative point prompts directly on low-res
+/// logits, performs single-pass LUT-accelerated bilinear upsampling + thresholding + box clipping,
+/// cleans connected components inside the tight bounding box, and extracts closed marching-contour
+/// polygons (`< 5 ms` target on `256x256 -> 1024x1024`).
+#[allow(clippy::too_many_arguments)]
+pub fn decode_sam2_prompt(
+    multi_mask_logits: &[f32],
+    iou_preds: &[f32],
+    n_masks: usize,
+    logit_h: usize,
+    logit_w: usize,
+    target_h: usize,
+    target_w: usize,
+    params: &Sam2PromptParams,
+) -> EngineResult<Sam2MaskResult> {
+    if n_masks == 0 || logit_h == 0 || logit_w == 0 || target_h == 0 || target_w == 0 {
+        return Err(EngineError::InvalidInput(
+            "decode_sam2_prompt requires n_masks, logit_h, logit_w, target_h, and target_w > 0"
+                .to_string(),
+        ));
+    }
+    if !params.mask_threshold.is_finite() {
+        return Err(EngineError::InvalidInput(
+            "mask_threshold must be finite".to_string(),
+        ));
+    }
+    if !params.contour_simplify_eps.is_finite() || params.contour_simplify_eps < 0.0 {
+        return Err(EngineError::InvalidInput(format!(
+            "contour_simplify_eps must be finite and >= 0, got {}",
+            params.contour_simplify_eps
+        )));
+    }
+    if let Some(ref b) = params.box_prompt {
+        if !b.x0.is_finite() || !b.y0.is_finite() || !b.x1.is_finite() || !b.y1.is_finite() {
+            return Err(EngineError::InvalidInput(
+                "SAM2 box_prompt coordinates must be finite".to_string(),
+            ));
+        }
+    }
+    let logit_hw = logit_h
+        .checked_mul(logit_w)
+        .ok_or_else(|| EngineError::InvalidInput("SAM2 logit spatial overflow".to_string()))?;
+    let expected_logits = n_masks
+        .checked_mul(logit_hw)
+        .ok_or_else(|| EngineError::InvalidInput("SAM2 multi-mask size overflow".to_string()))?;
+    if multi_mask_logits.len() != expected_logits {
+        return Err(EngineError::DimensionMismatch {
+            expected: format!("{n_masks}x{logit_h}x{logit_w} ({expected_logits})"),
+            actual: multi_mask_logits.len().to_string(),
+        });
+    }
+    if iou_preds.len() != n_masks {
+        return Err(EngineError::DimensionMismatch {
+            expected: format!("iou_preds len {n_masks}"),
+            actual: iou_preds.len().to_string(),
+        });
+    }
+    let target_hw = target_h
+        .checked_mul(target_w)
+        .ok_or_else(|| EngineError::InvalidInput("SAM2 target spatial overflow".to_string()))?;
+    if target_hw > MAX_ONNX_TARGET_PIXELS {
+        return Err(EngineError::InvalidInput(format!(
+            "SAM2 target pixel count {target_h}x{target_w} ({target_hw}) exceeds maximum {MAX_ONNX_TARGET_PIXELS}"
+        )));
+    }
+
+    let pos_points: Vec<&Sam2PromptPoint> = params
+        .points
+        .iter()
+        .filter(|p| p.positive && p.x.is_finite() && p.y.is_finite())
+        .collect();
+    let neg_points: Vec<&Sam2PromptPoint> = params
+        .points
+        .iter()
+        .filter(|p| !p.positive && p.x.is_finite() && p.y.is_finite())
+        .collect();
+
+    // 1. Select best mask on low-res logits: maximize prompt satisfaction first, then highest IoU.
+    let mut best_mask_idx = 0usize;
+    let mut best_prompt_hits = 0usize;
+    let mut best_iou = f32::NEG_INFINITY;
+    let mut initialized = false;
+
+    for m in 0..n_masks {
+        let plane = &multi_mask_logits[m * logit_hw..(m + 1) * logit_hw];
+        let mut hits = 0usize;
+        for pp in &pos_points {
+            if sample_logit_bilinear(plane, logit_h, logit_w, target_h, target_w, pp.x, pp.y)
+                > params.mask_threshold
+            {
+                hits += 1;
+            }
+        }
+        for np in &neg_points {
+            if sample_logit_bilinear(plane, logit_h, logit_w, target_h, target_w, np.x, np.y)
+                <= params.mask_threshold
+            {
+                hits += 1;
+            }
+        }
+        let iou = if iou_preds[m].is_finite() {
+            iou_preds[m]
+        } else {
+            f32::NEG_INFINITY
+        };
+        let better =
+            !initialized || hits > best_prompt_hits || (hits == best_prompt_hits && iou > best_iou);
+        if better {
+            initialized = true;
+            best_mask_idx = m;
+            best_prompt_hits = hits;
+            best_iou = iou;
+        }
+    }
+
+    let selected_plane =
+        &multi_mask_logits[best_mask_idx * logit_hw..(best_mask_idx + 1) * logit_hw];
+    let selected_iou = if best_iou.is_finite() {
+        best_iou.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // 2. Single-pass LUT-accelerated bilinear upsampling + thresholding + optional box clip.
+    let (y_start, y_end, x_start, x_end) = if params.clip_to_box {
+        if let Some(ref b) = params.box_prompt {
+            let bx0 = (libm::ceil(b.x0.min(b.x1)) as isize).clamp(0, target_w as isize) as usize;
+            let bx1 =
+                ((libm::floor(b.x0.max(b.x1)) as isize) + 1).clamp(0, target_w as isize) as usize;
+            let by0 = (libm::ceil(b.y0.min(b.y1)) as isize).clamp(0, target_h as isize) as usize;
+            let by1 =
+                ((libm::floor(b.y0.max(b.y1)) as isize) + 1).clamp(0, target_h as isize) as usize;
+            (by0, by1.max(by0), bx0, bx1.max(bx0))
+        } else {
+            (0, target_h, 0, target_w)
+        }
+    } else {
+        (0, target_h, 0, target_w)
+    };
+
+    let mut mask = vec![0u8; target_hw];
+    let mut min_x = target_w;
+    let mut min_y = target_h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+
+    let thresh = params.mask_threshold;
+    if y_start < y_end && x_start < x_end {
+        if logit_h == target_h && logit_w == target_w {
+            for dy in y_start..y_end {
+                let row = dy * target_w;
+                let mut row_min_x = target_w;
+                let mut row_max_x = 0usize;
+                for dx in x_start..x_end {
+                    let v = selected_plane[row + dx];
+                    if v.is_finite() && v > thresh {
+                        mask[row + dx] = 1;
+                        if row_min_x == target_w {
+                            row_min_x = dx;
+                        }
+                        row_max_x = dx + 1;
+                    }
+                }
+                if row_min_x < target_w {
+                    min_x = min_x.min(row_min_x);
+                    max_x = max_x.max(row_max_x);
+                    min_y = min_y.min(dy);
+                    max_y = max_y.max(dy + 1);
+                }
+            }
+        } else {
+            let scale_x = (logit_w as f64) / (target_w as f64);
+            let scale_y = (logit_h as f64) / (target_h as f64);
+            let max_sx = (logit_w - 1) as f64;
+            let max_sy = (logit_h - 1) as f64;
+            let span_x = x_end - x_start;
+
+            let mut x0_lut = Vec::with_capacity(span_x);
+            let mut x1_lut = Vec::with_capacity(span_x);
+            let mut wx_lut = Vec::with_capacity(span_x);
+            for dx in x_start..x_end {
+                let sx = (((dx as f64) + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
+                let x0 = libm::floor(sx) as usize;
+                let x1 = (x0 + 1).min(logit_w - 1);
+                x0_lut.push(x0);
+                x1_lut.push(x1);
+                wx_lut.push((sx - (x0 as f64)) as f32);
+            }
+
+            for dy in y_start..y_end {
+                let sy = (((dy as f64) + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
+                let y0 = libm::floor(sy) as usize;
+                let y1 = (y0 + 1).min(logit_h - 1);
+                let wy = (sy - (y0 as f64)) as f32;
+                let wy_inv = 1.0f32 - wy;
+                let src0 = &selected_plane[y0 * logit_w..(y0 + 1) * logit_w];
+                let src1 = &selected_plane[y1 * logit_w..(y1 + 1) * logit_w];
+                let dst_row = &mut mask[dy * target_w..dy * target_w + target_w];
+
+                let mut row_min_x = target_w;
+                let mut row_max_x = 0usize;
+                for i in 0..span_x {
+                    let x0 = x0_lut[i];
+                    let x1 = x1_lut[i];
+                    let wx = wx_lut[i];
+                    let v00 = src0[x0];
+                    let v01 = src0[x1];
+                    let v10 = src1[x0];
+                    let v11 = src1[x1];
+                    let top = v00 + wx * (v01 - v00);
+                    let bot = v10 + wx * (v11 - v10);
+                    let val = top * wy_inv + bot * wy;
+                    if val > thresh {
+                        let dx = x_start + i;
+                        dst_row[dx] = 1;
+                        if row_min_x == target_w {
+                            row_min_x = dx;
+                        }
+                        row_max_x = dx + 1;
+                    }
+                }
+                if row_min_x < target_w {
+                    min_x = min_x.min(row_min_x);
+                    max_x = max_x.max(row_max_x);
+                    min_y = min_y.min(dy);
+                    max_y = max_y.max(dy + 1);
+                }
+            }
+        }
+    }
+
+    if min_x >= max_x || min_y >= max_y {
+        return Ok(Sam2MaskResult {
+            width: target_w,
+            height: target_h,
+            selected_mask_index: best_mask_idx,
+            selected_iou,
+            mask,
+            area_px: 0,
+            centroid_x: 0.0,
+            centroid_y: 0.0,
+            bbox: None,
+            contours: Vec::new(),
+        });
+    }
+
+    // 3. Connected-component cleanup tightly scoped to the foreground bounding box.
+    let bw = max_x - min_x;
+    let bh = max_y - min_y;
+    let mut comp_id = vec![0u32; bw * bh];
+    let mut comp_area: Vec<usize> = vec![0];
+    let mut comp_has_pos: Vec<bool> = vec![false];
+    let mut comp_has_neg: Vec<bool> = vec![false];
+    let mut stack: Vec<usize> = Vec::with_capacity(1024);
+
+    let pos_px: Vec<(usize, usize)> = pos_points
+        .iter()
+        .filter_map(|p| {
+            let rx = libm::round(p.x) as isize;
+            let ry = libm::round(p.y) as isize;
+            if rx >= (min_x as isize)
+                && rx < (max_x as isize)
+                && ry >= (min_y as isize)
+                && ry < (max_y as isize)
+            {
+                Some((rx as usize - min_x, ry as usize - min_y))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let neg_px: Vec<(usize, usize)> = neg_points
+        .iter()
+        .filter_map(|p| {
+            let rx = libm::round(p.x) as isize;
+            let ry = libm::round(p.y) as isize;
+            if rx >= (min_x as isize)
+                && rx < (max_x as isize)
+                && ry >= (min_y as isize)
+                && ry < (max_y as isize)
+            {
+                Some((rx as usize - min_x, ry as usize - min_y))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut num_comps = 0u32;
+    for ly in 0..bh {
+        let m_row = (min_y + ly) * target_w + min_x;
+        let b_row = ly * bw;
+        for lx in 0..bw {
+            let bidx = b_row + lx;
+            if mask[m_row + lx] == 0 || comp_id[bidx] != 0 {
+                continue;
+            }
+            num_comps = num_comps.saturating_add(1);
+            comp_id[bidx] = num_comps;
+            stack.push(bidx);
+            let mut area = 0usize;
+            while let Some(cur) = stack.pop() {
+                area += 1;
+                let cy = cur / bw;
+                let cx = cur - cy * bw;
+                if cy > 0 {
+                    let ni = cur - bw;
+                    if comp_id[ni] == 0 && mask[(min_y + cy - 1) * target_w + (min_x + cx)] != 0 {
+                        comp_id[ni] = num_comps;
+                        stack.push(ni);
+                    }
+                }
+                if cy + 1 < bh {
+                    let ni = cur + bw;
+                    if comp_id[ni] == 0 && mask[(min_y + cy + 1) * target_w + (min_x + cx)] != 0 {
+                        comp_id[ni] = num_comps;
+                        stack.push(ni);
+                    }
+                }
+                if cx > 0 {
+                    let ni = cur - 1;
+                    if comp_id[ni] == 0 && mask[(min_y + cy) * target_w + (min_x + cx - 1)] != 0 {
+                        comp_id[ni] = num_comps;
+                        stack.push(ni);
+                    }
+                }
+                if cx + 1 < bw {
+                    let ni = cur + 1;
+                    if comp_id[ni] == 0 && mask[(min_y + cy) * target_w + (min_x + cx + 1)] != 0 {
+                        comp_id[ni] = num_comps;
+                        stack.push(ni);
+                    }
+                }
+            }
+            comp_area.push(area);
+            comp_has_pos.push(false);
+            comp_has_neg.push(false);
+        }
+    }
+
+    for &(px, py) in &pos_px {
+        let cid = comp_id[py * bw + px] as usize;
+        if cid != 0 {
+            comp_has_pos[cid] = true;
+        }
+    }
+    for &(px, py) in &neg_px {
+        let cid = comp_id[py * bw + px] as usize;
+        if cid != 0 {
+            comp_has_neg[cid] = true;
+        }
+    }
+
+    let nc = num_comps as usize;
+    let mut keep = vec![false; nc + 1];
+    if params.keep_prompted_or_largest_component {
+        let mut any_prompt_hit = false;
+        if !pos_points.is_empty() {
+            for c in 1..=nc {
+                if comp_area[c] >= params.min_area_px && comp_has_pos[c] {
+                    keep[c] = true;
+                    any_prompt_hit = true;
+                }
+            }
+        }
+        if !any_prompt_hit {
+            let mut best_c = 0usize;
+            let mut best_a = 0usize;
+            for c in 1..=nc {
+                if comp_area[c] >= params.min_area_px
+                    && (!comp_has_neg[c] || comp_has_pos[c])
+                    && comp_area[c] > best_a
+                {
+                    best_a = comp_area[c];
+                    best_c = c;
+                }
+            }
+            if best_c != 0 {
+                keep[best_c] = true;
+            }
+        }
+    } else {
+        for c in 1..=nc {
+            if comp_area[c] >= params.min_area_px && (!comp_has_neg[c] || comp_has_pos[c]) {
+                keep[c] = true;
+            }
+        }
+    }
+
+    // Apply kept mask filter and recompute exact area, centroid, and tight bbox.
+    let mut area_px = 0usize;
+    let mut sum_x = 0.0f64;
+    let mut sum_y = 0.0f64;
+    let mut f_min_x = target_w;
+    let mut f_min_y = target_h;
+    let mut f_max_x = 0usize;
+    let mut f_max_y = 0usize;
+
+    for ly in 0..bh {
+        let gy = min_y + ly;
+        let m_row = gy * target_w + min_x;
+        let b_row = ly * bw;
+        for lx in 0..bw {
+            let cid = comp_id[b_row + lx] as usize;
+            if cid != 0 {
+                if keep[cid] {
+                    let gx = min_x + lx;
+                    area_px += 1;
+                    sum_x += gx as f64;
+                    sum_y += gy as f64;
+                    f_min_x = f_min_x.min(gx);
+                    f_max_x = f_max_x.max(gx + 1);
+                    f_min_y = f_min_y.min(gy);
+                    f_max_y = f_max_y.max(gy + 1);
+                } else {
+                    mask[m_row + lx] = 0;
+                }
+            }
+        }
+    }
+
+    let (centroid_x, centroid_y, bbox, contours) = if area_px > 0 {
+        let contours = extract_marching_contours_bbox(
+            &mask,
+            target_w,
+            target_h,
+            f_min_x,
+            f_min_y,
+            f_max_x,
+            f_max_y,
+            params.contour_simplify_eps,
+        );
+        (
+            sum_x / (area_px as f64),
+            sum_y / (area_px as f64),
+            Some([f_min_x, f_min_y, f_max_x, f_max_y]),
+            contours,
+        )
+    } else {
+        (0.0, 0.0, None, Vec::new())
+    };
+
+    Ok(Sam2MaskResult {
+        width: target_w,
+        height: target_h,
+        selected_mask_index: best_mask_idx,
+        selected_iou,
+        mask,
+        area_px,
+        centroid_x,
+        centroid_y,
+        bbox,
+        contours,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 16. Clean-Room BioImage.IO `rdf.yaml` Validator (Zero External YAML Deps)
+// ---------------------------------------------------------------------------
+
+/// Input or output tensor metadata extracted from a BioImage.IO `rdf.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BioImageIoTensorSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axes: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preprocessing: Vec<String>,
+}
+
+/// Validated summary of a BioImage.IO `rdf.yaml` model descriptor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BioImageIoRdfSummary {
+    pub id: String,
+    pub name: String,
+    pub license: String,
+    pub inputs: Vec<BioImageIoTensorSpec>,
+    pub outputs: Vec<BioImageIoTensorSpec>,
+    pub onnx_source: String,
+    pub onnx_sha256: String,
+    pub preprocessing: Vec<String>,
+    pub test_inputs: Vec<String>,
+    pub test_outputs: Vec<String>,
+    pub provenance_tier: String,
+    pub manifest: OnnxModelManifest,
+    pub validation: ManifestValidationReport,
+}
+
+#[derive(Debug, Clone)]
+enum SimpleYaml {
+    Null,
+    Scalar(String),
+    Seq(Vec<SimpleYaml>),
+    Map(BTreeMap<String, SimpleYaml>),
+}
+
+impl SimpleYaml {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            SimpleYaml::Scalar(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_map(&self) -> Option<&BTreeMap<String, SimpleYaml>> {
+        match self {
+            SimpleYaml::Map(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn as_seq(&self) -> Option<&[SimpleYaml]> {
+        match self {
+            SimpleYaml::Seq(s) => Some(s.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&SimpleYaml> {
+        self.as_map().and_then(|m| m.get(key))
+    }
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut prev_ws = true;
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && in_double {
+            i += 2;
+            prev_ws = false;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            prev_ws = false;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+            prev_ws = false;
+        } else if b == b'#' && !in_single && !in_double && prev_ws {
+            return line[..i].trim_end();
+        } else {
+            prev_ws = b == b' ' || b == b'\t';
+        }
+        i += 1;
+    }
+    line.trim_end()
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        s[1..s.len() - 1].replace("''", "'")
+    } else {
+        s.to_string()
+    }
+}
+
+fn split_yaml_flow_items(inner: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0usize;
+    let mut prev_escape = false;
+    for ch in inner.chars() {
+        if prev_escape {
+            cur.push(ch);
+            prev_escape = false;
+            continue;
+        }
+        if ch == '\\' && in_double {
+            cur.push(ch);
+            prev_escape = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(ch);
+        } else if ch == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(ch);
+        } else if !in_single && !in_double {
+            match ch {
+                '[' | '{' => {
+                    depth += 1;
+                    cur.push(ch);
+                }
+                ']' | '}' => {
+                    depth = depth.saturating_sub(1);
+                    cur.push(ch);
+                }
+                ',' if depth == 0 => {
+                    let t = cur.trim().to_string();
+                    if !t.is_empty() {
+                        items.push(t);
+                    }
+                    cur.clear();
+                }
+                _ => cur.push(ch),
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    let t = cur.trim().to_string();
+    if !t.is_empty() {
+        items.push(t);
+    }
+    items
+}
+
+fn split_yaml_key_val(s: &str) -> Option<(String, String)> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && in_double {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if b == b':' && !in_single && !in_double {
+            let next_is_sep = i + 1 == bytes.len() || bytes[i + 1] == b' ' || bytes[i + 1] == b'\t';
+            if next_is_sep {
+                let key = unquote_yaml_scalar(s[..i].trim());
+                let val = s[i + 1..].trim().to_string();
+                if !key.is_empty() {
+                    return Some((key, val));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_yaml_inline_value(raw: &str) -> SimpleYaml {
+    let s = raw.trim();
+    if s.is_empty() || s == "null" || s == "~" {
+        return SimpleYaml::Null;
+    }
+    if s.starts_with('[') && s.ends_with(']') {
+        let inner = &s[1..s.len() - 1];
+        let items = split_yaml_flow_items(inner)
+            .into_iter()
+            .map(|it| parse_yaml_inline_value(&it))
+            .collect();
+        return SimpleYaml::Seq(items);
+    }
+    if s.starts_with('{') && s.ends_with('}') {
+        let inner = &s[1..s.len() - 1];
+        let mut map = BTreeMap::new();
+        for item in split_yaml_flow_items(inner) {
+            if let Some((k, v)) = split_yaml_key_val(&item) {
+                map.insert(k, parse_yaml_inline_value(&v));
+            }
+        }
+        return SimpleYaml::Map(map);
+    }
+    SimpleYaml::Scalar(unquote_yaml_scalar(s))
+}
+
+struct YamlLine {
+    indent: usize,
+    content: String,
+    raw_after_indent: String,
+}
+
+fn parse_yaml_block(lines: &[YamlLine], pos: &mut usize, min_indent: usize) -> SimpleYaml {
+    if *pos >= lines.len() || lines[*pos].indent < min_indent {
+        return SimpleYaml::Null;
+    }
+    let base_indent = lines[*pos].indent;
+    if lines[*pos].content == "-" || lines[*pos].content.starts_with("- ") {
+        let mut seq = Vec::new();
+        while *pos < lines.len() && lines[*pos].indent == base_indent {
+            let content = lines[*pos].content.clone();
+            if content != "-" && !content.starts_with("- ") {
+                break;
+            }
+            let rest = if content.len() > 2 {
+                content[2..].trim().to_string()
+            } else {
+                String::new()
+            };
+            *pos += 1;
+
+            if rest.is_empty() {
+                if *pos < lines.len() && lines[*pos].indent > base_indent {
+                    seq.push(parse_yaml_block(lines, pos, base_indent + 1));
+                } else {
+                    seq.push(SimpleYaml::Null);
+                }
+            } else if let Some((k, v)) = split_yaml_key_val(&rest) {
+                let mut map = BTreeMap::new();
+                let item_indent = base_indent + 2;
+                let first_val = if v.is_empty() {
+                    if *pos < lines.len() && lines[*pos].indent > item_indent {
+                        parse_yaml_block(lines, pos, item_indent + 1)
+                    } else {
+                        SimpleYaml::Null
+                    }
+                } else if v == "|" || v == ">" || v == "|-" || v == ">-" {
+                    parse_yaml_block_scalar(lines, pos, item_indent + 1)
+                } else {
+                    parse_yaml_inline_value(&v)
+                };
+                map.insert(k, first_val);
+                while *pos < lines.len() && lines[*pos].indent >= item_indent {
+                    if lines[*pos].indent > item_indent {
+                        *pos += 1;
+                        continue;
+                    }
+                    let line_c = lines[*pos].content.clone();
+                    if line_c == "-" || line_c.starts_with("- ") {
+                        break;
+                    }
+                    if let Some((mk, mv)) = split_yaml_key_val(&line_c) {
+                        *pos += 1;
+                        let mval = if mv.is_empty() {
+                            if *pos < lines.len() && lines[*pos].indent > item_indent {
+                                parse_yaml_block(lines, pos, item_indent + 1)
+                            } else {
+                                SimpleYaml::Null
+                            }
+                        } else if mv == "|" || mv == ">" || mv == "|-" || mv == ">-" {
+                            parse_yaml_block_scalar(lines, pos, item_indent + 1)
+                        } else {
+                            parse_yaml_inline_value(&mv)
+                        };
+                        map.insert(mk, mval);
+                    } else {
+                        *pos += 1;
+                    }
+                }
+                seq.push(SimpleYaml::Map(map));
+            } else {
+                seq.push(parse_yaml_inline_value(&rest));
+            }
+        }
+        SimpleYaml::Seq(seq)
+    } else {
+        let mut map = BTreeMap::new();
+        while *pos < lines.len() && lines[*pos].indent == base_indent {
+            let line_c = lines[*pos].content.clone();
+            if line_c == "-" || line_c.starts_with("- ") {
+                break;
+            }
+            if let Some((k, v)) = split_yaml_key_val(&line_c) {
+                *pos += 1;
+                let val = if v.is_empty() {
+                    if *pos < lines.len() && lines[*pos].indent > base_indent {
+                        parse_yaml_block(lines, pos, base_indent + 1)
+                    } else {
+                        SimpleYaml::Null
+                    }
+                } else if v == "|" || v == ">" || v == "|-" || v == ">-" {
+                    parse_yaml_block_scalar(lines, pos, base_indent + 1)
+                } else {
+                    parse_yaml_inline_value(&v)
+                };
+                map.insert(k, val);
+            } else {
+                *pos += 1;
+            }
+        }
+        SimpleYaml::Map(map)
+    }
+}
+
+fn parse_yaml_block_scalar(lines: &[YamlLine], pos: &mut usize, min_indent: usize) -> SimpleYaml {
+    let mut parts = Vec::new();
+    while *pos < lines.len() && lines[*pos].indent >= min_indent {
+        parts.push(lines[*pos].raw_after_indent.clone());
+        *pos += 1;
+    }
+    SimpleYaml::Scalar(parts.join(" "))
+}
+
+fn parse_simple_yaml(yaml_str: &str) -> EngineResult<SimpleYaml> {
+    if yaml_str.trim().is_empty() {
+        return Err(EngineError::EmptyData(
+            "BioImage.IO rdf.yaml input cannot be empty".to_string(),
+        ));
+    }
+    let mut lines = Vec::new();
+    for raw_line in yaml_str.lines() {
+        let stripped = strip_yaml_comment(raw_line);
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() || trimmed == "---" || trimmed == "..." {
+            continue;
+        }
+        let indent = raw_line
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        lines.push(YamlLine {
+            indent,
+            content: trimmed.to_string(),
+            raw_after_indent: raw_line.trim().to_string(),
+        });
+    }
+    if lines.is_empty() {
+        return Err(EngineError::EmptyData(
+            "BioImage.IO rdf.yaml contains no YAML entries".to_string(),
+        ));
+    }
+    let mut pos = 0usize;
+    Ok(parse_yaml_block(&lines, &mut pos, 0))
+}
+
+fn slugify_bioimageio_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        let low = ch.to_ascii_lowercase();
+        if low.is_ascii_alphanumeric() || low == '_' || low == '.' {
+            out.push(low);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= MAX_MODEL_ID_LEN {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '-' || c == '.').to_string();
+    if trimmed.is_empty() {
+        "bioimageio-model".to_string()
+    } else {
+        trimmed.replace("..", "-")
+    }
+}
+
+fn collect_yaml_strings(val: &SimpleYaml, out: &mut Vec<String>) {
+    match val {
+        SimpleYaml::Null => {}
+        SimpleYaml::Scalar(s) => {
+            let t = s.trim();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+        }
+        SimpleYaml::Seq(seq) => {
+            for item in seq {
+                collect_yaml_strings(item, out);
+            }
+        }
+        SimpleYaml::Map(map) => {
+            for v in map.values() {
+                collect_yaml_strings(v, out);
+            }
+        }
+    }
+}
+
+fn extract_bioimageio_tensors(
+    node: Option<&SimpleYaml>,
+    all_preprocessing: &mut Vec<String>,
+    test_tensors: &mut Vec<String>,
+) -> Vec<BioImageIoTensorSpec> {
+    let mut specs = Vec::new();
+    let Some(seq) = node.and_then(|v| v.as_seq()) else {
+        return specs;
+    };
+    for (idx, item) in seq.iter().enumerate() {
+        let name = item
+            .get("name")
+            .or_else(|| item.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("tensor_{idx}"));
+        let axes = item.get("axes").and_then(|v| match v {
+            SimpleYaml::Scalar(s) => Some(s.trim().to_string()),
+            SimpleYaml::Seq(ax_seq) => {
+                let mut parts = Vec::new();
+                for a in ax_seq {
+                    if let Some(s) = a.as_str() {
+                        parts.push(s.to_string());
+                    } else if let Some(t) = a
+                        .get("type")
+                        .or_else(|| a.get("id"))
+                        .and_then(|x| x.as_str())
+                    {
+                        parts.push(t.to_string());
+                    }
+                }
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(parts.join(","))
+                }
+            }
+            _ => None,
+        });
+        let mut preproc = Vec::new();
+        if let Some(p_seq) = item.get("preprocessing").and_then(|v| v.as_seq()) {
+            for p_item in p_seq {
+                let pname = p_item
+                    .get("id")
+                    .or_else(|| p_item.get("name"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| p_item.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(p) = pname {
+                    preproc.push(p.to_string());
+                    all_preprocessing.push(p.to_string());
+                }
+            }
+        }
+        if let Some(tt) = item
+            .get("test_tensor")
+            .and_then(|t| t.get("source"))
+            .and_then(|v| v.as_str())
+        {
+            let t = tt.trim();
+            if !t.is_empty() {
+                test_tensors.push(t.to_string());
+            }
+        }
+        specs.push(BioImageIoTensorSpec {
+            name,
+            axes,
+            preprocessing: preproc,
+        });
+    }
+    specs
+}
+
+fn is_reason_copyleft_or_structural(reason: &str) -> bool {
+    let low = reason.to_ascii_lowercase();
+    low.contains("gpl")
+        || low.contains("lgpl")
+        || low.contains("agpl")
+        || low.contains("sharealike")
+        || low.contains("copyleft")
+        || low.contains("expected_sha256")
+        || low.contains("model id")
+        || low.contains("source_url")
+        || low.contains("size_mb")
+        || low.contains("license must not be empty")
+        || low.contains("training_datasets must not be empty")
+        || low.contains("placeholder")
+}
+
+/// Clean-room BioImage.IO `rdf.yaml` parser and provenance validator:
+/// extracts `name`, `license`, `inputs`, `outputs`, `weights.onnx.source`, `weights.onnx.sha256`,
+/// `preprocessing`, `test_inputs`, and `test_outputs`, and routes them through
+/// `validate_model_manifest`.
+///
+/// - When `allow_research_only_noncommercial == false` (default): enforces Pixelogy's strict
+///   commercial-permissive SPDX allowlist and restricted dataset firewall (blocking GPL/LGPL/AGPL,
+///   CC-BY-NC, TissueNet, LIVECell, PanNuke, etc.) and stamps
+///   `provenance_tier = "commercial_permissive_verified"`.
+/// - When `allow_research_only_noncommercial == true`: still unconditionally blocks copyleft
+///   (GPL/LGPL/AGPL/CC-BY-SA/ShareAlike) and invalid/placeholder SHA-256 digests, while permitting
+///   non-commercial licenses (e.g. `CC-BY-NC-4.0`) and research-only training datasets (e.g.
+///   TissueNet) with `provenance_tier = "community_noncommercial_byo"` and `commercial_safe = false`.
+pub fn parse_bioimageio_rdf_yaml(
+    yaml_str: &str,
+    allow_research_only_noncommercial: bool,
+) -> EngineResult<BioImageIoRdfSummary> {
+    let doc = parse_simple_yaml(yaml_str)?;
+    let root = doc.as_map().ok_or_else(|| {
+        EngineError::InvalidInput("BioImage.IO rdf.yaml root must be a YAML mapping".to_string())
+    })?;
+
+    let name = root
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            EngineError::InvalidInput(
+                "BioImage.IO rdf.yaml missing required 'name' field".to_string(),
+            )
+        })?
+        .to_string();
+
+    let raw_id = root
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&name);
+    let model_id = if is_safe_model_id(raw_id) {
+        raw_id.to_string()
+    } else {
+        slugify_bioimageio_id(raw_id)
+    };
+
+    let license = root
+        .get("license")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            EngineError::InvalidInput(
+                "BioImage.IO rdf.yaml missing required 'license' field".to_string(),
+            )
+        })?
+        .to_string();
+
+    let onnx_weights = root
+        .get("weights")
+        .and_then(|w| w.get("onnx"))
+        .ok_or_else(|| {
+            EngineError::InvalidInput(
+                "BioImage.IO rdf.yaml missing required 'weights.onnx' section".to_string(),
+            )
+        })?;
+
+    let onnx_source = onnx_weights
+        .get("source")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            EngineError::InvalidInput(
+                "BioImage.IO rdf.yaml missing required 'weights.onnx.source' field".to_string(),
+            )
+        })?
+        .to_string();
+
+    let onnx_sha256 = onnx_weights
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            EngineError::InvalidInput(
+                "BioImage.IO rdf.yaml missing required 'weights.onnx.sha256' field".to_string(),
+            )
+        })?
+        .to_ascii_lowercase();
+
+    let mut preprocessing = Vec::new();
+    let mut test_inputs = Vec::new();
+    let mut test_outputs = Vec::new();
+
+    if let Some(ti) = root.get("test_inputs") {
+        collect_yaml_strings(ti, &mut test_inputs);
+    }
+    if let Some(to) = root.get("test_outputs") {
+        collect_yaml_strings(to, &mut test_outputs);
+    }
+
+    let inputs =
+        extract_bioimageio_tensors(root.get("inputs"), &mut preprocessing, &mut test_inputs);
+    let outputs =
+        extract_bioimageio_tensors(root.get("outputs"), &mut Vec::new(), &mut test_outputs);
+
+    if inputs.is_empty() {
+        return Err(EngineError::InvalidInput(
+            "BioImage.IO rdf.yaml must declare at least one input tensor".to_string(),
+        ));
+    }
+    if outputs.is_empty() {
+        return Err(EngineError::InvalidInput(
+            "BioImage.IO rdf.yaml must declare at least one output tensor".to_string(),
+        ));
+    }
+
+    // Collect provenance text across training_data, tags, description, cite, and documentation
+    // so `validate_model_manifest` audits the full BioImage.IO descriptor.
+    let mut training_datasets = Vec::new();
+    if let Some(td) = root.get("training_data") {
+        collect_yaml_strings(td, &mut training_datasets);
+    }
+    if let Some(ds) = root.get("training_datasets") {
+        collect_yaml_strings(ds, &mut training_datasets);
+    }
+    if training_datasets.is_empty() {
+        training_datasets.push("bioimageio-declared-upstream".to_string());
+    }
+
+    let mut cite_parts = Vec::new();
+    if let Some(cite) = root.get("cite") {
+        collect_yaml_strings(cite, &mut cite_parts);
+    }
+    let citation = cite_parts.join(" | ");
+
+    let mut notes_parts = Vec::new();
+    for key in ["description", "tags", "documentation", "git_repo"] {
+        if let Some(v) = root.get(key) {
+            collect_yaml_strings(v, &mut notes_parts);
+        }
+    }
+    let notes = if notes_parts.is_empty() {
+        None
+    } else {
+        Some(notes_parts.join(" | "))
+    };
+
+    let version = root
+        .get("version")
+        .or_else(|| root.get("format_version"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("0.5.0")
+        .to_string();
+
+    let source_url = if onnx_source.starts_with("http://") || onnx_source.starts_with("https://") {
+        onnx_source.clone()
+    } else {
+        String::new()
+    };
+
+    let mut manifest = OnnxModelManifest {
+        id: model_id.clone(),
+        name: name.clone(),
+        version,
+        license: license.clone(),
+        spdx_id: license.clone(),
+        commercial_safe: true,
+        expected_sha256: Some(onnx_sha256.clone()),
+        size_mb: 1.0,
+        tasks: vec!["bioimageio_onnx".to_string()],
+        training_datasets,
+        citation,
+        source_url,
+        notes,
+    };
+
+    let report = validate_model_manifest(&manifest);
+    if report.valid {
+        return Ok(BioImageIoRdfSummary {
+            id: model_id,
+            name,
+            license,
+            inputs,
+            outputs,
+            onnx_source,
+            onnx_sha256,
+            preprocessing,
+            test_inputs,
+            test_outputs,
+            provenance_tier: "commercial_permissive_verified".to_string(),
+            manifest,
+            validation: report,
+        });
+    }
+
+    if !allow_research_only_noncommercial {
+        return Err(EngineError::ForbiddenOperation(format!(
+            "BioImage.IO model '{}' rejected by commercial-safe provenance firewall: {}",
+            name,
+            report.reasons.join("; ")
+        )));
+    }
+
+    // Even under explicit non-commercial opt-in, never permit copyleft (GPL/LGPL/AGPL/ShareAlike)
+    // or structural / SHA-256 / HTTPS violations.
+    let hard_blocks: Vec<String> = report
+        .reasons
+        .iter()
+        .filter(|r| is_reason_copyleft_or_structural(r))
+        .cloned()
+        .collect();
+    if !hard_blocks.is_empty() {
+        return Err(EngineError::ForbiddenOperation(format!(
+            "BioImage.IO model '{}' rejected even with research-only opt-in (copyleft or integrity failure): {}",
+            name,
+            hard_blocks.join("; ")
+        )));
+    }
+
+    // Check that the SPDX/license itself isn't an unknown copyleft tag (only allow either an
+    // allowlisted permissive SPDX or an explicit non-commercial CC-BY-NC / research-only license).
+    let lic_norm = normalize_audit_unicode(&license);
+    let lic_compact = strip_all_non_alnum(&lic_norm);
+    let is_permissive_or_nc = ALLOWED_MODEL_SPDX_IDS.contains(&license.as_str())
+        || lic_compact.starts_with("ccbync")
+        || lic_compact.starts_with("ccby4")
+        || lic_compact == "ccby"
+        || lic_compact.contains("noncommercial")
+        || lic_compact.contains("researchuseonly")
+        || lic_compact.contains("academiconly");
+    if !is_permissive_or_nc {
+        return Err(EngineError::ForbiddenOperation(format!(
+            "BioImage.IO model '{}' license '{}' is neither permissive nor recognized non-commercial",
+            name, license
+        )));
+    }
+
+    manifest.commercial_safe = false;
+    Ok(BioImageIoRdfSummary {
+        id: model_id,
+        name,
+        license,
+        inputs,
+        outputs,
+        onnx_source,
+        onnx_sha256,
+        preprocessing,
+        test_inputs,
+        test_outputs,
+        provenance_tier: "community_noncommercial_byo".to_string(),
+        manifest,
+        validation: report,
+    })
 }

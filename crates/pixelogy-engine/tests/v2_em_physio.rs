@@ -1434,7 +1434,7 @@ fn em_and_physiology_golden_sha256_native_wasm_parity() {
     );
     assert_eq!(
         fft_rep.report_sha256,
-        "753497831808f52762219eb3b7a10da6fed9c85ca90b9be0dbfc302a44923f49"
+        "660432c5c1e50a698c18dddcf452237157305d17126891ef20f4a77d8ea38675"
     );
     assert_eq!(
         casa_rep.report_sha256,

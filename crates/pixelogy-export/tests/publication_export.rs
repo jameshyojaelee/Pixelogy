@@ -186,6 +186,7 @@ fn make_sample_scene(preset: JournalPresetId) -> (FigureSceneIR, ExportAssets) {
                 layer_group: "annotations".into(),
             },
         ],
+        inset_callouts: Vec::new(),
         legend_draft: Some("Lane 4 omitted; vertical white splice divider inserted.".into()),
     };
 

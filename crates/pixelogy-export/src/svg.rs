@@ -15,9 +15,10 @@ use pixelogy_engine::math::det_hypot;
 use crate::error::ExportResult;
 use crate::scene::{
     compute_scale_bar_layout, custom_font_family_from_options, format_kda_tick_label,
-    format_panel_label, journal_preset_spec, parse_hex_rgba, pt_to_mm, validate_journal_preflight,
-    validate_scene, ExportAssets, ExportOptions, FigureAnnotation, FigurePanel, FigureSceneIR,
-    InterpolationMode, JournalPresetId, SpliceMarkerStyle, BUNDLED_FALLBACK_FONT_FAMILY,
+    format_panel_label, journal_preset_spec, parse_hex_rgba, pt_to_mm, resolve_inset_callouts,
+    validate_journal_preflight, validate_scene, ExportAssets, ExportOptions, FigureAnnotation,
+    FigurePanel, FigureSceneIR, InsetCalloutLayout, InterpolationMode, JournalPresetId,
+    SpliceMarkerStyle, BUNDLED_FALLBACK_FONT_FAMILY,
 };
 use crate::vector_font::{stroke_text_svg_path_d, TextAnchor};
 
@@ -434,12 +435,102 @@ fn write_panel_svg(
     Ok(())
 }
 
-fn write_global_overlays_svg(
+fn write_inset_callouts_svg(
     svg: &mut String,
     scene: &FigureSceneIR,
+    callouts: &[InsetCalloutLayout],
     vector_text_fallback: bool,
     prepend_font_family: Option<&str>,
 ) {
+    if callouts.is_empty() {
+        return;
+    }
+    let spec = journal_preset_spec(scene.journal_preset);
+    let font_stack =
+        font_stack_for_preset(spec.primary_font, scene.journal_preset, prepend_font_family);
+    let label_font_mm = pt_to_mm(spec.min_font_pt.max(6.0));
+
+    let _ = writeln!(svg, r#"  <g id="inset-callouts">"#);
+    for c in callouts {
+        let cid = escape_xml(&format!(
+            "inset-callout-{}-{}",
+            c.parent_panel_id, c.inset_panel_id
+        ));
+        let sw = pt_to_mm(c.stroke_width_pt);
+        let stroke_s = svg_stroke_attrs(&c.border_color_hex);
+        let _ = writeln!(
+            svg,
+            r#"    <g id="{cid}" data-parent-panel="{}" data-inset-panel="{}" data-zoom-ratio-x="{:.4}" data-zoom-ratio-y="{:.4}">"#,
+            escape_xml(&c.parent_panel_id),
+            escape_xml(&c.inset_panel_id),
+            c.zoom_ratio_x,
+            c.zoom_ratio_y
+        );
+        // Parent ROI box
+        let r = c.roi_bounds_mm;
+        let _ = writeln!(
+            svg,
+            r#"      <rect x="{:.3}" y="{:.3}" width="{:.3}" height="{:.3}" fill="none" {stroke_s} stroke-width="{sw:.3}" data-inset-role="parent-roi" />"#,
+            r.x_mm, r.y_mm, r.width_mm, r.height_mm
+        );
+        // Matching inset border
+        let ib = c.inset_bounds_mm;
+        let _ = writeln!(
+            svg,
+            r#"      <rect x="{:.3}" y="{:.3}" width="{:.3}" height="{:.3}" fill="none" {stroke_s} stroke-width="{sw:.3}" data-inset-role="inset-border" />"#,
+            ib.x_mm, ib.y_mm, ib.width_mm, ib.height_mm
+        );
+        // Optional connector leader lines
+        if let Some(lines) = c.connector_lines {
+            for (idx, (x1, y1, x2, y2)) in lines.iter().enumerate() {
+                let _ = writeln!(
+                    svg,
+                    r#"      <line x1="{x1:.3}" y1="{y1:.3}" x2="{x2:.3}" y2="{y2:.3}" {stroke_s} stroke-width="{sw:.3}" stroke-linecap="round" data-inset-role="connector-{idx}" />"#,
+                );
+            }
+        }
+        // Optional callout label near parent ROI top-left
+        if let Some(ref lbl) = c.label {
+            if !lbl.trim().is_empty() {
+                let lx = r.x_mm;
+                let ly = (r.y_mm - 0.8).max(label_font_mm + 0.4);
+                write_svg_text_or_path(
+                    svg,
+                    "      ",
+                    None,
+                    lx,
+                    ly,
+                    TextAnchor::Start,
+                    false,
+                    &font_stack,
+                    label_font_mm,
+                    true,
+                    &c.border_color_hex,
+                    r#" data-inset-role="label""#,
+                    lbl,
+                    vector_text_fallback,
+                );
+            }
+        }
+        let _ = writeln!(svg, "    </g>");
+    }
+    let _ = writeln!(svg, "  </g>");
+}
+
+fn write_global_overlays_svg(
+    svg: &mut String,
+    scene: &FigureSceneIR,
+    inset_callouts: &[InsetCalloutLayout],
+    vector_text_fallback: bool,
+    prepend_font_family: Option<&str>,
+) {
+    write_inset_callouts_svg(
+        svg,
+        scene,
+        inset_callouts,
+        vector_text_fallback,
+        prepend_font_family,
+    );
     let spec = journal_preset_spec(scene.journal_preset);
     let mut has_panel_labels = false;
     let mut general_anns = Vec::new();
@@ -559,16 +650,24 @@ pub(crate) fn export_panel_overlay_svg(
     Ok(svg)
 }
 
-/// Serialize ONLY scene-level global vector overlays (`annotations`, `source-data-markers`,
-/// `panel-labels`) on a transparent canvas for archival 16-bit TIFF final compositing.
+/// Serialize ONLY scene-level global vector overlays (`inset-callouts`, `annotations`,
+/// `source-data-markers`, `panel-labels`) on a transparent canvas for archival 16-bit TIFF final compositing.
 pub(crate) fn export_global_overlay_svg(
     scene: &FigureSceneIR,
+    assets: &ExportAssets,
     vector_text_fallback: bool,
     prepend_font_family: Option<&str>,
 ) -> ExportResult<String> {
+    let inset_callouts = resolve_inset_callouts(scene, assets)?;
     let mut svg = String::with_capacity(4 * 1024);
     write_svg_header(&mut svg, scene);
-    write_global_overlays_svg(&mut svg, scene, vector_text_fallback, prepend_font_family);
+    write_global_overlays_svg(
+        &mut svg,
+        scene,
+        &inset_callouts,
+        vector_text_fallback,
+        prepend_font_family,
+    );
     let _ = writeln!(svg, "</svg>");
     Ok(svg)
 }
@@ -585,6 +684,7 @@ pub(crate) fn export_svg_internal(
     prepend_font_family: Option<&str>,
 ) -> ExportResult<String> {
     validate_scene(scene)?;
+    let inset_callouts = resolve_inset_callouts(scene, assets)?;
     let w = scene.width_mm;
     let h = scene.height_mm;
 
@@ -617,7 +717,13 @@ pub(crate) fn export_svg_internal(
     }
     let _ = writeln!(svg, "  </g>");
 
-    write_global_overlays_svg(&mut svg, scene, vector_text_fallback, prepend_font_family);
+    write_global_overlays_svg(
+        &mut svg,
+        scene,
+        &inset_callouts,
+        vector_text_fallback,
+        prepend_font_family,
+    );
     let _ = writeln!(svg, "</svg>");
 
     Ok(svg)

@@ -509,6 +509,37 @@ pub enum FigureAnnotation {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct InsetCalloutSpec {
+    pub parent_panel_id: String,
+    pub inset_panel_id: String,
+    pub crop_rect_px: SourceCropPx,
+    #[serde(default = "default_orange_hex")]
+    pub border_color_hex: String,
+    #[serde(default = "default_stroke_pt")]
+    pub stroke_width_pt: f64,
+    #[serde(default = "default_true")]
+    pub connector_lines: bool,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// Resolved physical millimeter geometry for a validated zoom-inset callout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InsetCalloutLayout {
+    pub parent_panel_id: String,
+    pub inset_panel_id: String,
+    pub roi_bounds_mm: RectMm,
+    pub inset_bounds_mm: RectMm,
+    pub border_color_hex: String,
+    pub stroke_width_pt: f64,
+    pub connector_lines: Option<[(f64, f64, f64, f64); 2]>,
+    pub label: Option<String>,
+    pub zoom_ratio_x: f64,
+    pub zoom_ratio_y: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FigureSceneIR {
     pub schema_version: String,
     pub figure_id: String,
@@ -529,6 +560,8 @@ pub struct FigureSceneIR {
     pub panels: Vec<FigurePanel>,
     #[serde(default)]
     pub annotations: Vec<FigureAnnotation>,
+    #[serde(default)]
+    pub inset_callouts: Vec<InsetCalloutSpec>,
     #[serde(default)]
     pub legend_draft: Option<String>,
 }
@@ -752,6 +785,104 @@ pub fn validate_scene(scene: &FigureSceneIR) -> ExportResult<()> {
                         "excludedLaneX annotation '{id}' has invalid geometry or fontPt"
                     )));
                 }
+            }
+        }
+    }
+
+    let panel_map: BTreeMap<&str, &FigurePanel> = scene
+        .panels
+        .iter()
+        .map(|p| (p.panel_id.as_str(), p))
+        .collect();
+    for callout in &scene.inset_callouts {
+        if callout.parent_panel_id.trim().is_empty() || callout.inset_panel_id.trim().is_empty() {
+            return Err(ExportError::InvalidScene(
+                "insetCallout parentPanelId and insetPanelId must not be empty".into(),
+            ));
+        }
+        if callout.parent_panel_id == callout.inset_panel_id {
+            return Err(ExportError::InvalidScene(format!(
+                "insetCallout cannot link panel '{}' to itself",
+                callout.parent_panel_id
+            )));
+        }
+        let parent = panel_map
+            .get(callout.parent_panel_id.as_str())
+            .ok_or_else(|| {
+                ExportError::InvalidScene(format!(
+                    "insetCallout references unknown parentPanelId '{}'",
+                    callout.parent_panel_id
+                ))
+            })?;
+        let inset = panel_map
+            .get(callout.inset_panel_id.as_str())
+            .ok_or_else(|| {
+                ExportError::InvalidScene(format!(
+                    "insetCallout references unknown insetPanelId '{}'",
+                    callout.inset_panel_id
+                ))
+            })?;
+        let xml_id = format!(
+            "inset-callout-{}-{}",
+            callout.parent_panel_id, callout.inset_panel_id
+        );
+        if !seen_xml_ids.insert(xml_id.clone()) {
+            return Err(ExportError::InvalidScene(format!(
+                "duplicate insetCallout XML id '{xml_id}'"
+            )));
+        }
+        if !callout.stroke_width_pt.is_finite() || callout.stroke_width_pt <= 0.0 {
+            return Err(ExportError::InvalidScene(format!(
+                "insetCallout '{}->{}' has invalid strokeWidthPt {}",
+                callout.parent_panel_id, callout.inset_panel_id, callout.stroke_width_pt
+            )));
+        }
+        let c = callout.crop_rect_px;
+        if !c.x.is_finite()
+            || !c.y.is_finite()
+            || !c.width.is_finite()
+            || !c.height.is_finite()
+            || c.x < 0.0
+            || c.y < 0.0
+            || c.width <= 0.0
+            || c.height <= 0.0
+        {
+            return Err(ExportError::InvalidScene(format!(
+                "insetCallout '{}->{}' has non-finite, negative, or non-positive cropRectPx",
+                callout.parent_panel_id, callout.inset_panel_id
+            )));
+        }
+        if let Some(pc) = parent.source_crop_px {
+            if c.x + 1e-6 < pc.x
+                || c.y + 1e-6 < pc.y
+                || c.x + c.width > pc.x + pc.width + 1e-6
+                || c.y + c.height > pc.y + pc.height + 1e-6
+            {
+                return Err(ExportError::InvalidScene(format!(
+                    "insetCallout '{}->{}' cropRectPx ({}, {}, {}, {}) exceeds parent sourceCropPx ({}, {}, {}, {})",
+                    callout.parent_panel_id,
+                    callout.inset_panel_id,
+                    c.x,
+                    c.y,
+                    c.width,
+                    c.height,
+                    pc.x,
+                    pc.y,
+                    pc.width,
+                    pc.height
+                )));
+            }
+        }
+        if let Some(ic) = inset.source_crop_px {
+            if (ic.x - c.x).abs() > 0.5
+                || (ic.y - c.y).abs() > 0.5
+                || (ic.width - c.width).abs() > 0.5
+                || (ic.height - c.height).abs() > 0.5
+            {
+                return Err(ExportError::InvalidScene(format!(
+                    "insetCallout '{}->{}' cropRectPx does not match inset panel sourceCropPx",
+                    callout.parent_panel_id, callout.inset_panel_id
+                )));
             }
         }
     }
@@ -1841,6 +1972,275 @@ pub(crate) fn compute_scale_bar_layout(
     })
 }
 
+/// Maximum allowable metrology drift (mm) between an inset panel's rendered scale bar and the
+/// exact physical magnification implied by its parent panel and `crop_rect_px`.
+pub const MAX_INSET_METROLOGY_ERROR_MM: f64 = 0.02;
+
+fn scale_length_to_um(length: f64, unit: ScaleBarUnit) -> f64 {
+    match unit {
+        ScaleBarUnit::Nm => length * 1e-3,
+        ScaleBarUnit::Um => length,
+        ScaleBarUnit::Mm => length * 1e3,
+    }
+}
+
+fn compute_inset_connector_segments(roi: RectMm, inset: RectMm) -> [(f64, f64, f64, f64); 2] {
+    let roi_r = roi.x_mm + roi.width_mm;
+    let roi_b = roi.y_mm + roi.height_mm;
+    let ins_r = inset.x_mm + inset.width_mm;
+    let ins_b = inset.y_mm + inset.height_mm;
+
+    if inset.x_mm >= roi_r {
+        // Inset is to the right of the parent ROI box
+        [
+            (roi_r, roi.y_mm, inset.x_mm, inset.y_mm),
+            (roi_r, roi_b, inset.x_mm, ins_b),
+        ]
+    } else if ins_r <= roi.x_mm {
+        // Inset is to the left of the parent ROI box
+        [
+            (roi.x_mm, roi.y_mm, ins_r, inset.y_mm),
+            (roi.x_mm, roi_b, ins_r, ins_b),
+        ]
+    } else if inset.y_mm >= roi_b {
+        // Inset is below the parent ROI box
+        [
+            (roi.x_mm, roi_b, inset.x_mm, inset.y_mm),
+            (roi_r, roi_b, ins_r, inset.y_mm),
+        ]
+    } else if ins_b <= roi.y_mm {
+        // Inset is above the parent ROI box
+        [
+            (roi.x_mm, roi.y_mm, inset.x_mm, ins_b),
+            (roi_r, roi.y_mm, ins_r, ins_b),
+        ]
+    } else {
+        // Fallback when panels overlap or are diagonally adjacent: choose facing edges by dominant axis
+        let dx = (inset.x_mm + inset.width_mm * 0.5) - (roi.x_mm + roi.width_mm * 0.5);
+        let dy = (inset.y_mm + inset.height_mm * 0.5) - (roi.y_mm + roi.height_mm * 0.5);
+        if dx.abs() >= dy.abs() {
+            if dx >= 0.0 {
+                [
+                    (roi_r, roi.y_mm, inset.x_mm, inset.y_mm),
+                    (roi_r, roi_b, inset.x_mm, ins_b),
+                ]
+            } else {
+                [
+                    (roi.x_mm, roi.y_mm, ins_r, inset.y_mm),
+                    (roi.x_mm, roi_b, ins_r, ins_b),
+                ]
+            }
+        } else if dy >= 0.0 {
+            [
+                (roi.x_mm, roi_b, inset.x_mm, inset.y_mm),
+                (roi_r, roi_b, ins_r, inset.y_mm),
+            ]
+        } else {
+            [
+                (roi.x_mm, roi.y_mm, inset.x_mm, ins_b),
+                (roi_r, roi.y_mm, ins_r, ins_b),
+            ]
+        }
+    }
+}
+
+/// Validate all `scene.inset_callouts` against parent source raster dimensions and exact zoom-ratio
+/// scale-bar metrology (`<= 0.02 mm`), returning resolved physical millimeter geometry for SVG, PDF,
+/// and TIFF exporters.
+pub fn resolve_inset_callouts(
+    scene: &FigureSceneIR,
+    assets: &ExportAssets,
+) -> ExportResult<Vec<InsetCalloutLayout>> {
+    if scene.inset_callouts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let panel_map: BTreeMap<&str, &FigurePanel> = scene
+        .panels
+        .iter()
+        .map(|p| (p.panel_id.as_str(), p))
+        .collect();
+
+    let mut out = Vec::with_capacity(scene.inset_callouts.len());
+    for callout in &scene.inset_callouts {
+        let parent = panel_map
+            .get(callout.parent_panel_id.as_str())
+            .ok_or_else(|| {
+                ExportError::InvalidScene(format!(
+                    "insetCallout references unknown parentPanelId '{}'",
+                    callout.parent_panel_id
+                ))
+            })?;
+        let inset = panel_map
+            .get(callout.inset_panel_id.as_str())
+            .ok_or_else(|| {
+                ExportError::InvalidScene(format!(
+                    "insetCallout references unknown insetPanelId '{}'",
+                    callout.inset_panel_id
+                ))
+            })?;
+
+        let raw_parent_raster = assets.rasters.get(&parent.panel_id).or_else(|| {
+            parent
+                .source_asset_id
+                .as_deref()
+                .and_then(|id| assets.rasters.get(id))
+        });
+
+        let (origin_x, origin_y, fov_w, fov_h, parent_raster_dims) = if let Some(raw) =
+            raw_parent_raster
+        {
+            raw.validate()?;
+            let (rw, rh) = raw.dimensions();
+            let rwf = f64::from(rw);
+            let rhf = f64::from(rh);
+            if let Some(pc) = parent.source_crop_px {
+                if pc.x < -1e-6
+                    || pc.y < -1e-6
+                    || pc.x + pc.width > rwf + 1e-6
+                    || pc.y + pc.height > rhf + 1e-6
+                {
+                    return Err(ExportError::InvalidScene(format!(
+                        "parent panel '{}' sourceCropPx exceeds {}x{} source raster",
+                        parent.panel_id, rw, rh
+                    )));
+                }
+                let cropped = assets.resolve_for_panel_checked(parent)?;
+                (
+                    pc.x,
+                    pc.y,
+                    pc.width,
+                    pc.height,
+                    cropped.as_ref().map(|r| r.dimensions()),
+                )
+            } else {
+                (0.0, 0.0, rwf, rhf, Some((rw, rh)))
+            }
+        } else if let Some(pc) = parent.source_crop_px {
+            (pc.x, pc.y, pc.width, pc.height, None)
+        } else {
+            return Err(ExportError::InvalidScene(format!(
+                    "insetCallout '{}->{}' requires parent source raster or parent sourceCropPx to verify crop bounds",
+                    callout.parent_panel_id, callout.inset_panel_id
+                )));
+        };
+
+        let crop = callout.crop_rect_px;
+        if crop.x + 1e-6 < origin_x
+            || crop.y + 1e-6 < origin_y
+            || crop.x + crop.width > origin_x + fov_w + 1e-6
+            || crop.y + crop.height > origin_y + fov_h + 1e-6
+        {
+            return Err(ExportError::InvalidScene(format!(
+                "insetCallout '{}->{}' cropRectPx ({}, {}, {}, {}) falls outside parent source bounds ({origin_x}, {origin_y}, {fov_w}, {fov_h})",
+                callout.parent_panel_id,
+                callout.inset_panel_id,
+                crop.x,
+                crop.y,
+                crop.width,
+                crop.height
+            )));
+        }
+
+        let pb = parent.bounds_mm;
+        let ib = inset.bounds_mm;
+        let roi_bounds_mm = RectMm {
+            x_mm: pb.x_mm + ((crop.x - origin_x) / fov_w) * pb.width_mm,
+            y_mm: pb.y_mm + ((crop.y - origin_y) / fov_h) * pb.height_mm,
+            width_mm: (crop.width / fov_w) * pb.width_mm,
+            height_mm: (crop.height / fov_h) * pb.height_mm,
+        };
+
+        let zoom_ratio_x = (ib.width_mm / crop.width) / (pb.width_mm / fov_w);
+        let zoom_ratio_y = (ib.height_mm / crop.height) / (pb.height_mm / fov_h);
+
+        // Verify inset scale-bar calibration reflects the exact inset zoom ratio (<= 0.02 mm metrology)
+        if let Some(inset_sb) = &inset.scale_bar {
+            let inset_raster = assets.resolve_for_panel_checked(inset)?;
+            let inset_dims = inset_raster.as_ref().map(|r| r.dimensions());
+            let inset_sb_layout = compute_scale_bar_layout(inset, inset_sb, inset_dims)?;
+            let inset_um_per_px = inset_sb.physical_size_um_per_px.ok_or_else(|| {
+                ExportError::PreflightError(format!(
+                    "inset panel '{}' scale bar lacks physicalSizeUmPerPx calibration",
+                    inset.panel_id
+                ))
+            })?;
+            let inset_disp_um =
+                scale_length_to_um(inset_sb_layout.display_length, inset_sb_layout.display_unit);
+            let expected_inset_w_mm =
+                ib.width_mm * (inset_disp_um / (crop.width * inset_um_per_px));
+            let err_crop_mm = (inset_sb_layout.bar_w_mm - expected_inset_w_mm).abs();
+            if err_crop_mm > MAX_INSET_METROLOGY_ERROR_MM {
+                return Err(ExportError::PreflightError(format!(
+                    "inset panel '{}' scale bar width ({:.4} mm) disagrees with cropRectPx zoom metrology ({:.4} mm, error {:.4} mm > {:.2} mm)",
+                    inset.panel_id,
+                    inset_sb_layout.bar_w_mm,
+                    expected_inset_w_mm,
+                    err_crop_mm,
+                    MAX_INSET_METROLOGY_ERROR_MM
+                )));
+            }
+
+            if let Some(parent_sb) = &parent.scale_bar {
+                let parent_sb_layout =
+                    compute_scale_bar_layout(parent, parent_sb, parent_raster_dims)?;
+                let parent_um_per_px = parent_sb.physical_size_um_per_px.ok_or_else(|| {
+                    ExportError::PreflightError(format!(
+                        "parent panel '{}' scale bar lacks physicalSizeUmPerPx calibration",
+                        parent.panel_id
+                    ))
+                })?;
+                let pitch_rel_err =
+                    (inset_um_per_px - parent_um_per_px).abs() / parent_um_per_px.max(1e-12);
+                if pitch_rel_err > 1e-4 {
+                    return Err(ExportError::PreflightError(format!(
+                        "inset panel '{}' physicalSizeUmPerPx ({inset_um_per_px}) does not match parent panel '{}' ({parent_um_per_px})",
+                        inset.panel_id, parent.panel_id
+                    )));
+                }
+                let parent_disp_um = scale_length_to_um(
+                    parent_sb_layout.display_length,
+                    parent_sb_layout.display_unit,
+                );
+                let expected_from_zoom_mm =
+                    parent_sb_layout.bar_w_mm * (inset_disp_um / parent_disp_um) * zoom_ratio_x;
+                let zoom_err_mm = (inset_sb_layout.bar_w_mm - expected_from_zoom_mm).abs();
+                if zoom_err_mm > MAX_INSET_METROLOGY_ERROR_MM {
+                    return Err(ExportError::PreflightError(format!(
+                        "inset panel '{}' scale bar width ({:.4} mm) violates exact parent zoom ratio {:.4}x (expected {:.4} mm, error {:.4} mm > {:.2} mm)",
+                        inset.panel_id,
+                        inset_sb_layout.bar_w_mm,
+                        zoom_ratio_x,
+                        expected_from_zoom_mm,
+                        zoom_err_mm,
+                        MAX_INSET_METROLOGY_ERROR_MM
+                    )));
+                }
+            }
+        }
+
+        let connector_lines = if callout.connector_lines {
+            Some(compute_inset_connector_segments(roi_bounds_mm, ib))
+        } else {
+            None
+        };
+
+        out.push(InsetCalloutLayout {
+            parent_panel_id: callout.parent_panel_id.clone(),
+            inset_panel_id: callout.inset_panel_id.clone(),
+            roi_bounds_mm,
+            inset_bounds_mm: ib,
+            border_color_hex: callout.border_color_hex.clone(),
+            stroke_width_pt: callout.stroke_width_pt,
+            connector_lines,
+            label: callout.label.clone(),
+            zoom_ratio_x,
+            zoom_ratio_y,
+        });
+    }
+
+    Ok(out)
+}
+
 /// Return deterministic bundled permissive TrueType fallback font bytes (`DejaVu Sans` Regular/Bold)
 /// identically across Linux, macOS, Windows, and `wasm32-unknown-unknown`.
 pub(crate) fn load_default_system_font(bold: bool) -> Option<Vec<u8>> {
@@ -1878,4 +2278,235 @@ pub(crate) fn custom_font_family_from_options(options: &ExportOptions) -> Option
                 .as_deref()
                 .and_then(extract_font_family_name)
         })
+}
+
+#[cfg(test)]
+mod inset_callout_tests {
+    use super::*;
+    use crate::pdf::export_pdf;
+    use crate::svg::export_svg;
+    use crate::tiff_pace::{export_tiff_archival_16bit, export_tiff_pace_8bit};
+
+    fn make_zoom_inset_scene(inset_bar_um_per_px: f64) -> (FigureSceneIR, ExportAssets) {
+        let w = 200u32;
+        let h = 200u32;
+        let mut pixels = vec![20u8; (w * h * 3) as usize];
+        for y in 40..90 {
+            for x in 50..100 {
+                let idx = ((y * w + x) * 3) as usize;
+                pixels[idx] = 40;
+                pixels[idx + 1] = 180;
+                pixels[idx + 2] = 220;
+            }
+        }
+        let mut assets = ExportAssets::new();
+        assets.insert(
+            "raw_micro",
+            PanelRasterBuffer::Rgb8 {
+                width: w,
+                height: h,
+                data: pixels,
+            },
+        );
+
+        let crop = SourceCropPx {
+            x: 50.0,
+            y: 40.0,
+            width: 50.0,
+            height: 50.0,
+        };
+        // Parent: 200x200 px in 30x30 mm (0.15 mm/px), 0.5 um/px -> 100 um FOV, 20 um bar = 6.0 mm
+        // Inset: 50x50 px in 30x30 mm (0.60 mm/px -> exact 4.0x zoom), 0.5 um/px -> 25 um FOV, 5 um bar = 6.0 mm
+        let scene = FigureSceneIR {
+            schema_version: "figure-scene-ir-v1".into(),
+            figure_id: "fig_zoom_inset".into(),
+            title: "Zoom-Inset Callout Verification".into(),
+            journal_preset: JournalPresetId::Plos,
+            width_mm: 80.0,
+            height_mm: 45.0,
+            target_dpi: 300,
+            background_color_hex: "#FFFFFF".into(),
+            color_profile: "sRGB_IEC61966_2_1".into(),
+            editable_text: true,
+            lossless_only: true,
+            panels: vec![
+                FigurePanel {
+                    panel_id: "p_overview".into(),
+                    label: "A".into(),
+                    kind: FigurePanelKind::Micrograph,
+                    bounds_mm: RectMm {
+                        x_mm: 6.0,
+                        y_mm: 7.0,
+                        width_mm: 30.0,
+                        height_mm: 30.0,
+                    },
+                    source_asset_id: Some("raw_micro".into()),
+                    display_group_id: None,
+                    source_crop_px: None,
+                    channel_indices: vec![0],
+                    z_index: 0,
+                    t_index: 0,
+                    interpolation: InterpolationMode::Nearest,
+                    effective_dpi: 300.0,
+                    inset_parent_id: None,
+                    scale_bar: Some(ScaleBarSpec {
+                        physical_length: 20.0,
+                        unit: ScaleBarUnit::Um,
+                        physical_size_um_per_px: Some(0.5),
+                        bar_height_mm: 0.8,
+                        position: ScaleBarPosition::BottomRight,
+                        color_hex: "#FFFFFF".into(),
+                        pill_background_hex: None,
+                        show_label: true,
+                        font_pt: 8.0,
+                    }),
+                    splice_markers: Vec::new(),
+                    kda_ticks: Vec::new(),
+                    layer_group: "panels".into(),
+                },
+                FigurePanel {
+                    panel_id: "p_zoom".into(),
+                    label: "B".into(),
+                    kind: FigurePanelKind::InsetZoom,
+                    bounds_mm: RectMm {
+                        x_mm: 44.0,
+                        y_mm: 7.0,
+                        width_mm: 30.0,
+                        height_mm: 30.0,
+                    },
+                    source_asset_id: Some("raw_micro".into()),
+                    display_group_id: None,
+                    source_crop_px: Some(crop),
+                    channel_indices: vec![0],
+                    z_index: 0,
+                    t_index: 0,
+                    interpolation: InterpolationMode::Nearest,
+                    effective_dpi: 300.0,
+                    inset_parent_id: Some("p_overview".into()),
+                    scale_bar: Some(ScaleBarSpec {
+                        physical_length: 5.0,
+                        unit: ScaleBarUnit::Um,
+                        physical_size_um_per_px: Some(inset_bar_um_per_px),
+                        bar_height_mm: 0.8,
+                        position: ScaleBarPosition::BottomRight,
+                        color_hex: "#FFFFFF".into(),
+                        pill_background_hex: None,
+                        show_label: true,
+                        font_pt: 8.0,
+                    }),
+                    splice_markers: Vec::new(),
+                    kda_ticks: Vec::new(),
+                    layer_group: "panels".into(),
+                },
+            ],
+            annotations: Vec::new(),
+            inset_callouts: vec![InsetCalloutSpec {
+                parent_panel_id: "p_overview".into(),
+                inset_panel_id: "p_zoom".into(),
+                crop_rect_px: crop,
+                border_color_hex: "#E69F00".into(),
+                stroke_width_pt: 1.0,
+                connector_lines: true,
+                label: Some("ROI 1 (4x)".into()),
+            }],
+            legend_draft: None,
+        };
+        (scene, assets)
+    }
+
+    #[test]
+    fn zoom_inset_callout_renders_across_svg_pdf_and_pace_tiff_with_exact_metrology() {
+        let (scene, assets) = make_zoom_inset_scene(0.5);
+        validate_scene(&scene).unwrap();
+        let layouts = resolve_inset_callouts(&scene, &assets).unwrap();
+        assert_eq!(layouts.len(), 1);
+        let l = &layouts[0];
+        assert!((l.zoom_ratio_x - 4.0).abs() < 1e-9);
+        assert!((l.zoom_ratio_y - 4.0).abs() < 1e-9);
+        // ROI: x=50/200*30 + 6 = 13.5, y=40/200*30 + 7 = 13.0, w=7.5, h=7.5
+        assert!((l.roi_bounds_mm.x_mm - 13.5).abs() < 1e-9);
+        assert!((l.roi_bounds_mm.y_mm - 13.0).abs() < 1e-9);
+        assert!((l.roi_bounds_mm.width_mm - 7.5).abs() < 1e-9);
+        assert!((l.roi_bounds_mm.height_mm - 7.5).abs() < 1e-9);
+        let lines = l.connector_lines.expect("connector lines present");
+        assert!((lines[0].0 - 21.0).abs() < 1e-9 && (lines[0].2 - 44.0).abs() < 1e-9);
+        assert!((lines[1].0 - 21.0).abs() < 1e-9 && (lines[1].3 - 37.0).abs() < 1e-9);
+
+        let opts = ExportOptions {
+            enforce_journal_preflight: true,
+            ..ExportOptions::default()
+        };
+        // 1. SVG
+        let svg = export_svg(&scene, &assets, &opts).unwrap();
+        assert!(svg.contains(r#"id="inset-callouts""#));
+        assert!(svg.contains(r#"id="inset-callout-p_overview-p_zoom""#));
+        assert!(svg.contains(r#"data-inset-role="parent-roi""#));
+        assert!(svg.contains(r#"data-inset-role="connector-0""#));
+        assert!(svg.contains(r#"data-inset-role="connector-1""#));
+        assert!(svg.contains("ROI 1 (4x)"));
+        assert!(svg.contains(r##"stroke="#E69F00""##));
+
+        // 2. Zero-JPEG PDF
+        let pdf = export_pdf(&scene, &assets, &opts).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert!(
+            !pdf.windows(b"/DCTDecode".len()).any(|w| w == b"/DCTDecode"),
+            "PDF must contain zero JPEG /DCTDecode streams"
+        );
+
+        // 3. 300-DPI PLOS-PACE 8-bit LZW TIFF (verify orange ROI/connector pixels were rasterized)
+        let tiff8 = export_tiff_pace_8bit(&scene, &assets, 300).unwrap();
+        let mut dec = tiff::decoder::Decoder::new(std::io::Cursor::new(&tiff8)).unwrap();
+        let tiff::decoder::DecodingResult::U8(rgb) = dec.read_image().unwrap() else {
+            panic!("expected 8-bit RGB TIFF");
+        };
+        let orange_px = rgb
+            .chunks_exact(3)
+            .filter(|px| px[0] > 200 && px[1] > 120 && px[1] < 190 && px[2] < 40)
+            .count();
+        assert!(
+            orange_px > 200,
+            "expected rasterized orange inset ROI & connector pixels in 300-DPI TIFF, got {orange_px}"
+        );
+
+        // 4. 16-bit archival LZW TIFF also renders callouts cleanly
+        let tiff16 = export_tiff_archival_16bit(&scene, &assets, 300).unwrap();
+        assert!(!tiff16.is_empty());
+    }
+
+    #[test]
+    fn zoom_inset_callout_rejects_out_of_bounds_crop_and_scale_bar_metrology_mismatch() {
+        // Out-of-bounds crop (> 200 px parent width)
+        let (mut bad_bounds, assets) = make_zoom_inset_scene(0.5);
+        bad_bounds.inset_callouts[0].crop_rect_px.x = 170.0;
+        bad_bounds.panels[1].source_crop_px = Some(bad_bounds.inset_callouts[0].crop_rect_px);
+        assert!(resolve_inset_callouts(&bad_bounds, &assets).is_err());
+
+        // Mismatched physical scale-bar calibration on inset vs parent
+        let (bad_pitch, assets2) = make_zoom_inset_scene(0.65);
+        assert!(resolve_inset_callouts(&bad_pitch, &assets2).is_err());
+
+        // Mismatched inset raster size vs crop_rect_px causing > 0.02 mm metrology drift
+        let (mut bad_zoom_bar, mut assets3) = make_zoom_inset_scene(0.5);
+        bad_zoom_bar.panels[1].source_crop_px = None;
+        assets3.insert(
+            "p_zoom",
+            PanelRasterBuffer::Rgb8 {
+                width: 100,
+                height: 100,
+                data: vec![128u8; 100 * 100 * 3],
+            },
+        );
+        assert!(resolve_inset_callouts(&bad_zoom_bar, &assets3).is_err());
+    }
+
+    #[test]
+    fn zoom_inset_callout_json_backward_compatible_default() {
+        let (mut scene, _) = make_zoom_inset_scene(0.5);
+        scene.inset_callouts.clear();
+        let mut val = serde_json::to_value(&scene).unwrap();
+        val.as_object_mut().unwrap().remove("insetCallouts");
+        let parsed = parse_figure_scene_json(&val.to_string()).unwrap();
+        assert!(parsed.inset_callouts.is_empty());
+    }
 }

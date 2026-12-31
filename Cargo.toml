@@ -4,6 +4,7 @@ members = [
     "crates/pixelogy-codecs",
     "crates/pixelogy-engine",
     "crates/pixelogy-export",
+    "crates/pixelogy-ort",
     "crates/pixelogy-wasm",
     "crates/pixelogy-cli",
 ]

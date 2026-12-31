@@ -318,6 +318,52 @@ pub fn sniff_format(bytes: &[u8], filename_hint: Option<&str>) -> SniffResult {
             false,
         );
     }
+    if crate::nrrd::is_nrrd_magic(bytes) {
+        return make_result(
+            DetectedFormat::Nrrd,
+            "NRRD (Nearly Raw Raster Data) n-dimensional scientific volume",
+            false,
+        );
+    }
+
+    // 9d. HDF5 containers: Imaris `.ims`, AnnData `.h5ad`, 10x Visium `.h5`
+    if crate::hdf5::is_hdf5_magic(bytes) {
+        if crate::ims::is_ims_hdf5(bytes) {
+            return make_result(
+                DetectedFormat::ImarisIms,
+                "Bitplane / Imaris .ims HDF5 multi-resolution 3D pyramid",
+                false,
+            );
+        }
+        if crate::spatial_omics::is_h5ad_hdf5(bytes) {
+            return make_result(
+                DetectedFormat::AnnDataH5ad,
+                "AnnData .h5ad spatial/single-cell expression container (HDF5)",
+                false,
+            );
+        }
+        if crate::spatial_omics::is_10x_feature_h5(bytes) {
+            return make_result(
+                DetectedFormat::VisiumCytAssist,
+                "10x Genomics Visium feature-barcode HDF5 count matrix",
+                false,
+            );
+        }
+        if ext == "ims" {
+            return make_result(
+                DetectedFormat::ImarisIms,
+                "Bitplane / Imaris .ims HDF5 container",
+                false,
+            );
+        }
+        if ext == "h5ad" {
+            return make_result(
+                DetectedFormat::AnnDataH5ad,
+                "AnnData .h5ad HDF5 container",
+                false,
+            );
+        }
+    }
 
     // 10. Extension-only fallback hints for unreadable/truncated vendor headers
     let fallback = match ext.as_str() {
@@ -354,6 +400,21 @@ pub fn sniff_format(bytes: &[u8], filename_hint: Option<&str>) -> SniffResult {
             "Olympus/Evident .oir file",
             false,
         )),
+        "ims" => Some((
+            DetectedFormat::ImarisIms,
+            "Bitplane / Imaris .ims HDF5 container",
+            false,
+        )),
+        "nrrd" | "nhdr" => Some((
+            DetectedFormat::Nrrd,
+            "NRRD scientific volume container",
+            false,
+        )),
+        "h5ad" => Some((
+            DetectedFormat::AnnDataH5ad,
+            "AnnData .h5ad spatial/single-cell container",
+            false,
+        )),
         _ => None,
     };
 
@@ -367,6 +428,20 @@ pub fn sniff_format(bytes: &[u8], filename_hint: Option<&str>) -> SniffResult {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn sniff_path(path: &std::path::Path) -> Result<SniffResult, crate::CodecError> {
     if path.is_dir() {
+        if crate::spatial_omics::is_spatialdata_zarr_dir(path) {
+            return Ok(make_result(
+                DetectedFormat::SpatialDataZarr,
+                "SpatialData .zarr multimodal spatial omics store",
+                false,
+            ));
+        }
+        if crate::spatial_omics::is_visium_cytassist_dir(path) {
+            return Ok(make_result(
+                DetectedFormat::VisiumCytAssist,
+                "10x Visium CytAssist (Space Ranger) spatial omics directory",
+                false,
+            ));
+        }
         if path.join("zarr.json").is_file() {
             return Ok(make_result(
                 DetectedFormat::OmeZarrV05,

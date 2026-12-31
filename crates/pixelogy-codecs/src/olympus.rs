@@ -518,7 +518,778 @@ fn parse_oir_block<'a>(
     Ok(block_end)
 }
 
+fn is_fluoview_v2_oir(bytes: &[u8]) -> bool {
+    if bytes.len() >= 96 && &bytes[72..80] == b"FLUOVIEW" {
+        return true;
+    }
+    if bytes.len() >= 96 {
+        if let Ok(index_off) = le_u64(bytes, 40) {
+            if let Ok(idx) = usize::try_from(index_off) {
+                if idx >= 96
+                    && idx.checked_add(4).is_some_and(|e| e <= bytes.len())
+                    && le_u32(bytes, idx).ok() == Some(0xFFFF_FFFF)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Default, Clone)]
+struct Fv2ChannelInfo {
+    order: Option<usize>,
+    name: Option<String>,
+    dye_name: Option<String>,
+    start_wl_nm: Option<f64>,
+    end_wl_nm: Option<f64>,
+    excitation_nm: Option<f64>,
+    display_min: Option<f64>,
+    display_max: Option<f64>,
+    bit_counts: Option<u8>,
+}
+
+#[derive(Debug, Default)]
+struct Fv2Meta {
+    width: Option<u32>,
+    height: Option<u32>,
+    depth_bytes: Option<usize>,
+    bit_counts: Option<u8>,
+    pixel_size_x_um: Option<f64>,
+    pixel_size_y_um: Option<f64>,
+    pixel_size_z_um: Option<f64>,
+    z_step_um: Option<f64>,
+    z_axis_enabled: bool,
+    unit_x: Option<String>,
+    unit_y: Option<String>,
+    unit_z: Option<String>,
+    channels_by_id: BTreeMap<String, Fv2ChannelInfo>,
+    channel_order: Vec<String>,
+    kv: BTreeMap<String, String>,
+}
+
+fn oir_unit_to_um_factor(unit: &str) -> f64 {
+    match unit.trim().to_ascii_uppercase().as_str() {
+        "NANO_METER" | "NM" => 1e-3,
+        "MICRO_METER" | "UM" | "µM" => 1.0,
+        "MILLI_METER" | "MM" => 1e3,
+        "METER" | "M" => 1e6,
+        _ => 1.0,
+    }
+}
+
+fn parse_fv2_xml_doc(xml: &str, meta: &mut Fv2Meta) {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut stack: Vec<String> = Vec::new();
+    let mut cur_channel_id: Option<String> = None;
+    let mut cur_axis_enabled = false;
+    let mut cur_axis_is_z = false;
+    let mut in_length = false;
+    let mut in_pixel_unit = false;
+    let mut in_wavelength_range = false;
+    let mut in_hist_range = false;
+    let mut in_image_def = false;
+    let mut cur_frame_ch_id: Option<String> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = e.local_name().into_inner().to_string();
+                let lower = local.to_ascii_lowercase();
+                let mut attrs = BTreeMap::new();
+                for attr in e.attributes().flatten() {
+                    let k = attr.key.local_name().into_inner().to_string();
+                    if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
+                        attrs.insert(k, v.into_owned());
+                    }
+                }
+                match lower.as_str() {
+                    "channel" => {
+                        if let Some(id) = attrs.get("id").cloned() {
+                            let is_lambda = attrs
+                                .get("type")
+                                .is_some_and(|t| t.to_ascii_lowercase().contains("lambda"));
+                            if !is_lambda {
+                                let order =
+                                    attrs.get("order").and_then(|s| s.parse::<usize>().ok());
+                                let entry = meta.channels_by_id.entry(id.clone()).or_default();
+                                if entry.order.is_none() {
+                                    entry.order = order;
+                                }
+                                if !meta.channel_order.contains(&id) {
+                                    meta.channel_order.push(id.clone());
+                                }
+                                cur_channel_id = Some(id);
+                            }
+                        }
+                    }
+                    "channelimagedefinition" => {
+                        if let Some(id) = attrs.get("channelId").cloned() {
+                            meta.channels_by_id.entry(id.clone()).or_default();
+                            if !meta.channel_order.contains(&id) {
+                                meta.channel_order.push(id.clone());
+                            }
+                            cur_frame_ch_id = Some(id);
+                        }
+                    }
+                    "imagedefinition" => in_image_def = true,
+                    "length" => in_length = true,
+                    "pixelunit" => in_pixel_unit = true,
+                    "wavelengthrange" => in_wavelength_range = true,
+                    "histogramdisplayrangeparam" => in_hist_range = true,
+                    "axis" if attrs.contains_key("enable") => {
+                        let param_ok = attrs
+                            .get("paramEnable")
+                            .is_none_or(|v| v.eq_ignore_ascii_case("true"));
+                        cur_axis_enabled = param_ok
+                            && attrs
+                                .get("enable")
+                                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                        cur_axis_is_z = attrs
+                            .get("type")
+                            .is_some_and(|v| v.to_ascii_lowercase().contains("zaxis"));
+                    }
+                    _ => {}
+                }
+                stack.push(lower);
+            }
+            Ok(Event::Text(t)) => {
+                let txt = t.into_inner().trim().to_string();
+                if txt.is_empty() {
+                    continue;
+                }
+                let Some(cur) = stack.last().map(String::as_str) else {
+                    continue;
+                };
+                if in_image_def {
+                    match cur {
+                        "width" => {
+                            if let Ok(v) = txt.parse::<u32>() {
+                                if v > 0 {
+                                    meta.width = Some(v);
+                                }
+                            }
+                        }
+                        "height" => {
+                            if let Ok(v) = txt.parse::<u32>() {
+                                if v > 0 {
+                                    meta.height = Some(v);
+                                }
+                            }
+                        }
+                        "depth" => {
+                            if let Ok(v) = txt.parse::<usize>() {
+                                if matches!(v, 1 | 2 | 4) {
+                                    meta.depth_bytes = Some(v);
+                                }
+                            }
+                        }
+                        "bitcounts" => {
+                            if let Ok(v) = txt.parse::<u8>() {
+                                if v > 0 {
+                                    meta.bit_counts = Some(v);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(ref fcid) = cur_frame_ch_id {
+                    if cur == "bitcounts" {
+                        if let Ok(v) = txt.parse::<u8>() {
+                            if let Some(ch) = meta.channels_by_id.get_mut(fcid) {
+                                ch.bit_counts = Some(v);
+                            }
+                        }
+                    }
+                }
+                if in_length {
+                    if let Ok(val) = txt.parse::<f64>() {
+                        if val.is_finite() && val > 0.0 {
+                            match cur {
+                                "x" if meta.pixel_size_x_um.is_none() => {
+                                    meta.pixel_size_x_um = Some(val);
+                                }
+                                "y" if meta.pixel_size_y_um.is_none() => {
+                                    meta.pixel_size_y_um = Some(val);
+                                }
+                                "z" if meta.pixel_size_z_um.is_none() => {
+                                    meta.pixel_size_z_um = Some(val);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if in_pixel_unit {
+                    match cur {
+                        "x" if meta.unit_x.is_none() => meta.unit_x = Some(txt.clone()),
+                        "y" if meta.unit_y.is_none() => meta.unit_y = Some(txt.clone()),
+                        "z" if meta.unit_z.is_none() => meta.unit_z = Some(txt.clone()),
+                        _ => {}
+                    }
+                }
+                if cur == "axis" && txt.eq_ignore_ascii_case("ZSTACK") {
+                    cur_axis_is_z = true;
+                }
+                if cur == "step" && cur_axis_is_z && cur_axis_enabled && meta.z_step_um.is_none() {
+                    if let Ok(step) = txt.parse::<f64>() {
+                        if step.is_finite() && step > 0.0 {
+                            meta.z_step_um = Some(step);
+                            meta.z_axis_enabled = true;
+                        }
+                    }
+                }
+                if let Some(ref cid) = cur_channel_id {
+                    if let Some(ch) = meta.channels_by_id.get_mut(cid) {
+                        match cur {
+                            "name" if stack.len() >= 2 && stack[stack.len() - 2] == "channel" => {
+                                if ch.name.is_none() {
+                                    ch.name = Some(txt.clone());
+                                }
+                            }
+                            "dyename" => {
+                                ch.dye_name = Some(txt.clone());
+                            }
+                            "startwavelength" if in_wavelength_range => {
+                                if let Ok(wl) = txt.parse::<f64>() {
+                                    if wl.is_finite() && wl > 0.0 && ch.start_wl_nm.is_none() {
+                                        ch.start_wl_nm = Some(wl);
+                                    }
+                                }
+                            }
+                            "endwavelength" if in_wavelength_range => {
+                                if let Ok(wl) = txt.parse::<f64>() {
+                                    if wl.is_finite() && wl > 0.0 && ch.end_wl_nm.is_none() {
+                                        ch.end_wl_nm = Some(wl);
+                                    }
+                                }
+                            }
+                            "wavelength" if !in_wavelength_range => {
+                                if let Ok(wl) = txt.parse::<f64>() {
+                                    if wl.is_finite() && wl > 0.0 && ch.excitation_nm.is_none() {
+                                        ch.excitation_nm = Some(wl);
+                                    }
+                                }
+                            }
+                            "startintensity" if in_hist_range => {
+                                if let Ok(v) = txt.parse::<f64>() {
+                                    if v.is_finite() {
+                                        ch.display_min = Some(v);
+                                    }
+                                }
+                            }
+                            "endintensity" if in_hist_range => {
+                                if let Ok(v) = txt.parse::<f64>() {
+                                    if v.is_finite() {
+                                        ch.display_max = Some(v);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                match cur {
+                    "systemname" | "systemversion" | "creationdatetime" => {
+                        meta.kv.entry(format!("oir.{cur}")).or_insert(txt);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(e)) => {
+                let lower = e.local_name().into_inner().to_ascii_lowercase();
+                match lower.as_str() {
+                    "channel" => cur_channel_id = None,
+                    "channelimagedefinition" => cur_frame_ch_id = None,
+                    "imagedefinition" => in_image_def = false,
+                    "length" => in_length = false,
+                    "pixelunit" => in_pixel_unit = false,
+                    "wavelengthrange" => in_wavelength_range = false,
+                    "histogramdisplayrangeparam" => in_hist_range = false,
+                    "axis" if stack.len() >= 2 && stack[stack.len() - 2] != "axis" => {
+                        cur_axis_enabled = false;
+                        cur_axis_is_z = false;
+                    }
+                    _ => {}
+                }
+                stack.pop();
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+}
+
+fn extract_embedded_xml_docs(payload: &[u8], meta: &mut Fv2Meta) {
+    // Scan for `<lsmimage:imageProperties` and `<lsmframe:frameProperties` blocks directly
+    for (open_tag, close_tag) in [
+        (
+            b"<lsmimage:imageProperties".as_slice(),
+            b"</lsmimage:imageProperties>".as_slice(),
+        ),
+        (
+            b"<lsmframe:frameProperties".as_slice(),
+            b"</lsmframe:frameProperties>".as_slice(),
+        ),
+    ] {
+        let mut search = 0usize;
+        while search < payload.len() {
+            let Some(rel_s) = payload[search..]
+                .windows(open_tag.len())
+                .position(|w| w == open_tag)
+            else {
+                break;
+            };
+            let start = search + rel_s;
+            let Some(rel_e) = payload[start..]
+                .windows(close_tag.len())
+                .position(|w| w == close_tag)
+            else {
+                break;
+            };
+            let end = start + rel_e + close_tag.len();
+            if let Ok(xml_str) = std::str::from_utf8(&payload[start..end]) {
+                parse_fv2_xml_doc(xml_str, meta);
+            }
+            search = end;
+            // Only need first imageProperties and first few frameProperties
+            if open_tag == b"<lsmimage:imageProperties" {
+                break;
+            }
+        }
+    }
+}
+
+fn parse_fv2_uid_parts(uid: &str) -> (bool, String, String) {
+    // Strip trailing chunk index `_<digits>`
+    let without_chunk = match uid.rsplit_once('_') {
+        Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => uid,
+    };
+    let is_ref = without_chunk.starts_with("REF_");
+    let (frame_key, channel_id) = match without_chunk.rsplit_once('_') {
+        Some((fk, cid)) if !cid.is_empty() => (fk.to_string(), cid.to_string()),
+        _ => (without_chunk.to_string(), "default".to_string()),
+    };
+    (is_ref, frame_key, channel_id)
+}
+
+fn parse_fv2_axis_number(frame_key: &str, prefix: char) -> Option<usize> {
+    let lower = frame_key.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let target = prefix as u8;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == target && (i == 0 || !bytes[i - 1].is_ascii_alphabetic()) {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start {
+                if let Ok(v) = lower[start..end].parse::<usize>() {
+                    return Some(v);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn decode_oir_fluoview_v2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> {
+    let index_offset = usize::try_from(le_u64(bytes, 40)?).map_err(|_| CodecError::OutOfBounds)?;
+    let index_count = usize::try_from(le_u64(bytes, 48)?).map_err(|_| CodecError::OutOfBounds)?;
+
+    // Gather block offsets either from the trailing 0xFFFFFFFF offset table or sequential walk
+    let mut block_offsets: Vec<usize> = Vec::new();
+    if index_offset >= 96
+        && index_offset
+            .checked_add(4)
+            .is_some_and(|e| e <= bytes.len())
+        && le_u32(bytes, index_offset).ok() == Some(0xFFFF_FFFF)
+    {
+        let capped = index_count.min(MAX_OIR_BLOCKS);
+        let table_start = index_offset + 4;
+        block_offsets.reserve(capped);
+        for i in 0..capped {
+            let Some(off_pos) = i.checked_mul(8).and_then(|d| table_start.checked_add(d)) else {
+                break;
+            };
+            if off_pos.checked_add(8).is_none_or(|e| e > bytes.len()) {
+                break;
+            }
+            let bo =
+                usize::try_from(le_u64(bytes, off_pos)?).map_err(|_| CodecError::OutOfBounds)?;
+            if bo >= 96 && bo.checked_add(8).is_some_and(|e| e <= bytes.len()) {
+                block_offsets.push(bo);
+            }
+        }
+    }
+
+    if block_offsets.is_empty() {
+        // Sequential fallback starting at byte 96
+        let mut pos = 96usize;
+        while pos.checked_add(8).is_some_and(|e| e <= bytes.len())
+            && block_offsets.len() < MAX_OIR_BLOCKS
+        {
+            let bsize =
+                usize::try_from(le_u32(bytes, pos)?).map_err(|_| CodecError::OutOfBounds)?;
+            let btype = le_u32(bytes, pos + 4)?;
+            let next = pos
+                .checked_add(8)
+                .and_then(|v| v.checked_add(bsize))
+                .ok_or(CodecError::OutOfBounds)?;
+            if next > bytes.len() || btype > 16 {
+                break;
+            }
+            block_offsets.push(pos);
+            if next <= pos {
+                break;
+            }
+            pos = next;
+        }
+    }
+
+    let mut meta = Fv2Meta::default();
+    // Map (is_ref, frame_key, channel_id) -> Vec<(byte_offset, payload_slice)>
+    type PlaneChunks<'a> = Vec<(usize, &'a [u8])>;
+    let mut non_ref_planes: BTreeMap<(String, String), PlaneChunks<'_>> = BTreeMap::new();
+    let mut ref_planes: BTreeMap<(String, String), PlaneChunks<'_>> = BTreeMap::new();
+
+    let mut pending_uid: Option<(bool, String, String, usize)> = None;
+    let mut parsed_type0 = false;
+    let mut parsed_type1_count = 0usize;
+
+    for &off in &block_offsets {
+        let Some(hdr_end) = off.checked_add(8) else {
+            continue;
+        };
+        if hdr_end > bytes.len() {
+            continue;
+        }
+        let bsize = usize::try_from(le_u32(bytes, off)?).map_err(|_| CodecError::OutOfBounds)?;
+        let btype = le_u32(bytes, off + 4)?;
+        let Some(blk_end) = hdr_end.checked_add(bsize) else {
+            continue;
+        };
+        let Some(payload) = bytes.get(hdr_end..blk_end) else {
+            continue;
+        };
+
+        match btype {
+            0 => {
+                if !parsed_type0 {
+                    extract_embedded_xml_docs(payload, &mut meta);
+                    parsed_type0 = true;
+                }
+                pending_uid = None;
+            }
+            1 => {
+                if parsed_type1_count < 4 {
+                    extract_embedded_xml_docs(payload, &mut meta);
+                    parsed_type1_count += 1;
+                }
+                pending_uid = None;
+            }
+            3 => {
+                if payload.len() >= 12 {
+                    let byte_off = usize::try_from(le_u32(payload, 0)?)
+                        .map_err(|_| CodecError::OutOfBounds)?;
+                    let _chunk_len = le_u32(payload, 4)?;
+                    let uid_len = usize::try_from(le_u32(payload, 8)?)
+                        .map_err(|_| CodecError::OutOfBounds)?;
+                    if let Some(uid_end) = 12usize.checked_add(uid_len) {
+                        if let Some(uid_bytes) = payload.get(12..uid_end) {
+                            let uid = String::from_utf8_lossy(uid_bytes)
+                                .trim_end_matches('\0')
+                                .to_string();
+                            let (is_ref, frame_key, ch_id) = parse_fv2_uid_parts(&uid);
+                            pending_uid = Some((is_ref, frame_key, ch_id, byte_off));
+                        }
+                    }
+                }
+            }
+            4 => {
+                if let Some((is_ref, frame_key, ch_id, byte_off)) = pending_uid.take() {
+                    let target = if is_ref {
+                        &mut ref_planes
+                    } else {
+                        &mut non_ref_planes
+                    };
+                    target
+                        .entry((frame_key, ch_id))
+                        .or_default()
+                        .push((byte_off, payload));
+                }
+            }
+            _ => {
+                pending_uid = None;
+            }
+        }
+    }
+
+    let ref_plane_count = ref_planes.len();
+    let active_planes = if !non_ref_planes.is_empty() {
+        non_ref_planes
+    } else {
+        ref_planes
+    };
+
+    if active_planes.is_empty() {
+        return Err(CodecError::ExternalBridgeRequired {
+            format: DetectedFormat::OlympusOir,
+            recommendation: bridge_recommendation_for(DetectedFormat::OlympusOir),
+        });
+    }
+
+    let width = meta.width.ok_or_else(|| {
+        CodecError::MalformedHeader("OIR FluoView v2 metadata missing image width".to_string())
+    })?;
+    let height = meta.height.ok_or_else(|| {
+        CodecError::MalformedHeader("OIR FluoView v2 metadata missing image height".to_string())
+    })?;
+    if width == 0 || height == 0 {
+        return Err(CodecError::MalformedHeader(
+            "OIR image dimensions cannot be zero".to_string(),
+        ));
+    }
+
+    let bit_counts = meta.bit_counts.unwrap_or(16);
+    let bps_bytes = meta.depth_bytes.unwrap_or(if bit_counts <= 8 {
+        1
+    } else if bit_counts <= 16 {
+        2
+    } else {
+        4
+    });
+    let source_pixel_type = match (bps_bytes, bit_counts) {
+        (1, _) => PixelType::U8,
+        (2, 12) => PixelType::U12,
+        (2, _) => PixelType::U16,
+        (4, _) => PixelType::F32,
+        _ => {
+            return Err(CodecError::ExternalBridgeRequired {
+                format: DetectedFormat::OlympusOir,
+                recommendation: bridge_recommendation_for(DetectedFormat::OlympusOir),
+            });
+        }
+    };
+    let effective_bit_depth = bit_counts.clamp(1, (bps_bytes * 8) as u8);
+
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or(CodecError::OutOfBounds)?;
+    let expected_plane_bytes = pixel_count
+        .checked_mul(bps_bytes)
+        .ok_or(CodecError::OutOfBounds)?;
+    if expected_plane_bytes > MAX_DECODED_IMAGE_BYTES || active_planes.len() > MAX_PLANES {
+        return Err(CodecError::OutOfBounds);
+    }
+
+    // Build deterministic channel index map ordered by XML channel order
+    let mut seen_ch_ids: Vec<String> = Vec::new();
+    for (_fk, cid) in active_planes.keys() {
+        if !seen_ch_ids.contains(cid) {
+            seen_ch_ids.push(cid.clone());
+        }
+    }
+    seen_ch_ids.sort_by_key(|cid| {
+        let xml_ord = meta
+            .channels_by_id
+            .get(cid)
+            .and_then(|c| c.order)
+            .unwrap_or(usize::MAX);
+        let pos_ord = meta
+            .channel_order
+            .iter()
+            .position(|x| x == cid)
+            .unwrap_or(usize::MAX);
+        (xml_ord, pos_ord, cid.clone())
+    });
+    let ch_id_to_idx: BTreeMap<String, usize> = seen_ch_ids
+        .iter()
+        .enumerate()
+        .map(|(i, cid)| (cid.clone(), i))
+        .collect();
+
+    // Build normalized Z and T coordinate mappings from frame keys
+    let mut raw_zs: Vec<usize> = Vec::new();
+    let mut raw_ts: Vec<usize> = Vec::new();
+    for (fk, _cid) in active_planes.keys() {
+        let rz = parse_fv2_axis_number(fk, 'z').unwrap_or(0);
+        let rt = parse_fv2_axis_number(fk, 't').unwrap_or(0);
+        raw_zs.push(rz);
+        raw_ts.push(rt);
+    }
+    raw_zs.sort_unstable();
+    raw_zs.dedup();
+    raw_ts.sort_unstable();
+    raw_ts.dedup();
+
+    let size_c = seen_ch_ids.len().clamp(1, MAX_CHANNELS);
+    let size_z = raw_zs.len().max(1);
+    let size_t = raw_ts.len().max(1);
+
+    // Build channel metadata
+    let mut channels = Vec::with_capacity(size_c);
+    for (idx, cid) in seen_ch_ids.iter().take(MAX_CHANNELS).enumerate() {
+        let info = meta.channels_by_id.get(cid);
+        let ch_name = info
+            .and_then(|c| c.name.clone())
+            .unwrap_or_else(|| format!("Channel {idx}"));
+        let emission_nm = info.and_then(|c| match (c.start_wl_nm, c.end_wl_nm) {
+            (Some(s), Some(e)) => Some((s + e) * 0.5),
+            (Some(s), None) => Some(s),
+            (None, Some(e)) => Some(e),
+            _ => None,
+        });
+        channels.push(ChannelMeta {
+            index: idx,
+            id: cid.clone(),
+            name: ch_name,
+            color_hex: None,
+            excitation_nm: info.and_then(|c| c.excitation_nm),
+            emission_nm,
+            fluorophore: info.and_then(|c| c.dye_name.clone()),
+            exposure_ms: None,
+            display_min: info.and_then(|c| c.display_min),
+            display_max: info.and_then(|c| c.display_max),
+        });
+    }
+
+    // Reconstruct each plane by scattering chunks to their exact byte_offset
+    let mut planes = Vec::with_capacity(active_planes.len());
+    let mut cumulative_bytes = 0usize;
+
+    for ((frame_key, ch_id), chunks) in &active_planes {
+        cumulative_bytes = cumulative_bytes
+            .checked_add(expected_plane_bytes)
+            .ok_or(CodecError::OutOfBounds)?;
+        if cumulative_bytes > MAX_DECODED_IMAGE_BYTES {
+            return Err(CodecError::OutOfBounds);
+        }
+
+        let mut plane_raw = vec![0u8; expected_plane_bytes];
+        for &(byte_off, chunk_bytes) in chunks {
+            if byte_off >= expected_plane_bytes {
+                continue;
+            }
+            let copy_len = chunk_bytes.len().min(expected_plane_bytes - byte_off);
+            plane_raw[byte_off..byte_off + copy_len].copy_from_slice(&chunk_bytes[..copy_len]);
+        }
+
+        let c = ch_id_to_idx.get(ch_id).copied().unwrap_or(0);
+        let rz = parse_fv2_axis_number(frame_key, 'z').unwrap_or(0);
+        let rt = parse_fv2_axis_number(frame_key, 't').unwrap_or(0);
+        let z = raw_zs.binary_search(&rz).unwrap_or(0);
+        let t = raw_ts.binary_search(&rt).unwrap_or(0);
+        let pixels = bytes_to_pixel_buffer(&plane_raw, source_pixel_type, pixel_count)?;
+        let label = channels.get(c).map(|ch| ch.name.clone());
+
+        planes.push(ImagePlane {
+            c,
+            z,
+            t,
+            width,
+            height,
+            samples_per_pixel: 1,
+            source_pixel_type,
+            effective_bit_depth,
+            pixels,
+            label,
+        });
+    }
+
+    planes.sort_by_key(|p| (p.t, p.z, p.c));
+
+    let fx = meta
+        .unit_x
+        .as_deref()
+        .map(oir_unit_to_um_factor)
+        .unwrap_or(1.0);
+    let fy = meta
+        .unit_y
+        .as_deref()
+        .map(oir_unit_to_um_factor)
+        .unwrap_or(fx);
+    let fz = meta
+        .unit_z
+        .as_deref()
+        .map(oir_unit_to_um_factor)
+        .unwrap_or(1.0);
+
+    let cal_x = meta.pixel_size_x_um.map(|v| v * fx);
+    let cal_y = meta.pixel_size_y_um.map(|v| v * fy).or(cal_x);
+    let cal_z = if size_z > 1 {
+        meta.z_step_um
+            .or_else(|| meta.pixel_size_z_um.map(|v| v * fz))
+    } else if meta.z_axis_enabled {
+        meta.z_step_um
+    } else {
+        None
+    };
+
+    let calibration = PhysicalCalibration {
+        size_x: cal_x,
+        size_y: cal_y,
+        size_z: cal_z,
+        unit: if cal_x.is_some() || cal_z.is_some() {
+            "µm".to_string()
+        } else {
+            "px".to_string()
+        },
+        time_increment_s: None,
+        source: if cal_x.is_some() {
+            "olympus_oir_fv2_xml".to_string()
+        } else {
+            "uncalibrated".to_string()
+        },
+    };
+
+    let mut metadata = meta.kv;
+    metadata.insert("oir.container".to_string(), "fluoview_v2".to_string());
+    metadata.insert("oir.plane_count".to_string(), planes.len().to_string());
+    metadata.insert(
+        "oir.ref_plane_count".to_string(),
+        ref_plane_count.to_string(),
+    );
+    metadata.insert(
+        "oir.bit_counts".to_string(),
+        effective_bit_depth.to_string(),
+    );
+
+    Ok(DecodedImage {
+        format: DetectedFormat::OlympusOir,
+        name: name.to_string(),
+        size_x: width,
+        size_y: height,
+        size_z,
+        size_c,
+        size_t,
+        dimension_order: "XYCZT".to_string(),
+        source_pixel_type,
+        effective_bit_depth,
+        calibration,
+        channels,
+        pyramid_levels: Vec::new(),
+        planes,
+        linearization_applied: None,
+        metadata,
+        embedded_rois: Vec::new(),
+    })
+}
+
 /// Decode an Olympus/Evident FluoView `.oir` structured block container.
+///
+/// Supports both:
+/// 1. Native FluoView FV3000/FV4000 `.oir` v2 containers (`FLUOVIEW` header, `0xFFFFFFFF`
+///    offset index, block types 0=XML metadata, 1=frameProperties, 3=UID chunk header,
+///    4=raw strip pixel payload, 5=section marker; handles `REF_LSM*` and `z*/t*` frames).
+/// 2. Compact structured block `.oir` containers (raw, zlib, or zstd compressed frames).
 pub fn decode_oir(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> {
     if bytes.len() < 16 || &bytes[0..16] != OIR_MAGIC {
         return Err(CodecError::InvalidMagic);
@@ -528,6 +1299,10 @@ pub fn decode_oir(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
             format: DetectedFormat::OlympusOir,
             recommendation: bridge_recommendation_for(DetectedFormat::OlympusOir),
         });
+    }
+
+    if is_fluoview_v2_oir(bytes) {
+        return decode_oir_fluoview_v2(bytes, name);
     }
 
     let index_offset = usize::try_from(le_u64(bytes, 40)?).map_err(|_| CodecError::OutOfBounds)?;

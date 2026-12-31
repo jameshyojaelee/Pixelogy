@@ -438,7 +438,7 @@ describe('Wave V2-4 Track 4B — EM Suite & Physiology/Behavior/Bioeng WASM Pari
       'bfbe40bd3edb17ef3c6d2d576116a57ddcc7d81cbc457acabf44b274dda6210e',
     );
     expect(fftRes.report.report_sha256).toBe(
-      '753497831808f52762219eb3b7a10da6fed9c85ca90b9be0dbfc302a44923f49',
+      '660432c5c1e50a698c18dddcf452237157305d17126891ef20f4a77d8ea38675',
     );
     expect(casaRep.report_sha256).toBe(
       '219f390f3436774f65281f96c555958c2dbeb720cae07fcabe3503731526c819',

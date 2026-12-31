@@ -62,6 +62,7 @@ fn base_micrograph_scene(preset: JournalPresetId) -> (FigureSceneIR, ExportAsset
             layer_group: "panels".into(),
         }],
         annotations: Vec::new(),
+        inset_callouts: Vec::new(),
         legend_draft: None,
     };
     (scene, assets)
@@ -456,6 +457,7 @@ fn tiff_8bit_and_16bit_render_real_pixels_and_preserve_16bit_with_scalebar_and_s
         } else {
             Vec::new()
         },
+        inset_callouts: Vec::new(),
         legend_draft: None,
     };
 

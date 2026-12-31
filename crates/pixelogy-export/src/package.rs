@@ -597,6 +597,7 @@ pub fn build_uncropped_source_sheet(
             layer_group: "uncropped_raw".into(),
         }],
         annotations,
+        inset_callouts: Vec::new(),
         legend_draft: None,
     };
     validate_scene(&sheet)?;

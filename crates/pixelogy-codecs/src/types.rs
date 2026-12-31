@@ -35,6 +35,11 @@ pub enum DetectedFormat {
     OlympusVsi,
     OlympusOib,
     OlympusOir,
+    ImarisIms,
+    Nrrd,
+    AnnDataH5ad,
+    SpatialDataZarr,
+    VisiumCytAssist,
     Unknown,
 }
 
@@ -62,7 +67,12 @@ impl DetectedFormat {
             | Self::Bmp
             | Self::Dicom
             | Self::Nifti
-            | Self::Avi => "tier1_native",
+            | Self::Nrrd
+            | Self::Avi
+            | Self::ImarisIms
+            | Self::AnnDataH5ad
+            | Self::SpatialDataZarr
+            | Self::VisiumCytAssist => "tier1_native",
             Self::NikonNd2
             | Self::LeicaLif
             | Self::BioRadScn

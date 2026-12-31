@@ -432,7 +432,7 @@ describe('Wave V2-4 Track 4C — Preclinical 3D (RUO) & Biophysics (FLIM/SMLM) W
       '264d5895e8d59d9cd776b517b96e66854f4de6b5d32abc4d2d721c8412b89614',
     );
     expect(frcRep.report_sha256).toBe(
-      '01ea67545bd370d511bc1773f0c43f3622298243a753f6209fd67ba58e491652',
+      'b62ef1f80ed6f06097618b268bbed818b5c29d7c998c91df8f78ed7b42061e8a',
     );
   });
 });

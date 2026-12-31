@@ -4,7 +4,9 @@ pub mod bridge;
 pub mod czi;
 pub mod error;
 pub mod gel;
+pub mod hdf5;
 pub mod imagej;
+pub mod ims;
 pub mod licor;
 pub mod lif;
 pub mod lsm;
@@ -12,6 +14,7 @@ pub mod medical;
 pub mod mrxs;
 pub mod nd2;
 pub mod ndpi;
+pub mod nrrd;
 pub mod olympus;
 pub mod ome;
 pub mod pyramid;
@@ -19,6 +22,7 @@ pub mod qptiff;
 pub mod raster;
 pub mod scn;
 pub mod sniff;
+pub mod spatial_omics;
 pub mod svs;
 pub mod tiff_io;
 pub mod types;
@@ -99,7 +103,18 @@ fn decode_bytes_impl(
         DetectedFormat::Bmp => raster::decode_bmp(bytes, name),
         DetectedFormat::Dicom => medical::decode_dicom(bytes, name),
         DetectedFormat::Nifti => medical::decode_nifti(bytes, name),
+        DetectedFormat::Nrrd => nrrd::decode_nrrd(bytes, name),
         DetectedFormat::Avi => video::decode_avi(bytes, name),
+        DetectedFormat::ImarisIms => ims::decode_ims(bytes, name),
+        DetectedFormat::AnnDataH5ad => spatial_omics::decode_h5ad_embedded_image(bytes, name),
+        DetectedFormat::SpatialDataZarr => Err(CodecError::UnsupportedFormat(
+            "SpatialData .zarr is a directory/store format; use `spatial_omics::load_spatialdata_zarr_path` or `load_spatialdata_zarr_store`"
+                .to_string(),
+        )),
+        DetectedFormat::VisiumCytAssist => Err(CodecError::UnsupportedFormat(
+            "10x Visium CytAssist is a spatial omics format; use `spatial_omics::load_visium_cytassist_path` or `load_10x_h5_bytes`"
+                .to_string(),
+        )),
         DetectedFormat::OmeZarrV04 | DetectedFormat::OmeZarrV05 => {
             Err(CodecError::UnsupportedFormat(
                 "OME-Zarr is a directory/store format; use `decode_path` or `zarr::decode_ome_zarr_store`"
@@ -196,6 +211,9 @@ pub fn decode_path(path: &std::path::Path) -> Result<DecodedImage, CodecError> {
     }
     if sniff.format == DetectedFormat::OlympusVsi {
         return olympus::decode_vsi_path(path);
+    }
+    if sniff.format == DetectedFormat::Nrrd {
+        return nrrd::decode_nrrd_path(path);
     }
 
     let hint = path.file_name().and_then(|s| s.to_str());

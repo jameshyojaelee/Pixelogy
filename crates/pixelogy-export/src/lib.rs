@@ -26,10 +26,11 @@ pub use package::{
 pub use pdf::{export_multipage_pdf, export_pdf};
 pub use scene::{
     format_panel_label, journal_preset_spec, mm_to_pt, parse_figure_scene_json, parse_hex_rgba,
-    pt_to_mm, validate_scene, ExportAssets, ExportOptions, FigureAnnotation, FigurePanel,
-    FigurePanelKind, FigureSceneIR, InterpolationMode, JournalPresetId, JournalPresetSpec,
-    KdaTickSpec, KdaUnit, PanelLabelCase, PanelRasterBuffer, RectMm, ScaleBarPosition,
-    ScaleBarSpec, ScaleBarUnit, SourceCropPx, SpliceMarkerSpec, SpliceMarkerStyle, MM_TO_PT,
+    pt_to_mm, resolve_inset_callouts, validate_scene, ExportAssets, ExportOptions,
+    FigureAnnotation, FigurePanel, FigurePanelKind, FigureSceneIR, InsetCalloutLayout,
+    InsetCalloutSpec, InterpolationMode, JournalPresetId, JournalPresetSpec, KdaTickSpec, KdaUnit,
+    PanelLabelCase, PanelRasterBuffer, RectMm, ScaleBarPosition, ScaleBarSpec, ScaleBarUnit,
+    SourceCropPx, SpliceMarkerSpec, SpliceMarkerStyle, MAX_INSET_METROLOGY_ERROR_MM, MM_TO_PT,
 };
 pub use svg::export_svg;
 pub use tiff_pace::{
