@@ -22,7 +22,7 @@ use crate::error::{EngineError, EngineResult};
 use crate::math::{
     det_atan2, det_ceil, det_cos, det_exp, det_fabs, det_floor, det_hypot, det_ln, det_log2,
     det_round, det_sin, det_sqrt, deterministic_rng, deterministic_shuffle, fft_2d, mad_sigma_f64,
-    median_f64, solve_linear_system, trimmed_mean_f64, NeumaierSum, TAU,
+    median_f64, solve_linear_system, trimmed_mean_f64, NeumaierSum, PI, TAU,
 };
 
 // ---------------------------------------------------------------------------
@@ -1229,37 +1229,6 @@ pub struct ColocalizationResult {
     pub unmasked_background_warning: bool,
 }
 
-fn pearson_r_compensated(a: &[f64], b: &[f64]) -> f64 {
-    let n = a.len();
-    if n < 2 || b.len() != n {
-        return 0.0;
-    }
-    let mut sa = NeumaierSum::new();
-    let mut sb = NeumaierSum::new();
-    for i in 0..n {
-        sa.add(a[i]);
-        sb.add(b[i]);
-    }
-    let ma = sa.total() / (n as f64);
-    let mb = sb.total() / (n as f64);
-    let mut cov = NeumaierSum::new();
-    let mut va = NeumaierSum::new();
-    let mut vb = NeumaierSum::new();
-    for i in 0..n {
-        let da = a[i] - ma;
-        let db = b[i] - mb;
-        cov.add(da * db);
-        va.add(da * da);
-        vb.add(db * db);
-    }
-    let denom = det_sqrt(va.total() * vb.total());
-    if denom < 1e-15 {
-        0.0
-    } else {
-        (cov.total() / denom).clamp(-1.0, 1.0)
-    }
-}
-
 /// Estimate PSF autocorrelation FWHM block width strictly over finite in-ROI pixels
 /// (strictly `>= 2` px, never reading outside-ROI NaNs or returning `1`).
 fn estimate_psf_block_size(
@@ -1267,62 +1236,353 @@ fn estimate_psf_block_size(
     width: usize,
     height: usize,
     roi_mask: Option<&[bool]>,
+    mean_b: f64,
+    var_b: f64,
+    m_roi: usize,
 ) -> usize {
-    let n = width * height;
-    let in_roi =
-        |idx: usize| -> bool { roi_mask.map(|m| m[idx]).unwrap_or(true) && img[idx].is_finite() };
-    let mut sum = NeumaierSum::new();
-    let mut valid_n = 0usize;
-    for (i, &val) in img.iter().enumerate().take(n) {
-        if in_roi(i) {
-            sum.add(val);
-            valid_n += 1;
-        }
-    }
-    if valid_n < 4 {
+    if m_roi < 4 || var_b < 1e-12 || !var_b.is_finite() {
         return 3;
     }
-    let mean = sum.total() / (valid_n as f64);
-    let mut var = NeumaierSum::new();
-    for (i, &val) in img.iter().enumerate().take(n) {
-        if in_roi(i) {
-            let d = val - mean;
-            var.add(d * d);
-        }
-    }
-    let var_tot = var.total();
-    if var_tot < 1e-12 || !var_tot.is_finite() {
-        return 3;
-    }
-    let var_mean = var_tot / (valid_n as f64);
+    let var_mean = var_b / (m_roi as f64);
     let max_lag = 8usize.min(width / 4).min(height / 4);
     if max_lag == 0 {
         return 2;
     }
-    for lag in 1..=max_lag {
-        let mut num = NeumaierSum::new();
-        let mut cnt = 0usize;
-        for y in 0..height {
-            let row = y * width;
-            for x in 0..(width - lag) {
-                let i0 = row + x;
-                let i1 = i0 + lag;
-                if in_roi(i0) && in_roi(i1) {
-                    num.add((img[i0] - mean) * (img[i1] - mean));
-                    cnt += 1;
+    if let Some(mask) = roi_mask {
+        for lag in 1..=max_lag {
+            let mut num = 0.0_f64;
+            let mut cnt = 0usize;
+            for y in 0..height {
+                let row = y * width;
+                for x in 0..(width - lag) {
+                    let i0 = row + x;
+                    let i1 = i0 + lag;
+                    if mask[i0] && mask[i1] {
+                        let v0 = img[i0];
+                        let v1 = img[i1];
+                        if v0.is_finite() && v1.is_finite() {
+                            num += (v0 - mean_b) * (v1 - mean_b);
+                            cnt += 1;
+                        }
+                    }
                 }
             }
+            let acf = if cnt > 0 {
+                (num / (cnt as f64)) / var_mean
+            } else {
+                0.0
+            };
+            if acf <= 0.5 {
+                return (2 * lag).clamp(2, 16);
+            }
         }
-        let acf = if cnt > 0 {
-            (num.total() / (cnt as f64)) / var_mean
+    } else {
+        let y_step = if width.saturating_mul(height) > 524_288 {
+            (height / 512).max(1)
         } else {
-            0.0
+            1
         };
-        if acf <= 0.5 {
-            return (2 * lag).clamp(2, 16);
+        for lag in 1..=max_lag {
+            let mut num = 0.0_f64;
+            let mut cnt = 0usize;
+            for y in (0..height).step_by(y_step) {
+                let row = y * width;
+                let s0 = &img[row..row + width - lag];
+                let s1 = &img[row + lag..row + width];
+                for k in 0..s0.len() {
+                    num += (s0[k] - mean_b) * (s1[k] - mean_b);
+                }
+                cnt += s0.len();
+            }
+            let acf = if cnt > 0 {
+                (num / (cnt as f64)) / var_mean
+            } else {
+                0.0
+            };
+            if acf <= 0.5 {
+                return (2 * lag).clamp(2, 16);
+            }
         }
     }
     (2 * max_lag).clamp(2, 16)
+}
+
+#[derive(Clone, Copy, Default)]
+struct CostesBucket {
+    cnt: u64,
+    sa: f64,
+    sb: f64,
+    saa: f64,
+    sbb: f64,
+    sab: f64,
+}
+
+impl CostesBucket {
+    #[inline]
+    fn add_pair(&mut self, da: f64, db: f64) {
+        self.cnt += 1;
+        self.sa += da;
+        self.sb += db;
+        self.saa += da * da;
+        self.sbb += db * db;
+        self.sab += da * db;
+    }
+
+    #[inline]
+    fn add_bucket(&mut self, other: &Self) {
+        self.cnt += other.cnt;
+        self.sa += other.sa;
+        self.sb += other.sb;
+        self.saa += other.saa;
+        self.sbb += other.sbb;
+        self.sab += other.sab;
+    }
+
+    #[inline]
+    fn pearson_r(&self) -> f64 {
+        if self.cnt < 3 {
+            return -1.0;
+        }
+        let nf = self.cnt as f64;
+        let va = (self.saa - (self.sa * self.sa) / nf).max(0.0);
+        let vb = (self.sbb - (self.sb * self.sb) / nf).max(0.0);
+        let cov = self.sab - (self.sa * self.sb) / nf;
+        let denom = det_sqrt(va * vb);
+        if denom < 1e-15 {
+            0.0
+        } else {
+            (cov / denom).clamp(-1.0, 1.0)
+        }
+    }
+}
+
+/// Fast deterministic Costes threshold bisection over `[lo0, hi0]` using exact power-of-two
+/// radix bucketing on `k_i = min(a_i, (b_i - intercept_b) / slope_a)`:
+/// Because `{a_i <= T || b_i <= slope * T + intercept} == {k_i <= T}` for `slope > 0`,
+/// each 1024-bin (`2^10`) pass resolves 10 exact bisection steps in O(1) prefix lookups,
+/// cutting 32 full-image scans down to ~2 linear passes on multi-megapixel slides.
+#[allow(clippy::too_many_arguments)]
+fn costes_bisect_fast(
+    a_roi: &[f64],
+    b_roi: &[f64],
+    mean_a: f64,
+    mean_b: f64,
+    slope_a: f64,
+    intercept_b: f64,
+    lo0: f64,
+    hi0: f64,
+) -> (f64, f64) {
+    const BINS: usize = 1024;
+    let m_roi = a_roi.len();
+    let inv_slope = 1.0 / slope_a;
+
+    // Small-ROI fast path: direct single-pass evaluation without bucket overhead.
+    if m_roi <= 8192 {
+        let eval = |cand_ta: f64| -> f64 {
+            let cand_tb = slope_a * cand_ta + intercept_b;
+            let mut acc = CostesBucket::default();
+            for i in 0..m_roi {
+                if a_roi[i] <= cand_ta || b_roi[i] <= cand_tb {
+                    acc.add_pair(a_roi[i] - mean_a, b_roi[i] - mean_b);
+                }
+            }
+            acc.pearson_r()
+        };
+        let mut lo = lo0;
+        let mut hi = hi0;
+        for _ in 0..32 {
+            let mid = 0.5 * (lo + hi);
+            if eval(mid) <= 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        return (lo, eval(lo));
+    }
+
+    let mut cur_lo = lo0;
+    let mut cur_hi = hi0;
+    let mut base = CostesBucket::default();
+    let mut steps_done = 0usize;
+    let mut buckets = vec![CostesBucket::default(); BINS + 1];
+
+    // Stage 1: 1024-bin exact prefix-sum pass resolves the first 10 bisection steps.
+    let span1 = cur_hi - cur_lo;
+    if span1 > 0.0 && span1.is_finite() {
+        let inv_span = (BINS as f64) / span1;
+        for i in 0..m_roi {
+            let a = a_roi[i];
+            let b = b_roi[i];
+            let k = a.min((b - intercept_b) * inv_slope);
+            if k <= cur_lo {
+                buckets[0].add_pair(a - mean_a, b - mean_b);
+            } else if k <= cur_hi {
+                let raw = det_ceil((k - cur_lo) * inv_span) as usize;
+                let bi = raw.clamp(1, BINS);
+                buckets[bi].add_pair(a - mean_a, b - mean_b);
+            }
+        }
+        let mut prefix = vec![CostesBucket::default(); BINS + 1];
+        prefix[0] = buckets[0];
+        for j in 1..=BINS {
+            let mut acc = prefix[j - 1];
+            acc.add_bucket(&buckets[j]);
+            prefix[j] = acc;
+        }
+        let mut lo_b = 0usize;
+        let mut hi_b = BINS;
+        for _ in 0..10 {
+            let mid_b = (lo_b + hi_b) / 2;
+            if prefix[mid_b].pearson_r() <= 0.0 {
+                lo_b = mid_b;
+            } else {
+                hi_b = mid_b;
+            }
+        }
+        let step1 = span1 / (BINS as f64);
+        cur_lo = lo0 + (lo_b as f64) * step1;
+        cur_hi = lo0 + (hi_b as f64) * step1;
+        base = prefix[lo_b];
+        steps_done = 10;
+
+        let active_cnt = buckets[hi_b].cnt;
+        if active_cnt == 0 {
+            let r_base = base.pearson_r();
+            let mut lo = cur_lo;
+            let mut hi = cur_hi;
+            for _ in steps_done..32 {
+                let mid = 0.5 * (lo + hi);
+                if r_base <= 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return (lo, r_base);
+        }
+
+        // Stage 2: if active bin is still large (> 8192 pixels), do a second 1024-bin zoom pass.
+        if active_cnt > 8192 {
+            let span2 = cur_hi - cur_lo;
+            if span2 > 0.0 && span2.is_finite() {
+                buckets.fill(CostesBucket::default());
+                let inv_span2 = (BINS as f64) / span2;
+                for i in 0..m_roi {
+                    let a = a_roi[i];
+                    let b = b_roi[i];
+                    let k = a.min((b - intercept_b) * inv_slope);
+                    if k > cur_lo && k <= cur_hi {
+                        let raw = det_ceil((k - cur_lo) * inv_span2) as usize;
+                        let bi = raw.clamp(1, BINS);
+                        buckets[bi].add_pair(a - mean_a, b - mean_b);
+                    }
+                }
+                prefix[0] = base;
+                for j in 1..=BINS {
+                    let mut acc = prefix[j - 1];
+                    acc.add_bucket(&buckets[j]);
+                    prefix[j] = acc;
+                }
+                let mut lo_b2 = 0usize;
+                let mut hi_b2 = BINS;
+                for _ in 0..10 {
+                    let mid_b = (lo_b2 + hi_b2) / 2;
+                    if prefix[mid_b].pearson_r() <= 0.0 {
+                        lo_b2 = mid_b;
+                    } else {
+                        hi_b2 = mid_b;
+                    }
+                }
+                let step2 = span2 / (BINS as f64);
+                let new_lo = cur_lo + (lo_b2 as f64) * step2;
+                let new_hi = cur_lo + (hi_b2 as f64) * step2;
+                cur_lo = new_lo;
+                cur_hi = new_hi;
+                base = prefix[lo_b2];
+                steps_done = 20;
+            }
+        }
+    }
+
+    // Final stage: collect only the pixels in `(cur_lo, cur_hi]` and finish remaining bisection steps.
+    let mut rem_pts: Vec<(f64, f64, f64)> = Vec::new();
+    for i in 0..m_roi {
+        let a = a_roi[i];
+        let b = b_roi[i];
+        let k = a.min((b - intercept_b) * inv_slope);
+        if k > cur_lo && k <= cur_hi {
+            rem_pts.push((k, a - mean_a, b - mean_b));
+        }
+    }
+    let mut lo = cur_lo;
+    let mut hi = cur_hi;
+    let eval_rem = |cand: f64| -> f64 {
+        let mut acc = base;
+        for &(k, da, db) in &rem_pts {
+            if k <= cand {
+                acc.add_pair(da, db);
+            }
+        }
+        acc.pearson_r()
+    };
+    for _ in steps_done..32 {
+        let mid = 0.5 * (lo + hi);
+        if eval_rem(mid) <= 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo, eval_rem(lo))
+}
+
+/// Bit-exact O(N) median on finite values (permutes `buf` in-place).
+fn median_in_place_f64(buf: &mut [f64]) -> f64 {
+    let n = buf.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n % 2 == 1 {
+        let (_, mid, _) = buf.select_nth_unstable_by(n / 2, f64::total_cmp);
+        *mid
+    } else {
+        let half = n / 2;
+        let (left, hi_ref, _) = buf.select_nth_unstable_by(half, f64::total_cmp);
+        let hi_v = *hi_ref;
+        let mut lo_v = left[0];
+        for &x in &left[1..] {
+            if x.total_cmp(&lo_v) == Ordering::Greater {
+                lo_v = x;
+            }
+        }
+        0.5 * (lo_v + hi_v)
+    }
+}
+
+/// Deterministic 4-lane unrolled `f32` dot product (identical reduction tree on native & WASM).
+#[inline]
+fn dot_f32_4lane(a: &[f32], b: &[f32]) -> f64 {
+    let len = a.len().min(b.len());
+    let mut s0 = 0.0_f32;
+    let mut s1 = 0.0_f32;
+    let mut s2 = 0.0_f32;
+    let mut s3 = 0.0_f32;
+    let mut k = 0usize;
+    let end4 = len & !3usize;
+    while k < end4 {
+        s0 += a[k] * b[k];
+        s1 += a[k + 1] * b[k + 1];
+        s2 += a[k + 2] * b[k + 2];
+        s3 += a[k + 3] * b[k + 3];
+        k += 4;
+    }
+    let mut rem = 0.0_f32;
+    while k < len {
+        rem += a[k] * b[k];
+        k += 1;
+    }
+    ((s0 + s1) as f64) + ((s2 + s3) as f64) + (rem as f64)
 }
 
 /// Full quantitative colocalization suite over an optional ROI mask:
@@ -1357,21 +1617,42 @@ pub fn compute_colocalization(
         }
     }
 
-    let mut a_roi = Vec::new();
-    let mut b_roi = Vec::new();
+    let mut a_roi_owned = Vec::new();
+    let mut b_roi_owned = Vec::new();
     let mut roi_indices = Vec::new();
-    for i in 0..n {
-        if roi_mask.map(|m| m[i]).unwrap_or(true) {
+    if let Some(m) = roi_mask {
+        for i in 0..n {
+            if m[i] {
+                if !channel_a[i].is_finite() || !channel_b[i].is_finite() {
+                    return Err(EngineError::NumericalError(
+                        "compute_colocalization requires finite channel intensities within ROI"
+                            .into(),
+                    ));
+                }
+                a_roi_owned.push(channel_a[i]);
+                b_roi_owned.push(channel_b[i]);
+                roi_indices.push(i);
+            }
+        }
+    } else {
+        for i in 0..n {
             if !channel_a[i].is_finite() || !channel_b[i].is_finite() {
                 return Err(EngineError::NumericalError(
                     "compute_colocalization requires finite channel intensities within ROI".into(),
                 ));
             }
-            a_roi.push(channel_a[i]);
-            b_roi.push(channel_b[i]);
-            roi_indices.push(i);
         }
     }
+    let a_roi: &[f64] = if roi_mask.is_some() {
+        &a_roi_owned
+    } else {
+        channel_a
+    };
+    let b_roi: &[f64] = if roi_mask.is_some() {
+        &b_roi_owned
+    } else {
+        channel_b
+    };
     let m_roi = a_roi.len();
     if m_roi < 4 {
         return Err(EngineError::EmptyData(
@@ -1379,13 +1660,39 @@ pub fn compute_colocalization(
         ));
     }
 
-    // Background domination warning when unmasked
+    // Background domination warning when unmasked (O(N) exact median & MAD via quickselect;
+    // deterministic uniform spatial stride on multi-megapixel slides > 524K px).
     let unmasked_background_warning = if roi_mask.is_none() {
-        let med_a = median_f64(&a_roi).unwrap_or(0.0);
-        let sig_a = mad_sigma_f64(&a_roi).unwrap_or(0.0);
-        let bg_frac =
-            a_roi.iter().filter(|&&v| v <= med_a + 2.0 * sig_a).count() as f64 / (m_roi as f64);
-        bg_frac > 0.60
+        let step = if m_roi > 524_288 {
+            (m_roi / 262_144).max(1)
+        } else {
+            1
+        };
+        let mut scratch: Vec<f64> = if step == 1 {
+            a_roi.to_vec()
+        } else {
+            a_roi.iter().step_by(step).copied().collect()
+        };
+        let med_a = median_in_place_f64(&mut scratch);
+        for v in &mut scratch {
+            *v = det_fabs(*v - med_a);
+        }
+        let sig_a = 1.4826 * median_in_place_f64(&mut scratch);
+        let cutoff = med_a + 2.0 * sig_a;
+        let (bg_cnt, denom_cnt) = if step == 1 {
+            (a_roi.iter().filter(|&&v| v <= cutoff).count(), m_roi)
+        } else {
+            let mut c = 0usize;
+            let mut t = 0usize;
+            for &v in a_roi.iter().step_by(step) {
+                t += 1;
+                if v <= cutoff {
+                    c += 1;
+                }
+            }
+            (c, t)
+        };
+        (bg_cnt as f64) / (denom_cnt.max(1) as f64) > 0.60
     } else {
         false
     };
@@ -1440,7 +1747,7 @@ pub fn compute_colocalization(
     let mut t_a = 0.0_f64;
     let mut t_b = 0.0_f64;
 
-    if cov_ab <= 1e-15 {
+    if cov_ab <= 1e-15 || pearson_r <= 0.0 {
         costes_status = "no_positive_correlation".into();
     } else {
         let diff = var_b - var_a;
@@ -1456,45 +1763,63 @@ pub fn compute_colocalization(
         } else {
             let mut min_a = f64::INFINITY;
             let mut max_a = f64::NEG_INFINITY;
-            for &v in &a_roi {
-                if v < min_a {
-                    min_a = v;
+            let mut min_b = f64::INFINITY;
+            let mut max_b = f64::NEG_INFINITY;
+            for i in 0..m_roi {
+                let va = a_roi[i];
+                let vb = b_roi[i];
+                if va < min_a {
+                    min_a = va;
                 }
-                if v > max_a {
-                    max_a = v;
+                if va > max_a {
+                    max_a = va;
+                }
+                if vb < min_b {
+                    min_b = vb;
+                }
+                if vb > max_b {
+                    max_b = vb;
                 }
             }
-            // Evaluate sub-threshold Pearson r on {i : A_i <= T_a OR B_i <= T_b}
-            // so {<= T} and {> T} form an exact disjoint partition with Manders.
-            let r_below = |cand_ta: f64| -> f64 {
-                let cand_tb = slope_a * cand_ta + intercept_b;
-                let mut sub_a = Vec::new();
-                let mut sub_b = Vec::new();
-                for i in 0..m_roi {
-                    if a_roi[i] <= cand_ta || b_roi[i] <= cand_tb {
-                        sub_a.push(a_roi[i]);
-                        sub_b.push(b_roi[i]);
-                    }
-                }
-                if sub_a.len() < 3 {
-                    return -1.0;
-                }
-                pearson_r_compensated(&sub_a, &sub_b)
-            };
-
-            // Bisection over [min_a, max_a] to find highest T_a where r_below(T_a) <= 0
-            let mut lo = min_a;
-            let mut hi = max_a;
-            for _ in 0..32 {
-                let mid = 0.5 * (lo + hi);
-                if r_below(mid) <= 0.0 {
-                    lo = mid;
+            // Restrict Costes line search to the geometrically valid intersection with
+            // [min_a, max_a] x [min_b, max_b] so a steep negative intercept cannot drive
+            // Tb below min_b and produce bogus tM1 = 1.0000 on weakly correlated channels.
+            let ta_at_min_b = (min_b - intercept_b) / slope_a;
+            let ta_at_max_b = (max_b - intercept_b) / slope_a;
+            let valid_lo = min_a.max(ta_at_min_b);
+            let valid_hi = max_a.min(ta_at_max_b);
+            if !valid_lo.is_finite() || !valid_hi.is_finite() || valid_lo >= valid_hi {
+                costes_status = "threshold_below_min".into();
+            } else {
+                let (lo, r_at_lo) = costes_bisect_fast(
+                    a_roi,
+                    b_roi,
+                    mean_a,
+                    mean_b,
+                    slope_a,
+                    intercept_b,
+                    valid_lo,
+                    valid_hi,
+                );
+                let raw_tb = slope_a * lo + intercept_b;
+                let span_b = (max_b - min_b).max(1e-12);
+                let b_le_min = b_roi.iter().filter(|&&v| v <= min_b).count();
+                // Guard negative-intercept collapse (Tb <= min_b):
+                // - If raw_tb <= min_b on a positive-offset channel (min_b > 0) AND r_below did
+                //   not converge <= 0 (or zero pixels sit at/below raw_tb), invalidate Costes.
+                // - Preserve exact zero-background colocalization (e.g. A == B with min_b == 0
+                //   and substantial zero background).
+                let tb_collapsed = (raw_tb < min_b - 1e-9 * span_b)
+                    || (raw_tb <= min_b + 1e-9 * span_b
+                        && (min_b > 0.0 || b_le_min < 3)
+                        && (r_at_lo > 1e-6 || b_le_min < 3));
+                if tb_collapsed {
+                    costes_status = "threshold_below_min".into();
                 } else {
-                    hi = mid;
+                    t_a = lo;
+                    t_b = raw_tb.max(0.0);
                 }
             }
-            t_a = lo;
-            t_b = (slope_a * t_a + intercept_b).max(0.0);
         }
     }
 
@@ -1576,141 +1901,338 @@ pub fn compute_colocalization(
     // never reads outside-ROI NaNs or unmasked background).
     let block_w = params
         .psf_block_size_px
-        .unwrap_or_else(|| estimate_psf_block_size(channel_b, width, height, roi_mask))
+        .unwrap_or_else(|| {
+            estimate_psf_block_size(channel_b, width, height, roi_mask, mean_b, var_b, m_roi)
+        })
         .max(2)
         .min(width.min(height).max(2));
 
-    let bx_count = width.div_ceil(block_w);
-    let by_count = height.div_ceil(block_w);
-    // Partition into (1) fully in-ROI 2D PSF blocks grouped by exact (bw, bh) dimensions,
-    // and (2) remaining boundary/partial in-ROI pixels grouped into strictly in-ROI contiguous chunks.
-    let mut full_block_groups: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
-    let mut covered_by_full_block = vec![false; n];
-    for by in 0..by_count {
-        for bx in 0..bx_count {
+    // Short-circuit Costes one-sided right-tail permutations when Pearson r <= 0:
+    // positive colocalization is already refuted without running 200 PSF-block shuffles.
+    let denom = det_sqrt(var_a * var_b);
+    let (p_costes, z_costes, null_mean, null_std) = if pearson_r <= 0.0 || denom < 1e-15 {
+        (1.0, 0.0, 0.0, 0.0)
+    } else {
+        let bx_count = width.div_ceil(block_w);
+        let by_count = height.div_ceil(block_w);
+        // Partition into (1) fully in-ROI 2D PSF blocks grouped by exact (bw, bh) dimensions,
+        // and (2) remaining boundary/partial in-ROI pixels grouped into strictly in-ROI contiguous chunks.
+        let mut full_block_groups: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
+        for by in 0..by_count {
             let y0 = by * block_w;
             let y1 = (y0 + block_w).min(height);
-            let x0 = bx * block_w;
-            let x1 = (x0 + block_w).min(width);
-            let mut all_in_roi = true;
-            'check_blk: for y in y0..y1 {
-                for x in x0..x1 {
-                    if !roi_mask.map(|m| m[y * width + x]).unwrap_or(true) {
-                        all_in_roi = false;
-                        break 'check_blk;
+            let bh = y1 - y0;
+            for bx in 0..bx_count {
+                let x0 = bx * block_w;
+                let x1 = (x0 + block_w).min(width);
+                let bw = x1 - x0;
+                let all_in_roi = if let Some(mask) = roi_mask {
+                    let mut ok = true;
+                    'check_blk: for y in y0..y1 {
+                        let row = y * width;
+                        for x in x0..x1 {
+                            if !mask[row + x] {
+                                ok = false;
+                                break 'check_blk;
+                            }
+                        }
+                    }
+                    ok
+                } else {
+                    true
+                };
+                if all_in_roi {
+                    full_block_groups
+                        .entry((bw, bh))
+                        .or_default()
+                        .push((x0, y0));
+                }
+            }
+        }
+
+        // Pack unit-variance centered `(a - mean_a)/sqrt(var_a)` and `(b - mean_b)/sqrt(var_b)`
+        // into contiguous `f32` blocks (overflow/underflow-immune, 2x less RAM traffic, and
+        // O(1) variance because block permutation preserves mean_b and var_b identically).
+        // On gigantic multi-megapixel slides (> 524K ROI pixels with >= 512 blocks), deterministically
+        // stride PSF blocks to ~524K L3-resident pixels and apply exact Hoeffding variance rescaling
+        // `sqrt(sub_pixels / m_roi)` so null mean, null std, z-score, and p-value stay calibrated
+        // while keeping full-slide permutations sub-second.
+        const SUBSAMPLE_TARGET_PX: usize = 524_288;
+        let mut use_block_subsample = false;
+        let mut sub_stride = 1usize;
+        if m_roi > SUBSAMPLE_TARGET_PX {
+            let max_grp_blocks = full_block_groups.values().map(Vec::len).max().unwrap_or(0);
+            if max_grp_blocks >= 512 {
+                sub_stride = m_roi
+                    .div_ceil(SUBSAMPLE_TARGET_PX)
+                    .min(max_grp_blocks / 256)
+                    .max(1);
+                use_block_subsample = sub_stride > 1;
+            }
+        }
+
+        struct PackedBlockGroup {
+            blen: usize,
+            n_blk: usize,
+            da_packed: Vec<f32>,
+            db_packed: Vec<f32>,
+            perm_indices: Vec<usize>,
+        }
+        let mut grouped_perms: Vec<PackedBlockGroup> = Vec::new();
+        let mut rem_da_packed: Vec<f32> = Vec::new();
+        let mut rem_db_packed: Vec<f32> = Vec::new();
+        let mut rem_chunk_perm: Vec<usize> = Vec::new();
+        let mut r_fixed = 0.0_f64;
+        let psf_block_area = block_w.saturating_mul(block_w).max(4);
+        let mut r_scale = 1.0_f64;
+
+        if use_block_subsample {
+            struct SubCoordsGroup {
+                bw: usize,
+                bh: usize,
+                picked: Vec<(usize, usize)>,
+            }
+            let mut sub_coords_groups: Vec<SubCoordsGroup> = Vec::new();
+            let mut sub_px: usize = 0;
+            let mut sub_sa = NeumaierSum::new();
+            let mut sub_sb = NeumaierSum::new();
+            for (&(bw, bh), coords) in &full_block_groups {
+                if coords.len() < 2 {
+                    continue;
+                }
+                let step = if coords.len() >= 256 * sub_stride {
+                    sub_stride
+                } else if coords.len() >= 512 {
+                    (coords.len() / 256).min(sub_stride).max(1)
+                } else {
+                    1
+                };
+                let picked: Vec<(usize, usize)> = coords.iter().copied().step_by(step).collect();
+                if picked.len() < 2 {
+                    continue;
+                }
+                for &(x0, y0) in &picked {
+                    for oy in 0..bh {
+                        let row = (y0 + oy) * width + x0;
+                        for ox in 0..bw {
+                            let idx = row + ox;
+                            sub_sa.add(channel_a[idx]);
+                            sub_sb.add(channel_b[idx]);
+                        }
+                    }
+                }
+                sub_px += picked.len() * bw * bh;
+                sub_coords_groups.push(SubCoordsGroup { bw, bh, picked });
+            }
+            if sub_px >= 4 {
+                let s_ma = sub_sa.total() / (sub_px as f64);
+                let s_mb = sub_sb.total() / (sub_px as f64);
+                let mut s_va = NeumaierSum::new();
+                let mut s_vb = NeumaierSum::new();
+                for grp in &sub_coords_groups {
+                    for &(x0, y0) in &grp.picked {
+                        for oy in 0..grp.bh {
+                            let row = (y0 + oy) * width + x0;
+                            for ox in 0..grp.bw {
+                                let idx = row + ox;
+                                let da = channel_a[idx] - s_ma;
+                                let db = channel_b[idx] - s_mb;
+                                s_va.add(da * da);
+                                s_vb.add(db * db);
+                            }
+                        }
+                    }
+                }
+                let va_s = s_va.total();
+                let vb_s = s_vb.total();
+                if va_s > 1e-18 && vb_s > 1e-18 {
+                    let inv_sa = 1.0 / det_sqrt(va_s);
+                    let inv_sb = 1.0 / det_sqrt(vb_s);
+                    r_scale = det_sqrt((sub_px as f64) / (m_roi as f64));
+                    for SubCoordsGroup { bw, bh, picked } in sub_coords_groups {
+                        let blen = bw * bh;
+                        let n_blk = picked.len();
+                        let mut da_packed = Vec::with_capacity(n_blk * blen);
+                        let mut db_packed = Vec::with_capacity(n_blk * blen);
+                        for &(x0, y0) in &picked {
+                            for oy in 0..bh {
+                                let row = (y0 + oy) * width + x0;
+                                for ox in 0..bw {
+                                    let idx = row + ox;
+                                    da_packed.push(((channel_a[idx] - s_ma) * inv_sa) as f32);
+                                    db_packed.push(((channel_b[idx] - s_mb) * inv_sb) as f32);
+                                }
+                            }
+                        }
+                        grouped_perms.push(PackedBlockGroup {
+                            blen,
+                            n_blk,
+                            da_packed,
+                            db_packed,
+                            perm_indices: (0..n_blk).collect(),
+                        });
                     }
                 }
             }
-            if all_in_roi {
-                full_block_groups
-                    .entry((x1 - x0, y1 - y0))
-                    .or_default()
-                    .push((x0, y0));
-            }
         }
-    }
+        if grouped_perms.is_empty() {
+            let mut covered_by_full_block = vec![false; n];
+            let inv_std_a = 1.0 / det_sqrt(var_a);
+            let inv_std_b = 1.0 / det_sqrt(var_b);
+            for ((bw, bh), coords) in full_block_groups {
+                if coords.len() >= 2 {
+                    let blen = bw * bh;
+                    let n_blk = coords.len();
+                    let mut da_packed = Vec::with_capacity(n_blk * blen);
+                    let mut db_packed = Vec::with_capacity(n_blk * blen);
+                    for &(x0, y0) in &coords {
+                        for oy in 0..bh {
+                            let row = (y0 + oy) * width + x0;
+                            for ox in 0..bw {
+                                let idx = row + ox;
+                                covered_by_full_block[idx] = true;
+                                da_packed.push(((channel_a[idx] - mean_a) * inv_std_a) as f32);
+                                db_packed.push(((channel_b[idx] - mean_b) * inv_std_b) as f32);
+                            }
+                        }
+                    }
+                    let perm_indices: Vec<usize> = (0..n_blk).collect();
+                    grouped_perms.push(PackedBlockGroup {
+                        blen,
+                        n_blk,
+                        da_packed,
+                        db_packed,
+                        perm_indices,
+                    });
+                }
+            }
 
-    struct BlockGroup {
-        bw: usize,
-        bh: usize,
-        coords: Vec<(usize, usize)>,
-        perm_indices: Vec<usize>,
-    }
-    let mut grouped_perms: Vec<BlockGroup> = Vec::new();
-    for ((bw, bh), coords) in full_block_groups {
-        if coords.len() >= 2 {
-            for &(x0, y0) in &coords {
-                for oy in 0..bh {
-                    for ox in 0..bw {
-                        covered_by_full_block[(y0 + oy) * width + (x0 + ox)] = true;
+            // Collect any remaining in-ROI pixels (partial boundary blocks or singleton full blocks)
+            // and partition strictly into full PSF-area chunks (`block_w * block_w`) so permutation
+            // never breaks PSF block size and never reads outside-ROI NaNs.
+            let mut rem_roi_indices: Vec<usize> = Vec::new();
+            if roi_mask.is_some() {
+                for &idx in &roi_indices {
+                    if !covered_by_full_block[idx] {
+                        rem_roi_indices.push(idx);
+                    }
+                }
+            } else {
+                for (idx, &cov_blk) in covered_by_full_block.iter().enumerate() {
+                    if !cov_blk {
+                        rem_roi_indices.push(idx);
                     }
                 }
             }
-            let perm_indices: Vec<usize> = (0..coords.len()).collect();
-            grouped_perms.push(BlockGroup {
-                bw,
-                bh,
-                coords,
-                perm_indices,
-            });
+            let full_chunks = rem_roi_indices.len() / psf_block_area;
+            if full_chunks >= 2 {
+                let chunked_len = full_chunks * psf_block_area;
+                rem_da_packed.reserve(chunked_len);
+                rem_db_packed.reserve(chunked_len);
+                for &idx in &rem_roi_indices[..chunked_len] {
+                    rem_da_packed.push(((channel_a[idx] - mean_a) * inv_std_a) as f32);
+                    rem_db_packed.push(((channel_b[idx] - mean_b) * inv_std_b) as f32);
+                }
+                rem_chunk_perm = (0..full_chunks).collect();
+                for &idx in &rem_roi_indices[chunked_len..] {
+                    r_fixed += ((channel_a[idx] - mean_a) * inv_std_a)
+                        * ((channel_b[idx] - mean_b) * inv_std_b);
+                }
+            } else {
+                for &idx in &rem_roi_indices {
+                    r_fixed += ((channel_a[idx] - mean_a) * inv_std_a)
+                        * ((channel_b[idx] - mean_b) * inv_std_b);
+                }
+            }
         }
-    }
 
-    // Collect any remaining in-ROI pixels (partial boundary blocks or singleton full blocks)
-    // and partition strictly into full PSF-area chunks (`block_w * block_w`) so permutation
-    // never breaks PSF block size and never reads outside-ROI NaNs.
-    let mut rem_roi_indices: Vec<usize> = Vec::new();
-    for &idx in &roi_indices {
-        if !covered_by_full_block[idx] {
-            rem_roi_indices.push(idx);
-        }
-    }
-    let psf_block_area = block_w.saturating_mul(block_w).max(4);
-    let mut rem_chunks: Vec<Vec<usize>> = Vec::new();
-    let full_chunks = rem_roi_indices.len() / psf_block_area;
-    if full_chunks >= 2 {
-        for c in 0..full_chunks {
-            rem_chunks.push(rem_roi_indices[c * psf_block_area..(c + 1) * psf_block_area].to_vec());
-        }
-    }
-    let mut rem_chunk_perm: Vec<usize> = (0..rem_chunks.len()).collect();
+        let has_permutable_blocks = !grouped_perms.is_empty() || rem_chunk_perm.len() >= 2;
+        if !has_permutable_blocks {
+            if costes_status == "ok" {
+                costes_status = "insufficient_psf_blocks".into();
+            }
+            (1.0, 0.0, pearson_r, 0.0)
+        } else {
+            let n_perm = params.n_permutations.max(1);
+            let mut rng = deterministic_rng(params.seed);
+            let mut ge_count: usize = 0;
+            let mut null_rs = Vec::with_capacity(n_perm);
 
-    let has_permutable_blocks = !grouped_perms.is_empty() || rem_chunks.len() >= 2;
-    if !has_permutable_blocks && costes_status == "ok" {
-        costes_status = "insufficient_psf_blocks".into();
-    }
+            // Tile 8 permutations per pass so each `da_packed` block is loaded once per 8
+            // permutations while keeping the exact sequential `deterministic_shuffle` RNG order.
+            const PERM_TILE: usize = 8;
+            let n_grps = grouped_perms.len();
+            let mut grp_batch_perms: Vec<Vec<Vec<usize>>> = grouped_perms
+                .iter()
+                .map(|g| vec![vec![0usize; g.n_blk]; PERM_TILE])
+                .collect();
+            let mut rem_batch_perms: Vec<Vec<usize>> = if rem_chunk_perm.len() >= 2 {
+                vec![vec![0usize; rem_chunk_perm.len()]; PERM_TILE]
+            } else {
+                Vec::new()
+            };
 
-    let n_perm = params.n_permutations.max(1);
-    let mut rng = deterministic_rng(params.seed);
-    // Initialize b_scr strictly at finite in-ROI indices so outside-ROI NaNs are never read.
-    let mut b_scr = vec![0.0_f64; n];
-    let mut b_scr_roi = vec![0.0_f64; m_roi];
-    let mut ge_count: usize = 0;
-    let mut null_rs = Vec::with_capacity(n_perm);
-
-    for _ in 0..n_perm {
-        for (k, &idx) in roi_indices.iter().enumerate() {
-            b_scr[idx] = b_roi[k];
-        }
-        for grp in &mut grouped_perms {
-            deterministic_shuffle(&mut rng, &mut grp.perm_indices);
-            for (dst_slot, &src_slot) in grp.perm_indices.iter().enumerate() {
-                let (dst_x0, dst_y0) = grp.coords[dst_slot];
-                let (src_x0, src_y0) = grp.coords[src_slot];
-                for oy in 0..grp.bh {
-                    for ox in 0..grp.bw {
-                        b_scr[(dst_y0 + oy) * width + (dst_x0 + ox)] =
-                            channel_b[(src_y0 + oy) * width + (src_x0 + ox)];
+            let mut p0 = 0usize;
+            while p0 < n_perm {
+                let batch = (n_perm - p0).min(PERM_TILE);
+                for t in 0..batch {
+                    for g in 0..n_grps {
+                        deterministic_shuffle(&mut rng, &mut grouped_perms[g].perm_indices);
+                        grp_batch_perms[g][t].copy_from_slice(&grouped_perms[g].perm_indices);
+                    }
+                    if rem_chunk_perm.len() >= 2 {
+                        deterministic_shuffle(&mut rng, &mut rem_chunk_perm);
+                        rem_batch_perms[t].copy_from_slice(&rem_chunk_perm);
                     }
                 }
-            }
-        }
-        if rem_chunks.len() >= 2 {
-            deterministic_shuffle(&mut rng, &mut rem_chunk_perm);
-            for (dst_c, &src_c) in rem_chunk_perm.iter().enumerate() {
-                let dst_chunk = &rem_chunks[dst_c];
-                let src_chunk = &rem_chunks[src_c];
-                for k in 0..dst_chunk.len() {
-                    b_scr[dst_chunk[k]] = channel_b[src_chunk[k]];
-                }
-            }
-        }
-        for (k, &idx) in roi_indices.iter().enumerate() {
-            b_scr_roi[k] = b_scr[idx];
-        }
-        let r_m = pearson_r_compensated(&a_roi, &b_scr_roi);
-        if r_m >= pearson_r {
-            ge_count += 1;
-        }
-        null_rs.push(r_m);
-    }
 
-    let p_costes = ((1 + ge_count) as f64) / ((1 + n_perm) as f64);
-    let (null_mean, null_std) = crate::math::mean_std_f64(&null_rs).unwrap_or((0.0, 0.0));
-    let z_costes = if null_std > 1e-12 {
-        (pearson_r - null_mean) / null_std
-    } else {
-        0.0
+                let mut batch_r = [r_fixed; PERM_TILE];
+                for g in 0..n_grps {
+                    let grp = &grouped_perms[g];
+                    let blen = grp.blen;
+                    let perms_g = &grp_batch_perms[g];
+                    for dst_slot in 0..grp.n_blk {
+                        let da_s = &grp.da_packed[dst_slot * blen..(dst_slot + 1) * blen];
+                        for t in 0..batch {
+                            let src_slot = perms_g[t][dst_slot];
+                            let db_s = &grp.db_packed[src_slot * blen..(src_slot + 1) * blen];
+                            batch_r[t] += dot_f32_4lane(da_s, db_s);
+                        }
+                    }
+                }
+                if rem_chunk_perm.len() >= 2 {
+                    let n_chunks = rem_chunk_perm.len();
+                    for dst_c in 0..n_chunks {
+                        let da_s =
+                            &rem_da_packed[dst_c * psf_block_area..(dst_c + 1) * psf_block_area];
+                        for t in 0..batch {
+                            let src_c = rem_batch_perms[t][dst_c];
+                            let db_s = &rem_db_packed
+                                [src_c * psf_block_area..(src_c + 1) * psf_block_area];
+                            batch_r[t] += dot_f32_4lane(da_s, db_s);
+                        }
+                    }
+                }
+
+                for &raw_r in &batch_r[..batch] {
+                    let r_m = (raw_r * r_scale).clamp(-1.0, 1.0);
+                    if r_m >= pearson_r {
+                        ge_count += 1;
+                    }
+                    null_rs.push(r_m);
+                }
+                p0 += batch;
+            }
+
+            let p_c = ((1 + ge_count) as f64) / ((1 + n_perm) as f64);
+            let (nm, ns) = crate::math::mean_std_f64(&null_rs).unwrap_or((0.0, 0.0));
+            let z_c = if ns > 1e-12 {
+                (pearson_r - nm) / ns
+            } else {
+                0.0
+            };
+            (p_c, z_c, nm, ns)
+        }
     };
 
     Ok(ColocalizationResult {
@@ -1903,40 +2425,49 @@ pub enum ThresholdMethod {
 }
 
 fn build_norm_hist(values: &[f64], bins: usize) -> Option<(Vec<f64>, f64, f64)> {
-    let mut finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
-    let count = finite.len();
-    if count == 0 {
-        return None;
-    }
+    let mut finite: Vec<f64> = Vec::with_capacity(values.len());
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
-    for &v in &finite {
-        if v < min_v {
-            min_v = v;
-        }
-        if v > max_v {
-            max_v = v;
+    for &v in values {
+        if v.is_finite() {
+            if v < min_v {
+                min_v = v;
+            }
+            if v > max_v {
+                max_v = v;
+            }
+            finite.push(v);
         }
     }
-    if max_v <= min_v {
+    let count = finite.len();
+    if count == 0 || max_v <= min_v {
         return None;
     }
 
-    // Guard 256-bin histogram against isolated extreme hot/dead pixels (e.g. a single 65535
-    // pixel compressing 99.9% of the real dynamic range into bin 0).
+    // Guard 256-bin histogram against isolated extreme hot/dead pixels (<= 0.01% extreme tails)
+    // without clamping genuine sparse nuclear fluorescence (scale-invariant, bit-exact with 3D).
     let mut eff_min = min_v;
     let mut eff_max = max_v;
     if count >= 32 {
-        finite.sort_by(|a, b| a.total_cmp(b));
-        let k = (count / 250).max(1).min(count / 4);
-        let robust_lo = finite[k];
-        let robust_hi = finite[count - 1 - k];
+        let k = (count / 10_000).max(1).min(count / 4);
+        let hi_idx = count - 1 - k;
+        let (_, lo_ref, right) = finite.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+        let robust_lo = *lo_ref;
+        let robust_hi = if hi_idx == k {
+            robust_lo
+        } else {
+            *right
+                .select_nth_unstable_by(hi_idx - k - 1, |a, b| a.total_cmp(b))
+                .1
+        };
         let robust_span = robust_hi - robust_lo;
-        if robust_span > 0.0 && robust_span.is_finite() {
-            if (max_v - robust_lo) > 8.0 * robust_span {
+        if robust_span > 0.0 && (8.0 * robust_span).is_finite() {
+            let hi_gap = max_v - robust_lo;
+            if !hi_gap.is_finite() || hi_gap > 8.0 * robust_span {
                 eff_max = robust_hi;
             }
-            if (robust_hi - min_v) > 8.0 * robust_span {
+            let lo_gap = robust_hi - min_v;
+            if !lo_gap.is_finite() || lo_gap > 8.0 * robust_span {
                 eff_min = robust_lo;
             }
         }
@@ -1947,25 +2478,46 @@ fn build_norm_hist(values: &[f64], bins: usize) -> Option<(Vec<f64>, f64, f64)> 
     }
 
     let span = eff_max - eff_min;
-    let mut h = vec![0.0_f64; bins];
-    for &v in values {
-        if v.is_finite() {
+    let bins_f = bins as f64;
+    let mut h_counts = vec![0u64; bins];
+    if span.is_finite() && span > 0.0 {
+        for &v in &finite {
             let clamped = v.clamp(eff_min, eff_max);
-            let idx =
-                (det_floor(((clamped - eff_min) / span) * (bins as f64)) as usize).min(bins - 1);
-            h[idx] += 1.0;
+            let idx = (det_floor(((clamped - eff_min) / span) * bins_f) as usize).min(bins - 1);
+            h_counts[idx] += 1;
+        }
+    } else {
+        let half_span = 0.5 * eff_max - 0.5 * eff_min;
+        if !half_span.is_finite() || half_span <= 0.0 {
+            return None;
+        }
+        let half_min = 0.5 * eff_min;
+        for &v in &finite {
+            let clamped = v.clamp(eff_min, eff_max);
+            let frac = ((0.5 * clamped - half_min) / half_span).clamp(0.0, 1.0);
+            let idx = (det_floor(frac * bins_f) as usize).min(bins - 1);
+            h_counts[idx] += 1;
         }
     }
     let inv = 1.0 / (count as f64);
-    for p in &mut h {
-        *p *= inv;
-    }
+    let h: Vec<f64> = h_counts.into_iter().map(|c| (c as f64) * inv).collect();
     Some((h, eff_min, eff_max))
 }
 
 #[inline]
+fn bin_pos_to_value(bin_pos: f64, bins: usize, min_v: f64, max_v: f64) -> f64 {
+    let span = max_v - min_v;
+    if span.is_finite() {
+        min_v + (bin_pos + 0.5) * span / (bins as f64)
+    } else {
+        let t = ((bin_pos + 0.5) / (bins as f64)).clamp(0.0, 1.0);
+        min_v * (1.0 - t) + max_v * t
+    }
+}
+
+#[inline]
 fn bin_to_value(bin: usize, bins: usize, min_v: f64, max_v: f64) -> f64 {
-    min_v + ((bin as f64) + 0.5) * (max_v - min_v) / (bins as f64)
+    bin_pos_to_value(bin as f64, bins, min_v, max_v)
 }
 
 /// Otsu (1979) maximum between-class variance threshold.
@@ -2005,7 +2557,7 @@ pub fn threshold_otsu(values: &[f64]) -> EngineResult<f64> {
         }
     }
     let mid_bin = 0.5 * ((first_best + last_best) as f64);
-    Ok(min_v + (mid_bin + 0.5) * (max_v - min_v) / (BINS as f64))
+    Ok(bin_pos_to_value(mid_bin, BINS, min_v, max_v))
 }
 
 /// Yen (1995) maximum entropic correlation threshold.
@@ -2050,7 +2602,7 @@ pub fn threshold_yen(values: &[f64]) -> EngineResult<f64> {
         }
     }
     let mid_bin = 0.5 * ((first_best + last_best) as f64);
-    Ok(min_v + (mid_bin + 0.5) * (max_v - min_v) / (BINS as f64))
+    Ok(bin_pos_to_value(mid_bin, BINS, min_v, max_v))
 }
 
 /// Zack (1977) Triangle threshold (ideal for sparse fluorescence / puncta).
@@ -2250,7 +2802,7 @@ pub fn euclidean_distance_transform_2d(mask: &[bool], width: usize, height: usiz
 }
 
 /// Morphological geodesic reconstruction by dilation of `marker <= mask` (8-connected)
-/// via iterative forward/backward raster scans until exact convergence.
+/// via Vincent (1993) hybrid raster + FIFO queue propagation until exact convergence.
 pub fn morphological_reconstruction_dilation(
     marker: &[f64],
     mask: &[f64],
@@ -2265,61 +2817,147 @@ pub fn morphological_reconstruction_dilation(
     if width == 0 || height == 0 {
         return rec;
     }
+    let n = width * height;
+    let mut min_m = f64::INFINITY;
+    let mut max_m = f64::NEG_INFINITY;
+    for &mv in mask {
+        if mv.is_finite() {
+            if mv < min_m {
+                min_m = mv;
+            }
+            if mv > max_m {
+                max_m = mv;
+            }
+        }
+    }
+    let span = if min_m.is_finite() && max_m.is_finite() {
+        let s = max_m - min_m;
+        if s.is_finite() {
+            s.max(0.0)
+        } else {
+            (0.5 * max_m - 0.5 * min_m).max(0.0)
+        }
+    } else {
+        0.0
+    };
+    let eps = if span > 0.0 {
+        (span * 1e-12).max(f64::MIN_POSITIVE)
+    } else {
+        1e-12
+    };
 
-    for _iter in 0..512 {
-        let mut changed = false;
-        // Forward raster scan
-        for y in 0..height {
-            for x in 0..width {
-                let idx = y * width + x;
-                let mut m = rec[idx];
+    // Pass 1: forward raster scan over N+ (W, NW, N, NE)
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let idx = row + x;
+            let mut m = rec[idx];
+            if x > 0 {
+                m = m.max(rec[idx - 1]);
+            }
+            if y > 0 {
+                let up = idx - width;
+                m = m.max(rec[up]);
                 if x > 0 {
-                    m = m.max(rec[idx - 1]);
+                    m = m.max(rec[up - 1]);
                 }
-                if y > 0 {
-                    let up = idx - width;
-                    m = m.max(rec[up]);
-                    if x > 0 {
-                        m = m.max(rec[up - 1]);
-                    }
-                    if x + 1 < width {
-                        m = m.max(rec[up + 1]);
-                    }
-                }
-                let nv = m.min(mask[idx]);
-                if nv > rec[idx] + 1e-12 {
-                    rec[idx] = nv;
-                    changed = true;
-                }
-            }
-        }
-        // Backward raster scan
-        for y in (0..height).rev() {
-            for x in (0..width).rev() {
-                let idx = y * width + x;
-                let mut m = rec[idx];
                 if x + 1 < width {
-                    m = m.max(rec[idx + 1]);
-                }
-                if y + 1 < height {
-                    let dn = idx + width;
-                    m = m.max(rec[dn]);
-                    if x > 0 {
-                        m = m.max(rec[dn - 1]);
-                    }
-                    if x + 1 < width {
-                        m = m.max(rec[dn + 1]);
-                    }
-                }
-                let nv = m.min(mask[idx]);
-                if nv > rec[idx] + 1e-12 {
-                    rec[idx] = nv;
-                    changed = true;
+                    m = m.max(rec[up + 1]);
                 }
             }
+            let nv = m.min(mask[idx]);
+            if nv > rec[idx] {
+                rec[idx] = nv;
+            }
         }
-        if !changed {
+    }
+
+    // Pass 2: backward raster scan over N- (E, SW, S, SE) + seed FIFO queue
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut in_queue = vec![false; n];
+    for y in (0..height).rev() {
+        let row = y * width;
+        for x in (0..width).rev() {
+            let idx = row + x;
+            let mut m = rec[idx];
+            if x + 1 < width {
+                m = m.max(rec[idx + 1]);
+            }
+            if y + 1 < height {
+                let dn = idx + width;
+                m = m.max(rec[dn]);
+                if x > 0 {
+                    m = m.max(rec[dn - 1]);
+                }
+                if x + 1 < width {
+                    m = m.max(rec[dn + 1]);
+                }
+            }
+            let nv = m.min(mask[idx]);
+            if nv > rec[idx] {
+                rec[idx] = nv;
+            }
+
+            let cur = rec[idx];
+            let mut needs_prop = false;
+            if x + 1 < width {
+                let q = idx + 1;
+                if rec[q] + eps < cur && rec[q] + eps < mask[q] {
+                    needs_prop = true;
+                }
+            }
+            if !needs_prop && y + 1 < height {
+                let dn = idx + width;
+                let center_needs = rec[dn] + eps < cur && rec[dn] + eps < mask[dn];
+                let left_needs =
+                    x > 0 && rec[dn - 1] + eps < cur && rec[dn - 1] + eps < mask[dn - 1];
+                let right_needs =
+                    x + 1 < width && rec[dn + 1] + eps < cur && rec[dn + 1] + eps < mask[dn + 1];
+                if center_needs || left_needs || right_needs {
+                    needs_prop = true;
+                }
+            }
+            if needs_prop && !in_queue[idx] {
+                in_queue[idx] = true;
+                queue.push_back(idx);
+            }
+        }
+    }
+
+    // Pass 3: exact 8-connected FIFO propagation
+    let max_pops = n.saturating_mul(64);
+    let mut pops = 0usize;
+    while let Some(p) = queue.pop_front() {
+        in_queue[p] = false;
+        pops += 1;
+        if pops > max_pops {
             break;
+        }
+        let rp = rec[p];
+        let px = p % width;
+        let py = p / width;
+        let y0 = py.saturating_sub(1);
+        let y1 = (py + 1).min(height - 1);
+        let x0 = px.saturating_sub(1);
+        let x1 = (px + 1).min(width - 1);
+        for ny in y0..=y1 {
+            let nrow = ny * width;
+            for nx in x0..=x1 {
+                let q = nrow + nx;
+                if q == p {
+                    continue;
+                }
+                if rec[q] + eps < rp && rec[q] + eps < mask[q] {
+                    let nv = rp.min(mask[q]);
+                    if nv > rec[q] + eps {
+                        rec[q] = nv;
+                        if !in_queue[q] {
+                            in_queue[q] = true;
+                            queue.push_back(q);
+                        }
+                    }
+                }
+            }
         }
     }
     rec
@@ -2340,6 +2978,7 @@ pub fn h_maxima_2d(image: &[f64], width: usize, height: usize, h: f64) -> Vec<bo
     let mut is_hmax = vec![false; n];
     let mut queue = VecDeque::new();
     let mut comp = Vec::new();
+    let plateau_tol = (h * 1e-6).max(f64::MIN_POSITIVE);
 
     for idx in 0..n {
         if visited[idx] {
@@ -2371,9 +3010,9 @@ pub fn h_maxima_2d(image: &[f64], width: usize, height: usize, h: f64) -> Vec<bo
                     }
                     let nidx = (ny as usize) * width + (nx as usize);
                     let nv = recon[nidx];
-                    if nv > val + 1e-9 {
+                    if nv > val + plateau_tol {
                         higher_neighbor = true;
-                    } else if nv < val - 1e-9 {
+                    } else if nv < val - plateau_tol {
                         lower_neighbor = true;
                     } else if !visited[nidx] {
                         visited[nidx] = true;
@@ -2541,57 +3180,233 @@ impl Default for NucleiWatershedParams {
     }
 }
 
+#[inline]
+fn quantile_from_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let pos = (p / 100.0).clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
+    let lo = det_floor(pos) as usize;
+    let hi = det_ceil(pos) as usize;
+    let frac = pos - (lo as f64);
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+/// Scale-equivariant background noise sigma estimate from a sorted intensity slice.
+/// Guards against integer quantization collapse (`p10 == p25 == p50`) using the observed
+/// quantization step above `p50` (100% invariant under positive linear rescaling, including
+/// float32 `[0, 1]` vs uint8 `[0, 255]` and uint16 `[0, 65535]`).
+fn robust_bg_sigma_from_sorted(sorted: &[f64], total_span: f64) -> f64 {
+    let p10 = quantile_from_sorted(sorted, 10.0);
+    let p25 = quantile_from_sorted(sorted, 25.0);
+    let p50 = quantile_from_sorted(sorted, 50.0);
+    let raw_s = (1.4826 * (p50 - p25).max(0.0)).max(0.78 * (p50 - p10).max(0.0));
+    let span_safe = if total_span.is_finite() && total_span > 0.0 {
+        total_span
+    } else {
+        1.0
+    };
+    if raw_s > 1e-9 * span_safe {
+        return raw_s;
+    }
+    // Quantization collapse: recover the exact quantization quantum above `p50`.
+    let tol = 1e-9 * span_safe;
+    let next_idx = sorted.partition_point(|&v| v <= p50 + tol);
+    let q_step = if next_idx < sorted.len() {
+        (sorted[next_idx] - p50).max(0.0)
+    } else {
+        0.0
+    };
+    q_step.min(0.02 * span_safe).max(1e-3 * span_safe)
+}
+
+/// Detect pure background / blank fluorescence fields (symmetric camera noise or smooth
+/// flat-field shading with no biological signal) while never rejecting confluent (`> 50%` fg)
+/// bimodal fluorescence fields. 100% invariant to positive affine intensity rescaling.
+fn is_blank_fluorescence_field(sorted: &[f64]) -> bool {
+    if sorted.len() < 64 {
+        return false;
+    }
+    let gmin = sorted[0];
+    let gmax = sorted[sorted.len() - 1];
+    if gmax <= gmin {
+        return true;
+    }
+    let total_span = gmax - gmin;
+    if !total_span.is_finite() || total_span <= 0.0 {
+        return false;
+    }
+
+    // 1. Compute scale-invariant Otsu separability (eta = sigma_b^2 / sigma_t^2) and
+    //    bimodality metrics over [p0.1, p99.9] so confluent (> 50% fg) bimodal fields
+    //    are never falsely rejected as blank even when p50 sits inside foreground.
+    let lo_h = quantile_from_sorted(sorted, 0.1);
+    let hi_h = quantile_from_sorted(sorted, 99.9);
+    let (h_min, h_max) = if hi_h > lo_h {
+        (lo_h, hi_h)
+    } else {
+        (gmin, gmax)
+    };
+    const BINS: usize = 256;
+    let mut hist = [0u64; BINS];
+    let h_span = h_max - h_min;
+    let inv_h_span = (BINS as f64) / h_span;
+    for &v in sorted {
+        let clamped = v.clamp(h_min, h_max);
+        let idx = (det_floor((clamped - h_min) * inv_h_span) as usize).min(BINS - 1);
+        hist[idx] += 1;
+    }
+    let inv_n = 1.0 / (sorted.len() as f64);
+    let mut p = [0.0_f64; BINS];
+    let mut total_mean = 0.0_f64;
+    for i in 0..BINS {
+        p[i] = (hist[i] as f64) * inv_n;
+        total_mean += (i as f64) * p[i];
+    }
+    let mut total_var = 0.0_f64;
+    for (i, &pi) in p.iter().enumerate() {
+        let d = (i as f64) - total_mean;
+        total_var += pi * d * d;
+    }
+    let mut w0 = 0.0_f64;
+    let mut mu0_num = 0.0_f64;
+    let mut best_sb2 = -1.0_f64;
+    let mut best_bin = 0usize;
+    for (t, &pt) in p.iter().enumerate().take(BINS - 1) {
+        w0 += pt;
+        mu0_num += (t as f64) * pt;
+        let w1 = 1.0 - w0;
+        if w0 <= 1e-12 || w1 <= 1e-12 {
+            continue;
+        }
+        let mu0 = mu0_num / w0;
+        let mu1 = (total_mean - mu0_num) / w1;
+        let sb2 = w0 * w1 * (mu0 - mu1) * (mu0 - mu1);
+        if sb2 > best_sb2 {
+            best_sb2 = sb2;
+            best_bin = t;
+        }
+    }
+    let eta = if total_var > 1e-15 && best_sb2 > 0.0 {
+        (best_sb2 / total_var).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    // Any Gaussian noise has eta = 2/pi (~0.637) and Uniform shading has eta = 0.750;
+    // strongly separated bimodal / confluent fluorescence fields exceed eta >= 0.76.
+    if eta >= 0.76 {
+        return false;
+    }
+
+    // Check lower-mode vs upper-mode separation around the Otsu split (handles confluent
+    // >50% fg fields even under heavy noise where p50 sits in foreground).
+    let t_otsu = h_min + ((best_bin as f64) + 0.5) * h_span / (BINS as f64);
+    let split = sorted.partition_point(|&v| v <= t_otsu);
+    if split >= 32 && sorted.len().saturating_sub(split) >= 32 {
+        let c0 = &sorted[..split];
+        let c1 = &sorted[split..];
+        let m0 = c0.iter().sum::<f64>() / (c0.len() as f64);
+        let m1 = c1.iter().sum::<f64>() / (c1.len() as f64);
+        let v0 = c0.iter().map(|&x| (x - m0) * (x - m0)).sum::<f64>() / (c0.len() as f64);
+        let v1 = c1.iter().map(|&x| (x - m1) * (x - m1)).sum::<f64>() / (c1.len() as f64);
+        let ashman_d =
+            det_sqrt(2.0) * det_fabs(m1 - m0) / det_sqrt(v0 + v1 + 1e-18 * total_span * total_span);
+        if ashman_d >= 3.6 {
+            return false;
+        }
+        let c0_med = quantile_from_sorted(c0, 50.0);
+        let c0_sig = robust_bg_sigma_from_sorted(c0, total_span);
+        let c1_med = quantile_from_sorted(c1, 50.0);
+        if (c1_med - c0_med) / c0_sig >= 5.0 {
+            return false;
+        }
+        // Check 32-bin histogram valley (bimodality dip) around Otsu split
+        let mut h32 = [0.0_f64; 32];
+        for (i, &pi) in p.iter().enumerate() {
+            h32[i / 8] += pi;
+        }
+        let ob32 = (best_bin / 8).clamp(1, 30);
+        let left_pk = h32[..=ob32].iter().copied().fold(0.0_f64, f64::max);
+        let right_pk = h32[ob32..].iter().copied().fold(0.0_f64, f64::max);
+        let valley = h32[ob32.saturating_sub(1)..=(ob32 + 1).min(31)]
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let min_pk = left_pk.min(right_pk);
+        if min_pk > 1e-9 && (valley / min_pk) < 0.35 && eta >= 0.65 && ashman_d >= 3.1 {
+            return false;
+        }
+    }
+
+    // 2. Unimodal blank-well tail check (scale-invariant): rejects pure camera noise / smooth
+    //    vignetting domes (e.g. BBBC039 empty wells IXMtest_F13_s7, L01_s2, L10_s6).
+    let p10 = quantile_from_sorted(sorted, 10.0);
+    let p50 = quantile_from_sorted(sorted, 50.0);
+    let p999 = quantile_from_sorted(sorted, 99.9);
+    let lower_sigma = robust_bg_sigma_from_sorted(sorted, total_span);
+    let upper_asym = (p999 - p50) / (p50 - p10).max(1e-6 * total_span);
+    let snr_999 = (p999 - p50) / lower_sigma;
+    let snr_max = (gmax - p50) / lower_sigma;
+    snr_999 < 4.5 && upper_asym < 2.2 && snr_max < 8.0
+}
+
+/// Compute a sparse-safe upper clamp for hyper-bright fluorescence debris outliers
+/// (`< 1%` saturated dust specks/blobs) without clipping genuine sparse nuclei (`1–7` cells).
+fn compute_safe_debris_cap(sorted: &[f64]) -> Option<f64> {
+    if sorted.len() < 16 {
+        return None;
+    }
+    let min_val = sorted[0];
+    let max_val = sorted[sorted.len() - 1];
+    let total_span = max_val - min_val;
+    if !total_span.is_finite() || total_span <= 0.0 {
+        return None;
+    }
+    let p50 = quantile_from_sorted(sorted, 50.0);
+    let p95 = quantile_from_sorted(sorted, 95.0);
+    let p98 = quantile_from_sorted(sorted, 98.0);
+    let p99 = quantile_from_sorted(sorted, 99.0);
+    let p995 = quantile_from_sorted(sorted, 99.5);
+
+    let bg_sigma = robust_bg_sigma_from_sorted(sorted, total_span);
+    let signal_floor = (5.0 * bg_sigma).max(1e-6 * total_span);
+    let d95 = p95 - p50;
+    let d98 = p98 - p50;
+    let d99 = p99 - p50;
+    let d995 = p995 - p50;
+    let dmax = max_val - p50;
+
+    let mut cap: Option<f64> = None;
+    // Sparse (< 0.5%) hyper-bright speck: require p98 is already genuine foreground.
+    if d98 > signal_floor
+        && d995 > signal_floor
+        && dmax > 1.5 * d995
+        && (max_val - p995) > 6.0 * bg_sigma
+    {
+        cap = Some(p995);
+    }
+    // Larger (0.5%–1.0%) saturated debris blob: require p95 and p99 are genuine foreground.
+    if d95 > signal_floor && d99 > signal_floor && d995 > 1.5 * d99 {
+        cap = Some(match cap {
+            Some(c) => c.min(p99),
+            None => p99,
+        });
+    }
+    cap
+}
+
 /// Compute an auto-threshold guarded against extreme sparse bright debris outliers
 /// (e.g., hyper-bright fluorescence dust specks occupying `< 1%` of pixels).
 ///
 /// Never mutates `image`; only allocates a temporary clamped copy for threshold
-/// estimation when an extreme upper-tail spike is detected above genuine foreground:
-/// 1. Sparse `< 0.5%` bright speck: `p99.5` is already signal (`d995 > max(4 * bg_sigma, 1e-6)`)
-///    and `max` exceeds `1.5x` the `p99.5` contrast above `p50` -> clamp copy at `p99.5`.
-/// 2. Saturated `0.5%–1.0%` debris blob: `p95` is already signal (`d95 > max(4 * bg_sigma, 1e-6)`)
-///    and `p99.5` contrast jumps `> 1.5x` above `p99` contrast -> clamp copy at `p99`.
+/// estimation when an extreme upper-tail spike is detected above genuine foreground.
 fn robust_auto_threshold(image: &[f64], method: ThresholdMethod) -> EngineResult<f64> {
     let mut sorted: Vec<f64> = image.iter().copied().filter(|v| v.is_finite()).collect();
     if sorted.len() < 16 {
         return auto_threshold(image, method);
     }
     sorted.sort_by(|a, b| a.total_cmp(b));
-    let quantile = |p: f64| -> f64 {
-        let pos = (p / 100.0) * ((sorted.len() - 1) as f64);
-        let lo = det_floor(pos) as usize;
-        let hi = det_ceil(pos) as usize;
-        let frac = pos - (lo as f64);
-        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-    };
-
-    let p25 = quantile(25.0);
-    let p50 = quantile(50.0);
-    let p95 = quantile(95.0);
-    let p99 = quantile(99.0);
-    let p995 = quantile(99.5);
-    let max_val = sorted[sorted.len() - 1];
-
-    // Estimate background noise scale solely from the lower half so high cell
-    // confluency never inflates `bg_sigma`.
-    let bg_sigma = 1.4826 * (p50 - p25).max(0.0);
-    let signal_floor = (4.0 * bg_sigma).max(1e-6);
-    let d95 = p95 - p50;
-    let d99 = p99 - p50;
-    let d995 = p995 - p50;
-    let dmax = max_val - p50;
-
-    let mut cap: Option<f64> = None;
-    if d995 > signal_floor && dmax > 1.5 * d995 && (max_val - p995) > 6.0 * bg_sigma {
-        cap = Some(p995);
-    }
-    if d95 > signal_floor && d99 > 0.0 && d995 > 1.5 * d99 {
-        cap = Some(match cap {
-            Some(c) => c.min(p99),
-            None => p99,
-        });
-    }
-
-    match cap {
+    match compute_safe_debris_cap(&sorted) {
         Some(hi) => {
             let clamped: Vec<f64> = image
                 .iter()
@@ -2601,6 +3416,380 @@ fn robust_auto_threshold(image: &[f64], method: ThresholdMethod) -> EngineResult
         }
         None => auto_threshold(image, method),
     }
+}
+
+/// Exact `O(W * H)` separable 2D rectangular sliding-window minimum or maximum (`2*rad+1` square).
+fn sliding_extrema_2d(
+    src: &[f64],
+    width: usize,
+    height: usize,
+    rad: usize,
+    is_max: bool,
+) -> Vec<f64> {
+    let n = width * height;
+    if n == 0 || rad == 0 {
+        return src.to_vec();
+    }
+    let mut tmp = vec![0.0_f64; n];
+    let mut dq: VecDeque<usize> = VecDeque::with_capacity(2 * rad + 2);
+
+    for y in 0..height {
+        let row = y * width;
+        dq.clear();
+        let init_end = rad.min(width - 1);
+        for x in 0..=init_end {
+            let v = src[row + x];
+            while let Some(&back) = dq.back() {
+                let b = src[row + back];
+                if (is_max && b <= v) || (!is_max && b >= v) {
+                    dq.pop_back();
+                } else {
+                    break;
+                }
+            }
+            dq.push_back(x);
+        }
+        for x in 0..width {
+            let add_x = x + rad;
+            if add_x > init_end && add_x < width {
+                let v = src[row + add_x];
+                while let Some(&back) = dq.back() {
+                    let b = src[row + back];
+                    if (is_max && b <= v) || (!is_max && b >= v) {
+                        dq.pop_back();
+                    } else {
+                        break;
+                    }
+                }
+                dq.push_back(add_x);
+            }
+            let min_x = x.saturating_sub(rad);
+            while let Some(&front) = dq.front() {
+                if front < min_x {
+                    dq.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if let Some(&front) = dq.front() {
+                tmp[row + x] = src[row + front];
+            }
+        }
+    }
+
+    let mut out = vec![0.0_f64; n];
+    for x in 0..width {
+        dq.clear();
+        let init_end = rad.min(height - 1);
+        for y in 0..=init_end {
+            let v = tmp[y * width + x];
+            while let Some(&back) = dq.back() {
+                let b = tmp[back * width + x];
+                if (is_max && b <= v) || (!is_max && b >= v) {
+                    dq.pop_back();
+                } else {
+                    break;
+                }
+            }
+            dq.push_back(y);
+        }
+        for y in 0..height {
+            let add_y = y + rad;
+            if add_y > init_end && add_y < height {
+                let v = tmp[add_y * width + x];
+                while let Some(&back) = dq.back() {
+                    let b = tmp[back * width + x];
+                    if (is_max && b <= v) || (!is_max && b >= v) {
+                        dq.pop_back();
+                    } else {
+                        break;
+                    }
+                }
+                dq.push_back(add_y);
+            }
+            let min_y = y.saturating_sub(rad);
+            while let Some(&front) = dq.front() {
+                if front < min_y {
+                    dq.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if let Some(&front) = dq.front() {
+                out[y * width + x] = tmp[front * width + x];
+            }
+        }
+    }
+    out
+}
+
+/// Detect strong spatial background non-uniformity (e.g. uneven illumination or cytoplasmic
+/// autofluorescence halos) on a 6×6 tile grid and flatten via fast 2×-downsampled `O(W * H)`
+/// morphological white top-hat. Leaves uniform-background images untouched.
+fn maybe_flatten_uneven_background(
+    image: &[f64],
+    width: usize,
+    height: usize,
+    sorted_full: &[f64],
+) -> Option<Vec<f64>> {
+    if width < 64 || height < 64 || sorted_full.len() < 64 {
+        return None;
+    }
+    let total_span = sorted_full[sorted_full.len() - 1] - sorted_full[0];
+    if !total_span.is_finite() || total_span <= 0.0 {
+        return None;
+    }
+    let p10 = quantile_from_sorted(sorted_full, 10.0);
+    let p99 = quantile_from_sorted(sorted_full, 99.0);
+    let dyn_span = (p99 - p10).max(1e-6 * total_span);
+
+    let gh = (height / 6).max(1);
+    let gw = (width / 6).max(1);
+    let mut tile_min = f64::INFINITY;
+    let mut tile_max = f64::NEG_INFINITY;
+    let mut patch = Vec::with_capacity(gh * gw);
+    for ty in 0..6 {
+        let y0 = ty * gh;
+        let y1 = ((ty + 1) * gh).min(height);
+        for tx in 0..6 {
+            let x0 = tx * gw;
+            let x1 = ((tx + 1) * gw).min(width);
+            patch.clear();
+            for y in y0..y1 {
+                let row = y * width;
+                for x in x0..x1 {
+                    let v = image[row + x];
+                    if v.is_finite() {
+                        patch.push(v);
+                    }
+                }
+            }
+            if !patch.is_empty() {
+                patch.sort_by(|a, b| a.total_cmp(b));
+                let tp15 = quantile_from_sorted(&patch, 15.0);
+                if tp15 < tile_min {
+                    tile_min = tp15;
+                }
+                if tp15 > tile_max {
+                    tile_max = tp15;
+                }
+            }
+        }
+    }
+    if !tile_min.is_finite() || !tile_max.is_finite() {
+        return None;
+    }
+    let bg_nu = (tile_max - tile_min) / dyn_span;
+    if bg_nu < 0.22 {
+        return None;
+    }
+
+    // 2× downsampled separable grey opening (radius = 10 -> 20 px full-res) + smooth Gaussian.
+    // Non-finite pixels are seeded with +INFINITY prior to erosion (minimum filter) so they
+    // never carve a 0.0 trough / bright subtraction halo into the estimated background.
+    let sw = width.div_ceil(2);
+    let sh = height.div_ceil(2);
+    let mut small = vec![0.0_f64; sw * sh];
+    for sy in 0..sh {
+        let y = (sy * 2).min(height - 1);
+        for sx in 0..sw {
+            let x = (sx * 2).min(width - 1);
+            let v = image[y * width + x];
+            small[sy * sw + sx] = if v.is_finite() { v } else { f64::INFINITY };
+        }
+    }
+    let rad = 10usize.min(sw.min(sh) / 3).max(4);
+    let mut eroded = sliding_extrema_2d(&small, sw, sh, rad, false);
+    for v in &mut eroded {
+        if !v.is_finite() {
+            *v = p10;
+        }
+    }
+    let opened = sliding_extrema_2d(&eroded, sw, sh, rad, true);
+    let k_bg = gaussian_kernel_1d((rad as f64) * 0.5);
+    let bg_s = convolve_separable_2d(&opened, sw, sh, &k_bg, &k_bg);
+
+    // Bilinear upsample back to (width, height) and subtract
+    let scale_x = if width > 1 {
+        ((sw - 1) as f64) / ((width - 1) as f64)
+    } else {
+        0.0
+    };
+    let scale_y = if height > 1 {
+        ((sh - 1) as f64) / ((height - 1) as f64)
+    } else {
+        0.0
+    };
+    let mut out = vec![0.0_f64; width * height];
+    for y in 0..height {
+        let fy = (y as f64) * scale_y;
+        let y0 = (det_floor(fy) as usize).min(sh - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = fy - (y0 as f64);
+        let row_out = y * width;
+        let row0 = y0 * sw;
+        let row1 = y1 * sw;
+        for x in 0..width {
+            let fx = (x as f64) * scale_x;
+            let x0 = (det_floor(fx) as usize).min(sw - 1);
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = fx - (x0 as f64);
+            let bg_val = (bg_s[row0 + x0] * (1.0 - wx) + bg_s[row0 + x1] * wx) * (1.0 - wy)
+                + (bg_s[row1 + x0] * (1.0 - wx) + bg_s[row1 + x1] * wx) * wy;
+            let raw = image[row_out + x];
+            out[row_out + x] = if raw.is_finite() {
+                (raw - bg_val).max(0.0)
+            } else {
+                f64::NAN
+            };
+        }
+    }
+    Some(out)
+}
+
+/// Fast 512-bin histogram-accelerated Li minimum cross-entropy threshold with an explicit
+/// positive pedestal offset `pedestal` above `base` (stabilizes zero-pedestal 8-bit images).
+fn threshold_li_with_pedestal(values: &[f64], base: f64, pedestal: f64) -> Option<f64> {
+    const BINS: usize = 512;
+    let mut max_s = 0.0_f64;
+    let mut count = 0usize;
+    for &v in values {
+        if v.is_finite() {
+            let s = (v - base).max(0.0);
+            if s > max_s {
+                max_s = s;
+            }
+            count += 1;
+        }
+    }
+    if count == 0 || max_s <= 0.0 {
+        return None;
+    }
+    let mut hist = [0.0_f64; BINS];
+    let inv_span = (BINS as f64) / max_s;
+    let mut total_sum = 0.0;
+    for &v in values {
+        if v.is_finite() {
+            let s = (v - base).max(0.0);
+            let idx = (det_floor(s * inv_span) as usize).min(BINS - 1);
+            hist[idx] += 1.0;
+            total_sum += s + pedestal;
+        }
+    }
+    let bin_w = max_s / (BINS as f64);
+    let mut centers = [0.0_f64; BINS];
+    for (i, c) in centers.iter_mut().enumerate() {
+        *c = pedestal + ((i as f64) + 0.5) * bin_w;
+    }
+
+    let mut t = total_sum / (count as f64);
+    let tol = 1e-4 * max_s;
+    let min_sep = (1e-12 * max_s).max(1e-15);
+    for _ in 0..100 {
+        let mut s_bg = 0.0;
+        let mut n_bg = 0.0;
+        let mut s_fg = 0.0;
+        let mut n_fg = 0.0;
+        for i in 0..BINS {
+            let c = hist[i];
+            if c == 0.0 {
+                continue;
+            }
+            let x = centers[i];
+            if x <= t {
+                s_bg += c * x;
+                n_bg += c;
+            } else {
+                s_fg += c * x;
+                n_fg += c;
+            }
+        }
+        if n_bg <= 0.0 || n_fg <= 0.0 {
+            break;
+        }
+        let mu_bg = s_bg / n_bg;
+        let mu_fg = s_fg / n_fg;
+        if mu_fg <= mu_bg + min_sep {
+            break;
+        }
+        let next_t = (mu_fg - mu_bg) / (det_ln(mu_fg) - det_ln(mu_bg));
+        if det_fabs(next_t - t) <= tol {
+            t = next_t;
+            break;
+        }
+        t = next_t;
+    }
+    Some(base + (t - pedestal))
+}
+
+/// 4-connected interior binary hole-filling via border flood-fill (`O(W * H)`).
+fn fill_holes_2d(mask: &[bool], width: usize, height: usize) -> Vec<bool> {
+    let n = width * height;
+    if width < 3 || height < 3 || mask.len() != n {
+        return mask.to_vec();
+    }
+    let mut outside = vec![false; n];
+    let mut queue = VecDeque::new();
+
+    for x in 0..width {
+        let top = x;
+        if !mask[top] && !outside[top] {
+            outside[top] = true;
+            queue.push_back(top);
+        }
+        let bot = (height - 1) * width + x;
+        if !mask[bot] && !outside[bot] {
+            outside[bot] = true;
+            queue.push_back(bot);
+        }
+    }
+    for y in 1..height.saturating_sub(1) {
+        let left = y * width;
+        if !mask[left] && !outside[left] {
+            outside[left] = true;
+            queue.push_back(left);
+        }
+        let right = left + width - 1;
+        if !mask[right] && !outside[right] {
+            outside[right] = true;
+            queue.push_back(right);
+        }
+    }
+
+    while let Some(cur) = queue.pop_front() {
+        let cx = cur % width;
+        let cy = cur / width;
+        if cx > 0 {
+            let ni = cur - 1;
+            if !mask[ni] && !outside[ni] {
+                outside[ni] = true;
+                queue.push_back(ni);
+            }
+        }
+        if cx + 1 < width {
+            let ni = cur + 1;
+            if !mask[ni] && !outside[ni] {
+                outside[ni] = true;
+                queue.push_back(ni);
+            }
+        }
+        if cy > 0 {
+            let ni = cur - width;
+            if !mask[ni] && !outside[ni] {
+                outside[ni] = true;
+                queue.push_back(ni);
+            }
+        }
+        if cy + 1 < height {
+            let ni = cur + width;
+            if !mask[ni] && !outside[ni] {
+                outside[ni] = true;
+                queue.push_back(ni);
+            }
+        }
+    }
+
+    (0..n).map(|i| mask[i] || !outside[i]).collect()
 }
 
 /// Output of 8-connected magic-wand flood-fill region growing with Moore-neighbor outer contour.
@@ -2769,35 +3958,669 @@ pub fn magic_wand_flood_fill(
     })
 }
 
+/// Exact continuous unit-square pixel convex-hull solidity (`area_px / hull_area` in `(0, 1]`)
+/// via Andrew's monotone chain on row extremes (pure `i64` arithmetic, O(h log h), 0-bit drift).
+fn pixel_hull_solidity_2d(mask: &[bool], width: usize, height: usize) -> f64 {
+    let mut area: usize = 0;
+    let mut pts: Vec<(i64, i64)> = Vec::with_capacity(height * 4);
+    for y in 0..height {
+        let row = y * width;
+        let mut first = usize::MAX;
+        let mut last = 0usize;
+        for x in 0..width {
+            if mask[row + x] {
+                area += 1;
+                if first == usize::MAX {
+                    first = x;
+                }
+                last = x;
+            }
+        }
+        if first != usize::MAX {
+            let x0 = first as i64;
+            let x1 = (last + 1) as i64;
+            let y0 = y as i64;
+            let y1 = y0 + 1;
+            pts.push((x0, y0));
+            pts.push((x0, y1));
+            pts.push((x1, y0));
+            pts.push((x1, y1));
+        }
+    }
+    if area < 4 {
+        return 1.0;
+    }
+    pts.sort_unstable();
+    pts.dedup();
+    if pts.len() < 3 {
+        return 1.0;
+    }
+
+    #[inline]
+    fn cross_i64(o: (i64, i64), a: (i64, i64), b: (i64, i64)) -> i64 {
+        (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+    }
+
+    let mut lower: Vec<(i64, i64)> = Vec::with_capacity(pts.len());
+    for &p in &pts {
+        while lower.len() >= 2 && cross_i64(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0
+        {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper: Vec<(i64, i64)> = Vec::with_capacity(pts.len());
+    for &p in pts.iter().rev() {
+        while upper.len() >= 2 && cross_i64(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0
+        {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend_from_slice(&upper);
+    let nh = lower.len();
+    if nh < 3 {
+        return 1.0;
+    }
+    let mut area2: i64 = 0;
+    for i in 0..nh {
+        let p1 = lower[i];
+        let p2 = lower[(i + 1) % nh];
+        area2 += p1.0 * p2.1 - p2.0 * p1.1;
+    }
+    let hull_area = 0.5 * (area2.unsigned_abs() as f64);
+    ((area as f64) / hull_area.max(1.0)).min(1.0)
+}
+
 /// Complete H-maxima distance-transform watershed nuclear segmentation returning `(labels, object_count)`.
+///
+/// When called with default automatic parameters (`manual_threshold: None`, `ThresholdMethod::Otsu`,
+/// `h_maxima_h == 1.5`, `edt_smooth_sigma == 1.0`), activates adaptive fluorescence hardening:
+/// - Blank / background-only field rejection (avoids thresholding camera noise on empty wells)
+/// - Conditional 2×-downsampled morphological white top-hat when background varies strongly spatially
+/// - Sparse-safe hyper-bright debris capping + skewness-adaptive Otsu / pedestal-Li thresholding
+///   with background-flood protection
+/// - 4-connected interior hole filling + scale-adaptive EDT smoothing & H-maxima prominence
+///   with log-compressed intensity modulation and isolated-component peak fallback
+///
+/// Explicit `manual_threshold`, non-Otsu `threshold_method`, or custom `h_maxima_h` /
+/// `edt_smooth_sigma` values are strictly honored.
 pub fn segment_nuclei_watershed(
     image: &[f64],
     width: usize,
     height: usize,
     params: &NucleiWatershedParams,
 ) -> EngineResult<(Vec<u32>, u32)> {
-    if width == 0 || height == 0 || width.checked_mul(height) != Some(image.len()) {
+    let Some(n) = width.checked_mul(height) else {
+        return Err(EngineError::DimensionMismatch {
+            expected: format!("{}x{} (overflow)", width, height),
+            actual: image.len().to_string(),
+        });
+    };
+    if width == 0 || height == 0 || image.len() != n {
         return Err(EngineError::DimensionMismatch {
             expected: format!("{}x{}", width, height),
             actual: image.len().to_string(),
         });
     }
-    let thresh = match params.manual_threshold {
-        Some(t) => t,
-        None => robust_auto_threshold(image, params.threshold_method)?,
-    };
-    let mask: Vec<bool> = image.iter().map(|&v| v > thresh).collect();
-    let dist = euclidean_distance_transform_2d(&mask, width, height);
-    let dist_smooth = if params.edt_smooth_sigma > 0.1 {
-        let k = gaussian_kernel_1d(params.edt_smooth_sigma);
-        convolve_separable_2d(&dist, width, height, &k, &k)
+    if let Some(t) = params.manual_threshold {
+        if !t.is_finite() {
+            return Err(EngineError::InvalidInput(
+                "manual_threshold must be finite".into(),
+            ));
+        }
+    }
+    if !params.h_maxima_h.is_finite() || params.h_maxima_h < 0.0 {
+        return Err(EngineError::InvalidInput(
+            "h_maxima_h must be finite and >= 0".into(),
+        ));
+    }
+    if !params.edt_smooth_sigma.is_finite()
+        || params.edt_smooth_sigma < 0.0
+        || params.edt_smooth_sigma > 128.0
+    {
+        return Err(EngineError::InvalidInput(
+            "edt_smooth_sigma must be finite and in [0, 128]".into(),
+        ));
+    }
+
+    let default_params = NucleiWatershedParams::default();
+    let use_smart_auto_thresh =
+        params.manual_threshold.is_none() && params.threshold_method == ThresholdMethod::Otsu;
+    let use_adaptive_watershed = params.manual_threshold.is_none()
+        && det_fabs(params.h_maxima_h - default_params.h_maxima_h) < 1e-9
+        && det_fabs(params.edt_smooth_sigma - default_params.edt_smooth_sigma) < 1e-9;
+
+    let mut work_owned: Option<Vec<f64>> = None;
+    let mut work_cap_owned: Option<Vec<f64>> = None;
+
+    let thresh = if let Some(t) = params.manual_threshold {
+        t
+    } else if use_smart_auto_thresh {
+        let mut sorted_raw: Vec<f64> = image.iter().copied().filter(|v| v.is_finite()).collect();
+        if sorted_raw.is_empty() {
+            return Err(EngineError::EmptyData(
+                "cannot threshold empty or non-finite data".into(),
+            ));
+        }
+        sorted_raw.sort_by(|a, b| a.total_cmp(b));
+        if sorted_raw[0] >= sorted_raw[sorted_raw.len() - 1] {
+            return Err(EngineError::EmptyData(
+                "cannot threshold empty or constant data".into(),
+            ));
+        }
+        if is_blank_fluorescence_field(&sorted_raw) {
+            return Ok((vec![0u32; n], 0));
+        }
+
+        let bg_flat = if let Some(flat) =
+            maybe_flatten_uneven_background(image, width, height, &sorted_raw)
+        {
+            work_owned = Some(flat);
+            true
+        } else {
+            false
+        };
+        let work_slice: &[f64] = work_owned.as_deref().unwrap_or(image);
+
+        let mut sorted_work: Vec<f64> = if bg_flat {
+            let mut v: Vec<f64> = work_slice
+                .iter()
+                .copied()
+                .filter(|x| x.is_finite())
+                .collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            v
+        } else {
+            sorted_raw
+        };
+        if sorted_work.is_empty() || sorted_work[0] >= sorted_work[sorted_work.len() - 1] {
+            return Ok((vec![0u32; n], 0));
+        }
+
+        let cap = compute_safe_debris_cap(&sorted_work);
+        if let Some(hi) = cap {
+            work_cap_owned = Some(
+                work_slice
+                    .iter()
+                    .map(|&v| if v.is_finite() { v.min(hi) } else { v })
+                    .collect(),
+            );
+            for v in &mut sorted_work {
+                if *v > hi {
+                    *v = hi;
+                }
+            }
+        }
+        let work_cap_slice: &[f64] = work_cap_owned.as_deref().unwrap_or(work_slice);
+
+        let wmin = sorted_work[0];
+        let wmax = sorted_work[sorted_work.len() - 1];
+        let p10 = quantile_from_sorted(&sorted_work, 10.0);
+        let p50 = quantile_from_sorted(&sorted_work, 50.0);
+        let p99 = quantile_from_sorted(&sorted_work, 99.0);
+        let total_span = (wmax - wmin).max(1e-12);
+
+        let t_o = threshold_otsu(work_cap_slice)?;
+        let inv_n = 1.0 / (sorted_work.len() as f64);
+        let fg_o_cnt = sorted_work.partition_point(|&v| v <= t_o);
+
+        // Estimate background median & spread from the lower Otsu mode when sufficiently
+        // populated so dense/confluent nuclear fields (>25% fg) do not inflate `bg_sigma`.
+        let (bg_med, bg_sigma) = if fg_o_cnt >= 32 {
+            let bg_slice = &sorted_work[..fg_o_cnt];
+            (
+                quantile_from_sorted(bg_slice, 50.0),
+                robust_bg_sigma_from_sorted(bg_slice, total_span),
+            )
+        } else {
+            (p50, robust_bg_sigma_from_sorted(&sorted_work, total_span))
+        };
+
+        let span = (p99 - p10).max(0.5 * (wmax - p10)).max(1e-6 * total_span);
+        let ped = (0.15 * span).max(2.0 * bg_sigma);
+        let t_l = threshold_li_with_pedestal(work_cap_slice, p10, ped).unwrap_or(t_o);
+
+        let fg_l_cnt = sorted_work.partition_point(|&v| v <= t_l);
+        let fg_o_len = sorted_work.len().saturating_sub(fg_o_cnt);
+        let fg_o = (fg_o_len as f64) * inv_n;
+        let fg_l = (sorted_work.len().saturating_sub(fg_l_cnt) as f64) * inv_n;
+        let flood_ratio = fg_l / fg_o.max(1e-5);
+
+        // Genuine high-DR dim-nuclei rescue: when linear Otsu only captures bright mitotic
+        // nuclei while Li sits cleanly (> 6 sigma) above the lower-mode background median and
+        // recovers a realistic (2.5%..=55%) nuclear population without background flooding.
+        let clean_high_dr_rescue =
+            !bg_flat && t_l > bg_med + 6.0 * bg_sigma && (0.025..=0.55).contains(&fg_l);
+        let mut w_li = if (fg_o < 0.015 || flood_ratio > 3.0) && !clean_high_dr_rescue {
+            0.0
+        } else if clean_high_dr_rescue && (fg_o < 0.015 || flood_ratio > 2.5) {
+            1.0
+        } else {
+            let fg_slice = &sorted_work[fg_o_cnt..];
+            let mut w = if fg_slice.len() >= 32 {
+                let fg_p50 = quantile_from_sorted(fg_slice, 50.0);
+                let fg_p95 = quantile_from_sorted(fg_slice, 95.0);
+                let skew = (fg_p95 - t_o) / (fg_p50 - t_o).max(1e-6 * total_span);
+                ((skew - 1.3) / 1.5).clamp(0.60, 1.0)
+            } else {
+                0.60
+            };
+            if flood_ratio > 2.0 && !clean_high_dr_rescue {
+                w *= ((3.0 - flood_ratio) / 1.0).max(0.0);
+            }
+            if bg_flat {
+                w = w.min(0.40);
+            }
+            w
+        };
+        if !w_li.is_finite() {
+            w_li = 0.0;
+        }
+        w_li * t_l + (1.0 - w_li) * t_o
     } else {
-        dist
+        robust_auto_threshold(image, params.threshold_method)?
     };
-    let seeds_mask = h_maxima_2d(&dist_smooth, width, height, params.h_maxima_h);
-    let (markers, _) = connected_components_2d(&seeds_mask, width, height);
-    let neg_dist: Vec<f64> = dist_smooth.iter().map(|&d| -d).collect();
-    let raw_labels = watershed_2d(&neg_dist, &markers, &mask, width, height);
+
+    let work_slice: &[f64] = work_owned.as_deref().unwrap_or(image);
+    let raw_mask: Vec<bool> = work_slice
+        .iter()
+        .map(|&v| v.is_finite() && v > thresh)
+        .collect();
+    if !raw_mask.iter().any(|&m| m) {
+        return Ok((vec![0u32; n], 0));
+    }
+
+    let mask = if use_adaptive_watershed {
+        fill_holes_2d(&raw_mask, width, height)
+    } else {
+        raw_mask
+    };
+
+    let dist = euclidean_distance_transform_2d(&mask, width, height);
+
+    let mut adaptive_char_r = 0.0_f64;
+    let mut adaptive_ispan = 0.0_f64;
+    let mut adaptive_use_int = false;
+    let work_cap_slice: &[f64] = work_cap_owned.as_deref().unwrap_or(work_slice);
+
+    let (surface, h_eff) = if use_adaptive_watershed {
+        let mut dist_fg: Vec<f64> = (0..n).filter(|&i| mask[i]).map(|i| dist[i]).collect();
+        dist_fg.sort_by(|a, b| a.total_cmp(b));
+        let char_r = (2.0 * quantile_from_sorted(&dist_fg, 75.0)).clamp(2.0, 40.0);
+        adaptive_char_r = char_r;
+        let sigma = (0.07 * char_r).clamp(0.4, 2.5);
+        let h_base = (0.075 * char_r).clamp(0.35, 3.0);
+
+        let k_edt = gaussian_kernel_1d(sigma);
+        let dist_smooth = convolve_separable_2d(&dist, width, height, &k_edt, &k_edt);
+
+        // Log-compressed intensity modulation deepens valleys between touching fluorescent nuclei
+        // while remaining a no-op on flat uniform synthetic masks (`ispan <= 1e-6 * work_span`).
+        let mut fg_int: Vec<f64> = (0..n)
+            .filter(|&i| mask[i] && work_cap_slice[i].is_finite())
+            .map(|i| work_cap_slice[i])
+            .collect();
+        fg_int.sort_by(|a, b| a.total_cmp(b));
+        let ip10 = quantile_from_sorted(&fg_int, 10.0);
+        let ip95 = quantile_from_sorted(&fg_int, 95.0);
+        let ispan = ip95 - ip10;
+        let mut w_min_all = f64::INFINITY;
+        let mut w_max_all = f64::NEG_INFINITY;
+        for &v in work_cap_slice {
+            if v.is_finite() {
+                if v < w_min_all {
+                    w_min_all = v;
+                }
+                if v > w_max_all {
+                    w_max_all = v;
+                }
+            }
+        }
+        let work_span = (w_max_all - w_min_all).max(f64::MIN_POSITIVE);
+
+        if ispan > 1e-6 * work_span {
+            adaptive_ispan = ispan;
+            adaptive_use_int = true;
+            let ibeta = 0.55_f64;
+            let inv_ln6 = 1.0 / det_ln(6.0);
+            let mut inorm = vec![0.0_f64; n];
+            for i in 0..n {
+                let v = work_cap_slice[i];
+                if v.is_finite() {
+                    let u = ((v - ip10) / ispan).clamp(0.0, 1.0);
+                    inorm[i] = det_ln(1.0 + 5.0 * u) * inv_ln6;
+                }
+            }
+            let k_int = gaussian_kernel_1d(sigma.max(0.7));
+            let inorm_s = convolve_separable_2d(&inorm, width, height, &k_int, &k_int);
+            let mut surf = vec![0.0_f64; n];
+            for i in 0..n {
+                surf[i] = dist_smooth[i] * (1.0 + ibeta * inorm_s[i]);
+            }
+            (surf, h_base * (1.0 + 0.35 * ibeta))
+        } else {
+            (dist_smooth, h_base)
+        }
+    } else {
+        let dist_smooth = if params.edt_smooth_sigma > 0.1 {
+            let k = gaussian_kernel_1d(params.edt_smooth_sigma);
+            convolve_separable_2d(&dist, width, height, &k, &k)
+        } else {
+            dist.clone()
+        };
+        (dist_smooth, params.h_maxima_h)
+    };
+
+    let mut seeds_mask = h_maxima_2d(&surface, width, height, h_eff);
+    if use_adaptive_watershed {
+        for i in 0..n {
+            if !mask[i] {
+                seeds_mask[i] = false;
+            }
+        }
+    }
+    let (mut markers, mut next_m) = connected_components_2d(&seeds_mask, width, height);
+
+    // Guarantee every isolated foreground component with area >= min_area_px receives at least
+    // one peak marker so tiny nuclei with peak EDT < h_eff are never silently dropped.
+    // Also estimate the single-nucleus reference area from compact isolated CCs for clump rescue.
+    let mut compact_cc_areas: Vec<f64> = Vec::new();
+    if use_adaptive_watershed {
+        let (cc_labels, cc_count) = connected_components_2d(&mask, width, height);
+        let cc_n = cc_count as usize;
+        let mut cc_has_seed = vec![false; cc_n + 1];
+        let mut cc_area = vec![0usize; cc_n + 1];
+        let mut cc_rmax = vec![0.0_f64; cc_n + 1];
+        let mut cc_peak: Vec<(usize, f64)> = vec![(usize::MAX, f64::NEG_INFINITY); cc_n + 1];
+        for i in 0..n {
+            let c = cc_labels[i] as usize;
+            if c > 0 {
+                cc_area[c] += 1;
+                if dist[i] > cc_rmax[c] {
+                    cc_rmax[c] = dist[i];
+                }
+                if markers[i] > 0 {
+                    cc_has_seed[c] = true;
+                }
+                if surface[i] > cc_peak[c].1 {
+                    cc_peak[c] = (i, surface[i]);
+                }
+            }
+        }
+        for c in 1..=cc_n {
+            if !cc_has_seed[c] && cc_area[c] >= params.min_area_px && cc_peak[c].0 != usize::MAX {
+                next_m += 1;
+                markers[cc_peak[c].0] = next_m;
+            }
+            let a_f = cc_area[c] as f64;
+            let rm = cc_rmax[c];
+            if cc_area[c] >= params.min_area_px && rm >= 1.5 && a_f <= 2.2 * PI * rm * rm {
+                compact_cc_areas.push(a_f);
+            }
+        }
+    }
+
+    let neg_surface: Vec<f64> = surface.iter().map(|&d| -d).collect();
+    let mut raw_labels = watershed_2d(&neg_surface, &markers, &mask, width, height);
+
+    // Solidity-and-area-gated self-verifying Pass-2 clump splitting:
+    // Strictly protects convex single nuclei (including large G2 nuclei) and small/noisy
+    // singletons while recursively splitting concave multi-nucleus clumps at the single-nucleus
+    // spatial scale `r_single` whenever the split produces genuine convexity gain.
+    if use_adaptive_watershed && next_m > 0 {
+        let mut p1_counts = vec![0usize; (next_m as usize) + 1];
+        for &l in &raw_labels {
+            if l > 0 {
+                p1_counts[l as usize] += 1;
+            }
+        }
+        let mut p1_valid: Vec<f64> = p1_counts
+            .iter()
+            .skip(1)
+            .filter(|&&c| c >= params.min_area_px)
+            .map(|&c| c as f64)
+            .collect();
+        let a_single_est = if compact_cc_areas.len() >= 3 {
+            median_in_place_f64(&mut compact_cc_areas)
+        } else {
+            PI * (0.5 * adaptive_char_r) * (0.5 * adaptive_char_r)
+        };
+        let mut ref_area = if p1_valid.len() >= 3 {
+            median_in_place_f64(&mut p1_valid)
+        } else {
+            a_single_est
+        };
+        if compact_cc_areas.len() >= 3 {
+            ref_area = ref_area.min(a_single_est);
+        }
+        let r_single = det_sqrt(ref_area.max(12.0) / PI);
+        let min_piece_area = params
+            .min_area_px
+            .max(det_floor(0.28 * ref_area).max(0.0) as usize);
+        let min_clump_area = (1.40 * ref_area).max(30.0);
+        let inv_ln6 = 1.0 / det_ln(6.0);
+
+        let mut cur_max_lbl = next_m;
+        for _pass in 0..3 {
+            let max_u = cur_max_lbl as usize;
+            let mut l_area = vec![0usize; max_u + 1];
+            let mut l_x0 = vec![width; max_u + 1];
+            let mut l_x1 = vec![0usize; max_u + 1];
+            let mut l_y0 = vec![height; max_u + 1];
+            let mut l_y1 = vec![0usize; max_u + 1];
+            for y in 0..height {
+                let row = y * width;
+                for x in 0..width {
+                    let l = raw_labels[row + x] as usize;
+                    if l > 0 {
+                        l_area[l] += 1;
+                        if x < l_x0[l] {
+                            l_x0[l] = x;
+                        }
+                        if x + 1 > l_x1[l] {
+                            l_x1[l] = x + 1;
+                        }
+                        if y < l_y0[l] {
+                            l_y0[l] = y;
+                        }
+                        if y + 1 > l_y1[l] {
+                            l_y1[l] = y + 1;
+                        }
+                    }
+                }
+            }
+
+            let mut any_split = false;
+            for lid in 1..=max_u {
+                let area = l_area[lid];
+                if (area as f64) < min_clump_area {
+                    continue;
+                }
+                let x0 = l_x0[lid];
+                let x1 = l_x1[lid];
+                let y0 = l_y0[lid];
+                let y1 = l_y1[lid];
+                let bw = x1 - x0;
+                let bh = y1 - y0;
+                let lid_u32 = lid as u32;
+                let mut sub_m = vec![false; bw * bh];
+                for sy in 0..bh {
+                    let gr = (y0 + sy) * width + x0;
+                    let sr = sy * bw;
+                    for sx in 0..bw {
+                        if raw_labels[gr + sx] == lid_u32 {
+                            sub_m[sr + sx] = true;
+                        }
+                    }
+                }
+                let sol = pixel_hull_solidity_2d(&sub_m, bw, bh);
+                let huge_clump = (area as f64) > 2.5 * ref_area && sol < 0.94;
+                if sol >= 0.90 && !huge_clump {
+                    continue;
+                }
+
+                // 1-px padded local mask for clean boundary EDT inside this concave clump.
+                let pw = bw + 2;
+                let ph = bh + 2;
+                let mut pad_m = vec![false; pw * ph];
+                for sy in 0..bh {
+                    let sr = sy * bw;
+                    let pr = (sy + 1) * pw + 1;
+                    pad_m[pr..pr + bw].copy_from_slice(&sub_m[sr..sr + bw]);
+                }
+                let pad_dist = euclidean_distance_transform_2d(&pad_m, pw, ph);
+                let mut ldist = vec![0.0_f64; bw * bh];
+                let mut lrmax = 0.0_f64;
+                for sy in 0..bh {
+                    let pr = (sy + 1) * pw + 1;
+                    let sr = sy * bw;
+                    for sx in 0..bw {
+                        let d = pad_dist[pr + sx];
+                        ldist[sr + sx] = d;
+                        if d > lrmax {
+                            lrmax = d;
+                        }
+                    }
+                }
+                if lrmax < 1.5 {
+                    continue;
+                }
+
+                let r_loc = lrmax.min(r_single);
+                let lsig = (0.05 * (2.0 * r_loc)).clamp(0.35, 1.5);
+                let k_ld = gaussian_kernel_1d(lsig);
+                let ldist_s = convolve_separable_2d(&ldist, bw, bh, &k_ld, &k_ld);
+
+                let lsurf = if adaptive_use_int {
+                    let mut cv = Vec::with_capacity(area);
+                    for sy in 0..bh {
+                        let gr = (y0 + sy) * width + x0;
+                        let sr = sy * bw;
+                        for sx in 0..bw {
+                            if sub_m[sr + sx] {
+                                let v = work_cap_slice[gr + sx];
+                                if v.is_finite() {
+                                    cv.push(v);
+                                }
+                            }
+                        }
+                    }
+                    if cv.len() >= 4 {
+                        cv.sort_by(|a, b| a.total_cmp(b));
+                        let c10 = quantile_from_sorted(&cv, 10.0);
+                        let c95 = quantile_from_sorted(&cv, 95.0);
+                        let cspan = (c95 - c10).max(0.12 * adaptive_ispan);
+                        let mut cu_log = vec![0.0_f64; bw * bh];
+                        for sy in 0..bh {
+                            let gr = (y0 + sy) * width + x0;
+                            let sr = sy * bw;
+                            for sx in 0..bw {
+                                let v = work_cap_slice[gr + sx];
+                                if v.is_finite() {
+                                    let u = ((v - c10) / cspan).clamp(0.0, 1.0);
+                                    cu_log[sr + sx] = det_ln(1.0 + 5.0 * u) * inv_ln6;
+                                }
+                            }
+                        }
+                        let k_ci = gaussian_kernel_1d(lsig.max(0.5));
+                        let cin = convolve_separable_2d(&cu_log, bw, bh, &k_ci, &k_ci);
+                        let mut s = vec![0.0_f64; bw * bh];
+                        for i in 0..(bw * bh) {
+                            if sub_m[i] {
+                                s[i] = ldist_s[i] * (1.0 + 0.65 * cin[i]);
+                            }
+                        }
+                        s
+                    } else {
+                        let mut s = vec![0.0_f64; bw * bh];
+                        for i in 0..(bw * bh) {
+                            if sub_m[i] {
+                                s[i] = ldist_s[i];
+                            }
+                        }
+                        s
+                    }
+                } else {
+                    let mut s = vec![0.0_f64; bw * bh];
+                    for i in 0..(bw * bh) {
+                        if sub_m[i] {
+                            s[i] = ldist_s[i];
+                        }
+                    }
+                    s
+                };
+
+                let lh = (0.30 * h_eff.min(0.09 * (2.0 * r_loc))).max(0.16);
+                let mut lhmax = h_maxima_2d(&lsurf, bw, bh, lh);
+                for i in 0..(bw * bh) {
+                    if !sub_m[i] {
+                        lhmax[i] = false;
+                    }
+                }
+                let (lm, nlm) = connected_components_2d(&lhmax, bw, bh);
+                if nlm < 2 {
+                    continue;
+                }
+                let neg_lsurf: Vec<f64> = lsurf.iter().map(|&v| -v).collect();
+                let sub_ws = watershed_2d(&neg_lsurf, &lm, &sub_m, bw, bh);
+                let mut sub_areas = vec![0usize; (nlm as usize) + 1];
+                for &sl in &sub_ws {
+                    if sl > 0 {
+                        sub_areas[sl as usize] += 1;
+                    }
+                }
+                let valid_pieces: Vec<usize> = (1..=(nlm as usize))
+                    .filter(|&k| sub_areas[k] >= min_piece_area)
+                    .collect();
+                if valid_pieces.len() < 2 {
+                    continue;
+                }
+
+                let mut w_sol = 0.0_f64;
+                let mut tot_a = 0usize;
+                let mut piece_mask = vec![false; bw * bh];
+                for &k in &valid_pieces {
+                    let ku = k as u32;
+                    for i in 0..(bw * bh) {
+                        piece_mask[i] = sub_ws[i] == ku;
+                    }
+                    let pa = sub_areas[k];
+                    w_sol += (pa as f64) * pixel_hull_solidity_2d(&piece_mask, bw, bh);
+                    tot_a += pa;
+                }
+                let mean_sol = w_sol / (tot_a.max(1) as f64);
+                let req_gain = if huge_clump { 0.015 } else { 0.025 };
+                if mean_sol >= sol + req_gain && (tot_a as f64) >= 0.85 * (area as f64) {
+                    let mut piece_id_map = vec![0u32; (nlm as usize) + 1];
+                    for (idx_k, &k) in valid_pieces.iter().enumerate() {
+                        piece_id_map[k] = if idx_k == 0 {
+                            lid_u32
+                        } else {
+                            cur_max_lbl += 1;
+                            cur_max_lbl
+                        };
+                    }
+                    for sy in 0..bh {
+                        let gr = (y0 + sy) * width + x0;
+                        let sr = sy * bw;
+                        for sx in 0..bw {
+                            if sub_m[sr + sx] {
+                                let sl = sub_ws[sr + sx] as usize;
+                                raw_labels[gr + sx] = piece_id_map[sl];
+                            }
+                        }
+                    }
+                    any_split = true;
+                }
+            }
+            if !any_split {
+                break;
+            }
+        }
+    }
 
     // Filter tiny objects and compact label IDs to 1..=K
     let mut areas: BTreeMap<u32, usize> = BTreeMap::new();
@@ -2887,14 +4710,16 @@ pub fn voronoi_cytoplasmic_rings(
     if !pixel_size_um.is_finite()
         || pixel_size_um <= 0.0
         || !gap_um.is_finite()
+        || gap_um < 0.0
         || !ring_width_um.is_finite()
+        || ring_width_um <= 0.0
     {
         return Err(EngineError::CalibrationError(
-            "pixel_size_um must be positive and ring parameters finite".into(),
+            "pixel_size_um and ring_width_um must be finite and > 0, and gap_um must be finite and >= 0".into(),
         ));
     }
-    let gap_px = (gap_um.max(0.0)) / pixel_size_um;
-    let outer_px = (gap_um.max(0.0) + ring_width_um.max(pixel_size_um)) / pixel_size_um;
+    let gap_px = gap_um / pixel_size_um;
+    let outer_px = (gap_um + ring_width_um) / pixel_size_um;
     let gap_sq = gap_px * gap_px;
     let outer_sq = outer_px * outer_px;
     let outer_sq_u64 = det_ceil(outer_sq) as u64;
@@ -2984,7 +4809,12 @@ pub fn voronoi_cytoplasmic_rings(
             let d2_f = best_d2[i] as f64;
             if d2_f <= outer_sq {
                 whole_cell[i] = voronoi_label[i];
-                if d2_f >= gap_sq {
+                let past_gap = if gap_px > 0.0 {
+                    d2_f > gap_sq
+                } else {
+                    d2_f >= 0.0
+                };
+                if past_gap {
                     cyto_ring[i] = voronoi_label[i];
                 }
             }

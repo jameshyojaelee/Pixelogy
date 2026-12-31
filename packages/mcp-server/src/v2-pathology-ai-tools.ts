@@ -23,10 +23,17 @@ import {
   type SlideEmbeddingBag,
   type TransferredPolygon,
 } from '@pixelogy/data';
-import type { LoadedImageAsset } from './engine.js';
+import {
+  assertWsiNotHeavilyDownsampled,
+  computeAssetMetrologyQc,
+  type LoadedImageAsset,
+} from './engine.js';
 import { evaluatePixelEgress, PRIVACY_PIXEL_REDACTED } from './privacy.js';
 import type { RegisteredTool, ToolHandlerRuntime } from './tools.js';
 import type { JsonSchemaObject } from './types.js';
+
+const SCHEMA_2020_12 = 'https://json-schema.org/draft/2020-12/schema';
+const PATHOLOGY_AI_RUO_NOTICE = 'Research Use Only — Not for Clinical Diagnosis (RUO)' as const;
 
 function checkV2PixelEgressBlock(
   args: Record<string, unknown>,
@@ -71,11 +78,30 @@ function objSchema(
   required: string[] = [],
 ): JsonSchemaObject {
   return {
+    $schema: SCHEMA_2020_12,
     type: 'object',
     properties,
     ...(required.length ? { required } : {}),
     additionalProperties: false,
   };
+}
+
+function v2PathologyOutputSchema(
+  properties: Record<string, unknown>,
+  required: string[] = [],
+): JsonSchemaObject {
+  return objSchema(
+    {
+      privacyTier: { type: 'string' },
+      pixelDataEmitted: { type: 'boolean' },
+      metrologyQc: { type: 'object' },
+      redacted: { type: 'boolean' },
+      code: { type: 'string' },
+      reason: { type: 'string' },
+      ...properties,
+    },
+    required,
+  );
 }
 
 function v2PathologyInputSchema(
@@ -170,10 +196,9 @@ export function createPathologyAiMcpTools(): RegisteredTool[] {
           },
           ['assetId', 'polygonPx', 'bandEdges', 'cells'],
         ),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
-          pixelDataEmitted: { type: 'boolean' },
+        outputSchema: v2PathologyOutputSchema({
           report: { type: 'object' },
+          ruoNotice: { type: 'string' },
         }),
         annotations: READ_ONLY_LOCAL_ANNOTATIONS,
       },
@@ -181,6 +206,11 @@ export function createPathologyAiMcpTools(): RegisteredTool[] {
         const blocked = checkV2PixelEgressBlock(args, runtime);
         if (blocked) return blocked;
         const asset = runtime.state.getAsset(String(args.assetId));
+        assertWsiNotHeavilyDownsampled(
+          asset,
+          'pixelogy_tumor_margin_bands',
+          args.allowDownsampledWsi === true,
+        );
         const polygon = args.polygonPx as Array<[number, number]>;
         const bandEdges = args.bandEdges as number[];
         const cells = args.cells as LabeledCellPoint[];
@@ -203,6 +233,7 @@ export function createPathologyAiMcpTools(): RegisteredTool[] {
             privacyTier: runtime.policy.tier,
             pixelDataEmitted: false,
             report,
+            ruoNotice: report.ruo_notice || PATHOLOGY_AI_RUO_NOTICE,
           },
         };
       },
@@ -233,9 +264,7 @@ export function createPathologyAiMcpTools(): RegisteredTool[] {
           },
           ['assetId', 'positivePointsPx'],
         ),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
-          pixelDataEmitted: { type: 'boolean' },
+        outputSchema: v2PathologyOutputSchema({
           gridSummary: { type: 'object' },
           similarity: { type: 'object' },
           pcaExplainedVarianceRatio: { type: 'array' },
@@ -248,6 +277,11 @@ export function createPathologyAiMcpTools(): RegisteredTool[] {
         const blocked = checkV2PixelEgressBlock(args, runtime);
         if (blocked) return blocked;
         const asset = runtime.state.getAsset(String(args.assetId));
+        assertWsiNotHeavilyDownsampled(
+          asset,
+          'pixelogy_find_similar_tissue',
+          args.allowDownsampledWsi === true,
+        );
         const { planes, width, height, isBrightfield } = extractAssetPlanesF64(asset);
         const patchSize = typeof args.patchSize === 'number' ? args.patchSize : 16;
         const grid = await extractPatchEmbeddingsWasm(planes, width, height, patchSize, isBrightfield);
@@ -339,9 +373,7 @@ export function createPathologyAiMcpTools(): RegisteredTool[] {
           },
           ['bags'],
         ),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
-          pixelDataEmitted: { type: 'boolean' },
+        outputSchema: v2PathologyOutputSchema({
           training: { type: 'object' },
           prediction: { type: ['object', 'null'] },
           ruoNotice: { type: 'string' },
@@ -419,9 +451,7 @@ export function createPathologyAiMcpTools(): RegisteredTool[] {
           },
           ['assetId', 'cells'],
         ),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
-          pixelDataEmitted: { type: 'boolean' },
+        outputSchema: v2PathologyOutputSchema({
           validation: { type: 'object' },
           classCounts: { type: 'object' },
           predictionsPreview: { type: 'array' },
@@ -434,6 +464,11 @@ export function createPathologyAiMcpTools(): RegisteredTool[] {
         const blocked = checkV2PixelEgressBlock(args, runtime);
         if (blocked) return blocked;
         const asset = runtime.state.getAsset(String(args.assetId));
+        assertWsiNotHeavilyDownsampled(
+          asset,
+          'pixelogy_phenotype_cells',
+          args.allowDownsampledWsi === true,
+        );
         const { planes, width, height } = extractAssetPlanesF64(asset);
         const cells = args.cells as Array<{
           cell_id: number;
@@ -498,19 +533,29 @@ export function createPathologyAiMcpTools(): RegisteredTool[] {
           },
           ['fixedAssetId', 'movingAssetId'],
         ),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
-          pixelDataEmitted: { type: 'boolean' },
+        outputSchema: v2PathologyOutputSchema({
           transform: { type: 'object' },
           transferredPolygons: { type: 'array' },
+          ruoNotice: { type: 'string' },
         }),
         annotations: READ_ONLY_LOCAL_ANNOTATIONS,
       },
       handler: async (args, runtime) => {
         const blocked = checkV2PixelEgressBlock(args, runtime);
         if (blocked) return blocked;
+        const allowDownsampledWsi = args.allowDownsampledWsi === true;
         const fixed = runtime.state.getAsset(String(args.fixedAssetId));
         const moving = runtime.state.getAsset(String(args.movingAssetId));
+        assertWsiNotHeavilyDownsampled(
+          fixed,
+          'pixelogy_register_serial_slides (fixed slide)',
+          allowDownsampledWsi,
+        );
+        assertWsiNotHeavilyDownsampled(
+          moving,
+          'pixelogy_register_serial_slides (moving slide)',
+          allowDownsampledWsi,
+        );
         const fp = extractAssetPlanesF64(fixed);
         const mp = extractAssetPlanesF64(moving);
         const transform = await registerSerialSlidesWasm(
@@ -548,6 +593,8 @@ export function createPathologyAiMcpTools(): RegisteredTool[] {
               meanResidualShiftPx: transform.mean_residual_shift_px,
             },
             transferredPolygons,
+            ruoNotice: PATHOLOGY_AI_RUO_NOTICE,
+            metrologyQc: computeAssetMetrologyQc(fixed),
           },
         };
       },
@@ -572,12 +619,11 @@ export function createPathologyAiMcpTools(): RegisteredTool[] {
           },
           ['assetId', 'seedsPx'],
         ),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
-          pixelDataEmitted: { type: 'boolean' },
+        outputSchema: v2PathologyOutputSchema({
           areaPx: { type: 'integer' },
           bbox: { type: 'object' },
           polygon: { type: 'array' },
+          ruoNotice: { type: 'string' },
         }),
         annotations: READ_ONLY_LOCAL_ANNOTATIONS,
       },
@@ -585,6 +631,11 @@ export function createPathologyAiMcpTools(): RegisteredTool[] {
         const blocked = checkV2PixelEgressBlock(args, runtime);
         if (blocked) return blocked;
         const asset = runtime.state.getAsset(String(args.assetId));
+        assertWsiNotHeavilyDownsampled(
+          asset,
+          'pixelogy_smart_tissue_wand',
+          args.allowDownsampledWsi === true,
+        );
         const { planes, width, height } = extractAssetPlanesF64(asset);
         const result = await runSmartTissueWandWasm(
           planes,
@@ -605,6 +656,7 @@ export function createPathologyAiMcpTools(): RegisteredTool[] {
             areaPx: result.area_px,
             bbox: { x: result.bbox_x, y: result.bbox_y, w: result.bbox_w, h: result.bbox_h },
             polygon: result.polygon,
+            ruoNotice: PATHOLOGY_AI_RUO_NOTICE,
           },
         };
       },

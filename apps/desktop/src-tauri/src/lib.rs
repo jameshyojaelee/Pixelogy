@@ -897,7 +897,7 @@ mod guide_window_tests {
             None
         );
 
-        // D4B-03: curl enforces HTTPS-only redirects, max-redirs 3, and 256 KiB filesize cap
+        // curl enforces HTTPS-only redirects, max-redirs 3, and 256 KiB filesize cap
         let args = build_release_curl_args(
             "Pixelogy/0.2.3",
             "https://openscienceinfra.com/api/updates/pixelogy",
@@ -907,7 +907,7 @@ mod guide_window_tests {
         assert!(args.windows(2).any(|w| w == ["--max-redirs", "3"]));
         assert!(args.windows(2).any(|w| w == ["--max-filesize", "262144"]));
 
-        // D4B-03: bounded reader accepts <= 256 KiB and rejects > 256 KiB
+        // Bounded reader accepts <= 256 KiB and rejects > 256 KiB
         let ok_buf = vec![b'a'; MAX_RELEASE_METADATA_BYTES];
         assert_eq!(
             read_bounded_release_bytes(std::io::Cursor::new(ok_buf))

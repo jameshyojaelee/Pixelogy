@@ -82,7 +82,7 @@ fn convert_length_to_um(value: f64, unit: &str) -> Option<f64> {
         "cm" | "centimeter" | "centimeters" => value * 10_000.0,
         "m" | "meter" | "meters" => value * 1_000_000.0,
         "Å" | "A" | "angstrom" | "angstroms" => value / 10_000.0,
-        // Non-physical units ("pixel", "px", "reference frame", empty, or unknown) are uncalibrated (P1-PX-1).
+        // Non-physical units ("pixel", "px", "reference frame", empty, or unknown) are uncalibrated.
         _ => return None,
     };
     (converted.is_finite() && converted > 0.0).then_some(converted)

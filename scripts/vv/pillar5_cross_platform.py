@@ -2,7 +2,7 @@
 """
 Pixelogy Comprehensive V&V Pillar 5: Headless Cross-Platform Verification Suite.
 
-Verifies four independent cross-platform invariants on Linux/HPC (ne1-node0):
+Verifies four independent cross-platform invariants on headless Linux/HPC:
   1. Native <-> WASM Parity (all `*parity*.test.ts` + `vv-full-parity.test.ts` via Vitest)
   2. Zero-Lock-In Transpiled Python & ImageJ (`.ijm`) Execution & Numerical Agreement
   3. Publication Export Metrology (`pixelogy-hpc export-figure` SVG / zero-JPEG PDF /
@@ -20,6 +20,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import math
@@ -57,13 +58,13 @@ from scripts.vv.common import (
     write_verdict,
 )
 
-NODE22_BIN = Path("/gpfs/commons/home/jameslee/.local/node-v22.23.2-linux-x64/bin")
+NODE_BIN = Path(os.environ["PIXELOLOGY_NODE_BIN"]) if os.environ.get("PIXELOLOGY_NODE_BIN") else None
 
 
 def build_node_env() -> dict[str, str]:
     env = os.environ.copy()
-    if NODE22_BIN.is_dir():
-        env["PATH"] = f"{NODE22_BIN}:{env.get('PATH', '')}"
+    if NODE_BIN is not None and NODE_BIN.is_dir():
+        env["PATH"] = f"{NODE_BIN}:{env.get('PATH', '')}"
     return env
 
 
@@ -275,10 +276,20 @@ def _build_representative_recipes() -> list[dict[str, Any]]:
                 "determinism": base_det,
                 "steps": [
                     {"stepId": "s1", "op": "io.open", "params": {}},
-                    {"stepId": "s2", "op": "preprocess.gaussian", "params": {"sigma": 1.0}},
-                    {"stepId": "s3", "op": "segment.threshold", "params": {"method": "otsu"}},
-                    {"stepId": "s4", "op": "quant.singleCellTable", "params": {"minAreaPx": 20}},
-                    {"stepId": "s5", "op": "audit.checkSaturation", "params": {"bitDepth": 8}},
+                    {
+                        "stepId": "s2",
+                        "op": "preprocess.subtractBackground",
+                        "params": {
+                            "method": "rolling_ball",
+                            "radiusPx": 18,
+                            "lightBackground": True,
+                            "allowNegativeResiduals": False,
+                        },
+                    },
+                    {"stepId": "s3", "op": "preprocess.gaussian", "params": {"sigma": 1.0}},
+                    {"stepId": "s4", "op": "segment.threshold", "params": {"method": "otsu"}},
+                    {"stepId": "s5", "op": "quant.singleCellTable", "params": {"minAreaPx": 20}},
+                    {"stepId": "s6", "op": "audit.checkSaturation", "params": {"ceiling": 255}},
                 ],
             },
         },
@@ -335,7 +346,8 @@ def _validate_ijm_macro(code: str, requires_redirect: bool) -> dict[str, Any]:
 
 def _resolve_transpile_python() -> str:
     """Return a Python executable with pandas, skimage, scipy, and tifffile installed."""
-    candidates = [sys.executable, "/scratch/jameslee/vv-pixelogy/venv-onnx/bin/python"]
+    env_py = os.environ.get("PIXELOLOGY_ONNX_PYTHON", "").strip()
+    candidates = [c for c in (sys.executable, env_py) if c]
     for cand in candidates:
         if not Path(cand).exists():
             continue
@@ -422,8 +434,12 @@ def run_transpiler_verification(cli: Path) -> dict[str, Any]:
             )
 
             # Run pixelogy-hpc on the exact same test TIFF
-            cli_res = run_cli(cli, ["quantify", str(img_path), "--mode", cli_mode, "--json"], timeout_s=60)
-            cli_metrics = (cli_res.get("json") or {}).get("metrics", {}) if cli_res.get("exit") == 0 else {}
+            cli_cmd = ["quantify", str(img_path), "--mode", cli_mode, "--json"]
+            if cli_mode == "histology":
+                cli_cmd.extend(["--stain", "hdab"])
+            cli_res = run_cli(cli, cli_cmd, timeout_s=60)
+            cli_json = cli_res.get("json") or {}
+            cli_metrics = cli_json.get("metrics", {}) if cli_res.get("exit") == 0 else {}
 
             # Numerical comparison between transpiled Python output & pixelogy-hpc
             agreement_ok = False
@@ -466,10 +482,54 @@ def run_transpiler_verification(cli: Path) -> dict[str, Any]:
                     agreement_ok = (py_lanes is not None and py_lanes >= 1) and (isinstance(cli_lanes, int) and cli_lanes >= 1)
                     comparison = {"py_lanes": py_lanes, "cli_lanes": cli_lanes}
                 elif key == "histology":
-                    py_has_sat = any(isinstance(v, dict) and ("saturated_pixels" in v or "cell_count" in v or "object_count" in v) for v in py_results.values())
-                    cli_ok = cli_res.get("exit") == 0 and isinstance(cli_metrics, dict) and len(cli_metrics) > 0
-                    agreement_ok = py_has_sat and cli_ok
-                    comparison = {"py_keys": sorted(py_results.keys()), "cli_tissue_pct": cli_metrics.get("positive_area_pct")}
+                    py_cells = None
+                    py_sat = None
+                    for v in py_results.values():
+                        if isinstance(v, dict):
+                            if "cell_count" in v:
+                                py_cells = int(v["cell_count"])
+                            elif "object_count" in v and py_cells is None:
+                                py_cells = int(v["object_count"])
+                            if "saturated_pixels" in v:
+                                py_sat = int(v["saturated_pixels"])
+                    py_total_area_px: float | None = None
+                    cell_csv = py_out_dir / "single_cell_table.csv"
+                    if cell_csv.exists():
+                        with cell_csv.open("r", encoding="utf-8", newline="") as fh:
+                            reader = csv.DictReader(fh)
+                            areas = [float(row["area"]) for row in reader if row.get("area") not in (None, "")]
+                            py_total_area_px = round(sum(areas), 2)
+                    cli_nuclei = cli_metrics.get("nuclei_count")
+                    cli_tissue_area = cli_metrics.get("tissue_area_px")
+                    cli_sat = (cli_json.get("plane0_saturation") or {}).get("saturated_pixel_count")
+                    cells_ok = (
+                        py_cells is not None
+                        and isinstance(cli_nuclei, int)
+                        and py_cells > 0
+                        and cli_nuclei > 0
+                        and abs(py_cells - cli_nuclei) <= 1
+                    )
+                    sat_ok = py_sat is not None and isinstance(cli_sat, int) and (py_sat == cli_sat)
+                    area_rel_err: float | None = None
+                    area_ok = True
+                    if py_total_area_px is not None and isinstance(cli_tissue_area, (int, float)) and cli_tissue_area > 0:
+                        area_rel_err = abs(py_total_area_px - float(cli_tissue_area)) / float(cli_tissue_area)
+                        area_ok = area_rel_err <= 0.15
+                    agreement_ok = (cli_res.get("exit") == 0) and cells_ok and sat_ok and area_ok
+                    comparison = {
+                        "py_cells": py_cells,
+                        "cli_nuclei": cli_nuclei,
+                        "expected_nuclei": 4,
+                        "py_total_area_px": py_total_area_px,
+                        "cli_tissue_area_px": cli_tissue_area,
+                        "area_rel_err": round(area_rel_err, 5) if area_rel_err is not None else None,
+                        "py_saturated_pixels": py_sat,
+                        "cli_saturated_pixels": cli_sat,
+                        "cells_ok": cells_ok,
+                        "sat_ok": sat_ok,
+                        "area_ok": area_ok,
+                        "cli_positive_area_pct": cli_metrics.get("positive_area_pct"),
+                    }
 
             requires_redirect = key in ("segment", "histology")
             ijm_val = _validate_ijm_macro(ijm_code, requires_redirect=requires_redirect)
@@ -625,7 +685,7 @@ def run_export_metrology(cli: Path, quick: bool = False) -> dict[str, Any]:
                             "colorHex": "#0072B2",
                             "pillBackgroundHex": None,
                             "showLabel": True,
-                            "fontPt": 7.0,
+                            "fontPt": 8.0 if preset == "plos" else 7.0,
                         },
                     }
                 ],
@@ -765,6 +825,64 @@ def run_export_metrology(cli: Path, quick: bool = False) -> dict[str, Any]:
                 "tiff_no_alpha": tiff_no_alpha_ok,
             })
 
+        # Negative assertion: PLOS preset with scaleBar fontPt: 7.0 (< 8.0 pt minimum) must exit 4
+        plos_neg_scene = {
+            "schemaVersion": "figure-scene-ir-v1",
+            "figureId": "vv_plos_font7_neg",
+            "title": "VV PLOS Font 7pt Rejection",
+            "journalPreset": "plos",
+            "widthMm": 66.8,
+            "heightMm": 56.0,
+            "targetDpi": 300,
+            "backgroundColorHex": "#FFFFFF",
+            "colorProfile": "sRGB_IEC61966_2_1",
+            "editableText": True,
+            "losslessOnly": True,
+            "panels": [
+                {
+                    "panelId": "panel_a",
+                    "label": "A",
+                    "kind": "micrograph",
+                    "boundsMm": {"xMm": 10.0, "yMm": 10.0, "widthMm": 48.0, "heightMm": 36.0},
+                    "sourceCropPx": {"x": 0.0, "y": 0.0, "width": 960.0, "height": 720.0},
+                    "effectiveDpi": 300.0,
+                    "scaleBar": {
+                        "physicalLength": 100.0,
+                        "unit": "um",
+                        "physicalSizeUmPerPx": 0.5,
+                        "barHeightMm": 1.6,
+                        "position": "bottom_right",
+                        "colorHex": "#0072B2",
+                        "pillBackgroundHex": None,
+                        "showLabel": True,
+                        "fontPt": 7.0,
+                    },
+                }
+            ],
+            "annotations": [
+                {
+                    "kind": "text",
+                    "id": "ann_title",
+                    "xMm": 10.0,
+                    "yMm": 5.5,
+                    "text": "VV PLOS",
+                    "fontFamily": "Arial",
+                    "fontPt": 8.0,
+                    "bold": True,
+                    "colorHex": "#000000",
+                }
+            ],
+        }
+        plos_neg_path = work_dir / "plos_font7_neg.scene.json"
+        plos_neg_pdf = work_dir / "plos_font7_neg.pdf"
+        plos_neg_path.write_text(json.dumps(plos_neg_scene, indent=2), encoding="utf-8")
+        r_plos_neg = run_cli(
+            cli,
+            ["export-figure", str(plos_neg_path), "--format", "pdf", "--out", str(plos_neg_pdf), "--json"],
+            timeout_s=60,
+        )
+        plos_font_7pt_rejected_exit4 = (r_plos_neg.get("exit") == 4) and (not r_plos_neg.get("panic"))
+
     # Verify Archival 16-bit TIFF & Publication Package SHA-256 manifest via Rust pixelogy-export tests
     archival_and_pkg = {"executed": False, "passed": True, "note": "skipped in quick mode"}
     if not quick and shutil.which("cargo"):
@@ -787,9 +905,10 @@ def run_export_metrology(cli: Path, quick: bool = False) -> dict[str, Any]:
     passed_cases = sum(1 for r in results if r["passed"])
     all_manifest_ok = all(m["sha256_match"] for m in manifest_entries)
     return {
-        "passed": (passed_cases == len(results)) and all_manifest_ok and archival_and_pkg["passed"],
+        "passed": (passed_cases == len(results)) and all_manifest_ok and archival_and_pkg["passed"] and plos_font_7pt_rejected_exit4,
         "cases_total": len(results),
         "cases_passed": passed_cases,
+        "plos_font_7pt_rejected_exit4": plos_font_7pt_rejected_exit4,
         "max_scale_bar_error_mm": round(max_bar_err_mm, 5),
         "scale_bar_tolerance_mm": 0.02,
         "max_pdf_dim_error_mm": round(max_pdf_dim_err_mm, 5),
@@ -813,7 +932,7 @@ def run_mcp_privacy_and_sandbox(quick: bool = False) -> dict[str, Any]:
             "packages/mcp-server/test/tools-and-stdio.test.ts",
             "packages/mcp-server/test/http-security-and-privacy.test.ts",
             "packages/mcp-server/test/pathology-ai-tools.test.ts",
-            "packages/plugin-sdk/test/wave1-sandbox-hardening.test.ts",
+            "packages/plugin-sdk/test/sandbox-hardening.test.ts",
             "packages/cli/test/cli-commands-and-exit-codes.test.ts",
         ]
     else:
@@ -825,12 +944,19 @@ def run_mcp_privacy_and_sandbox(quick: bool = False) -> dict[str, Any]:
 
     vitest_res = run_vitest_suite(suite_globs, timeout_s=420)
 
-    # 4B. Explicit Node harness across all 3 privacy tiers verifying 51 tools + zero pixel/path leaks
+    # 4B. Explicit Node harness across all 3 privacy tiers verifying 51 tools, live sentinel PHI path
+    #     loading & redaction (`sniff_format` + `inspect_image`), and `render_preview_png` pixel redaction
     mcp_dist = REPO_ROOT / "packages" / "mcp-server" / "dist" / "index.js"
     harness_res: dict[str, Any] = {"passed": False}
     if mcp_dist.exists():
         with tempfile.TemporaryDirectory(prefix="pixelogy_vv_mcp_") as tmp_str:
             out_json = Path(tmp_str) / "mcp_privacy_probe.json"
+            template_tif = Path(tmp_str) / "template_sentinel.tif"
+            rng_p5 = np.random.default_rng(5101)
+            sentinel_arr = rng_p5.integers(40, 210, size=(32, 32), dtype=np.uint8)
+            sentinel_arr[8:24, 8:24] = 195
+            save_tiff_u8(template_tif, sentinel_arr)
+
             probe_script = f"""
 import fs from 'node:fs';
 import os from 'node:os';
@@ -838,22 +964,62 @@ import path from 'node:path';
 import {{ PixelogyMcpServer }} from {json.dumps(str(mcp_dist))};
 
 const tiers = ['open_local_default', 'metrics_only_redaction', 'airgapped_local_only'];
-const sentinelHostPath = '/scratch/jameslee/PRIVATE_PATIENT_MRN_99999/secret_slide.svs';
+const templateTif = {json.dumps(str(template_tif))};
+const phiTokenDir = 'PRIVATE_PATIENT_MRN_99999';
+const phiTokenFile = 'secret_slide.tif';
 const tierReports = [];
 
 for (const tier of tiers) {{
   const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'px-vv-tier-' + tier + '-'));
+  const workspaceRoot = path.join(homeDir, 'workspace');
+  const phiDir = path.join(workspaceRoot, phiTokenDir);
+  const sentinelHostPath = path.join(phiDir, phiTokenFile);
   try {{
+    fs.mkdirSync(phiDir, {{ recursive: true }});
+    fs.copyFileSync(templateTif, sentinelHostPath);
+
     const server = new PixelogyMcpServer({{
       pixelogyHomeDir: homeDir,
+      workspaceRoot,
       privacyTier: tier,
       clientHost: 'claude_desktop',
     }});
     const listResp = await server.handleMessage({{ jsonrpc: '2.0', id: 1, method: 'tools/list' }});
     const tools = listResp?.result?.tools || [];
-    const loadResp = await server.handleMessage({{
+
+    // Actually pass sentinelHostPath into file-loading tools (`sniff_format` + `inspect_image`)
+    const sniffResp = await server.handleMessage({{
       jsonrpc: '2.0',
       id: 2,
+      method: 'tools/call',
+      params: {{ name: 'sniff_format', arguments: {{ filePath: sentinelHostPath }} }},
+    }});
+    const sniffSc = sniffResp?.result?.structuredContent || {{}};
+    const sniffRecognized = Boolean(sniffSc?.recognized) && !sniffResp?.result?.isError;
+
+    const inspectFileResp = await server.handleMessage({{
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {{ name: 'inspect_image', arguments: {{ filePath: sentinelHostPath }} }},
+    }});
+    const inspectFileSc = inspectFileResp?.result?.structuredContent || {{}};
+    const sentinelAssetId = String(inspectFileSc?.assetId || '');
+    const sentinelFileLoaded = Boolean(sentinelAssetId) && !inspectFileResp?.result?.isError;
+
+    // Test image-rendering privacy redaction on the sentinel file asset
+    const renderFileResp = await server.handleMessage({{
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {{ name: 'render_preview_png', arguments: {{ assetId: sentinelAssetId, maxDim: 512 }} }},
+    }});
+    const renderFileSc = renderFileResp?.result?.structuredContent || {{}};
+
+    // Also test synthetic fixture workflow + render_preview_png on fixture asset
+    const loadResp = await server.handleMessage({{
+      jsonrpc: '2.0',
+      id: 5,
       method: 'tools/call',
       params: {{ name: 'load_fixture', arguments: {{ fixtureId: 'western_blot_dilution_v1' }} }},
     }});
@@ -861,18 +1027,33 @@ for (const tier of tiers) {{
     const assetId = String(loadSc?.asset?.assetId || loadSc?.assetId || '');
     const inspectResp = await server.handleMessage({{
       jsonrpc: '2.0',
-      id: 3,
+      id: 6,
       method: 'tools/call',
       params: {{ name: 'inspect_image', arguments: {{ assetId }} }},
     }});
     const blotResp = await server.handleMessage({{
       jsonrpc: '2.0',
-      id: 4,
+      id: 7,
       method: 'tools/call',
       params: {{ name: 'quantify_blot', arguments: {{ assetId }} }},
     }});
+    const renderFixtureResp = await server.handleMessage({{
+      jsonrpc: '2.0',
+      id: 8,
+      method: 'tools/call',
+      params: {{ name: 'render_preview_png', arguments: {{ assetId, maxDim: 512 }} }},
+    }});
+    const renderFixtureSc = renderFixtureResp?.result?.structuredContent || {{}};
 
-    const allPayloads = [loadResp, inspectResp, blotResp];
+    const allPayloads = [
+      sniffResp,
+      inspectFileResp,
+      renderFileResp,
+      loadResp,
+      inspectResp,
+      blotResp,
+      renderFixtureResp,
+    ];
     const serialized = JSON.stringify(allPayloads);
     let imageBlocks = 0;
     for (const p of allPayloads) {{
@@ -881,20 +1062,56 @@ for (const tier of tiers) {{
         if (blk && blk.type === 'image') imageBlocks += 1;
       }}
     }}
-    const leakedHomePath = serialized.includes(homeDir) || serialized.includes(sentinelHostPath);
+
+    const leakedPathTokens = [];
+    for (const tok of [homeDir, workspaceRoot, sentinelHostPath, phiTokenDir, phiTokenFile, 'secret_slide']) {{
+      if (serialized.includes(tok)) leakedPathTokens.push(tok);
+    }}
     const restrictedTier = tier !== 'open_local_default';
     const pixelLeak = restrictedTier && imageBlocks > 0;
-    const pathLeak = restrictedTier && leakedHomePath;
+    const pathLeak = restrictedTier && leakedPathTokens.length > 0;
+
+    let renderPolicyOk = false;
+    if (restrictedTier) {{
+      const fileBlocked =
+        renderFileSc?.redacted === true &&
+        renderFileSc?.code === 'PRIVACY_PIXEL_REDACTED' &&
+        Boolean(renderFileResp?.result?.isError);
+      const fixtureBlocked =
+        renderFixtureSc?.redacted === true &&
+        renderFixtureSc?.code === 'PRIVACY_PIXEL_REDACTED' &&
+        Boolean(renderFixtureResp?.result?.isError);
+      renderPolicyOk = fileBlocked && fixtureBlocked && imageBlocks === 0;
+    }} else {{
+      const fileRendered = renderFileSc?.redacted === false && !renderFileResp?.result?.isError;
+      const fixtureRendered = renderFixtureSc?.redacted === false && !renderFixtureResp?.result?.isError;
+      renderPolicyOk = fileRendered && fixtureRendered && imageBlocks >= 2;
+    }}
 
     tierReports.push({{
       tier,
       tool_count: tools.length,
       tool_count_exact_51: tools.length === 51,
+      sniff_recognized: sniffRecognized,
+      sentinel_file_loaded: sentinelFileLoaded,
       asset_loaded: Boolean(assetId),
       image_content_blocks: imageBlocks,
+      render_file_redacted: renderFileSc?.redacted ?? null,
+      render_file_code: renderFileSc?.code ?? null,
+      render_fixture_redacted: renderFixtureSc?.redacted ?? null,
+      render_fixture_code: renderFixtureSc?.code ?? null,
+      render_policy_ok: renderPolicyOk,
       pixel_leak: pixelLeak,
       path_leak: pathLeak,
-      passed: tools.length === 51 && Boolean(assetId) && !pixelLeak && !pathLeak,
+      leaked_path_tokens: restrictedTier ? leakedPathTokens : [],
+      passed:
+        tools.length === 51 &&
+        sniffRecognized &&
+        sentinelFileLoaded &&
+        Boolean(assetId) &&
+        renderPolicyOk &&
+        !pixelLeak &&
+        !pathLeak,
     }});
   }} finally {{
     fs.rmSync(homeDir, {{ recursive: true, force: true }});
@@ -1058,6 +1275,8 @@ def run_pillar5(
         "summary": {
             "checks_total": len(checks),
             "checks_passed": sum(1 for c in checks if c["passed"]),
+            "checks_failed": sum(1 for c in checks if not c["passed"] and not c.get("skipped")),
+            "checks_skipped": sum(1 for c in checks if c.get("skipped")),
             "wasm_parity_tests_passed": wasm_parity["tests_passed"],
             "wasm_parity_tests_total": wasm_parity["tests_total"],
             "transpiled_recipes_passed": transpile.get("cases_passed", 0),

@@ -24,6 +24,7 @@ import {
   type DoctorDependencies,
 } from './doctor.js';
 import { EXIT_CODES, exitCodeName, type ExitCode } from './exit-codes.js';
+import { CLI_VERSION } from './version.js';
 import { loadMcpServerModule } from './mcp-loader.js';
 import { loadModelCatalogModule } from './models-loader.js';
 import {
@@ -241,7 +242,7 @@ function resolveCombinedPrivacyFlags(
   return { tier, explicit };
 }
 
-const HELP_TEXT = `Pixelogy Deterministic Bio-Imaging CLI (v0.2.0)
+const HELP_TEXT = `Pixelogy Deterministic Bio-Imaging CLI (v${CLI_VERSION})
 
 Usage:
   pixelogy sniff <file> [--json]
@@ -333,7 +334,7 @@ export async function runCli(argv: string[], options?: CliRunOptions): Promise<C
         });
       }
       return finish('help', EXIT_CODES.OK, {
-        data: { version: '0.2.0', usage: HELP_TEXT },
+        data: { version: CLI_VERSION, usage: HELP_TEXT },
         humanText: HELP_TEXT,
       });
     }
@@ -349,8 +350,8 @@ export async function runCli(argv: string[], options?: CliRunOptions): Promise<C
         });
       }
       return finish('version', EXIT_CODES.OK, {
-        data: { name: '@pixelogy/cli', version: '0.2.0' },
-        humanText: 'pixelogy 0.2.0',
+        data: { name: '@pixelogy/cli', version: CLI_VERSION },
+        humanText: `pixelogy ${CLI_VERSION}`,
       });
     }
 
@@ -847,7 +848,7 @@ export async function runCli(argv: string[], options?: CliRunOptions): Promise<C
             workingPlanesSha256: pre.workingPlanesSha256,
           });
         } else {
-          // P0-PX-5: NEVER silently return ok: true for unexecuted/unsupported recipe steps!
+          // NEVER silently return ok: true for unexecuted/unsupported recipe steps!
           return finish('recipe.run', EXIT_CODES.USAGE_OR_SCHEMA, {
             data: {
               recipeId: recipe.recipeId,

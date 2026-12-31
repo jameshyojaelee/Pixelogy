@@ -388,7 +388,7 @@ pub fn analyze_flim_phasor(
                 });
             }
             let (g_meas, s_meas, ref_tot) =
-                compute_single_decay_raw_phasor(ref_d, &cos_w, &sin_w, 0.0);
+                compute_single_decay_raw_phasor(ref_d, &cos_w, &sin_w, params.background_per_bin);
             let m_meas = det_hypot(g_meas, s_meas);
             if ref_tot <= 0.0 || m_meas <= 1e-12 || !m_meas.is_finite() {
                 return Err(EngineError::CalibrationError(
@@ -793,6 +793,19 @@ fn compute_aicc_weighted(wrss: f64, n: usize, k_params: usize) -> f64 {
     let kf = k_params as f64;
     let mse = (wrss / nf.max(1.0)).max(1e-30);
     let aic = nf * det_ln(mse) + 2.0 * kf;
+    if n > k_params + 1 {
+        aic + (2.0 * kf * (kf + 1.0)) / ((n - k_params - 1) as f64)
+    } else {
+        aic + 1e6
+    }
+}
+
+/// Known-variance Pearson/Neyman Poisson chi-squared AICc (`chi2 + 2k + 2k(k+1)/(n - k - 1)`),
+/// where variance scale is fixed by photon shot noise (`sigma_i^2 = max(y_i, 1)`) rather than
+/// profiled out as an unknown Gaussian nuisance parameter (`n * ln(WRSS / n)`).
+fn compute_aicc_poisson(wrss: f64, n: usize, k_params: usize) -> f64 {
+    let kf = k_params as f64;
+    let aic = wrss + 2.0 * kf;
     if n > k_params + 1 {
         aic + (2.0 * kf * (kf + 1.0)) / ((n - k_params - 1) as f64)
     } else {
@@ -1405,7 +1418,7 @@ pub fn fit_flim_decay(
     let max_iter = params.max_iterations.clamp(20, 1000);
     let tol = params.convergence_tol.clamp(1e-14, 1e-4);
 
-    let single_exp = fit_single_decay_lm(
+    let mut single_exp = fit_single_decay_lm(
         &t_shifted,
         y_fit,
         &weights,
@@ -1413,7 +1426,7 @@ pub fn fit_flim_decay(
         max_iter,
         tol,
     );
-    let bi_exp = fit_bi_decay_lm(
+    let mut bi_exp = fit_bi_decay_lm(
         &t_shifted,
         y_fit,
         &weights,
@@ -1422,6 +1435,14 @@ pub fn fit_flim_decay(
         max_iter,
         tol,
     );
+
+    if params.weighting == FlimDecayWeighting::Poisson
+        && !(single_exp.reduced_chi2 > 10.0 && bi_exp.reduced_chi2 < 1e-6)
+    {
+        let n_fit = t_shifted.len();
+        single_exp.aicc = compute_aicc_poisson(single_exp.wrss, n_fit, 3);
+        bi_exp.aicc = compute_aicc_poisson(bi_exp.wrss, n_fit, 5);
+    }
 
     let delta_aicc = single_exp.aicc - bi_exp.aicc;
     let a_bi_tot = bi_exp.a1 + bi_exp.a2;
@@ -2426,7 +2447,7 @@ mod tests {
             rep.mean_tau_m_ns
         );
 
-        // Overflow check on fit_start_idx == usize::MAX must return Err cleanly (D3-36)
+        // Overflow check on fit_start_idx == usize::MAX must return Err cleanly
         let time_ns: Vec<f64> = (0..16).map(|i| (i as f64) * 0.5).collect();
         let counts: Vec<f64> = time_ns.iter().map(|&t| 500.0 * (-t / 2.0).exp()).collect();
         let bad_params = FlimDecayParams {

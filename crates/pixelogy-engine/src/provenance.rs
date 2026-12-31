@@ -1,7 +1,7 @@
 //! Cryptographic raw-data provenance (SHA-256 + BLAKE3) over canonical little-endian
 //! pixel buffers and deterministic Merkle roots for multi-GB OME-Zarr chunk pyramids.
 
-use pixelogy_codecs::types::{DecodedImage, PixelBuffer};
+use pixelogy_codecs::types::{DecodedImage, PixelBuffer, PixelType};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -26,6 +26,75 @@ pub fn hash_bytes_sha256(bytes: &[u8]) -> String {
 pub fn hash_bytes_blake3(bytes: &[u8]) -> String {
     let hash = blake3::hash(bytes);
     bytes_to_hex(hash.as_bytes())
+}
+
+/// Access canonical little-endian bytes of a `PixelBuffer` without heap allocation on
+/// little-endian targets (`x86_64`, `aarch64`, `wasm32`) via safe `bytemuck::cast_slice`.
+fn with_canonical_le_bytes<R>(buf: &PixelBuffer, f: impl FnOnce(&[u8]) -> R) -> R {
+    #[cfg(target_endian = "little")]
+    {
+        let bytes: &[u8] = match buf {
+            PixelBuffer::U8(v) => v.as_slice(),
+            PixelBuffer::U16(v) => bytemuck::cast_slice(v.as_slice()),
+            PixelBuffer::I16(v) => bytemuck::cast_slice(v.as_slice()),
+            PixelBuffer::F32(v) => bytemuck::cast_slice(v.as_slice()),
+        };
+        f(bytes)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let le = buf.to_le_bytes();
+        f(&le)
+    }
+}
+
+fn pixel_type_tag(pt: PixelType) -> &'static str {
+    match pt {
+        PixelType::U8 => "u8",
+        PixelType::U12 => "u12",
+        PixelType::U16 => "u16",
+        PixelType::I16 => "i16",
+        PixelType::F16 => "f16",
+        PixelType::F32 => "f32",
+        PixelType::F64 => "f64",
+    }
+}
+
+fn update_both_bytes(sha: &mut Sha256, b3: &mut blake3::Hasher, bytes: &[u8]) {
+    sha.update(bytes);
+    b3.update(bytes);
+}
+
+fn update_both_len_prefixed(sha: &mut Sha256, b3: &mut blake3::Hasher, bytes: &[u8]) {
+    let len_le = (bytes.len() as u64).to_le_bytes();
+    update_both_bytes(sha, b3, &len_le);
+    update_both_bytes(sha, b3, bytes);
+}
+
+fn update_both_opt_f64(sha: &mut Sha256, b3: &mut blake3::Hasher, val: Option<f64>) {
+    match val {
+        None => update_both_bytes(sha, b3, &[0u8]),
+        Some(v) => {
+            update_both_bytes(sha, b3, &[1u8]);
+            // Canonicalize -0.0 to +0.0 and all NaN payloads to a single bit pattern.
+            let canon_bits = if v == 0.0 {
+                0.0_f64.to_bits()
+            } else if v.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                v.to_bits()
+            };
+            update_both_bytes(sha, b3, &canon_bits.to_le_bytes());
+        }
+    }
+}
+
+fn constant_time_eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }
 
 /// Per-plane cryptographic digest entry inside a multi-plane `RawProvenance`.
@@ -54,31 +123,75 @@ pub struct RawProvenance {
 
 /// Hash a single canonical little-endian `PixelBuffer` with both SHA-256 and BLAKE3.
 pub fn hash_pixel_buffer(buf: &PixelBuffer) -> RawProvenance {
-    let le = buf.to_le_bytes();
-    RawProvenance {
-        sha256: hash_bytes_sha256(&le),
-        blake3: hash_bytes_blake3(&le),
+    with_canonical_le_bytes(buf, |le| RawProvenance {
+        sha256: hash_bytes_sha256(le),
+        blake3: hash_bytes_blake3(le),
         byte_len: le.len(),
         dtype: buf.dtype_name().to_string(),
         plane_hashes: Vec::new(),
-    }
+    })
 }
 
-/// Hash all planes of a `DecodedImage` in canonical `(t, c, z)` order using explicit
-/// coordinate + dtype domain framing, returning both overall and per-plane digests.
+/// Hash all planes of a `DecodedImage` in canonical `(t, c, z)` order using length-prefixed
+/// domain framing over pixel buffers, physical calibration, effective bit depth, source pixel
+/// type, and linearization metadata, returning both overall and per-plane digests.
 pub fn hash_decoded_image(img: &DecodedImage) -> RawProvenance {
     let mut indices: Vec<usize> = (0..img.planes.len()).collect();
     indices.sort_by_key(|&i| {
         let p = &img.planes[i];
-        (p.t, p.c, p.z, p.width, p.height)
+        (
+            p.t,
+            p.c,
+            p.z,
+            p.width,
+            p.height,
+            p.effective_bit_depth,
+            p.pixels.dtype_name(),
+        )
     });
 
     let mut sha_all = Sha256::new();
     let mut blake_all = blake3::Hasher::new();
-    sha_all.update(b"PIXELOLOGY_RAW_IMAGE_V1\0");
-    blake_all.update(b"PIXELOLOGY_RAW_IMAGE_V1\0");
-    sha_all.update((indices.len() as u64).to_le_bytes());
-    blake_all.update(&(indices.len() as u64).to_le_bytes());
+    update_both_bytes(&mut sha_all, &mut blake_all, b"PIXELOLOGY_RAW_IMAGE_V2\0");
+
+    // Seal image-level bit-depth, source pixel type, calibration, and linearization metadata
+    // so tampering physical scale or bit depth invalidates the provenance digest.
+    update_both_len_prefixed(
+        &mut sha_all,
+        &mut blake_all,
+        pixel_type_tag(img.source_pixel_type).as_bytes(),
+    );
+    update_both_bytes(&mut sha_all, &mut blake_all, &[img.effective_bit_depth]);
+    update_both_opt_f64(&mut sha_all, &mut blake_all, img.calibration.size_x);
+    update_both_opt_f64(&mut sha_all, &mut blake_all, img.calibration.size_y);
+    update_both_opt_f64(&mut sha_all, &mut blake_all, img.calibration.size_z);
+    update_both_opt_f64(
+        &mut sha_all,
+        &mut blake_all,
+        img.calibration.time_increment_s,
+    );
+    update_both_len_prefixed(
+        &mut sha_all,
+        &mut blake_all,
+        img.calibration.unit.as_bytes(),
+    );
+    update_both_len_prefixed(
+        &mut sha_all,
+        &mut blake_all,
+        img.calibration.source.as_bytes(),
+    );
+    match &img.linearization_applied {
+        None => update_both_bytes(&mut sha_all, &mut blake_all, &[0u8]),
+        Some(lin) => {
+            update_both_bytes(&mut sha_all, &mut blake_all, &[1u8]);
+            update_both_len_prefixed(&mut sha_all, &mut blake_all, lin.as_bytes());
+        }
+    }
+    update_both_bytes(
+        &mut sha_all,
+        &mut blake_all,
+        &(indices.len() as u64).to_le_bytes(),
+    );
 
     let mut total_bytes: usize = 0;
     let mut plane_hashes = Vec::with_capacity(indices.len());
@@ -89,25 +202,49 @@ pub fn hash_decoded_image(img: &DecodedImage) -> RawProvenance {
 
     for idx in indices {
         let plane = &img.planes[idx];
-        let le = plane.pixels.to_le_bytes();
-        let p_sha = hash_bytes_sha256(&le);
-        let p_blake = hash_bytes_blake3(&le);
-        total_bytes = total_bytes.saturating_add(le.len());
+        let (p_sha, p_blake, plane_byte_len) = with_canonical_le_bytes(&plane.pixels, |le| {
+            let p_sha = hash_bytes_sha256(le);
+            let p_blake = hash_bytes_blake3(le);
 
-        let header = format!(
-            "plane:t={},c={},z={},w={},h={},dtype={},len={}\0",
-            plane.t,
-            plane.c,
-            plane.z,
-            plane.width,
-            plane.height,
-            plane.pixels.dtype_name(),
-            le.len()
-        );
-        sha_all.update(header.as_bytes());
-        sha_all.update(&le);
-        blake_all.update(header.as_bytes());
-        blake_all.update(&le);
+            update_both_bytes(&mut sha_all, &mut blake_all, b"PLANE_V2\0");
+            update_both_bytes(
+                &mut sha_all,
+                &mut blake_all,
+                &(plane.t as u64).to_le_bytes(),
+            );
+            update_both_bytes(
+                &mut sha_all,
+                &mut blake_all,
+                &(plane.c as u64).to_le_bytes(),
+            );
+            update_both_bytes(
+                &mut sha_all,
+                &mut blake_all,
+                &(plane.z as u64).to_le_bytes(),
+            );
+            update_both_bytes(&mut sha_all, &mut blake_all, &plane.width.to_le_bytes());
+            update_both_bytes(&mut sha_all, &mut blake_all, &plane.height.to_le_bytes());
+            update_both_bytes(
+                &mut sha_all,
+                &mut blake_all,
+                &plane.samples_per_pixel.to_le_bytes(),
+            );
+            update_both_len_prefixed(
+                &mut sha_all,
+                &mut blake_all,
+                pixel_type_tag(plane.source_pixel_type).as_bytes(),
+            );
+            update_both_bytes(&mut sha_all, &mut blake_all, &[plane.effective_bit_depth]);
+            update_both_len_prefixed(
+                &mut sha_all,
+                &mut blake_all,
+                plane.pixels.dtype_name().as_bytes(),
+            );
+            update_both_len_prefixed(&mut sha_all, &mut blake_all, le);
+
+            (p_sha, p_blake, le.len())
+        });
+        total_bytes = total_bytes.saturating_add(plane_byte_len);
 
         plane_hashes.push(PlaneProvenance {
             c: plane.c,
@@ -116,7 +253,7 @@ pub fn hash_decoded_image(img: &DecodedImage) -> RawProvenance {
             width: plane.width,
             height: plane.height,
             dtype: plane.pixels.dtype_name().to_string(),
-            byte_len: le.len(),
+            byte_len: plane_byte_len,
             sha256: p_sha,
             blake3: p_blake,
         });
@@ -170,11 +307,18 @@ impl ChunkEntry {
         }
     }
 
-    fn canonical_line(&self) -> String {
-        format!(
-            "{}\t{}\t{}\t{}\n",
-            self.path, self.byte_len, self.sha256, self.blake3
-        )
+    /// Length-prefixed injective canonical encoding (immune to `\t`, `\n`, `\0` delimiter collisions).
+    fn canonical_bytes(&self) -> Vec<u8> {
+        let cap = 8 + self.path.len() + 8 + 8 + self.sha256.len() + 8 + self.blake3.len();
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(&(self.path.len() as u64).to_le_bytes());
+        out.extend_from_slice(self.path.as_bytes());
+        out.extend_from_slice(&self.byte_len.to_le_bytes());
+        out.extend_from_slice(&(self.sha256.len() as u64).to_le_bytes());
+        out.extend_from_slice(self.sha256.as_bytes());
+        out.extend_from_slice(&(self.blake3.len() as u64).to_le_bytes());
+        out.extend_from_slice(self.blake3.as_bytes());
+        out
     }
 }
 
@@ -206,10 +350,11 @@ pub struct ChunkInclusionProof {
     pub siblings: Vec<MerkleSibling>,
 }
 
-fn merkle_leaf_blake3(entry: &ChunkEntry) -> [u8; 32] {
+fn merkle_leaf_blake3(leaf_index: usize, entry: &ChunkEntry) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(&[0x00]);
-    h.update(entry.canonical_line().as_bytes());
+    h.update(&(leaf_index as u64).to_le_bytes());
+    h.update(&entry.canonical_bytes());
     *h.finalize().as_bytes()
 }
 
@@ -221,10 +366,26 @@ fn merkle_node_blake3(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-fn merkle_leaf_sha256(entry: &ChunkEntry) -> [u8; 32] {
+fn merkle_promote_blake3(lone_child: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(&[0x02]);
+    h.update(lone_child);
+    *h.finalize().as_bytes()
+}
+
+fn merkle_root_commit_blake3(total_leaves: usize, top: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(&[0x03]);
+    h.update(&(total_leaves as u64).to_le_bytes());
+    h.update(top);
+    *h.finalize().as_bytes()
+}
+
+fn merkle_leaf_sha256(leaf_index: usize, entry: &ChunkEntry) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update([0x00]);
-    h.update(entry.canonical_line().as_bytes());
+    h.update((leaf_index as u64).to_le_bytes());
+    h.update(entry.canonical_bytes());
     let d = h.finalize();
     let mut out = [0u8; 32];
     out.copy_from_slice(d.as_slice());
@@ -242,6 +403,27 @@ fn merkle_node_sha256(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     out
 }
 
+fn merkle_promote_sha256(lone_child: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update([0x02]);
+    h.update(lone_child);
+    let d = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_slice());
+    out
+}
+
+fn merkle_root_commit_sha256(total_leaves: usize, top: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update([0x03]);
+    h.update((total_leaves as u64).to_le_bytes());
+    h.update(top);
+    let d = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_slice());
+    out
+}
+
 fn canonicalize_entries(entries: &[ChunkEntry]) -> Vec<ChunkEntry> {
     let mut sorted = entries.to_vec();
     sorted.sort_by(|a, b| {
@@ -249,6 +431,7 @@ fn canonicalize_entries(entries: &[ChunkEntry]) -> Vec<ChunkEntry> {
             .cmp(&b.path)
             .then_with(|| a.byte_len.cmp(&b.byte_len))
             .then_with(|| a.sha256.cmp(&b.sha256))
+            .then_with(|| a.blake3.cmp(&b.blake3))
     });
     sorted
 }
@@ -258,27 +441,40 @@ fn canonicalize_entries(entries: &[ChunkEntry]) -> Vec<ChunkEntry> {
 pub fn compute_chunk_merkle_root(entries: &[ChunkEntry]) -> ChunkMerkleManifest {
     let sorted = canonicalize_entries(entries);
     let mut manifest_sha = Sha256::new();
+    manifest_sha.update(b"PIXELOLOGY_CHUNK_MANIFEST_V2\0");
+    manifest_sha.update((sorted.len() as u64).to_le_bytes());
     let mut total_bytes: u64 = 0;
 
     for e in &sorted {
-        manifest_sha.update(e.canonical_line().as_bytes());
+        manifest_sha.update(e.canonical_bytes());
         total_bytes = total_bytes.saturating_add(e.byte_len);
     }
     let canonical_manifest_sha256 = bytes_to_hex(manifest_sha.finalize().as_slice());
 
     if sorted.is_empty() {
+        let empty_b3 = merkle_root_commit_blake3(0, &[0u8; 32]);
+        let empty_sha = merkle_root_commit_sha256(0, &[0u8; 32]);
         return ChunkMerkleManifest {
             chunk_count: 0,
             total_bytes: 0,
             canonical_manifest_sha256,
-            merkle_root_blake3: hash_bytes_blake3(b""),
-            merkle_root_sha256: hash_bytes_sha256(b""),
+            merkle_root_blake3: bytes_to_hex(&empty_b3),
+            merkle_root_sha256: bytes_to_hex(&empty_sha),
             entries: sorted,
         };
     }
 
-    let mut level_b3: Vec<[u8; 32]> = sorted.iter().map(merkle_leaf_blake3).collect();
-    let mut level_sha: Vec<[u8; 32]> = sorted.iter().map(merkle_leaf_sha256).collect();
+    let total_leaves = sorted.len();
+    let mut level_b3: Vec<[u8; 32]> = sorted
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| merkle_leaf_blake3(idx, e))
+        .collect();
+    let mut level_sha: Vec<[u8; 32]> = sorted
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| merkle_leaf_sha256(idx, e))
+        .collect();
 
     while level_b3.len() > 1 {
         let mut next_b3 = Vec::with_capacity(level_b3.len().div_ceil(2));
@@ -289,9 +485,10 @@ pub fn compute_chunk_merkle_root(entries: &[ChunkEntry]) -> ChunkMerkleManifest 
                 next_b3.push(merkle_node_blake3(&level_b3[i], &level_b3[i + 1]));
                 next_sha.push(merkle_node_sha256(&level_sha[i], &level_sha[i + 1]));
             } else {
-                // Promote lone odd node directly without self-duplication (prevents CVE-2012-2459).
-                next_b3.push(level_b3[i]);
-                next_sha.push(level_sha[i]);
+                // Domain-separated unary promotion prevents both odd-duplication (CVE-2012-2459)
+                // and depth-shorter subtree forgery.
+                next_b3.push(merkle_promote_blake3(&level_b3[i]));
+                next_sha.push(merkle_promote_sha256(&level_sha[i]));
             }
             i += 2;
         }
@@ -299,12 +496,15 @@ pub fn compute_chunk_merkle_root(entries: &[ChunkEntry]) -> ChunkMerkleManifest 
         level_sha = next_sha;
     }
 
+    let root_b3 = merkle_root_commit_blake3(total_leaves, &level_b3[0]);
+    let root_sha = merkle_root_commit_sha256(total_leaves, &level_sha[0]);
+
     ChunkMerkleManifest {
-        chunk_count: sorted.len(),
+        chunk_count: total_leaves,
         total_bytes,
         canonical_manifest_sha256,
-        merkle_root_blake3: bytes_to_hex(&level_b3[0]),
-        merkle_root_sha256: bytes_to_hex(&level_sha[0]),
+        merkle_root_blake3: bytes_to_hex(&root_b3),
+        merkle_root_sha256: bytes_to_hex(&root_sha),
         entries: sorted,
     }
 }
@@ -319,7 +519,11 @@ pub fn compute_chunk_inclusion_proof(
     let leaf_index = sorted.iter().position(|e| e.path == target_path)?;
     let entry = sorted[leaf_index].clone();
 
-    let mut level: Vec<[u8; 32]> = sorted.iter().map(merkle_leaf_blake3).collect();
+    let mut level: Vec<[u8; 32]> = sorted
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| merkle_leaf_blake3(idx, e))
+        .collect();
     let mut idx = leaf_index;
     let mut siblings = Vec::new();
 
@@ -332,7 +536,7 @@ pub fn compute_chunk_inclusion_proof(
                     is_right: true,
                 });
             }
-            // Else lone odd node is promoted directly; emit no sibling for this level.
+            // Else lone odd node is promoted via domain-separated `0x02`; emit no sibling.
         } else {
             siblings.push(MerkleSibling {
                 hash_hex: bytes_to_hex(&level[idx - 1]),
@@ -346,7 +550,7 @@ pub fn compute_chunk_inclusion_proof(
             if i + 1 < level.len() {
                 next.push(merkle_node_blake3(&level[i], &level[i + 1]));
             } else {
-                next.push(level[i]);
+                next.push(merkle_promote_blake3(&level[i]));
             }
             i += 2;
         }
@@ -393,7 +597,10 @@ pub fn verify_chunk_inclusion_proof(
     if proof.total_leaves == 0 || proof.leaf_index >= proof.total_leaves {
         return false;
     }
-    let mut acc = merkle_leaf_blake3(&proof.entry);
+    let Some(expected_bytes) = hex_to_array32(expected_root_blake3) else {
+        return false;
+    };
+    let mut acc = merkle_leaf_blake3(proof.leaf_index, &proof.entry);
     let mut cur_idx = proof.leaf_index;
     let mut cur_len = proof.total_leaves;
     let mut sib_cursor = 0usize;
@@ -417,6 +624,8 @@ pub fn verify_chunk_inclusion_proof(
                 merkle_node_blake3(&sib_bytes, &acc)
             };
             sib_cursor += 1;
+        } else {
+            acc = merkle_promote_blake3(&acc);
         }
         cur_idx /= 2;
         cur_len = cur_len.div_ceil(2);
@@ -425,7 +634,8 @@ pub fn verify_chunk_inclusion_proof(
     if sib_cursor != proof.siblings.len() {
         return false;
     }
-    bytes_to_hex(&acc) == expected_root_blake3
+    let root = merkle_root_commit_blake3(proof.total_leaves, &acc);
+    constant_time_eq32(&root, &expected_bytes)
 }
 
 #[cfg(test)]

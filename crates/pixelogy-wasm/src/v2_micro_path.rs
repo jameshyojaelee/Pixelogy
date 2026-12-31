@@ -92,6 +92,7 @@ pub fn run_kirby_bauer_json(
     height: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 1, 1).map_err(to_js_err)?;
     let params: KirbyBauerParams = parse_partial_params(params_json)?;
     let report = analyze_kirby_bauer(image, width, height, &params).map_err(to_js_err)?;
     serde_json::to_string(&report).map_err(to_js_err)
@@ -105,6 +106,7 @@ pub fn run_viral_plaque_json(
     height: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 1, 1).map_err(to_js_err)?;
     let params: ViralPlaqueParams = parse_partial_params(params_json)?;
     let report = analyze_viral_plaque(image, width, height, &params).map_err(to_js_err)?;
     serde_json::to_string(&report).map_err(to_js_err)
@@ -120,6 +122,7 @@ pub fn run_colony_screening_xgal_json(
     height: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 3, 1).map_err(to_js_err)?;
     let params: ColonyScreeningParams = parse_partial_params(params_json)?;
     let report =
         analyze_colony_screening_xgal(r, g, b, width, height, &params).map_err(to_js_err)?;
@@ -135,6 +138,7 @@ pub fn run_colony_screening_gfp_json(
     height: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 2, 1).map_err(to_js_err)?;
     let params: ColonyScreeningParams = parse_partial_params(params_json)?;
     let report = analyze_colony_screening_gfp(total_channel, gfp_channel, width, height, &params)
         .map_err(to_js_err)?;
@@ -155,6 +159,7 @@ pub fn run_elispot_json(
             "run_elispot_json requires channel_count in 1..=3",
         ));
     }
+    crate::check_wasm_buffer_budget(width, height, channel_count, 1).map_err(to_js_err)?;
     let plane_len = width
         .checked_mul(height)
         .filter(|&n| n > 0)
@@ -189,6 +194,7 @@ pub fn run_hemocytometer_json(
     height: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 3, 1).map_err(to_js_err)?;
     let params: HemocytometerParams = parse_partial_params(params_json)?;
     let report = analyze_hemocytometer(r, g, b, width, height, &params).map_err(to_js_err)?;
     serde_json::to_string(&report).map_err(to_js_err)
@@ -202,6 +208,7 @@ pub fn run_transwell_invasion_json(
     height: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 1, 1).map_err(to_js_err)?;
     let params: TranswellInvasionParams = parse_partial_params(params_json)?;
     let report = analyze_transwell_invasion(image, width, height, &params).map_err(to_js_err)?;
     serde_json::to_string(&report).map_err(to_js_err)
@@ -217,6 +224,8 @@ pub fn run_organoid_viability_json(
     height: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    let planes = 2 + usize::from(organoid_mask.is_some());
+    crate::check_wasm_buffer_budget(width, height, planes, 1).map_err(to_js_err)?;
     let params: OrganoidViabilityParams = parse_partial_params(params_json)?;
     let report = analyze_organoid_viability(
         calcein,
@@ -275,6 +284,7 @@ pub fn run_brightfield_stain_json(
     height: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 3, 1).map_err(to_js_err)?;
     let params: BrightfieldStainParams = parse_partial_params(params_json)?;
     let report = analyze_brightfield_stain(r, g, b, width, height, &params).map_err(to_js_err)?;
     serde_json::to_string(&report).map_err(to_js_err)
@@ -302,6 +312,7 @@ pub fn run_stereology_cavalieri_masks_json(
     height: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, section_count.max(1), 1).map_err(to_js_err)?;
     let params: CavalieriParams = parse_partial_params(params_json)?;
     let report =
         analyze_stereology_cavalieri_masks(masks_flat, section_count, width, height, &params)

@@ -194,6 +194,9 @@ pub fn decode_path(path: &std::path::Path) -> Result<DecodedImage, CodecError> {
     if sniff.format == DetectedFormat::MiraxMrxs {
         return mrxs::decode_mrxs_path(path);
     }
+    if sniff.format == DetectedFormat::OlympusVsi {
+        return olympus::decode_vsi_path(path);
+    }
 
     let hint = path.file_name().and_then(|s| s.to_str());
     let limit = max_in_memory_file_bytes(sniff.format);

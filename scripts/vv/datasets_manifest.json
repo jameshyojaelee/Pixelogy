@@ -893,6 +893,25 @@
       "tier": "T1b"
     },
     {
+      "id": "deepliif_ihc_ki67",
+      "name": "DeepLIIF Multiplex IHC Breast, Bladder and Lung Ki-67 Benchmark (Zenodo 4751737 / HF MedOtter/DeepLIIF)",
+      "license": "CC-BY-4.0",
+      "doi_or_url": "https://huggingface.co/datasets/MedOtter/DeepLIIF",
+      "zenodo_doi": "https://doi.org/10.5281/zenodo.4751737",
+      "zenodo_id": 4751737,
+      "hf_repo": "MedOtter/DeepLIIF",
+      "source_type": "huggingface",
+      "files": [
+        "bc_train.parquet",
+        "bc_validation.parquet",
+        "validation.parquet"
+      ],
+      "max_file_mb": 500.0,
+      "domains": ["D", "E"],
+      "formats": ["png", "parquet"],
+      "tier": "T1a_QUANTITATIVE_GT"
+    },
+    {
       "id": "zenodo_serial_he_ki67_11218961",
       "name": "Registered Serial H&E and Ki-67 IHC Slide Pairs 11218961",
       "license": "CC-BY-4.0",
@@ -1141,16 +1160,17 @@
     },
     {
       "id": "zenodo_droplets_6077125",
-      "name": "Microfluidic Droplet Sizing and Encapsulation Dataset 6077125",
+      "name": "Pixel-Annotated Yeast Brightfield Cell Segmentation Dataset 6077125 (Note: Yeast cells, NOT microfluidic droplets)",
       "license": "CC-BY-4.0",
       "doi_or_url": "https://doi.org/10.5281/zenodo.6077125",
       "source_type": "zenodo",
       "zenodo_id": 6077125,
       "files": ["*.tif", "*.tiff", "*.png", "*.jpg", "*.zip"],
       "max_file_mb": 250.0,
-      "domains": ["J"],
+      "domains": ["B", "J"],
       "formats": ["tif", "png", "jpg"],
-      "tier": "T1b"
+      "tier": "T1b",
+      "note": "Zenodo 6077125 contains Pixel_annotation_yeast (yeast brightfield frames + labels), not microfluidic droplets; must not be routed to droplet sizing."
     },
     {
       "id": "zenodo_droplets_7357839",

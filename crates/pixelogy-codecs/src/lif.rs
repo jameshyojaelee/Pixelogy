@@ -503,10 +503,12 @@ fn lif_spatial_step_um(dim: &LifDimDesc) -> Option<f64> {
         dim.length
     };
     let factor = match dim.unit.trim().to_ascii_lowercase().as_str() {
-        "m" | "meter" | "meters" => 1_000_000.0,
-        "mm" | "millimeter" | "millimeters" => 1_000.0,
-        "µm" | "um" | "micrometer" | "micrometers" | "micron" | "microns" => 1.0,
-        "nm" | "nanometer" | "nanometers" => 0.001,
+        "m" | "meter" | "meters" | "metre" | "metres" => 1_000_000.0,
+        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => 10_000.0,
+        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => 1_000.0,
+        "µm" | "μm" | "um" | "µ" | "μ" | "micrometer" | "micrometers" | "micrometre"
+        | "micrometres" | "micron" | "microns" => 1.0,
+        "nm" | "nanometer" | "nanometers" | "nanometre" | "nanometres" => 0.001,
         _ => return None,
     };
     let um = step * factor;
@@ -521,7 +523,7 @@ fn lif_time_step_s(dim: &LifDimDesc) -> Option<f64> {
     let factor = match dim.unit.trim().to_ascii_lowercase().as_str() {
         "s" | "sec" | "second" | "seconds" => 1.0,
         "ms" | "msec" | "millisecond" | "milliseconds" => 0.001,
-        "µs" | "us" | "microsecond" => 1e-6,
+        "µs" | "μs" | "us" | "microsecond" | "microseconds" => 1e-6,
         "min" | "minute" | "minutes" => 60.0,
         _ => return None,
     };
@@ -762,8 +764,13 @@ pub fn decode_lif_series(
     let pixel_count = (width as usize)
         .checked_mul(height as usize)
         .ok_or(CodecError::OutOfBounds)?;
+    let out_bytes_per_sample = match source_pixel_type {
+        PixelType::U8 => 1usize,
+        PixelType::U12 | PixelType::U16 | PixelType::I16 => 2usize,
+        PixelType::F16 | PixelType::F32 | PixelType::F64 => 4usize,
+    };
     let plane_out_bytes = pixel_count
-        .checked_mul(bytes_per_sample)
+        .checked_mul(out_bytes_per_sample)
         .ok_or(CodecError::OutOfBounds)?;
     let total_out_bytes = plane_out_bytes
         .checked_mul(total_planes)

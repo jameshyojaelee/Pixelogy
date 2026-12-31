@@ -10,6 +10,7 @@ import {
   FlowCytoPopulation,
   FlowCytoSpatialMeta,
 } from '@pixelogy/data';
+import { PIXELOGY_VERSION } from '../version.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -330,7 +331,7 @@ export function writeFcsBinary(input: WriteFcsInput): WriteFcsResult {
   const encoder = new TextEncoder();
 
   const buildKeywords = (dataStart: number, dataEnd: number): Record<string, string> => {
-    const sysInfo = input.provenance?.systemInfo?.trim() || 'Pixelogy-0.2.0';
+    const sysInfo = input.provenance?.systemInfo?.trim() || `Pixelogy-${PIXELOGY_VERSION}`;
     const kw: Record<string, string> = {
       $BEGINANALYSIS: '0',
       $ENDANALYSIS: '0',
@@ -920,7 +921,7 @@ export async function sendToFlowCyto(
   const payload = FlowCytoHandoffV1Schema.parse({
     protocol: 'flowcyto-handoff-v1',
     sourceApp: 'Pixelogy',
-    sourceVersion: '0.2.0',
+    sourceVersion: PIXELOGY_VERSION,
     handoffId,
     sentAt: input.sentAt ?? new Date().toISOString(),
     studyTitle: input.studyTitle,

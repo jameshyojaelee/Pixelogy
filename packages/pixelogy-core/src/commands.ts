@@ -23,6 +23,7 @@ import {
   isForbiddenRetouchOp,
 } from '@pixelogy/data';
 import { canonicalJson, deepClone, sha256Hex } from './utils/hash.js';
+import { PIXELOGY_VERSION } from './version.js';
 
 // ---------------------------------------------------------------------------
 // Structured Integrity & Governance Errors
@@ -155,7 +156,7 @@ export function createWorkspace(options: CreateWorkspaceOptions): PixelogyWorksp
     privacy_tier: options.privacyTier ?? 'open_local_default',
     software: {
       name: 'Pixelogy',
-      version: options.softwareVersion ?? '0.2.0',
+      version: options.softwareVersion ?? PIXELOGY_VERSION,
     },
     raw_assets: options.rawAssets ?? [],
     replicate_hierarchy: [],
@@ -164,7 +165,7 @@ export function createWorkspace(options: CreateWorkspaceOptions): PixelogyWorksp
       recipeId,
       name: options.recipeName ?? `${options.name} Recipe`,
       createdAt: now,
-      engineVersion: options.softwareVersion ?? '0.2.0',
+      engineVersion: options.softwareVersion ?? PIXELOGY_VERSION,
       determinism: {
         prng: 'chacha8',
         seed: options.seed ?? 42,

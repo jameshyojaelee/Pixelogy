@@ -799,6 +799,8 @@ struct EtsHeader {
 struct EtsTileEntry {
     coord_x: u32,
     coord_y: u32,
+    coord_z: u32,
+    coord_c: u32,
     offset: usize,
     num_bytes: usize,
     level: u32,
@@ -810,6 +812,7 @@ fn parse_ets_structure(bytes: &[u8]) -> Result<(EtsHeader, Vec<EtsTileEntry>), C
     }
     let _sis_hdr_size = le_u32(bytes, 4)?;
     let _sis_version = le_u32(bytes, 8)?;
+    let n_dims = le_u32(bytes, 12)?;
     let add_off = usize::try_from(le_u64(bytes, 16)?).map_err(|_| CodecError::OutOfBounds)?;
     let add_size = usize::try_from(le_u32(bytes, 24)?).map_err(|_| CodecError::OutOfBounds)?;
     let chunks_off = usize::try_from(le_u64(bytes, 32)?).map_err(|_| CodecError::OutOfBounds)?;
@@ -836,7 +839,7 @@ fn parse_ets_structure(bytes: &[u8]) -> Result<(EtsHeader, Vec<EtsTileEntry>), C
     let tile_x = le_u32(add, 28)?;
     let tile_y = le_u32(add, 32)?;
 
-    let (image_width, image_height, pixel_size_x_um, pixel_size_y_um) = if add.len() >= 64 {
+    let (mut image_width, mut image_height, pixel_size_x_um, pixel_size_y_um) = if add.len() >= 64 {
         let w = le_u32(add, 40)?;
         let h = le_u32(add, 44)?;
         let sx = le_f64(add, 48)?;
@@ -850,6 +853,19 @@ fn parse_ets_structure(bytes: &[u8]) -> Result<(EtsHeader, Vec<EtsTileEntry>), C
     } else {
         (None, None, None, None)
     };
+    // Real Olympus CellSens v3 ETS headers (228 bytes) leave bytes 40..64 zeroed and store
+    // full-resolution extents at bytes 184..204: [ext_dims, width, height, ...].
+    if image_width.is_none() && image_height.is_none() && add.len() >= 196 {
+        let ext_dims = le_u32(add, 184)?;
+        if (2..=8).contains(&ext_dims) {
+            let w = le_u32(add, 188)?;
+            let h = le_u32(add, 192)?;
+            if w > 0 && h > 0 {
+                image_width = Some(w);
+                image_height = Some(h);
+            }
+        }
+    }
 
     let hdr = EtsHeader {
         version,
@@ -865,7 +881,37 @@ fn parse_ets_structure(bytes: &[u8]) -> Result<(EtsHeader, Vec<EtsTileEntry>), C
         pixel_size_y_um,
     };
 
-    let table_bytes = n_chunks.checked_mul(36).ok_or(CodecError::OutOfBounds)?;
+    let remaining = bytes
+        .len()
+        .checked_sub(chunks_off)
+        .ok_or(CodecError::OutOfBounds)?;
+    let spec_stride = usize::try_from(n_dims)
+        .ok()
+        .and_then(|d| d.checked_mul(4))
+        .and_then(|n| n.checked_add(20));
+    let (entry_stride, coord_count, use_ndims_layout) = if n_chunks == 0 {
+        (36usize, 4usize, false)
+    } else if (4..=16).contains(&n_dims)
+        && spec_stride
+            .and_then(|s| n_chunks.checked_mul(s))
+            .is_some_and(|tb| tb <= remaining)
+    {
+        (spec_stride.unwrap(), n_dims as usize, true)
+    } else if n_chunks.checked_mul(36).is_some_and(|tb| tb <= remaining) {
+        (36usize, 4usize, false)
+    } else if (1..=16).contains(&n_dims)
+        && spec_stride
+            .and_then(|s| n_chunks.checked_mul(s))
+            .is_some_and(|tb| tb <= remaining)
+    {
+        (spec_stride.unwrap(), n_dims as usize, true)
+    } else {
+        return Err(CodecError::OutOfBounds);
+    };
+
+    let table_bytes = n_chunks
+        .checked_mul(entry_stride)
+        .ok_or(CodecError::OutOfBounds)?;
     let table_end = chunks_off
         .checked_add(table_bytes)
         .ok_or(CodecError::OutOfBounds)?;
@@ -875,14 +921,52 @@ fn parse_ets_structure(bytes: &[u8]) -> Result<(EtsHeader, Vec<EtsTileEntry>), C
 
     let mut tiles = Vec::with_capacity(n_chunks);
     for i in 0..n_chunks {
-        let base = chunks_off + i * 36;
-        let coord_x = le_u32(bytes, base + 4)?;
-        let coord_y = le_u32(bytes, base + 8)?;
+        let base = chunks_off
+            .checked_add(i.checked_mul(entry_stride).ok_or(CodecError::OutOfBounds)?)
+            .ok_or(CodecError::OutOfBounds)?;
+        let u0 = le_u32(bytes, base)?;
+        let coord_x = if coord_count >= 1 {
+            le_u32(bytes, base + 4)?
+        } else {
+            0
+        };
+        let coord_y = if coord_count >= 2 {
+            le_u32(bytes, base + 8)?
+        } else {
+            0
+        };
+        let off_pos = base
+            .checked_add(4)
+            .and_then(|p| p.checked_add(coord_count.checked_mul(4)?))
+            .ok_or(CodecError::OutOfBounds)?;
         let offset =
-            usize::try_from(le_u64(bytes, base + 20)?).map_err(|_| CodecError::OutOfBounds)?;
+            usize::try_from(le_u64(bytes, off_pos)?).map_err(|_| CodecError::OutOfBounds)?;
         let num_bytes =
-            usize::try_from(le_u32(bytes, base + 28)?).map_err(|_| CodecError::OutOfBounds)?;
-        let level = le_u32(bytes, base + 32)?;
+            usize::try_from(le_u32(bytes, off_pos + 8)?).map_err(|_| CodecError::OutOfBounds)?;
+        let tail = le_u32(bytes, off_pos + 12)?;
+
+        let (coord_z, coord_c, level) = if use_ndims_layout && coord_count >= 6 {
+            // Real Olympus CellSens 6D ETS: coords = [x, y, z_tile, z, c, level]; tail = chunk id.
+            let c2 = le_u32(bytes, base + 12)?;
+            let c3 = le_u32(bytes, base + 16)?;
+            let c4 = le_u32(bytes, base + 20)?;
+            let c5 = le_u32(bytes, base + 24)?;
+            let z = if c3 > 0 || c2 == 0 { c3 } else { c2 };
+            (z, c4, c5)
+        } else if use_ndims_layout && coord_count == 4 && u0 == n_dims {
+            // Real Olympus CellSens 4D ETS: coords = [x, y, z, level]; tail = chunk id.
+            let c2 = le_u32(bytes, base + 12)?;
+            let c3 = le_u32(bytes, base + 16)?;
+            (c2, 0, c3)
+        } else {
+            // Legacy/synthetic 36-byte chunk table: coords = [x, y, z, t], tail = level.
+            let c2 = if coord_count >= 3 {
+                le_u32(bytes, base + 12)?
+            } else {
+                0
+            };
+            (c2, 0, tail)
+        };
         let end = offset
             .checked_add(num_bytes)
             .ok_or(CodecError::OutOfBounds)?;
@@ -892,6 +976,8 @@ fn parse_ets_structure(bytes: &[u8]) -> Result<(EtsHeader, Vec<EtsTileEntry>), C
         tiles.push(EtsTileEntry {
             coord_x,
             coord_y,
+            coord_z,
+            coord_c,
             offset,
             num_bytes,
             level,
@@ -1205,14 +1291,25 @@ pub fn decode_ets_container(bytes: &[u8], name: &str) -> Result<DecodedImage, Co
         });
     }
 
-    // Choose highest-resolution level fitting within MAX_DECODED_IMAGE_BYTES
+    // Choose highest-resolution level whose full plane stack fits within MAX_DECODED_IMAGE_BYTES
     let chosen = pyramid_levels
         .iter()
         .find(|pl| {
+            let plane_count = level_tiles
+                .get(&(pl.level as u32))
+                .map(|list| {
+                    let mut uniq: HashSet<(u32, u32)> = HashSet::new();
+                    for t in list {
+                        uniq.insert((t.coord_z, t.coord_c));
+                    }
+                    uniq.len().max(1)
+                })
+                .unwrap_or(1);
             (pl.width as usize)
                 .checked_mul(pl.height as usize)
                 .and_then(|n| n.checked_mul(spp))
                 .and_then(|n| n.checked_mul(bps))
+                .and_then(|n| n.checked_mul(plane_count))
                 .is_some_and(|b| b <= MAX_DECODED_IMAGE_BYTES)
         })
         .ok_or(CodecError::OutOfBounds)?;
@@ -1226,7 +1323,6 @@ pub fn decode_ets_container(bytes: &[u8], name: &str) -> Result<DecodedImage, Co
     let out_bytes_len = out_samples
         .checked_mul(bps)
         .ok_or(CodecError::OutOfBounds)?;
-    let mut canvas = vec![0u8; out_bytes_len];
 
     let tile_samples = (hdr.tile_x as usize)
         .checked_mul(hdr.tile_y as usize)
@@ -1246,75 +1342,122 @@ pub fn decode_ets_container(bytes: &[u8], name: &str) -> Result<DecodedImage, Co
     let chosen_tiles = level_tiles
         .get(&(chosen.level as u32))
         .ok_or(CodecError::OutOfBounds)?;
-    let mut cumulative_decompressed_bytes = 0usize;
+    // Group tiles at the chosen level by `(z, c)` so multi-Z / multi-C ETS stacks emit all planes.
+    let mut plane_groups: BTreeMap<(usize, usize), Vec<&EtsTileEntry>> = BTreeMap::new();
+    let mut max_z = 0usize;
+    let mut max_c = 0usize;
     for entry in chosen_tiles {
-        let origin_x = (entry.coord_x as usize)
-            .checked_mul(hdr.tile_x as usize)
-            .ok_or(CodecError::OutOfBounds)?;
-        let origin_y = (entry.coord_y as usize)
-            .checked_mul(hdr.tile_y as usize)
-            .ok_or(CodecError::OutOfBounds)?;
-        if origin_x >= out_w || origin_y >= out_h {
-            continue;
-        }
-        cumulative_decompressed_bytes = cumulative_decompressed_bytes
-            .checked_add(expected_tile_bytes)
-            .ok_or(CodecError::OutOfBounds)?;
-        if cumulative_decompressed_bytes > MAX_DECODED_IMAGE_BYTES {
+        let z = usize::try_from(entry.coord_z).map_err(|_| CodecError::OutOfBounds)?;
+        let c = usize::try_from(entry.coord_c).map_err(|_| CodecError::OutOfBounds)?;
+        if z >= MAX_PLANES || c >= MAX_CHANNELS {
             return Err(CodecError::OutOfBounds);
         }
-        let raw = bytes
-            .get(entry.offset..entry.offset + entry.num_bytes)
-            .ok_or(CodecError::OutOfBounds)?;
-        let decoded = decode_ets_tile_bytes(&hdr, raw, expected_tile_bytes)?;
-        let copy_w = (hdr.tile_x as usize).min(out_w - origin_x);
-        let copy_h = (hdr.tile_y as usize).min(out_h - origin_y);
-        let copy_bytes = copy_w
-            .checked_mul(px_stride)
-            .ok_or(CodecError::OutOfBounds)?;
-
-        for row in 0..copy_h {
-            let src_start = row * tile_row_bytes;
-            let dst_start = (origin_y + row) * out_row_bytes + origin_x * px_stride;
-            if let (Some(src), Some(dst)) = (
-                decoded.get(src_start..src_start + copy_bytes),
-                canvas.get_mut(dst_start..dst_start + copy_bytes),
-            ) {
-                dst.copy_from_slice(src);
-            }
-        }
+        max_z = max_z.max(z);
+        max_c = max_c.max(c);
+        plane_groups.entry((z, c)).or_default().push(entry);
+    }
+    if plane_groups.len() > MAX_PLANES {
+        return Err(CodecError::OutOfBounds);
+    }
+    let total_out_bytes = plane_groups
+        .len()
+        .checked_mul(out_bytes_len)
+        .ok_or(CodecError::OutOfBounds)?;
+    if total_out_bytes > MAX_DECODED_IMAGE_BYTES {
+        return Err(CodecError::OutOfBounds);
     }
 
-    let pixels = bytes_to_pixel_buffer(&canvas, source_pixel_type, out_samples)?;
-    let plane = ImagePlane {
-        c: 0,
-        z: 0,
-        t: 0,
-        width: chosen.width,
-        height: chosen.height,
-        samples_per_pixel: spp as u16,
-        source_pixel_type,
-        effective_bit_depth: source_pixel_type.default_effective_bit_depth(),
-        pixels,
-        label: Some(format!("VSI ETS Level {}", chosen.level)),
-    };
+    let mut planes = Vec::with_capacity(plane_groups.len());
+    let mut cumulative_decompressed_bytes = 0usize;
+    for ((z, c), group_tiles) in &plane_groups {
+        let mut canvas = vec![0u8; out_bytes_len];
+        for entry in group_tiles {
+            let origin_x = (entry.coord_x as usize)
+                .checked_mul(hdr.tile_x as usize)
+                .ok_or(CodecError::OutOfBounds)?;
+            let origin_y = (entry.coord_y as usize)
+                .checked_mul(hdr.tile_y as usize)
+                .ok_or(CodecError::OutOfBounds)?;
+            if origin_x >= out_w || origin_y >= out_h {
+                continue;
+            }
+            cumulative_decompressed_bytes = cumulative_decompressed_bytes
+                .checked_add(expected_tile_bytes)
+                .ok_or(CodecError::OutOfBounds)?;
+            if cumulative_decompressed_bytes > MAX_DECODED_IMAGE_BYTES {
+                return Err(CodecError::OutOfBounds);
+            }
+            let raw = bytes
+                .get(entry.offset..entry.offset + entry.num_bytes)
+                .ok_or(CodecError::OutOfBounds)?;
+            let decoded = decode_ets_tile_bytes(&hdr, raw, expected_tile_bytes)?;
+            let copy_w = (hdr.tile_x as usize).min(out_w - origin_x);
+            let copy_h = (hdr.tile_y as usize).min(out_h - origin_y);
+            let copy_bytes = copy_w
+                .checked_mul(px_stride)
+                .ok_or(CodecError::OutOfBounds)?;
 
-    let channels = (0..spp)
+            for row in 0..copy_h {
+                let src_start = row * tile_row_bytes;
+                let dst_start = (origin_y + row) * out_row_bytes + origin_x * px_stride;
+                if let (Some(src), Some(dst)) = (
+                    decoded.get(src_start..src_start + copy_bytes),
+                    canvas.get_mut(dst_start..dst_start + copy_bytes),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+            }
+        }
+        let pixels = bytes_to_pixel_buffer(&canvas, source_pixel_type, out_samples)?;
+        planes.push(ImagePlane {
+            c: *c,
+            z: *z,
+            t: 0,
+            width: chosen.width,
+            height: chosen.height,
+            samples_per_pixel: spp as u16,
+            source_pixel_type,
+            effective_bit_depth: source_pixel_type.default_effective_bit_depth(),
+            pixels,
+            label: Some(if plane_groups.len() == 1 {
+                format!("VSI ETS Level {}", chosen.level)
+            } else {
+                format!("VSI ETS L{} C{} Z{}", chosen.level, c, z)
+            }),
+        });
+    }
+
+    let size_z = max_z + 1;
+    let total_c = if spp > 1 { spp } else { (max_c + 1).max(1) };
+    if total_c > MAX_CHANNELS {
+        return Err(CodecError::OutOfBounds);
+    }
+
+    let channels = (0..total_c)
         .map(|i| ChannelMeta {
             index: i,
             id: format!("VSI:Channel:{i}"),
-            name: match (spp, i) {
-                (1, 0) => "Gray".to_string(),
-                (_, 0) => "Red".to_string(),
-                (_, 1) => "Green".to_string(),
-                (_, 2) => "Blue".to_string(),
-                _ => format!("Channel {i}"),
+            name: if spp >= 3 {
+                match i {
+                    0 => "Red".to_string(),
+                    1 => "Green".to_string(),
+                    2 => "Blue".to_string(),
+                    _ => format!("Channel {i}"),
+                }
+            } else if total_c == 1 {
+                "Gray".to_string()
+            } else {
+                format!("Channel {i}")
             },
-            color_hex: match (spp, i) {
-                (_, 0) if spp >= 3 => Some("#FF0000".to_string()),
-                (_, 1) if spp >= 3 => Some("#00FF00".to_string()),
-                (_, 2) if spp >= 3 => Some("#0000FF".to_string()),
-                _ => Some("#FFFFFF".to_string()),
+            color_hex: if spp >= 3 {
+                match i {
+                    0 => Some("#FF0000".to_string()),
+                    1 => Some("#00FF00".to_string()),
+                    2 => Some("#0000FF".to_string()),
+                    _ => Some("#FFFFFF".to_string()),
+                }
+            } else {
+                Some("#FFFFFF".to_string())
             },
             excitation_nm: None,
             emission_nm: None,
@@ -1360,8 +1503,8 @@ pub fn decode_ets_container(bytes: &[u8], name: &str) -> Result<DecodedImage, Co
         name: name.to_string(),
         size_x: chosen.width,
         size_y: chosen.height,
-        size_z: 1,
-        size_c: spp,
+        size_z,
+        size_c: total_c,
         size_t: 1,
         dimension_order: "XYCZT".to_string(),
         source_pixel_type,
@@ -1369,7 +1512,7 @@ pub fn decode_ets_container(bytes: &[u8], name: &str) -> Result<DecodedImage, Co
         calibration,
         channels,
         pyramid_levels,
-        planes: vec![plane],
+        planes,
         linearization_applied: None,
         metadata,
         embedded_rois: Vec::new(),
@@ -1649,6 +1792,208 @@ pub fn decode_vsi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         metadata,
         embedded_rois: Vec::new(),
     })
+}
+
+/// Maximum size for loading an Olympus `.vsi` / companion `.ets` container from disk (2 GiB - 1).
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_VSI_ETS_FILE_BYTES: usize = 2 * 1024 * 1024 * 1024 - 1;
+
+/// Find companion `_{stem}_/stack*/frame_t*.ets` files adjacent to a `.vsi` file with strict
+/// `symlink_metadata` + canonical parent-directory confinement.
+#[cfg(not(target_arch = "wasm32"))]
+fn find_vsi_companion_ets(
+    vsi_path: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, CodecError> {
+    let Some(stem) = vsi_path.file_stem().and_then(|s| s.to_str()) else {
+        return Ok(None);
+    };
+    if stem.is_empty() || stem.contains('/') || stem.contains('\\') || stem.contains('\0') {
+        return Ok(None);
+    }
+    let parent = vsi_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let parent_canon = std::fs::canonicalize(parent)?;
+    let comp_dir = parent.join(format!("_{stem}_"));
+    let comp_lmeta = match std::fs::symlink_metadata(&comp_dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if comp_lmeta.file_type().is_symlink() {
+        return Err(CodecError::MalformedHeader(format!(
+            "SYMLINK_REFUSED: Olympus .vsi companion directory cannot be a symlink: {}",
+            comp_dir.display()
+        )));
+    }
+    if !comp_lmeta.file_type().is_dir() {
+        return Ok(None);
+    }
+    let comp_canon = std::fs::canonicalize(&comp_dir)?;
+    if !comp_canon.starts_with(&parent_canon) {
+        return Err(CodecError::MalformedHeader(
+            "Olympus .vsi companion directory escapes slide parent directory".to_string(),
+        ));
+    }
+
+    let mut stack_dirs: Vec<(u64, String, std::path::PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(&comp_canon)? {
+        let entry = entry?;
+        let fname = entry.file_name();
+        let Some(fname_str) = fname.to_str() else {
+            continue;
+        };
+        let lower = fname_str.to_ascii_lowercase();
+        if !lower.starts_with("stack") {
+            continue;
+        }
+        let sub_path = entry.path();
+        let sub_lmeta = std::fs::symlink_metadata(&sub_path)?;
+        if sub_lmeta.file_type().is_symlink() {
+            return Err(CodecError::MalformedHeader(format!(
+                "SYMLINK_REFUSED: Olympus .vsi stack directory cannot be a symlink: {}",
+                sub_path.display()
+            )));
+        }
+        if !sub_lmeta.file_type().is_dir() {
+            continue;
+        }
+        let sub_canon = std::fs::canonicalize(&sub_path)?;
+        if !sub_canon.starts_with(&comp_canon) {
+            return Err(CodecError::MalformedHeader(
+                "Olympus .vsi stack directory escapes companion directory".to_string(),
+            ));
+        }
+        let num = lower
+            .strip_prefix("stack")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(u64::MAX);
+        stack_dirs.push((num, lower, sub_canon));
+    }
+    stack_dirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut candidates: Vec<(u64, u64, std::path::PathBuf)> = Vec::new();
+    for (stack_num, _, stack_dir) in stack_dirs {
+        let mut ets_files: Vec<(String, std::path::PathBuf)> = Vec::new();
+        for entry in std::fs::read_dir(&stack_dir)? {
+            let entry = entry?;
+            let fname = entry.file_name();
+            let Some(fname_str) = fname.to_str() else {
+                continue;
+            };
+            let lower = fname_str.to_ascii_lowercase();
+            if !(lower.starts_with("frame_t") && lower.ends_with(".ets")) {
+                continue;
+            }
+            let fpath = entry.path();
+            let flmeta = std::fs::symlink_metadata(&fpath)?;
+            if flmeta.file_type().is_symlink() {
+                return Err(CodecError::MalformedHeader(format!(
+                    "SYMLINK_REFUSED: Olympus .vsi ETS file cannot be a symlink: {}",
+                    fpath.display()
+                )));
+            }
+            if !flmeta.file_type().is_file() {
+                continue;
+            }
+            let fcanon = std::fs::canonicalize(&fpath)?;
+            if !fcanon.starts_with(&stack_dir) {
+                return Err(CodecError::MalformedHeader(
+                    "Olympus .vsi ETS file escapes stack directory".to_string(),
+                ));
+            }
+            ets_files.push((lower, fcanon));
+        }
+        ets_files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, ets_path) in ets_files {
+            // Score by tile area * chunk count from the SIS/ETS header so full-res image stacks
+            // take priority over tiny overview/macro stacks if multiple exist.
+            let score = peek_ets_resolution_score(&ets_path).unwrap_or(0);
+            candidates.push((score, stack_num, ets_path));
+        }
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(candidates.into_iter().next().map(|(_, _, p)| p))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn peek_ets_resolution_score(ets_path: &std::path::Path) -> Option<u64> {
+    use std::io::Read;
+    let (mut file, _) = crate::ome::open_regular_file_no_follow(ets_path).ok()?;
+    let mut head = [0u8; 512];
+    let n = file.read(&mut head).ok()?;
+    if n < 64 || &head[0..4] != ETS_SIS_MAGIC {
+        return None;
+    }
+    let add_off = usize::try_from(le_u64(&head[..n], 16).ok()?).ok()?;
+    let add_sz = usize::try_from(le_u32(&head[..n], 24).ok()?).ok()?;
+    let n_chunks = u64::from(le_u32(&head[..n], 40).ok()?);
+    let add_end = add_off.checked_add(add_sz)?;
+    let add = head.get(add_off..add_end.min(n))?;
+    if add.len() < 36 || &add[0..4] != ETS_HEADER_MAGIC {
+        return None;
+    }
+    let tx = u64::from(le_u32(add, 28).ok()?);
+    let ty = u64::from(le_u32(add, 32).ok()?);
+    Some(tx.saturating_mul(ty).saturating_mul(n_chunks.max(1)))
+}
+
+/// Decode an Olympus/Evident `.vsi` or `.ets` file from disk, automatically loading its
+/// companion `_{name}_/stack*/frame_t*.ets` full-resolution stack when present.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn decode_vsi_path(path: &std::path::Path) -> Result<DecodedImage, CodecError> {
+    let resolved = std::fs::canonicalize(path)?;
+    let bytes = crate::ome::read_bounded_regular_file(&resolved, MAX_VSI_ETS_FILE_BYTES)?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("slide.vsi");
+
+    if bytes.len() >= 4 && &bytes[0..4] == ETS_SIS_MAGIC {
+        return decode_ets_container(&bytes, name);
+    }
+
+    if let Some(ets_path) = find_vsi_companion_ets(&resolved)? {
+        let ets_bytes = crate::ome::read_bounded_regular_file(&ets_path, MAX_VSI_ETS_FILE_BYTES)?;
+        let mut decoded = decode_ets_container(&ets_bytes, name)?;
+        if let Ok(rel) = ets_path.strip_prefix(
+            resolved
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(".")),
+        ) {
+            decoded.metadata.insert(
+                "vsi.companion_ets".to_string(),
+                rel.to_string_lossy().into_owned(),
+            );
+        }
+        if has_tiff_magic(&bytes) {
+            if let Ok(doc) = TiffDocument::parse(&bytes) {
+                if let Some(base) = doc.ifds.first() {
+                    let desc0 = base
+                        .tag_ascii(&bytes, TAG_IMAGE_DESCRIPTION)
+                        .unwrap_or_default();
+                    let (xml_sx, xml_sy, xml_kv) = parse_vsi_xml_calibration(&desc0);
+                    if decoded.calibration.size_x.is_none() && xml_sx.is_some() {
+                        decoded.calibration.size_x = xml_sx;
+                        decoded.calibration.size_y = xml_sy;
+                        decoded.calibration.unit = "µm".to_string();
+                        decoded.calibration.source = "olympus_vsi_xml".to_string();
+                    }
+                    for (k, v) in xml_kv {
+                        decoded.metadata.insert(k, v);
+                    }
+                    if let Some(sw) = base.tag_ascii(&bytes, TAG_SOFTWARE) {
+                        decoded.metadata.insert("software".to_string(), sw);
+                    }
+                }
+            }
+        }
+        return Ok(decoded);
+    }
+
+    decode_vsi(&bytes, name)
 }
 
 // ============================================================================
@@ -2020,22 +2365,38 @@ fn parse_ini_sections(text: &str) -> BTreeMap<String, BTreeMap<String, String>> 
     sections
 }
 
-fn oib_unit_to_um(val: f64, unit: &str) -> f64 {
-    match unit.trim().to_ascii_lowercase().as_str() {
-        "m" => val * 1_000_000.0,
-        "mm" => val * 1_000.0,
-        "nm" => val * 0.001,
-        _ => val,
+fn oib_unit_to_um(val: f64, unit: &str) -> Option<f64> {
+    if !val.is_finite() || val <= 0.0 {
+        return None;
     }
+    let factor = match unit.trim().to_ascii_lowercase().as_str() {
+        "m" | "meter" | "meters" | "metre" | "metres" => 1_000_000.0,
+        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => 10_000.0,
+        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => 1_000.0,
+        "um" | "µm" | "μm" | "micron" | "microns" | "micrometer" | "micrometers" | "micrometre"
+        | "micrometres" => 1.0,
+        "nm" | "nanometer" | "nanometers" | "nanometre" | "nanometres" => 0.001,
+        _ => return None,
+    };
+    let um = val * factor;
+    (um.is_finite() && um > 0.0).then_some(um)
 }
 
-fn oib_unit_to_s(val: f64, unit: &str) -> f64 {
-    match unit.trim().to_ascii_lowercase().as_str() {
-        "ms" | "msec" => val * 0.001,
-        "µs" | "us" => val * 1e-6,
-        "min" => val * 60.0,
-        _ => val,
+fn oib_unit_to_s(val: f64, unit: &str) -> Option<f64> {
+    if !val.is_finite() || val <= 0.0 {
+        return None;
     }
+    let factor = match unit.trim().to_ascii_lowercase().as_str() {
+        "s" | "sec" | "second" | "seconds" => 1.0,
+        "ms" | "msec" | "millisecond" | "milliseconds" => 0.001,
+        "µs" | "μs" | "us" | "microsecond" | "microseconds" => 1e-6,
+        "ns" | "nanosecond" | "nanoseconds" => 1e-9,
+        "min" | "minute" | "minutes" => 60.0,
+        "h" | "hr" | "hour" | "hours" => 3_600.0,
+        _ => return None,
+    };
+    let secs = val * factor;
+    (secs.is_finite() && secs > 0.0).then_some(secs)
 }
 
 fn parse_oib_czt_from_name(logical_name: &str) -> (Option<usize>, Option<usize>, Option<usize>) {
@@ -2124,16 +2485,32 @@ pub fn decode_oib(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
                         let max_sz = kv.get("MaxSize").and_then(|s| s.parse::<usize>().ok());
                         let start_p = kv.get("StartPosition").and_then(|s| s.parse::<f64>().ok());
                         let end_p = kv.get("EndPosition").and_then(|s| s.parse::<f64>().ok());
-                        let unit = kv.get("UnitName").map(String::as_str).unwrap_or("um");
+                        let unit = kv.get("UnitName").map(String::as_str).unwrap_or("");
                         if let (Some(n), Some(s0), Some(s1)) = (max_sz, start_p, end_p) {
                             let span = (s1 - s0).abs();
                             let step = if n > 1 { span / ((n - 1) as f64) } else { span };
                             if step.is_finite() && step > 0.0 {
                                 match code {
-                                    "X" => size_x_um = Some(oib_unit_to_um(step, unit)),
-                                    "Y" => size_y_um = Some(oib_unit_to_um(step, unit)),
-                                    "Z" => size_z_um = Some(oib_unit_to_um(step, unit)),
-                                    "T" => time_increment_s = Some(oib_unit_to_s(step, unit)),
+                                    "X" => {
+                                        if let Some(um) = oib_unit_to_um(step, unit) {
+                                            size_x_um = Some(um);
+                                        }
+                                    }
+                                    "Y" => {
+                                        if let Some(um) = oib_unit_to_um(step, unit) {
+                                            size_y_um = Some(um);
+                                        }
+                                    }
+                                    "Z" => {
+                                        if let Some(um) = oib_unit_to_um(step, unit) {
+                                            size_z_um = Some(um);
+                                        }
+                                    }
+                                    "T" => {
+                                        if let Some(s) = oib_unit_to_s(step, unit) {
+                                            time_increment_s = Some(s);
+                                        }
+                                    }
                                     _ => {}
                                 }
                             }
@@ -2143,23 +2520,23 @@ pub fn decode_oib(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
                             oif_bit_depth = Some(d);
                         }
                         if size_x_um.is_none() {
-                            if let Some(w) = kv
-                                .get("WidthConvertValue")
-                                .and_then(|s| s.parse::<f64>().ok())
-                                .filter(|&v| v.is_finite() && v > 0.0)
-                            {
-                                let u = kv.get("WidthUnit").map(String::as_str).unwrap_or("um");
-                                size_x_um = Some(oib_unit_to_um(w, u));
+                            if let (Some(w), Some(u)) = (
+                                kv.get("WidthConvertValue")
+                                    .and_then(|s| s.parse::<f64>().ok())
+                                    .filter(|&v| v.is_finite() && v > 0.0),
+                                kv.get("WidthUnit").map(String::as_str),
+                            ) {
+                                size_x_um = oib_unit_to_um(w, u);
                             }
                         }
                         if size_y_um.is_none() {
-                            if let Some(h) = kv
-                                .get("HeightConvertValue")
-                                .and_then(|s| s.parse::<f64>().ok())
-                                .filter(|&v| v.is_finite() && v > 0.0)
-                            {
-                                let u = kv.get("HeightUnit").map(String::as_str).unwrap_or("um");
-                                size_y_um = Some(oib_unit_to_um(h, u));
+                            if let (Some(h), Some(u)) = (
+                                kv.get("HeightConvertValue")
+                                    .and_then(|s| s.parse::<f64>().ok())
+                                    .filter(|&v| v.is_finite() && v > 0.0),
+                                kv.get("HeightUnit").map(String::as_str),
+                            ) {
+                                size_y_um = oib_unit_to_um(h, u);
                             }
                         }
                     } else if sec_name.starts_with("Channel ") && sec_name.contains("Parameters") {
@@ -2352,17 +2729,18 @@ pub fn decode_oib(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         })
         .collect();
 
+    let is_calibrated = size_x_um.is_some() || size_y_um.is_some() || size_z_um.is_some();
     let calibration = PhysicalCalibration {
         size_x: size_x_um,
         size_y: size_y_um.or(size_x_um),
         size_z: size_z_um,
-        unit: if size_x_um.is_some() || size_z_um.is_some() {
+        unit: if is_calibrated {
             "µm".to_string()
         } else {
             "px".to_string()
         },
         time_increment_s,
-        source: if size_x_um.is_some() {
+        source: if is_calibrated {
             "olympus_oib_oif".to_string()
         } else {
             "uncalibrated".to_string()

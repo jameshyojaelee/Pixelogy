@@ -155,7 +155,7 @@ TEMPLATES: dict[str, ModelTemplate] = {
         source_url="https://github.com/stardist/stardist",
         upstream_package="stardist + tf2onnx",
         default_checkpoint="2D_versatile_fluo",
-        notes="Outputs prob [1, 1, H, W] and dist [1, 32, H, W] (or NHWC equivalent).",
+        notes="NCHW input [1, C, H, W] -> NCHW outputs prob [1, 1, H/gy, W/gx] and dist [1, n_rays, H/gy, W/gx].",
     ),
     "careamics-n2v2-2d-denoise-onnx": ModelTemplate(
         id="careamics-n2v2-2d-denoise-onnx",
@@ -456,66 +456,227 @@ def _export_careamics(
     )
 
 
+def _load_torch_module_safe(
+    torch: Any,
+    checkpoint: str,
+    model_label: str,
+) -> Any:
+    """
+    Load a PyTorch checkpoint safely across PyTorch 2.x and >= 2.16 without crashing on
+    deprecated/removed `torch.jit.load` or standard `nn.Module` checkpoints.
+    """
+    ckpt_path = Path(checkpoint)
+    if not ckpt_path.is_file():
+        raise RuntimeError(f"{model_label}: checkpoint file not found at '{checkpoint}'.")
+
+    errors: list[str] = []
+
+    # 1. Try torch.export.load for modern PyTorch >= 2.1 / >= 2.16 `.pt2` exported programs.
+    export_mod = getattr(torch, "export", None)
+    if export_mod is not None and hasattr(export_mod, "load") and ckpt_path.suffix == ".pt2":
+        try:
+            ep = export_mod.load(str(ckpt_path))
+            mod = ep.module() if hasattr(ep, "module") else ep
+            if hasattr(mod, "eval"):
+                mod = mod.eval()
+            return mod
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"torch.export.load: {exc}")
+
+    # 2. Try TorchScript only when available in this PyTorch build (guarded against PyTorch >= 2.16).
+    jit_mod = getattr(torch, "jit", None)
+    if jit_mod is not None and hasattr(jit_mod, "load"):
+        try:
+            return jit_mod.load(str(ckpt_path), map_location="cpu").eval()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"torch.jit.load: {exc}")
+
+    # 3. Fall back to standard torch.load (full nn.Module or checkpoint dict wrapping a module).
+    try:
+        load_kwargs: dict[str, Any] = {"map_location": "cpu"}
+        if "weights_only" in inspect.signature(torch.load).parameters:
+            load_kwargs["weights_only"] = False
+        obj = torch.load(str(ckpt_path), **load_kwargs)
+        if isinstance(obj, torch.nn.Module):
+            return obj.eval()
+        if isinstance(obj, dict):
+            for key in ("model", "instanseg", "network", "net", "module"):
+                cand = obj.get(key)
+                if isinstance(cand, torch.nn.Module):
+                    return cand.eval()
+        errors.append(
+            f"torch.load returned {type(obj).__name__} (state_dict-only checkpoints require instantiating the upstream architecture first)"
+        )
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"torch.load: {exc}")
+
+    raise RuntimeError(
+        f"Failed to load PyTorch checkpoint '{checkpoint}' for {model_label}: "
+        + "; ".join(errors)
+    )
+
+
+def _load_instanseg_core(
+    torch: Any,
+    template: ModelTemplate,
+    checkpoint: str | None,
+) -> tuple[Any, float]:
+    """Load an InstanSeg core nn.Module from a local file or upstream preset without requiring torch.jit.load."""
+    default_sigma = 1.5
+    if checkpoint and Path(checkpoint).is_file():
+        core = _load_torch_module_safe(torch, checkpoint, template.id)
+        return core, default_sigma
+
+    preset = checkpoint or template.default_checkpoint
+    try:
+        from instanseg import InstanSeg  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError(
+            f"{template.id} requires either a local checkpoint via `--checkpoint <path/to/instanseg.pt>` "
+            "or the upstream Apache-2.0 `instanseg-torch` package (`python3 -m pip install instanseg-torch`)."
+        ) from exc
+
+    wrapper = InstanSeg(preset, device="cpu")
+    for attr in ("instanseg", "model", "net"):
+        cand = getattr(wrapper, attr, None)
+        if cand is not None:
+            inner = getattr(cand, "instanseg", cand)
+            if callable(inner):
+                if hasattr(inner, "eval"):
+                    inner = inner.eval()
+                return inner, default_sigma
+    raise RuntimeError(
+        f"Unable to locate underlying PyTorch module on InstanSeg('{preset}') instance."
+    )
+
+
 def _export_instanseg(
     template: ModelTemplate,
     out_path: Path,
     opset: int,
     checkpoint: str | None,
+    in_channels_override: int | None = None,
 ) -> None:
     torch = _require_torch()
-    if not checkpoint:
-        raise RuntimeError(
-            f"{template.id} requires `--checkpoint <path/to/instanseg_model.pt>` "
-            "(a local TorchScript or PyTorch checkpoint exported from your Apache-2.0 InstanSeg environment)."
-        )
-    loaded = torch.jit.load(checkpoint, map_location="cpu").eval()
+    loaded, default_sigma = _load_instanseg_core(torch, template, checkpoint)
     dual_head = template.id == "instanseg-2d-multiplex-if-cells-onnx"
-    in_channels = 3 if template.id == "instanseg-2d-brightfield-nuclei-onnx" else 1
+    if in_channels_override is not None:
+        if in_channels_override < 1 or in_channels_override > 64:
+            raise RuntimeError(f"--in-channels must be in 1..=64, got {in_channels_override}")
+        in_channels = in_channels_override
+    elif template.id == "instanseg-2d-brightfield-nuclei-onnx":
+        in_channels = 3
+    elif template.id == "instanseg-2d-multiplex-if-cells-onnx":
+        in_channels = 3
+    else:
+        in_channels = 1
 
     class InstanSegWrapper(torch.nn.Module):
-        def __init__(self, core: Any, is_dual: bool) -> None:
+        def __init__(self, core: Any, is_dual: bool, fallback_sigma: float) -> None:
             super().__init__()
             self.core = core
             self.is_dual = is_dual
+            self.fallback_sigma = float(fallback_sigma)
 
         def forward(self, x: Any) -> Any:
             raw = self.core(x)
-            nuc = torch.cat(
-                [
-                    torch.sigmoid(raw[:, 3:4]),
-                    raw[:, 0:1],
-                    raw[:, 1:2],
-                    torch.nn.functional.softplus(raw[:, 2:3]) + 0.5,
-                ],
-                dim=1,
-            )
+            if isinstance(raw, (tuple, list)):
+                raw = raw[0]
+            ch = int(raw.shape[1])
             if not self.is_dual:
-                return nuc
-            cell = torch.cat(
-                [
-                    torch.sigmoid(raw[:, 7:8]),
-                    raw[:, 4:5],
-                    raw[:, 5:6],
-                    torch.nn.functional.softplus(raw[:, 6:7]) + 0.5,
-                ],
-                dim=1,
+                if ch >= 4:
+                    return torch.cat(
+                        [
+                            torch.sigmoid(raw[:, 3:4]),
+                            raw[:, 0:1],
+                            raw[:, 1:2],
+                            torch.nn.functional.softplus(raw[:, 2:3]) + 0.5,
+                        ],
+                        dim=1,
+                    )
+                if ch == 3:
+                    sig = torch.full_like(raw[:, 0:1], self.fallback_sigma)
+                    return torch.cat(
+                        [torch.sigmoid(raw[:, 2:3]), raw[:, 0:1], raw[:, 1:2], sig],
+                        dim=1,
+                    )
+                raise RuntimeError(f"Unsupported 1-head InstanSeg raw output channels: {ch}")
+
+            if ch >= 8:
+                nuc = torch.cat(
+                    [
+                        torch.sigmoid(raw[:, 3:4]),
+                        raw[:, 0:1],
+                        raw[:, 1:2],
+                        torch.nn.functional.softplus(raw[:, 2:3]) + 0.5,
+                    ],
+                    dim=1,
+                )
+                cell = torch.cat(
+                    [
+                        torch.sigmoid(raw[:, 7:8]),
+                        raw[:, 4:5],
+                        raw[:, 5:6],
+                        torch.nn.functional.softplus(raw[:, 6:7]) + 0.5,
+                    ],
+                    dim=1,
+                )
+                return torch.cat([nuc, cell], dim=1)
+            if ch == 6:
+                # Official 6-channel InstanSeg cells_and_nuclei head: [ny, nx, cy, cx, n_seed, c_seed]
+                sig = torch.full_like(raw[:, 0:1], self.fallback_sigma)
+                nuc = torch.cat(
+                    [torch.sigmoid(raw[:, 4:5]), raw[:, 0:1], raw[:, 1:2], sig],
+                    dim=1,
+                )
+                cell = torch.cat(
+                    [torch.sigmoid(raw[:, 5:6]), raw[:, 2:3], raw[:, 3:4], sig],
+                    dim=1,
+                )
+                return torch.cat([nuc, cell], dim=1)
+            raise RuntimeError(
+                f"Unsupported dual-head InstanSeg raw output channels: {ch} (expected 6 or 8)"
             )
-            return torch.cat([nuc, cell], dim=1)
 
     dummy = torch.zeros(1, in_channels, 256, 256, dtype=torch.float32)
-    _torch_onnx_export(
-        torch,
-        InstanSegWrapper(loaded, dual_head).eval(),
-        dummy,
-        str(out_path),
-        opset_version=opset,
-        input_names=["input"],
-        output_names=["output"],
-        dynamic_axes={
-            "input": {2: "height", 3: "width"},
-            "output": {2: "height", 3: "width"},
-        },
-    )
+    input_dyn: dict[int, str] = {2: "height", 3: "width"}
+    if dual_head and in_channels_override is None:
+        # Multiplex IF InstanSeg uses a channel-invariant stem; export with dynamic C when possible.
+        input_dyn = {1: "channels", 2: "height", 3: "width"}
+    dynamic_axes = {
+        "input": input_dyn,
+        "output": {2: "height", 3: "width"},
+    }
+    wrapped = InstanSegWrapper(loaded, dual_head, default_sigma).eval()
+    try:
+        _torch_onnx_export(
+            torch,
+            wrapped,
+            dummy,
+            str(out_path),
+            opset_version=opset,
+            input_names=["input"],
+            output_names=["output"],
+            dynamic_axes=dynamic_axes,
+        )
+    except Exception:
+        if 1 in input_dyn:
+            # Fallback to fixed input channel count if the user's checkpoint has a fixed Conv2d stem.
+            _torch_onnx_export(
+                torch,
+                wrapped,
+                dummy,
+                str(out_path),
+                opset_version=opset,
+                input_names=["input"],
+                output_names=["output"],
+                dynamic_axes={
+                    "input": {2: "height", 3: "width"},
+                    "output": {2: "height", 3: "width"},
+                },
+            )
+        else:
+            raise
 
 
 def _export_stardist(
@@ -537,8 +698,41 @@ def _export_stardist(
 
     ckpt_name = checkpoint or template.default_checkpoint
     model = StarDist2D.from_pretrained(ckpt_name)
-    spec = (tf.TensorSpec((1, None, None, 1), tf.float32, name="input"),)
-    tf2onnx.convert.from_keras(model.keras_model, input_signature=spec, opset=opset, output_path=str(out_path))
+    cfg = getattr(model, "config", None)
+    n_channel_in = int(getattr(cfg, "n_channel_in", 1))
+    keras_model = model.keras_model
+
+    # Wrap Keras NHWC StarDist model with explicit NCHW input [1, C, H, W] and NCHW outputs
+    # prob [1, 1, H/gy, W/gx] and dist [1, n_rays, H/gy, W/gx] matching Pixelogy's contract.
+    @tf.function(
+        input_signature=[
+            tf.TensorSpec((1, n_channel_in, None, None), tf.float32, name="input")
+        ]
+    )
+    def stardist_nchw(x_nchw: Any) -> dict[str, Any]:
+        x_nhwc = tf.transpose(x_nchw, [0, 2, 3, 1])
+        raw = keras_model(x_nhwc, training=False)
+        if not isinstance(raw, (list, tuple)) or len(raw) < 2:
+            raise RuntimeError("StarDist Keras model must emit (prob, dist) outputs")
+        out0, out1 = raw[0], raw[1]
+        c0 = out0.shape[-1]
+        c1 = out1.shape[-1]
+        if c0 is not None and c1 is not None and int(c0) > 1 and int(c1) == 1:
+            prob_nhwc, dist_nhwc = out1, out0
+        else:
+            prob_nhwc, dist_nhwc = out0, out1
+        prob_nchw = tf.transpose(prob_nhwc, [0, 3, 1, 2], name="prob")
+        dist_nchw = tf.transpose(dist_nhwc, [0, 3, 1, 2], name="dist")
+        return {"prob": prob_nchw, "dist": dist_nchw}
+
+    tf2onnx.convert.from_function(
+        stardist_nchw,
+        input_signature=[
+            tf.TensorSpec((1, n_channel_in, None, None), tf.float32, name="input")
+        ],
+        opset=opset,
+        output_path=str(out_path),
+    )
 
 
 def _export_sam2(
@@ -591,6 +785,7 @@ def _export_torch_checkpoint_generic(
     out_path: Path,
     opset: int,
     checkpoint: str | None,
+    in_channels_override: int | None = None,
 ) -> None:
     torch = _require_torch()
     if not checkpoint:
@@ -599,18 +794,19 @@ def _export_torch_checkpoint_generic(
             f"(from `{template.upstream_package}`), or pass `--manifest-only` on an existing .onnx file. "
             "See docs/BYO_ONNX_EXPORT_GUIDE.md for upstream model export recipes."
         )
-    model = torch.jit.load(checkpoint, map_location="cpu").eval()
-    is_3d = template.decoder_task == "volume_3d_ort"
     if template.decoder_task == "trackastra_ort":
         raise RuntimeError(
             f"{template.id} uses Trackastra's structured graph/feature inputs. "
             "Export with your upstream Trackastra training script (docs/BYO_ONNX_EXPORT_GUIDE.md) "
             "and pin the SHA-256 manifest via `--manifest-only`."
         )
+    model = _load_torch_module_safe(torch, checkpoint, template.id)
+    is_3d = template.decoder_task == "volume_3d_ort"
+    in_channels = in_channels_override if in_channels_override is not None else 1
     dummy = (
-        torch.zeros(1, 1, 64, 64, 64, dtype=torch.float32)
+        torch.zeros(1, in_channels, 64, 64, 64, dtype=torch.float32)
         if is_3d
-        else torch.zeros(1, 1, 256, 256, dtype=torch.float32)
+        else torch.zeros(1, in_channels, 256, 256, dtype=torch.float32)
     )
     dynamic_axes = (
         {"input": {2: "depth", 3: "height", 4: "width"}, "output": {2: "depth", 3: "height", 4: "width"}}
@@ -635,6 +831,7 @@ def export_model(
     opset: int,
     checkpoint: str | None,
     fp16: bool,
+    in_channels: int | None = None,
 ) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if template.id.startswith("spotiflow-"):
@@ -642,13 +839,13 @@ def export_model(
     elif template.id == "careamics-n2v2-2d-denoise-onnx":
         _export_careamics(template, out_path, opset, checkpoint)
     elif template.id.startswith("instanseg-"):
-        _export_instanseg(template, out_path, opset, checkpoint)
+        _export_instanseg(template, out_path, opset, checkpoint, in_channels)
     elif template.id == "stardist-2d-versatile-fluo-onnx":
         _export_stardist(template, out_path, opset, checkpoint)
     elif template.id == "meta-sam2-hvit-tiny-onnx":
         _export_sam2(template, out_path, opset, checkpoint, fp16)
     else:
-        _export_torch_checkpoint_generic(template, out_path, opset, checkpoint)
+        _export_torch_checkpoint_generic(template, out_path, opset, checkpoint, in_channels)
 
 
 def print_catalog_table() -> None:
@@ -704,6 +901,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Skip ONNX export and generate a pinned SHA-256 .manifest.json for an existing --out .onnx file.",
     )
     parser.add_argument(
+        "--in-channels",
+        type=int,
+        default=None,
+        help="Optional explicit input channel count override (e.g. 3 for brightfield RGB or N for multiplex IF).",
+    )
+    parser.add_argument(
         "--training-datasets",
         nargs="+",
         default=None,
@@ -733,7 +936,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     else:
         try:
-            export_model(template, out_path, args.opset, args.checkpoint, args.fp16)
+            export_model(template, out_path, args.opset, args.checkpoint, args.fp16, args.in_channels)
         except RuntimeError as exc:
             print(f"Export stopped: {exc}", file=sys.stderr)
             return 1

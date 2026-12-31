@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ExportError, ExportResult};
 use crate::pdf::{export_multipage_pdf, export_pdf};
 use crate::scene::{
-    format_panel_label, journal_preset_spec, ExportAssets, ExportOptions, FigureAnnotation,
-    FigurePanel, FigurePanelKind, FigureSceneIR, InterpolationMode, JournalPresetId, RectMm,
-    SourceCropPx,
+    format_panel_label, journal_preset_spec, validate_scene, ExportAssets, ExportOptions,
+    FigureAnnotation, FigurePanel, FigurePanelKind, FigureSceneIR, InterpolationMode,
+    JournalPresetId, RectMm, SourceCropPx,
 };
 use crate::svg::export_svg;
 use crate::tiff_pace::export_lzw_tiff;
@@ -100,8 +100,62 @@ const OKABE_ITO_HEX: &[&str] = &[
     "#E69F00", "#56B4E9", "#009E73", "#F0E442", "#0072B2", "#D55E00", "#CC79A7",
 ];
 
+/// Validate an archive path stem/filename strictly against Zip-Slip (`..`), absolute paths,
+/// directory separators (`/`, `\`), Windows drive designators (`:`), leading/trailing dots
+/// or whitespace, and NUL/control bytes.
+fn validate_archive_entry_name(label: &str, name: &str) -> ExportResult<()> {
+    if name.is_empty() || name != name.trim() {
+        return Err(ExportError::InvalidScene(format!(
+            "{label} '{name}' must be non-empty without leading or trailing whitespace"
+        )));
+    }
+    if name == "."
+        || name == ".."
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.chars().any(|c| c == '\0' || c.is_control())
+    {
+        return Err(ExportError::InvalidScene(format!(
+            "unsafe archive path in {label} '{name}' (path traversal, directory separators, drive prefixes, and control characters are forbidden)"
+        )));
+    }
+    Ok(())
+}
+
+/// Loop-deduplicate a candidate flat archive filename against `seen_lower` (case-insensitively
+/// preventing collisions on macOS/Windows/Linux ZIP extraction while preserving original casing)
+/// and verify every emitted filename passes `validate_archive_entry_name`.
+fn allocate_unique_archive_filename(
+    candidate: &str,
+    seen_lower: &mut BTreeSet<String>,
+) -> ExportResult<String> {
+    validate_archive_entry_name("artifact filename", candidate)?;
+    if seen_lower.insert(candidate.to_ascii_lowercase()) {
+        return Ok(candidate.to_string());
+    }
+    let (stem, ext) = match candidate.rfind('.') {
+        Some(idx) if idx > 0 => (&candidate[..idx], &candidate[idx..]),
+        _ => (candidate, ""),
+    };
+    let mut suffix = 2usize;
+    loop {
+        let disambiguated = format!("{stem}_{suffix}{ext}");
+        validate_archive_entry_name("artifact filename", &disambiguated)?;
+        if seen_lower.insert(disambiguated.to_ascii_lowercase()) {
+            return Ok(disambiguated);
+        }
+        suffix = suffix.checked_add(1).ok_or_else(|| {
+            ExportError::InvalidScene("exhausted filename deduplication counter".into())
+        })?;
+    }
+}
+
 /// Ensure every publication panel that references a raster asset (or any non-plot image panel)
-/// resolves to a non-empty raster buffer instead of silently rendering a placeholder box.
+/// resolves to a non-empty, bounds-validated raster buffer instead of silently rendering a placeholder box.
 fn validate_package_assets(
     scene: &FigureSceneIR,
     scene_label: &str,
@@ -121,58 +175,89 @@ fn validate_package_assets(
         if !requires_raster {
             continue;
         }
-        let Some(raster) = assets.resolve_for_panel(panel) else {
+        let Some(raw) = assets.rasters.get(&panel.panel_id).or_else(|| {
+            panel
+                .source_asset_id
+                .as_deref()
+                .and_then(|id| assets.rasters.get(id))
+        }) else {
             let asset_desc = panel.source_asset_id.as_deref().unwrap_or(&panel.panel_id);
             return Err(ExportError::PreflightError(format!(
                 "{scene_label} panel '{}' references missing publication asset '{}' (placeholder rendering is refused)",
                 panel.panel_id, asset_desc
             )));
         };
-        let (w, h) = raster.dimensions();
+        let (w, h) = raw.dimensions();
         if w == 0 || h == 0 {
             return Err(ExportError::PreflightError(format!(
                 "{scene_label} panel '{}' resolved to an empty {w}x{h} raster",
                 panel.panel_id
             )));
         }
+        // Validate exact sample count and in-bounds sourceCropPx
+        let _ = assets.resolve_for_panel_checked(panel)?;
     }
     Ok(())
 }
 
+fn validate_strict_asset_id_and_sha256(
+    source_desc: &str,
+    asset_id: &str,
+    sha256_hex: &str,
+) -> ExportResult<(String, String)> {
+    if asset_id.is_empty()
+        || asset_id != asset_id.trim()
+        || asset_id
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ExportError::PreflightError(format!(
+            "{source_desc} asset ID '{asset_id}' must be non-empty without whitespace or control characters"
+        )));
+    }
+    if sha256_hex.is_empty()
+        || sha256_hex != sha256_hex.trim()
+        || sha256_hex.len() != 64
+        || !sha256_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(ExportError::PreflightError(format!(
+            "{source_desc} SHA-256 for asset '{asset_id}' must be an exact 64-character hexadecimal digest without whitespace (got '{sha256_hex}')"
+        )));
+    }
+    Ok((asset_id.to_string(), sha256_hex.to_ascii_lowercase()))
+}
+
 /// Reconcile `raw_provenance_hashes` and `raw_membranes[*].raw_sha256` into a single consistent
-/// manifest hash map, rejecting empty hashes or conflicting digests for the same asset.
+/// manifest hash map, rejecting whitespace-padded keys, non-hex/non-64-char digests, or
+/// conflicting digests for the same asset.
 fn reconcile_source_hashes(
     input: &PublicationPackageInput,
 ) -> ExportResult<BTreeMap<String, String>> {
-    let mut reconciled = BTreeMap::new();
+    let mut reconciled: BTreeMap<String, String> = BTreeMap::new();
     for (asset_id, hash) in &input.raw_provenance_hashes {
-        let id = asset_id.trim();
-        let trimmed = hash.trim();
-        if id.is_empty() || trimmed.is_empty() {
-            return Err(ExportError::PreflightError(
-                "raw_provenance_hashes entries must have non-empty asset IDs and hashes".into(),
-            ));
-        }
-        reconciled.insert(asset_id.clone(), trimmed.to_string());
-    }
-    for mem in &input.raw_membranes {
-        let id = mem.asset_id.trim();
-        let mem_hash = mem.raw_sha256.trim();
-        if id.is_empty() || mem_hash.is_empty() {
-            return Err(ExportError::PreflightError(format!(
-                "raw membrane '{}' must provide a non-empty asset_id and raw_sha256 hash",
-                mem.asset_id
-            )));
-        }
-        if let Some(existing) = reconciled.get(&mem.asset_id) {
-            if !existing.eq_ignore_ascii_case(mem_hash) {
+        let (clean_id, clean_sha) =
+            validate_strict_asset_id_and_sha256("raw_provenance_hashes", asset_id, hash)?;
+        if let Some(existing) = reconciled.get(&clean_id) {
+            if existing != &clean_sha {
                 return Err(ExportError::PreflightError(format!(
-                    "conflicting raw SHA-256 hash for asset '{}': manifest has '{}', raw membrane declares '{}'",
-                    mem.asset_id, existing, mem_hash
+                    "conflicting raw SHA-256 hash for asset '{clean_id}': '{existing}' vs '{clean_sha}'"
                 )));
             }
         } else {
-            reconciled.insert(mem.asset_id.clone(), mem_hash.to_string());
+            reconciled.insert(clean_id, clean_sha);
+        }
+    }
+    for mem in &input.raw_membranes {
+        let (clean_id, clean_sha) =
+            validate_strict_asset_id_and_sha256("raw membrane", &mem.asset_id, &mem.raw_sha256)?;
+        if let Some(existing) = reconciled.get(&clean_id) {
+            if existing != &clean_sha {
+                return Err(ExportError::PreflightError(format!(
+                    "conflicting raw SHA-256 hash for asset '{clean_id}': manifest has '{existing}', raw membrane declares '{clean_sha}'"
+                )));
+            }
+        } else {
+            reconciled.insert(clean_id, clean_sha);
         }
     }
     Ok(reconciled)
@@ -259,12 +344,66 @@ pub fn build_uncropped_source_sheet(
     membrane: &RawMembraneSheetInput,
     force_plos_x: bool,
 ) -> ExportResult<FigureSceneIR> {
+    if membrane.asset_id.trim().is_empty()
+        || membrane
+            .asset_id
+            .chars()
+            .any(|c| c == '\0' || c.is_control())
+    {
+        return Err(ExportError::InvalidScene(
+            "Raw membrane asset_id must be non-empty without control characters".into(),
+        ));
+    }
     if membrane.width_px == 0 || membrane.height_px == 0 {
         return Err(ExportError::InvalidScene(format!(
             "Raw membrane '{}' must have non-zero width_px and height_px (got {}x{})",
             membrane.asset_id, membrane.width_px, membrane.height_px
         )));
     }
+    if !membrane.display_min.is_finite() || !membrane.display_max.is_finite() {
+        return Err(ExportError::InvalidScene(format!(
+            "Raw membrane '{}' has non-finite display_min/display_max ([{}, {}])",
+            membrane.asset_id, membrane.display_min, membrane.display_max
+        )));
+    }
+    let wf = f64::from(membrane.width_px);
+    let hf = f64::from(membrane.height_px);
+    let cb = membrane.crop_box_px;
+    if !cb.x.is_finite()
+        || !cb.y.is_finite()
+        || !cb.width.is_finite()
+        || !cb.height.is_finite()
+        || cb.x < 0.0
+        || cb.y < 0.0
+        || cb.width <= 0.0
+        || cb.height <= 0.0
+        || cb.x >= wf
+        || cb.y >= hf
+        || cb.x + cb.width > wf + 0.5
+        || cb.y + cb.height > hf + 0.5
+    {
+        return Err(ExportError::InvalidScene(format!(
+            "Raw membrane '{}' has invalid or out-of-bounds crop_box_px (x={}, y={}, width={}, height={} vs {}x{})",
+            membrane.asset_id, cb.x, cb.y, cb.width, cb.height, membrane.width_px, membrane.height_px
+        )));
+    }
+
+    let mut seen_lanes = BTreeSet::new();
+    for (lane_num, _, x_center_px) in &membrane.all_lanes {
+        if !x_center_px.is_finite() || *x_center_px < 0.0 || *x_center_px > wf {
+            return Err(ExportError::InvalidScene(format!(
+                "Raw membrane '{}' lane {} has non-finite or out-of-bounds x_center_px ({} vs width {})",
+                membrane.asset_id, lane_num, x_center_px, membrane.width_px
+            )));
+        }
+        if !seen_lanes.insert(*lane_num) {
+            return Err(ExportError::InvalidScene(format!(
+                "Raw membrane '{}' contains duplicate lane number {} in all_lanes (would emit duplicate XML IDs)",
+                membrane.asset_id, lane_num
+            )));
+        }
+    }
+
     let spec = journal_preset_spec(preset);
     let emit_x = spec.requires_excluded_lane_x || force_plos_x;
     let sheet_w = spec.double_col_mm.min(180.0);
@@ -279,10 +418,9 @@ pub fn build_uncropped_source_sheet(
     };
     let max_w = sheet_w - 2.0 * margin;
     let max_h = sheet_h - img_top - 34.0;
-    let scale =
-        (max_w / (membrane.width_px.max(1) as f64)).min(max_h / (membrane.height_px.max(1) as f64));
-    let img_w = (membrane.width_px as f64) * scale;
-    let img_h = (membrane.height_px as f64) * scale;
+    let scale = (max_w / wf.max(1.0)).min(max_h / hf.max(1.0));
+    let img_w = wf * scale;
+    let img_h = hf * scale;
     let img_x = 0.5 * (sheet_w - img_w);
 
     let font = spec.primary_font.to_string();
@@ -357,7 +495,7 @@ pub fn build_uncropped_source_sheet(
                 x_mm: lx,
                 y_mm: img_top - 6.5,
                 lane_index: *lane_num,
-                font_pt: 11.0,
+                font_pt: 11.0_f64.max(spec.min_font_pt),
                 color_hex: "#000000".into(),
                 layer_group: "source_data_markers".into(),
             });
@@ -367,10 +505,10 @@ pub fn build_uncropped_source_sheet(
     // Linked Okabe-Ito dashed crop rectangle showing exact main figure strip location
     let crop_color = OKABE_ITO_HEX[sheet_idx % OKABE_ITO_HEX.len()].to_string();
     let crop_rect = RectMm {
-        x_mm: img_x + membrane.crop_box_px.x * scale,
-        y_mm: img_top + membrane.crop_box_px.y * scale,
-        width_mm: (membrane.crop_box_px.width * scale).max(1.0),
-        height_mm: (membrane.crop_box_px.height * scale).max(1.0),
+        x_mm: img_x + cb.x * scale,
+        y_mm: img_top + cb.y * scale,
+        width_mm: (cb.width * scale).max(1.0),
+        height_mm: (cb.height * scale).max(1.0),
     };
     annotations.push(FigureAnnotation::Rect {
         id: format!("sd_crop_box_{sheet_idx}"),
@@ -396,7 +534,28 @@ pub fn build_uncropped_source_sheet(
         layer_group: "source_data_crops".into(),
     });
 
-    Ok(FigureSceneIR {
+    let safe_panel_suffix: String = membrane
+        .asset_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut panel_id = format!("raw_membrane_{safe_panel_suffix}");
+    if annotations.iter().any(|ann| match ann {
+        FigureAnnotation::Text { id, .. }
+        | FigureAnnotation::Line { id, .. }
+        | FigureAnnotation::Rect { id, .. }
+        | FigureAnnotation::ExcludedLaneX { id, .. } => id == &panel_id,
+    }) {
+        panel_id = format!("raw_membrane_{sheet_idx}_{safe_panel_suffix}");
+    }
+
+    let sheet = FigureSceneIR {
         schema_version: "figure-scene-ir-v1".into(),
         figure_id: format!("{figure_id}_source_sheet_{}", sheet_idx + 1),
         title: format!("Uncropped Source Data — {}", membrane.asset_id),
@@ -409,7 +568,7 @@ pub fn build_uncropped_source_sheet(
         editable_text: true,
         lossless_only: true,
         panels: vec![FigurePanel {
-            panel_id: format!("raw_membrane_{}", membrane.asset_id),
+            panel_id,
             label: format_panel_label(sheet_idx, preset),
             kind: FigurePanelKind::WesternBlot,
             bounds_mm: RectMm {
@@ -423,8 +582,8 @@ pub fn build_uncropped_source_sheet(
             source_crop_px: Some(SourceCropPx {
                 x: 0.0,
                 y: 0.0,
-                width: membrane.width_px as f64,
-                height: membrane.height_px as f64,
+                width: wf,
+                height: hf,
             }),
             channel_indices: vec![0],
             z_index: 0,
@@ -439,7 +598,9 @@ pub fn build_uncropped_source_sheet(
         }],
         annotations,
         legend_draft: None,
-    })
+    };
+    validate_scene(&sheet)?;
+    Ok(sheet)
 }
 
 /// Assemble a complete 1-click journal publication package (Main SVG + Zero-JPEG PDF +
@@ -450,6 +611,16 @@ pub fn assemble_publication_package(
     assets: &ExportAssets,
     options: &ExportOptions,
 ) -> ExportResult<PublicationPackageOutput> {
+    validate_archive_entry_name("main_scene.figureId", &input.main_scene.figure_id)?;
+    for (idx, sheet) in input.source_data_sheets.iter().enumerate() {
+        if !sheet.figure_id.trim().is_empty() {
+            validate_archive_entry_name(
+                &format!("source_data_sheets[{idx}].figureId"),
+                &sheet.figure_id,
+            )?;
+        }
+    }
+
     let preset = input.main_scene.journal_preset;
     let spec = journal_preset_spec(preset);
 
@@ -487,7 +658,7 @@ pub fn assemble_publication_package(
         None
     };
 
-    let source_data_filename = match preset {
+    let desired_source_data_filename = match preset {
         JournalPresetId::Plos => "S1_raw_images.pdf".into(),
         _ => format!("SourceData_{}.pdf", input.main_scene.figure_id),
     };
@@ -498,21 +669,27 @@ pub fn assemble_publication_package(
         build_minimal_methods_provenance(input, &sheets, &reconciled_hashes, preset)
     };
 
-    let mut seen_filenames = BTreeSet::new();
+    let mut seen_lower = BTreeSet::new();
+    seen_lower.insert("figure_provenance.manifest.json".to_string());
+
+    let main_svg_name = allocate_unique_archive_filename(
+        &format!("{}.svg", input.main_scene.figure_id),
+        &mut seen_lower,
+    )?;
+    let main_pdf_name = allocate_unique_archive_filename(
+        &format!("{}.pdf", input.main_scene.figure_id),
+        &mut seen_lower,
+    )?;
+    let main_tif_name = allocate_unique_archive_filename(
+        &format!("{}_LZW.tif", input.main_scene.figure_id),
+        &mut seen_lower,
+    )?;
+
     let mut artifacts = vec![
-        digest_artifact(
-            format!("{}.svg", input.main_scene.figure_id),
-            main_svg.as_bytes(),
-        ),
-        digest_artifact(format!("{}.pdf", input.main_scene.figure_id), &main_pdf),
-        digest_artifact(
-            format!("{}_LZW.tif", input.main_scene.figure_id),
-            &main_tiff_lzw,
-        ),
+        digest_artifact(main_svg_name, main_svg.as_bytes()),
+        digest_artifact(main_pdf_name, &main_pdf),
+        digest_artifact(main_tif_name, &main_tiff_lzw),
     ];
-    for a in &artifacts {
-        seen_filenames.insert(a.filename.clone());
-    }
 
     for (idx, (sheet, sd_svg)) in sheets.iter().zip(&source_data_svgs).enumerate() {
         let base_name = if sheet.figure_id.trim().is_empty() {
@@ -524,22 +701,26 @@ pub fn assemble_publication_package(
         } else {
             format!("{}.svg", sheet.figure_id)
         };
-        let filename = if seen_filenames.insert(base_name.clone()) {
-            base_name
-        } else {
-            let disambiguated = format!("{}_{}.svg", sheet.figure_id, idx + 1);
-            seen_filenames.insert(disambiguated.clone());
-            disambiguated
-        };
+        let filename = allocate_unique_archive_filename(&base_name, &mut seen_lower)?;
         artifacts.push(digest_artifact(filename, sd_svg.as_bytes()));
     }
 
-    if let Some(sd_pdf) = &source_data_pdf {
-        artifacts.push(digest_artifact(source_data_filename.clone(), sd_pdf));
-    }
+    let source_data_filename = if let Some(sd_pdf) = &source_data_pdf {
+        let unique_sd_pdf =
+            allocate_unique_archive_filename(&desired_source_data_filename, &mut seen_lower)?;
+        artifacts.push(digest_artifact(unique_sd_pdf.clone(), sd_pdf));
+        unique_sd_pdf
+    } else {
+        validate_archive_entry_name("source_data_filename", &desired_source_data_filename)?;
+        desired_source_data_filename
+    };
 
+    let methods_filename = allocate_unique_archive_filename(
+        &format!("{}_methods.md", input.main_scene.figure_id),
+        &mut seen_lower,
+    )?;
     artifacts.push(digest_artifact(
-        format!("{}_methods.md", input.main_scene.figure_id),
+        methods_filename,
         methods_boilerplate.as_bytes(),
     ));
 

@@ -530,7 +530,7 @@ describe('Fiji .roi and RoiSet.zip Studio interop round-trip', () => {
   })
 })
 
-describe('studio.ts buildSessionRecipe D5-04 ordering', () => {
+describe('studio.ts buildSessionRecipe canonical ordering', () => {
   it('emits blot.detectLanes before blot.quantifyBands and transpiles cleanly', () => {
     const d = makeDataset(modes[0])
     const s = initial(d)

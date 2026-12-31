@@ -1,3 +1,4 @@
+export * from './version.js';
 export * from './utils/hash.js';
 export * from './commands.js';
 export * from './figure-composer.js';

@@ -120,6 +120,7 @@ import {
   assertWsiNotHeavilyDownsampled,
   computeAssetMetrologyQc,
   detectFlatTopClipping,
+  extractWsiDownsampleInfo,
   inferEffectiveBitCeiling,
   type LoadedImageAsset,
   type MetrologyQc,
@@ -183,6 +184,24 @@ function objSchema(
     ...(required && required.length > 0 ? { required } : {}),
     additionalProperties: false,
   };
+}
+
+function v2OutputSchema(
+  properties: Record<string, unknown>,
+  options?: { includeMetrologyQc?: boolean; required?: string[] },
+): JsonSchemaObject {
+  const includeQc = options?.includeMetrologyQc !== false;
+  return objSchema(
+    {
+      privacyTier: { type: 'string' },
+      ...(includeQc ? { metrologyQc: { type: 'object' } } : {}),
+      redacted: { type: 'boolean' },
+      code: { type: 'string' },
+      reason: { type: 'string' },
+      ...properties,
+    },
+    options?.required,
+  );
 }
 
 function v2InputSchema(
@@ -415,8 +434,8 @@ function getActiveInvocationMetrologyQc(): MetrologyQc | undefined {
 
 function computeDecodedMetrologyQc(decoded: DecodedImageResult): MetrologyQc {
   const md = (decoded.summary.metadata ?? {}) as Record<string, unknown>;
-  const factorRaw = Number(md['svs.downsample_factor'] ?? 1);
-  const downsampleFactor = Number.isFinite(factorRaw) && factorRaw > 0 ? factorRaw : 1;
+  const wsi = extractWsiDownsampleInfo(md, decoded.summary.format);
+  const downsampleFactor = wsi.factor;
   const rawUnit = (decoded.summary.calibration?.unit ?? 'µm').trim().toLowerCase();
   const isMicron =
     rawUnit === 'µm' ||
@@ -551,19 +570,16 @@ async function decodeLocalFileWasm(
     path.basename(resolved),
   );
   const md = (decoded.summary.metadata ?? {}) as Record<string, unknown>;
-  const isDownsampled =
-    md['svs.downsampled_fallback'] === 'true' || md['svs.downsampled_fallback'] === true;
-  const factor = Number(md['svs.downsample_factor'] ?? 1);
+  const wsi = extractWsiDownsampleInfo(md, decoded.summary.format);
   if (
     options?.enforceWsiGuard !== false &&
     !options?.allowDownsampledWsi &&
-    isDownsampled &&
-    Number.isFinite(factor) &&
-    factor > 2.0
+    wsi.isDownsampled &&
+    Number.isFinite(wsi.factor) &&
+    wsi.factor > 2.0
   ) {
-    const effUm = String(md['svs.effective_um_per_px'] ?? 'unknown');
     throw new Error(
-      `WSI_DOWNSAMPLE_REFUSED: Slide "${path.basename(resolved)}" decoded from a ${factor.toFixed(1)}x downsampled SVS pyramid level (effective_um_per_px=${effUm}). Refusing quantitative V2 analysis on downsampled WSI overview; quantify Level 0 tiles or pass allowDownsampledWsi: true.`,
+      `WSI_DOWNSAMPLE_REFUSED: Slide "${path.basename(resolved)}" decoded from a ${wsi.factor.toFixed(1)}x downsampled ${wsi.vendorLabel} pyramid level (effective_um_per_px=${wsi.effectiveUmPerPx}). Refusing quantitative V2 analysis on downsampled WSI overview; quantify Level 0 tiles or pass allowDownsampledWsi: true.`,
     );
   }
   setActiveInvocationMetrologyQc(computeDecodedMetrologyQc(decoded));
@@ -578,6 +594,91 @@ function assetPlaneToFloat64(asset: LoadedImageAsset, channelIndex = 0): Float64
     out[i] = plane[i]!;
   }
   return out;
+}
+
+function isRgbColorAsset(asset: LoadedImageAsset): boolean {
+  if (asset.planes.length < 3) return false;
+  const fmt = String(asset.format ?? '').toLowerCase();
+  if (
+    [
+      'png',
+      'jpeg',
+      'bmp',
+      'gif',
+      'aperio_svs',
+      'hamamatsu_ndpi',
+      'mirax_mrxs',
+    ].includes(fmt)
+  ) {
+    return true;
+  }
+  const c0 = asset.channels[0]?.trim().toLowerCase();
+  const c1 = asset.channels[1]?.trim().toLowerCase();
+  const c2 = asset.channels[2]?.trim().toLowerCase();
+  return c0 === 'red' && c1 === 'green' && c2 === 'blue';
+}
+
+function assetToScannerLuminanceF64(
+  asset: LoadedImageAsset,
+  explicitChannelIndex?: number,
+): Float64Array {
+  if (typeof explicitChannelIndex === 'number') {
+    return assetPlaneToFloat64(asset, Math.floor(explicitChannelIndex));
+  }
+  if (isRgbColorAsset(asset)) {
+    const n = asset.width * asset.height;
+    const r = asset.planes[0]!;
+    const g = asset.planes[1]!;
+    const b = asset.planes[2]!;
+    const out = new Float64Array(n);
+    for (let i = 0; i < n; i += 1) {
+      out[i] = 0.2126 * (r[i] ?? 0) + 0.7152 * (g[i] ?? 0) + 0.0722 * (b[i] ?? 0);
+    }
+    return out;
+  }
+  return assetPlaneToFloat64(asset, 0);
+}
+
+function decodedToScannerLuminanceF64(
+  decoded: DecodedImageResult,
+  explicitChannelIndex?: number,
+): { width: number; height: number; pixels: Float64Array } {
+  const p0 = decoded.planes[0];
+  if (!p0) {
+    throw new Error('Decoded image has zero planes.');
+  }
+  const w = p0.meta.width;
+  const h = p0.meta.height;
+  const spp0 = Math.max(1, p0.meta.samples_per_pixel || 1);
+  if (typeof explicitChannelIndex === 'number') {
+    const ch = Math.max(0, Math.floor(explicitChannelIndex));
+    if (decoded.planes.length === 1 && spp0 >= 3) {
+      const s = Math.min(spp0 - 1, ch);
+      const out = new Float64Array(w * h);
+      for (let i = 0; i < w * h; i += 1) {
+        out[i] = p0.pixels[i * spp0 + s] ?? 0;
+      }
+      return { width: w, height: h, pixels: out };
+    }
+    return decodedPlaneToGrayscaleF64(decoded, ch);
+  }
+  if (spp0 >= 3) {
+    return decodedPlaneToGrayscaleF64(decoded, 0);
+  }
+  const c0 = decoded.summary.channels[0]?.name?.trim().toLowerCase();
+  const c1 = decoded.summary.channels[1]?.name?.trim().toLowerCase();
+  const c2 = decoded.summary.channels[2]?.name?.trim().toLowerCase();
+  if (decoded.planes.length >= 3 && c0 === 'red' && c1 === 'green' && c2 === 'blue') {
+    const pr = decoded.planes[0]!.pixels;
+    const pg = decoded.planes[1]!.pixels;
+    const pb = decoded.planes[2]!.pixels;
+    const out = new Float64Array(w * h);
+    for (let i = 0; i < w * h; i += 1) {
+      out[i] = 0.2126 * (pr[i] ?? 0) + 0.7152 * (pg[i] ?? 0) + 0.0722 * (pb[i] ?? 0);
+    }
+    return { width: w, height: h, pixels: out };
+  }
+  return decodedPlaneToGrayscaleF64(decoded, 0);
 }
 
 async function resolveMultiPlane2d(
@@ -728,6 +829,67 @@ async function resolveSinglePlane2d(
   };
 }
 
+function extractAssetVolume3d(
+  asset: LoadedImageAsset,
+  channelIndex = 0,
+): {
+  width: number;
+  height: number;
+  depth: number;
+  volume: Float64Array;
+  sha256: string;
+  calibratedVoxelSizeUm?: [number, number, number];
+} {
+  const { width, height } = asset;
+  const n = width * height;
+  let depth = 1;
+  let volume: Float64Array;
+  if (asset.zPlanes && asset.zPlanes.length > 0) {
+    depth = asset.zPlanes.length;
+    volume = new Float64Array(n * depth);
+    for (let z = 0; z < depth; z += 1) {
+      const zSlice = asset.zPlanes[z]!;
+      const ch = Math.min(zSlice.length - 1, Math.max(0, Math.floor(channelIndex)));
+      const src = zSlice[ch]!;
+      const base = z * n;
+      for (let i = 0; i < n; i += 1) {
+        volume[base + i] = src[i] ?? 0;
+      }
+    }
+  } else {
+    volume = assetPlaneToFloat64(asset, channelIndex);
+  }
+  const dx = asset.pixelSizeUm;
+  const dy =
+    typeof asset.pixelSizeYUm === 'number' &&
+    Number.isFinite(asset.pixelSizeYUm) &&
+    asset.pixelSizeYUm > 0
+      ? asset.pixelSizeYUm
+      : dx;
+  const dz = asset.pixelSizeZUm;
+  // NEVER fabricate isotropic `dz = dx` when Z calibration is missing!
+  const calibratedVoxelSizeUm =
+    typeof dx === 'number' &&
+    Number.isFinite(dx) &&
+    dx > 0 &&
+    typeof dy === 'number' &&
+    Number.isFinite(dy) &&
+    dy > 0 &&
+    typeof dz === 'number' &&
+    Number.isFinite(dz) &&
+    dz > 0
+      ? ([dx, dy, dz] as [number, number, number])
+      : undefined;
+  return {
+    width,
+    height,
+    depth,
+    volume,
+    sha256: asset.sha256,
+    calibratedVoxelSizeUm,
+  };
+}
+
 async function resolveVolume3d(
   args: Record<string, unknown>,
   state: PixelogyMcpState,
@@ -748,18 +910,7 @@ async function resolveVolume3d(
     setActiveInvocationMetrologyQc(computeAssetMetrologyQc(asset));
     if (args[arrayKey] === undefined && typeof args.filePath !== 'string') {
       const ch = typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 0;
-      const cal =
-        typeof asset.pixelSizeUm === 'number' && Number.isFinite(asset.pixelSizeUm) && asset.pixelSizeUm > 0
-          ? ([asset.pixelSizeUm, asset.pixelSizeUm, asset.pixelSizeUm] as [number, number, number])
-          : undefined;
-      return {
-        width: asset.width,
-        height: asset.height,
-        depth: 1,
-        volume: assetPlaneToFloat64(asset, ch),
-        sha256: asset.sha256,
-        calibratedVoxelSizeUm: cal,
-      };
+      return extractAssetVolume3d(asset, ch);
     }
   }
   if (args[arrayKey] !== undefined) {
@@ -786,28 +937,40 @@ async function resolveVolume3d(
       const g = decodedPlaneToGrayscaleF64({ ...decoded, planes: [slices[z]!] }, 0);
       volume.set(g.pixels, z * width * height);
     }
+    const rawUnit = (decoded.summary.calibration?.unit ?? 'µm').trim().toLowerCase();
+    const isMicron =
+      rawUnit === 'µm' ||
+      rawUnit === 'μm' ||
+      rawUnit === 'um' ||
+      rawUnit === 'micron' ||
+      rawUnit === 'microns' ||
+      rawUnit === 'micrometer' ||
+      rawUnit === 'micrometers';
     const cx = decoded.summary.calibration?.size_x;
     const cy = decoded.summary.calibration?.size_y;
     const cz = decoded.summary.calibration?.size_z;
+    // Require real positive physical Z step `cz` — NEVER fabricate `cz = cx`!
     const cal =
-      typeof cx === 'number' && Number.isFinite(cx) && cx > 0
+      isMicron &&
+      typeof cx === 'number' &&
+      Number.isFinite(cx) &&
+      cx > 0 &&
+      typeof cz === 'number' &&
+      Number.isFinite(cz) &&
+      cz > 0
         ? ([
             cx,
             typeof cy === 'number' && Number.isFinite(cy) && cy > 0 ? cy : cx,
-            typeof cz === 'number' && Number.isFinite(cz) && cz > 0 ? cz : cx,
+            cz,
           ] as [number, number, number])
         : undefined;
     return { width, height, depth, volume, sha256: decoded.provenance.sha256, calibratedVoxelSizeUm: cal };
   }
   const asset = state.getAsset(undefined);
+  assertWsiNotHeavilyDownsampled(asset, 'V2 3D volume analysis', allowDownsampledWsi);
+  setActiveInvocationMetrologyQc(computeAssetMetrologyQc(asset));
   const ch = typeof args.channelIndex === 'number' ? Math.floor(args.channelIndex) : 0;
-  return {
-    width: asset.width,
-    height: asset.height,
-    depth: 1,
-    volume: assetPlaneToFloat64(asset, ch),
-    sha256: asset.sha256,
-  };
+  return extractAssetVolume3d(asset, ch);
 }
 
 async function resolveRgbPlanes(
@@ -917,6 +1080,8 @@ function collectCandidateImageFiles(
     '.gel',
     '.qptiff',
     '.svs',
+    '.ndpi',
+    '.mrxs',
     '.dcm',
     '.nii',
     '.avi',
@@ -1022,8 +1187,7 @@ export function createV2Tools(): RegisteredTool[] {
             description: 'Optional SpliceSeamParams when `spliceOnly: true`.',
           },
         }),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
+        outputSchema: v2OutputSchema({
           airgappedCompatible: { type: 'boolean' },
           pixelDataEmitted: { type: 'boolean' },
           panelCount: { type: 'number' },
@@ -1069,8 +1233,9 @@ export function createV2Tools(): RegisteredTool[] {
               const decoded = await decodeLocalFileWasm(raw.filePath, runtime.ctx.workspaceRoot, {
                 enforceWsiGuard: false,
               });
-              const ch = typeof raw.channelIndex === 'number' ? Math.floor(raw.channelIndex) : 0;
-              const plane = decodedPlaneToGrayscaleF64(decoded, ch);
+              const explicitCh =
+                typeof raw.channelIndex === 'number' ? Math.floor(raw.channelIndex) : undefined;
+              const plane = decodedToScannerLuminanceF64(decoded, explicitCh);
               panels.push({
                 panel_id: panelId,
                 folder_group:
@@ -1084,7 +1249,8 @@ export function createV2Tools(): RegisteredTool[] {
               });
             } else if (typeof raw.assetId === 'string') {
               const asset = state.getAsset(raw.assetId);
-              const ch = typeof raw.channelIndex === 'number' ? Math.floor(raw.channelIndex) : 0;
+              const explicitCh =
+                typeof raw.channelIndex === 'number' ? Math.floor(raw.channelIndex) : undefined;
               panels.push({
                 panel_id: panelId,
                 folder_group: folderGroup,
@@ -1092,7 +1258,7 @@ export function createV2Tools(): RegisteredTool[] {
                 check_splice_seams: checkSplice,
                 width: asset.width,
                 height: asset.height,
-                pixels: assetPlaneToFloat64(asset, ch),
+                pixels: assetToScannerLuminanceF64(asset, explicitCh),
               });
             } else {
               throw new Error(`panels[${i}] must specify pixels+width+height, filePath, or assetId.`);
@@ -1108,7 +1274,7 @@ export function createV2Tools(): RegisteredTool[] {
               const decoded = await decodeLocalFileWasm(item.filePath, runtime.ctx.workspaceRoot, {
                 enforceWsiGuard: false,
               });
-              const plane = decodedPlaneToGrayscaleF64(decoded, 0);
+              const plane = decodedToScannerLuminanceF64(decoded, undefined);
               const safeId = policy.scrubPhiMetadata
                 ? redactFilePath(item.filePath, true)
                 : `${item.folderGroup}/${path.basename(item.filePath)}`;
@@ -1134,7 +1300,7 @@ export function createV2Tools(): RegisteredTool[] {
               check_splice_seams: true,
               width: asset.width,
               height: asset.height,
-              pixels: assetPlaneToFloat64(asset, 0),
+              pixels: assetToScannerLuminanceF64(asset, undefined),
             });
           }
         }
@@ -1264,8 +1430,7 @@ export function createV2Tools(): RegisteredTool[] {
             stop_rel_tol: { type: 'number' },
           }),
         }),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
+        outputSchema: v2OutputSchema({
           mode: { type: 'string' },
           report: { type: 'object' },
         }),
@@ -1402,9 +1567,9 @@ export function createV2Tools(): RegisteredTool[] {
             fallback_unseeded_components: { type: 'boolean' },
           }),
         }),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
+        outputSchema: v2OutputSchema({
           mode: { type: 'string' },
+          calibrated: { type: 'boolean' },
           objectCount: { type: 'number' },
           report: { type: 'object' },
         }),
@@ -1546,8 +1711,7 @@ export function createV2Tools(): RegisteredTool[] {
             voxel_size_um: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
           }),
         }),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
+        outputSchema: v2OutputSchema({
           mode: { type: 'string' },
           report: { type: 'object' },
         }),
@@ -1642,9 +1806,13 @@ export function createV2Tools(): RegisteredTool[] {
           featureConfig: PIXEL_CLASSIFIER_FEATURE_CONFIG_SCHEMA,
           includeModelJson: { type: 'boolean' },
         }),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
+        outputSchema: v2OutputSchema({
           action: { type: 'string' },
+          featureCount: { type: 'number' },
+          features: { type: 'array' },
+          diagnostics: { type: 'object' },
+          predictionSummary: { type: 'object' },
+          modelJson: { type: 'string' },
         }),
         annotations: READ_ONLY_LOCAL_ANNOTATIONS,
       },
@@ -1881,8 +2049,7 @@ export function createV2Tools(): RegisteredTool[] {
           },
           ['assay'],
         ),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
+        outputSchema: v2OutputSchema({
           assay: { type: 'string' },
           report: { type: 'object' },
         }),
@@ -2063,8 +2230,7 @@ export function createV2Tools(): RegisteredTool[] {
           },
           ['assay'],
         ),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
+        outputSchema: v2OutputSchema({
           assay: { type: 'string' },
           ruo_notice: { type: 'string' },
           report: { type: 'object' },
@@ -2425,8 +2591,7 @@ export function createV2Tools(): RegisteredTool[] {
           },
           ['assay'],
         ),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
+        outputSchema: v2OutputSchema({
           assay: { type: 'string' },
           report: { type: 'object' },
         }),
@@ -2723,8 +2888,7 @@ export function createV2Tools(): RegisteredTool[] {
           },
           ['assay'],
         ),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
+        outputSchema: v2OutputSchema({
           assay: { type: 'string' },
           ruo_notice: { type: 'string' },
           report: { type: 'object' },
@@ -2889,8 +3053,7 @@ export function createV2Tools(): RegisteredTool[] {
           },
           ['assay'],
         ),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
+        outputSchema: v2OutputSchema({
           assay: { type: 'string' },
           report: { type: 'object' },
         }),
@@ -3177,8 +3340,7 @@ export function createV2Tools(): RegisteredTool[] {
           },
           ['assay'],
         ),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
+        outputSchema: v2OutputSchema({
           assay: { type: 'string' },
           report: { type: 'object' },
         }),
@@ -3464,8 +3626,7 @@ export function createV2Tools(): RegisteredTool[] {
           },
           ['assay'],
         ),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
+        outputSchema: v2OutputSchema({
           assay: { type: 'string' },
           ruo_notice: { type: 'string' },
           report: { type: 'object' },
@@ -3603,8 +3764,7 @@ export function createV2Tools(): RegisteredTool[] {
           },
           ['assay'],
         ),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
+        outputSchema: v2OutputSchema({
           assay: { type: 'string' },
           report: { type: 'object' },
         }),
@@ -3721,16 +3881,19 @@ export function createV2Tools(): RegisteredTool[] {
             description: 'Include Tier A/B runtime readiness summary (default true).',
           },
         }),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
-          pixelDataEmitted: { type: 'boolean' },
-          count: { type: 'number' },
-          tierFilter: { type: ['string', 'null'] },
-          allLicenseCleared: { type: 'boolean' },
-          zeroBundledWeights: { type: 'boolean' },
-          models: { type: 'array' },
-          runtimeReadiness: { type: 'object' },
-        }),
+        outputSchema: v2OutputSchema(
+          {
+            pixelDataEmitted: { type: 'boolean' },
+            count: { type: 'number' },
+            tierFilter: { type: ['string', 'null'] },
+            taskFilter: { type: ['string', 'null'] },
+            allLicenseCleared: { type: 'boolean' },
+            zeroBundledWeights: { type: 'boolean' },
+            models: { type: 'array' },
+            runtimeReadiness: { type: 'object' },
+          },
+          { includeMetrologyQc: false },
+        ),
         annotations: READ_ONLY_LOCAL_ANNOTATIONS,
       },
       handler: async (args, runtime) => {
@@ -3845,13 +4008,17 @@ export function createV2Tools(): RegisteredTool[] {
             description: 'Permit expectedSha256=null on catalog templates with requiresUserWeights=true (default true for catalog lookup, false for user manifest audit).',
           },
         }),
-        outputSchema: objSchema({
-          privacyTier: { type: 'string' },
-          pixelDataEmitted: { type: 'boolean' },
-          model: { type: 'object' },
-          licenseValidation: { type: 'object' },
-          runtimeReadiness: { type: 'object' },
-        }),
+        outputSchema: v2OutputSchema(
+          {
+            pixelDataEmitted: { type: 'boolean' },
+            message: { type: 'string' },
+            model: { type: 'object' },
+            resolvedFromAlias: { type: 'string' },
+            licenseValidation: { type: 'object' },
+            runtimeReadiness: { type: 'object' },
+          },
+          { includeMetrologyQc: false },
+        ),
         annotations: READ_ONLY_LOCAL_ANNOTATIONS,
       },
       handler: async (args, runtime) => {
@@ -3977,7 +4144,7 @@ export function createV2Tools(): RegisteredTool[] {
     ...createPathologyAiMcpTools(),
   ];
 
-  // Attach explicit structured `metrologyQc` metadata across all V2 analysis tools (Loop 6 Feature Upgrade)
+  // Attach explicit structured `metrologyQc` metadata across all V2 analysis tools
   // and refuse any unknown explicit `assetId` even on trace/manifest-driven sub-assays (#52).
   return rawTools.map((tool) => {
     const isModelCatalogTool =

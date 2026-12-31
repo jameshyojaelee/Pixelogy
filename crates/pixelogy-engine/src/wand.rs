@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, EngineResult};
-use crate::math::{det_floor, det_hypot, det_sqrt, NeumaierSum};
+use crate::math::{det_floor, det_hypot, det_sqrt, median_f64, percentile_f64, NeumaierSum};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -89,28 +89,91 @@ pub fn run_smart_tissue_wand(
     }
 
     let c_count = channel_planes.len();
-    // Normalize each channel to [0, 1]
+    // Normalize each channel to [0, 1] using robust [p0.5, p99.5] percentiles (falling back to
+    // [min, max] on low-cardinality or tiny images) so isolated dead (0) / hot (65535) outlier
+    // pixels cannot collapse H&E tissue-vs-glass contrast, and impute isolated non-finite pixels
+    // from finite 4-neighbors so a single NaN near the seed never halts region growing.
     let mut norm_planes: Vec<Vec<f64>> = Vec::with_capacity(c_count);
+    let mut finite_masks: Vec<Vec<bool>> = Vec::with_capacity(c_count);
     for plane in channel_planes {
-        let mut lo = f64::INFINITY;
-        let mut hi = f64::NEG_INFINITY;
-        for &v in *plane {
+        let mut finite_vals = Vec::with_capacity(npix);
+        let mut lo_min = f64::INFINITY;
+        let mut hi_max = f64::NEG_INFINITY;
+        let mut fmask = vec![false; npix];
+        for (idx, &v) in plane.iter().enumerate() {
             if v.is_finite() {
-                if v < lo {
-                    lo = v;
+                fmask[idx] = true;
+                finite_vals.push(v);
+                if v < lo_min {
+                    lo_min = v;
                 }
-                if v > hi {
-                    hi = v;
+                if v > hi_max {
+                    hi_max = v;
                 }
             }
         }
+        if finite_vals.is_empty() {
+            return Err(EngineError::InvalidInput(
+                "run_smart_tissue_wand: channel contains no finite pixel values".to_string(),
+            ));
+        }
+        let (lo, hi) = if finite_vals.len() >= 256 {
+            let p_lo = percentile_f64(&finite_vals, 0.5).unwrap_or(lo_min);
+            let p_hi = percentile_f64(&finite_vals, 99.5).unwrap_or(hi_max);
+            if p_hi > p_lo + 1e-12 {
+                (p_lo, p_hi)
+            } else {
+                (lo_min, hi_max)
+            }
+        } else {
+            (lo_min, hi_max)
+        };
         let span = if hi > lo { hi - lo } else { 1.0 };
-        norm_planes.push(
-            plane
-                .iter()
-                .map(|&v| ((v - lo) / span).clamp(0.0, 1.0))
-                .collect(),
-        );
+        let med_norm = ((median_f64(&finite_vals).unwrap_or(lo) - lo) / span).clamp(0.0, 1.0);
+        let mut norm: Vec<f64> = plane
+            .iter()
+            .map(|&v| {
+                if v.is_finite() {
+                    ((v - lo) / span).clamp(0.0, 1.0)
+                } else {
+                    med_norm
+                }
+            })
+            .collect();
+        if finite_vals.len() < npix {
+            for y in 0..height {
+                for x in 0..width {
+                    let idx = y * width + x;
+                    if !fmask[idx] {
+                        let mut nsum = 0.0_f64;
+                        let mut ncnt = 0usize;
+                        if x > 0 && fmask[idx - 1] {
+                            nsum += norm[idx - 1];
+                            ncnt += 1;
+                        }
+                        if x + 1 < width && fmask[idx + 1] {
+                            nsum += norm[idx + 1];
+                            ncnt += 1;
+                        }
+                        if y > 0 && fmask[idx - width] {
+                            nsum += norm[idx - width];
+                            ncnt += 1;
+                        }
+                        if y + 1 < height && fmask[idx + width] {
+                            nsum += norm[idx + width];
+                            ncnt += 1;
+                        }
+                        norm[idx] = if ncnt > 0 {
+                            nsum / (ncnt as f64)
+                        } else {
+                            med_norm
+                        };
+                    }
+                }
+            }
+        }
+        norm_planes.push(norm);
+        finite_masks.push(fmask);
     }
 
     // Multi-channel Sobel edge magnitude
@@ -164,13 +227,28 @@ pub fn run_smart_tissue_wand(
                     continue;
                 }
                 let idx = (y as usize) * width + (x as usize);
-                for c in 0..c_count {
-                    let v = norm_planes[c][idx];
-                    ch_sum[c].add(v);
-                    ch_sq[c].add(v * v);
+                if (0..c_count).all(|c| finite_masks[c][idx]) {
+                    for c in 0..c_count {
+                        let v = norm_planes[c][idx];
+                        ch_sum[c].add(v);
+                        ch_sq[c].add(v * v);
+                    }
+                    sample_count += 1;
                 }
-                sample_count += 1;
             }
+        }
+    }
+
+    // Fallback if every pixel in the seed disks had an isolated non-finite channel: use imputed seed pixels
+    if !seed_coords.is_empty() && sample_count == 0 {
+        for &(sx, sy) in &seed_coords {
+            let idx = sy * width + sx;
+            for c in 0..c_count {
+                let v = norm_planes[c][idx];
+                ch_sum[c].add(v);
+                ch_sq[c].add(v * v);
+            }
+            sample_count += 1;
         }
     }
 
@@ -304,8 +382,12 @@ pub fn run_smart_tissue_wand(
         mask_rle.push(npix - st);
     }
 
-    let raw_contour = trace_outer_contour(&mask, width, height);
-    let polygon = simplify_polygon_rdp(&raw_contour, config.simplify_epsilon_px.clamp(0.2, 8.0));
+    let polygon = trace_and_simplify_all_contours(
+        &mask,
+        width,
+        height,
+        config.simplify_epsilon_px.clamp(0.2, 8.0),
+    );
 
     let (bbox_x, bbox_y, bbox_w, bbox_h) = if area_px > 0 {
         (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
@@ -383,21 +465,111 @@ fn fill_interior_holes(
     truncated
 }
 
-/// Moore-neighbor outer boundary tracer on a binary mask.
-fn trace_outer_contour(mask: &[bool], width: usize, height: usize) -> Vec<(f64, f64)> {
-    let mut start: Option<(usize, usize)> = None;
-    'outer: for y in 0..height {
+/// Trace outer Moore-neighbor contours across ALL 8-connected components in `mask`, simplify
+/// each closed loop via Ramer–Douglas–Peucker, and join disjoint multi-seed islands with
+/// zero-width closed keyhole returns to `loops[0][0]` so `polygon` covers every grown island
+/// without losing disjoint multi-seed selections.
+fn trace_and_simplify_all_contours(
+    mask: &[bool],
+    width: usize,
+    height: usize,
+    eps: f64,
+) -> Vec<(f64, f64)> {
+    let npix = width * height;
+    let mut comp_id = vec![0u32; npix];
+    let mut comp_starts: Vec<(usize, usize, usize)> = Vec::new();
+    let mut q = VecDeque::new();
+    let mut next_cid = 0u32;
+
+    for y in 0..height {
         for x in 0..width {
-            if mask[y * width + x] {
-                start = Some((x, y));
-                break 'outer;
+            let idx = y * width + x;
+            if !mask[idx] || comp_id[idx] != 0 {
+                continue;
             }
+            next_cid += 1;
+            comp_id[idx] = next_cid;
+            q.push_back((x, y));
+            let mut area = 0usize;
+            while let Some((cx, cy)) = q.pop_front() {
+                area += 1;
+                for dy in -1isize..=1 {
+                    let ny = (cy as isize) + dy;
+                    if ny < 0 || (ny as usize) >= height {
+                        continue;
+                    }
+                    for dx in -1isize..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = (cx as isize) + dx;
+                        if nx < 0 || (nx as usize) >= width {
+                            continue;
+                        }
+                        let nidx = (ny as usize) * width + (nx as usize);
+                        if mask[nidx] && comp_id[nidx] == 0 {
+                            comp_id[nidx] = next_cid;
+                            q.push_back((nx as usize, ny as usize));
+                        }
+                    }
+                }
+            }
+            comp_starts.push((x, y, area));
         }
     }
-    let Some((sx, sy)) = start else {
-        return Vec::new();
-    };
 
+    if comp_starts.is_empty() {
+        return Vec::new();
+    }
+
+    let mut loops: Vec<Vec<(f64, f64)>> = Vec::with_capacity(comp_starts.len());
+    for (ci, &(sx, sy, comp_area)) in comp_starts.iter().enumerate() {
+        let target_cid = (ci + 1) as u32;
+        let raw =
+            trace_component_outer_contour(&comp_id, target_cid, sx, sy, comp_area, width, height);
+        let mut simp = simplify_polygon_rdp(&raw, eps);
+        if simp.len() >= 2 && simp.first() != simp.last() {
+            simp.push(simp[0]);
+        }
+        if !simp.is_empty() {
+            loops.push(simp);
+        }
+    }
+
+    if loops.is_empty() {
+        return Vec::new();
+    }
+    if loops.len() == 1 {
+        return loops.into_iter().next().unwrap();
+    }
+
+    let anchor = loops[0][0];
+    let total_pts: usize = loops.iter().map(|l| l.len() + 2).sum();
+    let mut combined = Vec::with_capacity(total_pts);
+    combined.extend_from_slice(&loops[0]);
+    for lp in loops.into_iter().skip(1) {
+        if combined.last().copied() != Some(anchor) {
+            combined.push(anchor);
+        }
+        combined.extend_from_slice(&lp);
+        if combined.last().copied() != Some(anchor) {
+            combined.push(anchor);
+        }
+    }
+    combined
+}
+
+/// Moore-neighbor outer boundary tracer on a single 8-connected component `target_cid`,
+/// starting at its top-left foreground pixel `(sx, sy)` (entered from West `dir = 0`).
+fn trace_component_outer_contour(
+    comp_id: &[u32],
+    target_cid: u32,
+    sx: usize,
+    sy: usize,
+    comp_area: usize,
+    width: usize,
+    height: usize,
+) -> Vec<(f64, f64)> {
     // 8-connected clockwise offsets starting from West (-1, 0)
     const DIRS: [(isize, isize); 8] = [
         (-1, 0),
@@ -414,7 +586,9 @@ fn trace_outer_contour(mask: &[bool], width: usize, height: usize) -> Vec<(f64, 
     let mut cx = sx;
     let mut cy = sy;
     let mut backtrack_dir = 0usize; // entered from West
-    let max_steps = (width + height) * 8 + 16;
+    let max_steps = (comp_area.saturating_mul(2) + 16)
+        .min((width + height).saturating_mul(32) + 64)
+        .max((width + height).saturating_mul(16) + 32);
 
     for _ in 0..max_steps {
         let mut found = None;
@@ -426,9 +600,10 @@ fn trace_outer_contour(mask: &[bool], width: usize, height: usize) -> Vec<(f64, 
                 && ny >= 0
                 && (nx as usize) < width
                 && (ny as usize) < height
-                && mask[(ny as usize) * width + (nx as usize)]
+                && comp_id[(ny as usize) * width + (nx as usize)] == target_cid
             {
-                found = Some((nx as usize, ny as usize, (dir + 4) % 8));
+                let next_back = (dir + 4) % 8;
+                found = Some((nx as usize, ny as usize, next_back));
                 break;
             }
         }
@@ -436,6 +611,7 @@ fn trace_outer_contour(mask: &[bool], width: usize, height: usize) -> Vec<(f64, 
             break;
         };
         if nx == sx && ny == sy && contour.len() > 2 {
+            contour.push((sx as f64 + 0.5, sy as f64 + 0.5));
             break;
         }
         contour.push((nx as f64 + 0.5, ny as f64 + 0.5));

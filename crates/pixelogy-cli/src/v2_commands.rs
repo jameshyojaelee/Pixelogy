@@ -8,13 +8,14 @@
 
 use crate::exit_codes::{CliError, EXIT_INTEGRITY_BLOCKER, EXIT_OK};
 use crate::quantify::{
-    extract_channel_planes_at, load_input_image as load_raw_input_image,
-    nullify_uncalibrated_physical_fields, plane_to_grayscale_f64,
+    check_wsi_downsample_guard, extract_channel_planes_at,
+    load_input_image as load_raw_input_image, nullify_uncalibrated_physical_fields,
+    plane_to_grayscale_f64, validate_um_per_px,
 };
 use clap::{Subcommand, ValueEnum};
 use pixelogy_codecs::encode_tiff_f32;
 use pixelogy_codecs::tiff_io::{encode_tiff_pages, TiffWritePage, COMPRESSION_NONE};
-use pixelogy_codecs::types::{DecodedImage, ImagePlane};
+use pixelogy_codecs::types::{DecodedImage, ImagePlane, PixelBuffer};
 use pixelogy_engine::biophysics::{
     analyze_flim_phasor, analyze_smlm_dbscan, compute_smlm_frc, fit_flim_decay, FlimDecayParams,
     FlimPhasorParams, SmlmDbscanParams, SmlmFrcParams, SmlmLocalization,
@@ -50,7 +51,7 @@ use pixelogy_engine::molbio::{
     analyze_2d_page_dige, analyze_cytokine_array, analyze_emsa, analyze_tlc_plate,
     CytokineArrayParams, DigeParams, EmsaParams, TlcParams,
 };
-use pixelogy_engine::objects3d::{segment_and_measure_3d, Objects3dParams};
+use pixelogy_engine::objects3d::{hash_u32_labels_sha256, segment_and_measure_3d, Objects3dParams};
 use pixelogy_engine::onnx::{
     constant_time_eq, run_boundary_watershed_2d_onnx, run_image_to_image_2d_onnx,
     run_instanseg_2d_onnx, run_microsam_onnx, run_onnx_f32_nchw, run_onnx_segmentation_from_bytes,
@@ -90,9 +91,15 @@ use pixelogy_engine::vesselness::{frangi_vesselness_2d, frangi_vesselness_3d, Fr
 use pixelogy_engine::wand::{run_smart_tissue_wand, SmartWandConfig};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanFileError {
+    pub path: String,
+    pub error: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanManuscriptOutput {
@@ -102,7 +109,15 @@ pub struct ScanManuscriptOutput {
     pub integrity_blocked: bool,
     pub integrity_blocked_overridden: bool,
     pub exit_code: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_errors: Vec<ScanFileError>,
     pub report: ManuscriptScanReport,
+}
+
+/// Global CLI runtime options forwarded into V2 assays (e.g. unified `--um-per-px`).
+#[derive(Debug, Clone, Default)]
+pub struct V2RuntimeOptions {
+    pub um_per_px: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,6 +182,7 @@ pub enum PhysioAssayKind {
 pub enum PreclinicalAssayKind {
     Ivis,
     MicroCt,
+    #[value(name = "tumor3d", alias = "tumor-3d")]
     Tumor3d,
 }
 
@@ -293,10 +309,13 @@ pub enum V2AssayCommand {
         /// Optional `PsfSpec` JSON string or `.json` file path.
         #[arg(long)]
         psf: Option<String>,
+        /// Optional explicit 3D voxel size in micrometers as `dx,dy,dz` (e.g. `0.25,0.25,1.0`).
+        #[arg(long)]
+        voxel_size_um: Option<String>,
         /// Optional `DeconvParams` JSON string or `.json` file path.
         #[arg(long)]
         params: Option<String>,
-        /// Optional output TIFF path for the 2D restored float32 plane.
+        /// Optional output TIFF path for the 2D/3D restored float32 plane/stack.
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -304,6 +323,9 @@ pub enum V2AssayCommand {
     Objects3d {
         /// Path to 3D stack/image or built-in fixture ID.
         input: String,
+        /// Optional explicit 3D voxel size in micrometers as `dx,dy,dz` (e.g. `0.5,0.5,2.0`).
+        #[arg(long)]
+        voxel_size_um: Option<String>,
         /// Optional `Objects3dParams` JSON string or `.json` file path.
         #[arg(long)]
         params: Option<String>,
@@ -315,6 +337,9 @@ pub enum V2AssayCommand {
         /// Run 3D Frangi when input has multiple Z slices.
         #[arg(long)]
         use_3d: bool,
+        /// Optional explicit 3D voxel size in micrometers as `dx,dy,dz`.
+        #[arg(long)]
+        voxel_size_um: Option<String>,
         /// Optional `FrangiParams` JSON string or `.json` file path.
         #[arg(long)]
         params: Option<String>,
@@ -519,6 +544,9 @@ pub enum V2AssayCommand {
         /// Optional binary VOI or 3D tumor mask image/JSON.
         #[arg(long)]
         mask: Option<String>,
+        /// Optional explicit 3D voxel size in micrometers as `dx,dy,dz`.
+        #[arg(long)]
+        voxel_size_um: Option<String>,
         /// Optional assay params JSON string or `.json` file path.
         #[arg(long)]
         params: Option<String>,
@@ -681,6 +709,181 @@ fn parse_json_arg_or_default<T: DeserializeOwned + Default>(
     Ok(parse_json_arg(raw)?.unwrap_or_default())
 }
 
+fn parse_json_value_arg(raw: Option<&str>) -> Result<Option<serde_json::Value>, CliError> {
+    parse_json_arg::<serde_json::Value>(raw)
+}
+
+fn json_has_any_key(val: Option<&serde_json::Value>, keys: &[&str]) -> bool {
+    let Some(obj) = val.and_then(|v| v.as_object()) else {
+        return false;
+    };
+    keys.iter()
+        .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()))
+}
+
+fn parse_voxel_size_um_arg(raw: Option<&str>) -> Result<Option<[f64; 3]>, CliError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let vals = parse_csv_f64(s)?;
+    if vals.len() != 3 {
+        return Err(CliError::UsageOrSchema(format!(
+            "--voxel-size-um requires exactly 3 comma-separated positive numbers dx,dy,dz (got {} value(s))",
+            vals.len()
+        )));
+    }
+    validate_voxel_triple([vals[0], vals[1], vals[2]], "--voxel-size-um").map(Some)
+}
+
+fn validate_voxel_triple(v: [f64; 3], label: &str) -> Result<[f64; 3], CliError> {
+    for &x in &v {
+        if !x.is_finite() || x <= 0.0 {
+            return Err(CliError::UsageOrSchema(format!(
+                "{label} entries must all be finite and > 0.0 (got {v:?})"
+            )));
+        }
+    }
+    Ok(v)
+}
+
+fn extract_voxel_triple_from_json(
+    val: Option<&serde_json::Value>,
+    key: &str,
+    scale_to_um: f64,
+) -> Result<Option<[f64; 3]>, CliError> {
+    let Some(arr) = val.and_then(|v| v.get(key)).and_then(|v| v.as_array()) else {
+        return Ok(None);
+    };
+    if arr.len() != 3 {
+        return Err(CliError::UsageOrSchema(format!(
+            "--params '{key}' must be a 3-element array [dx, dy, dz]"
+        )));
+    }
+    let mut out = [0.0_f64; 3];
+    for (i, item) in arr.iter().enumerate() {
+        let Some(f) = item.as_f64() else {
+            return Err(CliError::UsageOrSchema(format!(
+                "--params '{key}[{i}]' must be a finite positive number"
+            )));
+        };
+        out[i] = f * scale_to_um;
+    }
+    validate_voxel_triple(out, key).map(Some)
+}
+
+#[derive(Debug, Clone)]
+struct Resolved3dCalibration {
+    calibrated: bool,
+    voxel_um: Option<[f64; 3]>,
+    calibration_source: String,
+    xy_um_per_px: Option<[f64; 2]>,
+    refusal_reason: Option<&'static str>,
+}
+
+/// Resolve 3D physical voxel calibration `[dx_um, dy_um, dz_um]` with strict honesty:
+/// NEVER fabricates `dz = dx` when axial Z spacing (`size_z`) is absent.
+/// Certifies `calibrated = true` ONLY when BOTH lateral XY and axial Z spacing are genuinely
+/// provided (via `--voxel-size-um`, `--params`, or embedded metadata with non-null `size_z`).
+fn resolve_3d_voxel_um(
+    cli_voxel_um: Option<[f64; 3]>,
+    cli_um_per_px: Option<f64>,
+    params_val: Option<&serde_json::Value>,
+    params_key: &str,
+    params_scale_to_um: f64,
+    cal: &pixelogy_codecs::types::PhysicalCalibration,
+) -> Result<Resolved3dCalibration, CliError> {
+    if let Some(v) = cli_voxel_um {
+        return Ok(Resolved3dCalibration {
+            calibrated: true,
+            voxel_um: Some(v),
+            calibration_source: "cli_voxel_size_um".to_string(),
+            xy_um_per_px: Some([v[0], v[1]]),
+            refusal_reason: None,
+        });
+    }
+    if let Some(v) = extract_voxel_triple_from_json(params_val, params_key, params_scale_to_um)? {
+        return Ok(Resolved3dCalibration {
+            calibrated: true,
+            voxel_um: Some(v),
+            calibration_source: "params".to_string(),
+            xy_um_per_px: Some([v[0], v[1]]),
+            refusal_reason: None,
+        });
+    }
+    let embedded = valid_physical_calibration_um(cal);
+    match embedded {
+        Some((emb_dx, emb_dy_opt, Some(emb_dz))) => {
+            let (dx, dy, src) = match cli_um_per_px {
+                Some(u) => (u, u, "cli_um_per_px+embedded_z".to_string()),
+                None => {
+                    let src = if cal.source.trim().is_empty() {
+                        "embedded_metadata".to_string()
+                    } else {
+                        cal.source.clone()
+                    };
+                    (emb_dx, emb_dy_opt.unwrap_or(emb_dx), src)
+                }
+            };
+            Ok(Resolved3dCalibration {
+                calibrated: true,
+                voxel_um: Some([dx, dy, emb_dz]),
+                calibration_source: src,
+                xy_um_per_px: Some([dx, dy]),
+                refusal_reason: None,
+            })
+        }
+        Some((emb_dx, emb_dy_opt, None)) => {
+            let xy = match cli_um_per_px {
+                Some(u) => [u, u],
+                None => [emb_dx, emb_dy_opt.unwrap_or(emb_dx)],
+            };
+            Ok(Resolved3dCalibration {
+                calibrated: false,
+                voxel_um: None,
+                calibration_source: "uncalibrated_missing_z".to_string(),
+                xy_um_per_px: Some(xy),
+                refusal_reason: Some("missing_z_spacing"),
+            })
+        }
+        None => {
+            if let Some(u) = cli_um_per_px {
+                Ok(Resolved3dCalibration {
+                    calibrated: false,
+                    voxel_um: None,
+                    calibration_source: "uncalibrated_missing_z".to_string(),
+                    xy_um_per_px: Some([u, u]),
+                    refusal_reason: Some("missing_z_spacing"),
+                })
+            } else {
+                Ok(Resolved3dCalibration {
+                    calibrated: false,
+                    voxel_um: None,
+                    calibration_source: "uncalibrated".to_string(),
+                    xy_um_per_px: None,
+                    refusal_reason: Some("uncalibrated_image"),
+                })
+            }
+        }
+    }
+}
+
+/// Resolve lateral 2D pixel calibration in `um/px`:
+/// CLI `--um-per-px` > explicit `--params` key (returns `None` so `--params` stands) > embedded image calibration.
+fn resolve_2d_um_override(
+    cli_um_per_px: Option<f64>,
+    params_val: Option<&serde_json::Value>,
+    params_keys: &[&str],
+    cal: &pixelogy_codecs::types::PhysicalCalibration,
+) -> Option<f64> {
+    if let Some(u) = cli_um_per_px {
+        return Some(u);
+    }
+    if json_has_any_key(params_val, params_keys) {
+        return None;
+    }
+    valid_physical_calibration_um(cal).map(|(dx, _, _)| dx)
+}
+
 fn f64_slice_sha256(vals: &[f64]) -> String {
     let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     hash_bytes_sha256(&bytes)
@@ -712,6 +915,63 @@ fn extract_plane0_f32(img: &DecodedImage) -> Result<(usize, usize, Vec<f32>), Cl
     Ok((w, h, g.into_iter().map(|v| v as f32).collect()))
 }
 
+fn extract_z_volume_f64_direct(
+    img: &DecodedImage,
+    channel: usize,
+    t: usize,
+) -> Result<(usize, usize, usize, Vec<f64>), CliError> {
+    let mut slices: Vec<&ImagePlane> = img
+        .planes
+        .iter()
+        .filter(|p| p.c == channel && p.t == t)
+        .collect();
+    if slices.is_empty() {
+        slices = img.planes.iter().filter(|p| p.t == 0).collect();
+    }
+    if slices.is_empty() {
+        return Err(CliError::FormatOrIo(
+            "Decoded image has zero planes for 3D volume extraction".to_string(),
+        ));
+    }
+    slices.sort_by_key(|p| p.z);
+    let w = slices[0].width as usize;
+    let h = slices[0].height as usize;
+    let d = slices.len();
+    let total = w
+        .checked_mul(h)
+        .and_then(|xy| xy.checked_mul(d))
+        .ok_or_else(|| {
+            CliError::FormatOrIo(format!(
+                "3D volume dimensions {w}x{h}x{d} overflow addressable buffer size"
+            ))
+        })?;
+    let mut vol = Vec::with_capacity(total);
+    for pl in slices {
+        if pl.width as usize != w || pl.height as usize != h {
+            return Err(CliError::UsageOrSchema(format!(
+                "Mismatched slice dimensions in 3D stack: expected {w}x{h}, got {}x{}",
+                pl.width, pl.height
+            )));
+        }
+        if pl.samples_per_pixel <= 1 {
+            match &pl.pixels {
+                PixelBuffer::U8(v) => vol.extend(v.iter().map(|&x| f64::from(x))),
+                PixelBuffer::U16(v) => vol.extend(v.iter().map(|&x| f64::from(x))),
+                PixelBuffer::I16(v) => vol.extend(v.iter().map(|&x| f64::from(x))),
+                PixelBuffer::F32(v) => vol.extend(v.iter().map(|&x| f64::from(x))),
+            }
+        } else {
+            vol.extend(plane_to_grayscale_f64(
+                &pl.pixels,
+                w,
+                h,
+                pl.samples_per_pixel,
+            ));
+        }
+    }
+    Ok((w, h, d, vol))
+}
+
 fn extract_z_volume_f64(
     img: &DecodedImage,
     channel: usize,
@@ -734,7 +994,15 @@ fn extract_z_volume_f64(
     let w = slices[0].width as usize;
     let h = slices[0].height as usize;
     let d = slices.len();
-    let mut vol = Vec::with_capacity(w * h * d);
+    let total = w
+        .checked_mul(h)
+        .and_then(|xy| xy.checked_mul(d))
+        .ok_or_else(|| {
+            CliError::FormatOrIo(format!(
+                "3D volume dimensions {w}x{h}x{d} overflow addressable buffer size"
+            ))
+        })?;
+    let mut vol = Vec::with_capacity(total);
     for pl in slices {
         if pl.width as usize != w || pl.height as usize != h {
             return Err(CliError::UsageOrSchema(format!(
@@ -777,7 +1045,15 @@ fn extract_t_stack_f32(
     let w = frames[0].width as usize;
     let h = frames[0].height as usize;
     let n = frames.len();
-    let mut out = Vec::with_capacity(w * h * n);
+    let total = w
+        .checked_mul(h)
+        .and_then(|xy| xy.checked_mul(n))
+        .ok_or_else(|| {
+            CliError::FormatOrIo(format!(
+                "Time-series stack dimensions {n}x{w}x{h} overflow addressable buffer size"
+            ))
+        })?;
+    let mut out = Vec::with_capacity(total);
     for pl in frames {
         if pl.width as usize != w || pl.height as usize != h {
             return Err(CliError::UsageOrSchema(format!(
@@ -862,29 +1138,105 @@ fn load_input_image(
     CliError,
 > {
     let loaded = load_raw_input_image(input)?;
-    let is_downsampled = loaded
-        .0
-        .metadata
-        .get("svs.downsampled_fallback")
-        .is_some_and(|v| v == "true");
-    let downsample_factor = loaded
-        .0
-        .metadata
-        .get("svs.downsample_factor")
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(1.0);
-    if is_downsampled && downsample_factor > 2.0 {
-        let eff_um = loaded
-            .0
-            .metadata
-            .get("svs.effective_um_per_px")
-            .cloned()
-            .unwrap_or_else(|| "unknown".to_string());
+    check_wsi_downsample_guard(&loaded.0, "V2 quantitative analysis")?;
+    Ok(loaded)
+}
+
+fn extract_integer_mask_u32_from_image(
+    img: &DecodedImage,
+    expected_len: usize,
+) -> Result<Vec<u32>, CliError> {
+    let p0 = img
+        .planes
+        .first()
+        .ok_or_else(|| CliError::FormatOrIo("Mask image has zero planes".to_string()))?;
+    let w = p0.width as usize;
+    let h = p0.height as usize;
+    let actual_len = w.checked_mul(h).ok_or_else(|| {
+        CliError::FormatOrIo(format!("Mask dimensions {w}x{h} overflow buffer size"))
+    })?;
+    if actual_len != expected_len {
         return Err(CliError::UsageOrSchema(format!(
-            "WSI_DOWNSAMPLE_REFUSED: SVS slide decoded at {downsample_factor:.1}x downsampled pyramid level (effective_um_per_px={eff_um}). Refusing V2 quantitative analysis on heavily downsampled WSI overview; quantify full-resolution Level 0 tiles via read_pyramid_tile_path."
+            "Label mask dimensions {w}x{h} ({actual_len}) do not match expected {expected_len}"
         )));
     }
-    Ok(loaded)
+    let spp = usize::from(p0.samples_per_pixel).max(1);
+    if spp == 1 {
+        // Check planar 3-channel RGB color images (e.g. non-grayscale overlay saved as planar RGB)
+        if img.size_c >= 3 && img.size_z == 1 && img.size_t == 1 && img.planes.len() >= 3 {
+            let chs = extract_channel_planes_at(img, 0, 0);
+            if chs.len() >= 3 {
+                let (_, _, _, ref r) = chs[0];
+                let (_, _, _, ref g) = chs[1];
+                let (_, _, _, ref b) = chs[2];
+                let is_gray = r.len() == g.len()
+                    && g.len() == b.len()
+                    && r.iter()
+                        .zip(g.iter())
+                        .zip(b.iter())
+                        .all(|((&rv, &gv), &bv)| (rv - gv).abs() < 1e-6 && (gv - bv).abs() < 1e-6);
+                if !is_gray {
+                    return Err(CliError::UsageOrSchema(
+                        "RGB_MASK_REFUSED: '--mask' received a multi-channel color RGB image (such as a visual *_overlay.png) rather than an integer label mask. Passing a color overlay corrupts instance label IDs. Pass '<prefix>_labels.u32' from 'quantify --mask-out-prefix', a single-channel integer TIFF/PNG label mask, or a JSON u32[] mask instead."
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        return Ok(match &p0.pixels {
+            PixelBuffer::U8(v) => v.iter().map(|&x| u32::from(x)).collect(),
+            PixelBuffer::U16(v) => v.iter().map(|&x| u32::from(x)).collect(),
+            PixelBuffer::I16(v) => v
+                .iter()
+                .map(|&x| if x > 0 { x as u32 } else { 0 })
+                .collect(),
+            PixelBuffer::F32(v) => v
+                .iter()
+                .map(|&x| {
+                    if x.is_finite() && x > 0.0 {
+                        x.round() as u32
+                    } else {
+                        0
+                    }
+                })
+                .collect(),
+        });
+    }
+    if spp == 2 {
+        // Grayscale + Alpha: take channel 0 integer value directly, ignoring alpha
+        let flat = pixel_buffer_to_f64(&p0.pixels);
+        return Ok(flat
+            .chunks_exact(2)
+            .map(|px| {
+                if px[0].is_finite() && px[0] > 0.0 {
+                    px[0].round() as u32
+                } else {
+                    0
+                }
+            })
+            .collect());
+    }
+    // Multi-sample RGB / RGBA: accept ONLY exact grayscale-encoded masks (R == G == B) and
+    // refuse colored RGB visual overlays (e.g., *_overlay.png) that would scramble label IDs!
+    let flat = pixel_buffer_to_f64(&p0.pixels);
+    let mut out = Vec::with_capacity(actual_len);
+    for px in flat.chunks_exact(spp) {
+        let r = px[0];
+        let g = px[1];
+        let b = px[2];
+        if (r - g).abs() > 1e-6 || (g - b).abs() > 1e-6 {
+            return Err(CliError::UsageOrSchema(
+                "RGB_MASK_REFUSED: '--mask' received a color RGB image (such as a visual *_overlay.png) rather than an integer label mask. Passing a color overlay corrupts instance label IDs via luminance collapse. Pass '<prefix>_labels.u32' from 'quantify --mask-out-prefix', a single-channel integer TIFF/PNG label mask, or a JSON u32[] mask instead."
+                    .to_string(),
+            ));
+        }
+        out.push(if r.is_finite() && r > 0.0 {
+            r.round() as u32
+        } else {
+            0
+        });
+    }
+    Ok(out)
 }
 
 fn load_u8_mask(raw: &str, expected_len: usize) -> Result<Vec<u8>, CliError> {
@@ -901,19 +1253,8 @@ fn load_u8_mask(raw: &str, expected_len: usize) -> Result<Vec<u8>, CliError> {
         return Ok(arr);
     }
     let (img, _, _, _) = load_input_image(trimmed)?;
-    let (w, h, gray) = extract_plane0_f64(&img)?;
-    if w * h != expected_len {
-        return Err(CliError::UsageOrSchema(format!(
-            "Mask dimensions {}x{} ({}) do not match expected {expected_len}",
-            w,
-            h,
-            w * h
-        )));
-    }
-    Ok(gray
-        .into_iter()
-        .map(|v| v.round().clamp(0.0, 255.0) as u8)
-        .collect())
+    let ids = extract_integer_mask_u32_from_image(&img, expected_len)?;
+    Ok(ids.into_iter().map(|v| v.min(255) as u8).collect())
 }
 
 fn load_u32_mask(raw: &str, expected_len: usize) -> Result<Vec<u32>, CliError> {
@@ -929,20 +1270,38 @@ fn load_u32_mask(raw: &str, expected_len: usize) -> Result<Vec<u32>, CliError> {
         }
         return Ok(arr);
     }
-    let (img, _, _, _) = load_input_image(trimmed)?;
-    let (w, h, gray) = extract_plane0_f64(&img)?;
-    if w * h != expected_len {
-        return Err(CliError::UsageOrSchema(format!(
-            "Label mask dimensions {}x{} ({}) do not match expected {expected_len}",
-            w,
-            h,
-            w * h
-        )));
+    let path = Path::new(trimmed);
+    if trimmed.to_ascii_lowercase().ends_with(".u32") {
+        if !path.is_file() {
+            return Err(CliError::FormatOrIo(format!(
+                "FILE_NOT_FOUND: Raw uint32 label mask '{trimmed}' does not exist"
+            )));
+        }
+        let bytes = fs::read(path).map_err(|e| {
+            CliError::FormatOrIo(format!(
+                "Failed to read uint32 label mask '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let expected_bytes = expected_len.checked_mul(4).ok_or_else(|| {
+            CliError::FormatOrIo("Expected label mask byte size overflow".to_string())
+        })?;
+        if bytes.len() != expected_bytes {
+            return Err(CliError::UsageOrSchema(format!(
+                "Raw uint32 label mask '{}' has {} bytes ({} u32 entries), expected {} bytes ({expected_len} pixels)",
+                path.display(),
+                bytes.len(),
+                bytes.len() / 4,
+                expected_bytes
+            )));
+        }
+        return Ok(bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect());
     }
-    Ok(gray
-        .into_iter()
-        .map(|v| v.round().max(0.0) as u32)
-        .collect())
+    let (img, _, _, _) = load_input_image(trimmed)?;
+    extract_integer_mask_u32_from_image(&img, expected_len)
 }
 
 fn load_bool_mask_3d(raw: &str, expected_len: usize) -> Result<Vec<bool>, CliError> {
@@ -985,8 +1344,9 @@ fn is_candidate_image_file(path: &Path) -> bool {
     }
     let lower = name.to_ascii_lowercase();
     for ext in [
-        ".tif", ".tiff", ".png", ".jpg", ".jpeg", ".gif", ".czi", ".nd2", ".lif", ".scn", ".lsm",
-        ".oir", ".vsi", ".oib", ".gel", ".qptiff", ".svs", ".dcm", ".nii", ".nii.gz", ".avi",
+        ".tif", ".tiff", ".btf", ".tf8", ".tf2", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".czi",
+        ".nd2", ".lif", ".scn", ".lsm", ".oir", ".vsi", ".oib", ".gel", ".qptiff", ".svs", ".ndpi",
+        ".mrxs", ".dcm", ".dicom", ".nii", ".nii.gz", ".avi",
     ] {
         if lower.ends_with(ext) {
             return true;
@@ -997,13 +1357,23 @@ fn is_candidate_image_file(path: &Path) -> bool {
 
 const MAX_SCAN_DIR_DEPTH: usize = 64;
 
-fn collect_directory_images(dir: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<(), CliError> {
-    collect_directory_images_bounded(dir, out, 0)
+fn collect_directory_images(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    file_errors: &mut Vec<ScanFileError>,
+) -> Result<(), CliError> {
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    if let Ok(canon) = fs::canonicalize(dir) {
+        visited_dirs.insert(canon);
+    }
+    collect_directory_images_bounded(dir, out, file_errors, &mut visited_dirs, 0)
 }
 
 fn collect_directory_images_bounded(
     dir: &Path,
-    out: &mut Vec<(PathBuf, String)>,
+    out: &mut Vec<PathBuf>,
+    file_errors: &mut Vec<ScanFileError>,
+    visited_dirs: &mut HashSet<PathBuf>,
     depth: usize,
 ) -> Result<(), CliError> {
     if depth > MAX_SCAN_DIR_DEPTH {
@@ -1017,39 +1387,113 @@ fn collect_directory_images_bounded(
         .collect();
     entries.sort();
 
-    let dir_group = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| dir.to_string_lossy().to_string());
-
     for entry in entries {
-        let Ok(meta) = fs::symlink_metadata(&entry) else {
-            continue;
-        };
-        // Skip symlinks to prevent symlink-loop stack overflow and out-of-tree directory escapes.
-        if meta.file_type().is_symlink() {
+        let name = entry
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if name.starts_with('.') {
             continue;
         }
-        if meta.is_dir() {
-            let name = entry
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            if name.starts_with('.') {
+        // Follow symlinks via `fs::metadata` so Nextflow/Snakemake staged input files work cleanly,
+        // while preventing directory symlink loops via canonicalized `visited_dirs`.
+        let target_meta = match fs::metadata(&entry) {
+            Ok(m) => m,
+            Err(e) => {
+                if is_candidate_image_file(&entry) {
+                    file_errors.push(ScanFileError {
+                        path: entry.to_string_lossy().to_string(),
+                        error: format!("Unreadable/broken image entry: {e}"),
+                    });
+                }
                 continue;
             }
-            // Treat `.zarr` directories as single image stores
+        };
+        if target_meta.is_dir() {
+            // Treat `.zarr` directories (including symlinked Nextflow stores) as single image stores
             if name.to_ascii_lowercase().ends_with(".zarr") {
-                out.push((entry, dir_group.clone()));
+                out.push(entry);
             } else {
-                collect_directory_images_bounded(&entry, out, depth + 1)?;
+                let Ok(canon) = fs::canonicalize(&entry) else {
+                    continue;
+                };
+                if visited_dirs.insert(canon) {
+                    collect_directory_images_bounded(
+                        &entry,
+                        out,
+                        file_errors,
+                        visited_dirs,
+                        depth + 1,
+                    )?;
+                }
             }
-        } else if meta.is_file() && is_candidate_image_file(&entry) {
-            out.push((entry, dir_group.clone()));
+        } else if target_meta.is_file() && is_candidate_image_file(&entry) {
+            out.push(entry);
         }
     }
     Ok(())
+}
+
+/// Lexically absolutize and clean `.` / `..` components without dereferencing symlinks
+/// (preserving Nextflow/Snakemake staged folder hierarchy for common-ancestor derivation).
+fn lexical_absolute_path(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn common_directory_ancestor(file_paths: &[PathBuf]) -> Option<PathBuf> {
+    let parents: Vec<PathBuf> = file_paths
+        .iter()
+        .filter_map(|p| p.parent().map(Path::to_path_buf))
+        .collect();
+    if parents.is_empty() {
+        return None;
+    }
+    let mut common_comps: Vec<Component<'_>> = parents[0].components().collect();
+    for parent in &parents[1..] {
+        let comps: Vec<Component<'_>> = parent.components().collect();
+        let mut match_len = 0;
+        while match_len < common_comps.len()
+            && match_len < comps.len()
+            && common_comps[match_len] == comps[match_len]
+        {
+            match_len += 1;
+        }
+        common_comps.truncate(match_len);
+    }
+    let mut ancestor = PathBuf::new();
+    for comp in common_comps {
+        ancestor.push(comp.as_os_str());
+    }
+    if ancestor.as_os_str().is_empty() {
+        return None;
+    }
+    // If any file resides directly in `ancestor`, step up one directory so every panel
+    // retains its immediate folder name in `folder_group` / `panel_id`.
+    if parents.iter().any(|p| p == &ancestor) {
+        if let Some(up) = ancestor.parent() {
+            if !up.as_os_str().is_empty() {
+                ancestor = up.to_path_buf();
+            }
+        }
+    }
+    Some(ancestor)
 }
 
 // ---------------------------------------------------------------------------
@@ -1089,6 +1533,15 @@ pub fn run_scan_manuscript_command(
     let known_fixtures: Vec<String> = list_fixtures().into_iter().map(|f| f.id).collect();
     let mut panels: Vec<ManuscriptPanelInput> = Vec::new();
     let mut resolved_inputs: Vec<String> = Vec::new();
+    let mut file_errors: Vec<ScanFileError> = Vec::new();
+
+    struct DiscoveredFile {
+        display_path: String,
+        raw_path: PathBuf,
+        norm_path: PathBuf,
+        from_directory: bool,
+    }
+    let mut discovered_files: Vec<DiscoveredFile> = Vec::new();
 
     for raw in &args.inputs {
         let fixture_candidate = raw.strip_prefix("fixture:").unwrap_or(raw);
@@ -1111,49 +1564,86 @@ pub fn run_scan_manuscript_command(
 
         if path.is_dir() && !raw.to_ascii_lowercase().ends_with(".zarr") {
             let mut files = Vec::new();
-            collect_directory_images(path, &mut files)?;
-            for (file_path, folder_group) in files {
-                let img = pixelogy_codecs::decode_path(&file_path)?;
-                let (w, h, gray) = extract_plane0_f64(&img)?;
-                let rel_label = file_path
-                    .strip_prefix(path)
-                    .map(|p| format!("{folder_group}/{}", p.display()))
-                    .unwrap_or_else(|_| file_path.to_string_lossy().to_string());
-                let mut panel = ManuscriptPanelInput::new(rel_label, w, h, gray);
-                panel.folder_group = Some(folder_group);
-                panels.push(panel);
-                resolved_inputs.push(file_path.to_string_lossy().to_string());
+            collect_directory_images(path, &mut files, &mut file_errors)?;
+            for file_path in files {
+                let norm_path = lexical_absolute_path(&file_path);
+                let display_path = file_path.to_string_lossy().to_string();
+                discovered_files.push(DiscoveredFile {
+                    display_path,
+                    raw_path: file_path,
+                    norm_path,
+                    from_directory: true,
+                });
             }
         } else {
-            let img = pixelogy_codecs::decode_path(path)?;
-            let (w, h, gray) = extract_plane0_f64(&img)?;
-            let folder_group = path
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .map(ToString::to_string);
-            let panel_id = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| {
-                    if let Some(ref fg) = folder_group {
-                        format!("{fg}/{n}")
-                    } else {
-                        n.to_string()
-                    }
-                })
-                .unwrap_or_else(|| raw.clone());
-            let mut panel = ManuscriptPanelInput::new(panel_id, w, h, gray);
-            panel.folder_group = folder_group;
-            panels.push(panel);
-            resolved_inputs.push(raw.clone());
+            let norm_path = lexical_absolute_path(path);
+            discovered_files.push(DiscoveredFile {
+                display_path: raw.clone(),
+                raw_path: path.to_path_buf(),
+                norm_path,
+                from_directory: false,
+            });
         }
     }
 
+    let norm_paths: Vec<PathBuf> = discovered_files
+        .iter()
+        .map(|d| d.norm_path.clone())
+        .collect();
+    let ancestor = common_directory_ancestor(&norm_paths);
+    let mut used_panel_ids: HashSet<String> = panels.iter().map(|p| p.panel_id.clone()).collect();
+
+    for item in discovered_files {
+        let decoded = pixelogy_codecs::decode_path(&item.raw_path)
+            .map_err(CliError::from)
+            .and_then(|img| extract_plane0_f64(&img));
+        let (w, h, gray) = match decoded {
+            Ok(v) => v,
+            Err(e) if item.from_directory => {
+                // Resilient directory scanning: record per-file decode errors without aborting the folder.
+                file_errors.push(ScanFileError {
+                    path: item.display_path,
+                    error: e.to_string(),
+                });
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+
+        let rel_path = ancestor
+            .as_ref()
+            .and_then(|anc| item.norm_path.strip_prefix(anc).ok())
+            .unwrap_or(&item.norm_path);
+        let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+        let folder_group = rel_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_string_lossy().replace('\\', "/"));
+
+        let mut panel_id = rel_str;
+        if !used_panel_ids.insert(panel_id.clone()) {
+            let mut suffix = 2usize;
+            while !used_panel_ids.insert(format!("{panel_id}#{suffix}")) {
+                suffix += 1;
+            }
+            panel_id = format!("{panel_id}#{suffix}");
+        }
+
+        let mut panel = ManuscriptPanelInput::new(panel_id, w, h, gray);
+        panel.folder_group = folder_group;
+        panels.push(panel);
+        resolved_inputs.push(item.display_path);
+    }
+
     if panels.is_empty() {
-        return Err(CliError::FormatOrIo(
-            "No supported image panels found in the supplied manuscript scan inputs".to_string(),
-        ));
+        let detail = if file_errors.is_empty() {
+            String::new()
+        } else {
+            format!(" ({} file(s) failed to decode)", file_errors.len())
+        };
+        return Err(CliError::FormatOrIo(format!(
+            "No supported image panels found in the supplied manuscript scan inputs{detail}"
+        )));
     }
 
     let report = scan_manuscript_panels(&panels, &scan_params)?;
@@ -1173,6 +1663,7 @@ pub fn run_scan_manuscript_command(
         integrity_blocked: blocked,
         integrity_blocked_overridden: blocked && args.allow_flagged,
         exit_code,
+        file_errors,
         report,
     };
     Ok((output, exit_code))
@@ -1215,6 +1706,18 @@ struct OnnxTensorInput {
 }
 
 pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> {
+    run_v2_command_with_options(cmd, &V2RuntimeOptions::default())
+}
+
+pub fn run_v2_command_with_options(
+    cmd: V2AssayCommand,
+    runtime: &V2RuntimeOptions,
+) -> Result<V2CommandOutput, CliError> {
+    let cli_um_per_px = match runtime.um_per_px {
+        Some(um) => Some(validate_um_per_px(um)?),
+        None => None,
+    };
+
     match cmd {
         V2AssayCommand::Deconv {
             input,
@@ -1223,10 +1726,13 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
             iterations,
             tv_lambda,
             psf,
+            voxel_size_um,
             params,
             out,
         } => {
             let (img, _, prov, _) = load_input_image(&input)?;
+            let cli_vox = parse_voxel_size_um_arg(voxel_size_um.as_deref())?;
+            let params_val = parse_json_value_arg(params.as_deref())?;
             let (w, h, d, vol) = extract_z_volume_f64(&img, 0, 0)?;
             let mut deconv_params: DeconvParams = parse_json_arg_or_default(params.as_deref())?;
             if let Some(iters) = iterations {
@@ -1235,6 +1741,53 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
             if let Some(lam) = tv_lambda {
                 deconv_params.tv_lambda = lam;
             }
+            let (is_calibrated, eff_vox_json, cal_source) = if d > 1 {
+                let resolved = resolve_3d_voxel_um(
+                    cli_vox,
+                    cli_um_per_px,
+                    params_val.as_ref(),
+                    "voxel_size_um",
+                    1.0,
+                    &img.calibration,
+                )?;
+                if let Some(v) = resolved.voxel_um {
+                    deconv_params.voxel_size_um = v;
+                }
+                (
+                    resolved.calibrated,
+                    resolved
+                        .voxel_um
+                        .map(|v| serde_json::json!(v))
+                        .unwrap_or(serde_json::Value::Null),
+                    resolved.calibration_source,
+                )
+            } else if let Some(v) = cli_vox {
+                deconv_params.voxel_size_um = v;
+                (true, serde_json::json!(v), "cli_voxel_size_um".to_string())
+            } else if let Some(v) =
+                extract_voxel_triple_from_json(params_val.as_ref(), "voxel_size_um", 1.0)?
+            {
+                deconv_params.voxel_size_um = v;
+                (true, serde_json::json!(v), "params".to_string())
+            } else if let Some(u) = cli_um_per_px {
+                deconv_params.voxel_size_um = [u, u, 1.0];
+                (
+                    true,
+                    serde_json::json!([u, u, 1.0]),
+                    "cli_override".to_string(),
+                )
+            } else if let Some((dx, dy_opt, _)) = valid_physical_calibration_um(&img.calibration) {
+                let dy = dy_opt.unwrap_or(dx);
+                deconv_params.voxel_size_um = [dx, dy, 1.0];
+                let src = if img.calibration.source.trim().is_empty() {
+                    "embedded_metadata".to_string()
+                } else {
+                    img.calibration.source.clone()
+                };
+                (true, serde_json::json!([dx, dy, 1.0]), src)
+            } else {
+                (false, serde_json::Value::Null, "uncalibrated".to_string())
+            };
             let psf_spec: PsfSpec = match parse_json_arg::<PsfSpec>(psf.as_deref())? {
                 Some(spec) => spec,
                 None => {
@@ -1323,6 +1876,9 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                     "width": res.width,
                     "height": res.height,
                     "depth": res.depth,
+                    "calibrated": is_calibrated,
+                    "voxel_size_um": eff_vox_json,
+                    "calibration_source": cal_source,
                     "iterations_run": res.iterations_run,
                     "flux_input": res.flux_input,
                     "flux_output": res.flux_output,
@@ -1338,31 +1894,62 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
             })
         }
 
-        V2AssayCommand::Objects3d { input, params } => {
+        V2AssayCommand::Objects3d {
+            input,
+            voxel_size_um,
+            params,
+        } => {
             let (img, _, prov, _) = load_input_image(&input)?;
-            let (w, h, d, vol) = extract_z_volume_f64(&img, 0, 0)?;
-            let explicit_voxel_um = params.as_deref().is_some_and(|raw| {
-                serde_json::from_str::<serde_json::Value>(raw)
-                    .ok()
-                    .and_then(|v| v.get("voxel_size_um").cloned())
-                    .is_some()
-            });
-            let cal_um = valid_physical_calibration_um(&img.calibration);
-            let is_calibrated = explicit_voxel_um || cal_um.is_some();
+            let cli_vox = parse_voxel_size_um_arg(voxel_size_um.as_deref())?;
+            let params_val = parse_json_value_arg(params.as_deref())?;
+            let resolved = resolve_3d_voxel_um(
+                cli_vox,
+                cli_um_per_px,
+                params_val.as_ref(),
+                "voxel_size_um",
+                1.0,
+                &img.calibration,
+            )?;
+            let (w, h, d, vol) = extract_z_volume_f64_direct(&img, 0, 0)?;
+            drop(img);
             let mut p: Objects3dParams = parse_json_arg_or_default(params.as_deref())?;
-            if !explicit_voxel_um {
-                if let Some((dx, dy_opt, dz_opt)) = cal_um {
-                    let dy = dy_opt.unwrap_or(dx);
-                    let dz = dz_opt.unwrap_or(dx);
-                    p.voxel_size_um = [dx, dy, dz];
+            if let Some(vox) = resolved.voxel_um {
+                p.voxel_size_um = vox;
+            } else if let Some([dx_um, _]) = resolved.xy_um_per_px {
+                if dx_um.is_finite() && dx_um > 0.0 && (d as f64) * dx_um >= 3.0 * p.h_maxima_h_um {
+                    // Preserve physical lateral scale for internal H-maxima / EDT / min-volume
+                    // defaults on deep 3D stacks lacking embedded Z spacing, while still keeping
+                    // `resolved.calibrated = false` and nullifying all physical output fields.
+                    p.voxel_size_um = [dx_um, dx_um, dx_um];
+                } else {
+                    p.voxel_size_um = [1.0, 1.0, 1.0];
                 }
+            } else {
+                // Keep pure isotropic voxel units when 3D calibration (or Z spacing) is missing;
+                // never fabricate dz = dx.
+                p.voxel_size_um = [1.0, 1.0, 1.0];
             }
             let res = segment_and_measure_3d(&vol, w, h, d, &p)?;
-            let labels_sha256 = u32_slice_sha256(&res.labels);
+            drop(vol);
+            let labels_sha256 = hash_u32_labels_sha256(&res.labels);
             let mut objects_json = serde_json::to_value(&res.objects)?;
-            if !is_calibrated {
+            if !resolved.calibrated {
                 nullify_uncalibrated_physical_fields(&mut objects_json);
             }
+            let physical_metrics = if resolved.calibrated {
+                serde_json::json!({
+                    "status": "measured",
+                    "voxel_size_um": res.voxel_size_um,
+                    "calibration_source": resolved.calibration_source,
+                })
+            } else {
+                serde_json::json!({
+                    "status": "refused",
+                    "reason": resolved.refusal_reason.unwrap_or("uncalibrated_image"),
+                    "xy_um_per_px": resolved.xy_um_per_px,
+                    "z_spacing_um": null,
+                })
+            };
             Ok(V2CommandOutput {
                 assay: "objects3d".to_string(),
                 sub_assay: None,
@@ -1373,13 +1960,10 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                     "width": res.width,
                     "height": res.height,
                     "depth": res.depth,
-                    "calibrated": is_calibrated,
-                    "voxel_size_um": if is_calibrated { serde_json::to_value(res.voxel_size_um)? } else { serde_json::Value::Null },
-                    "physical_metrics": if is_calibrated {
-                        serde_json::json!({ "status": "measured", "voxel_size_um": res.voxel_size_um })
-                    } else {
-                        serde_json::json!({ "status": "refused", "reason": "uncalibrated_image" })
-                    },
+                    "calibrated": resolved.calibrated,
+                    "calibration_source": resolved.calibration_source,
+                    "voxel_size_um": if resolved.calibrated { serde_json::to_value(res.voxel_size_um)? } else { serde_json::Value::Null },
+                    "physical_metrics": physical_metrics,
                     "threshold_used": res.threshold_used,
                     "object_count": res.object_count,
                     "objects": objects_json,
@@ -1391,11 +1975,62 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
         V2AssayCommand::Vesselness {
             input,
             use_3d,
+            voxel_size_um,
             params,
         } => {
             let (img, _, prov, _) = load_input_image(&input)?;
-            let p: FrangiParams = parse_json_arg_or_default(params.as_deref())?;
-            let (res, dim_label) = if use_3d && img.size_z > 1 {
+            let cli_vox = parse_voxel_size_um_arg(voxel_size_um.as_deref())?;
+            let params_val = parse_json_value_arg(params.as_deref())?;
+            let mut p: FrangiParams = parse_json_arg_or_default(params.as_deref())?;
+            let run_3d = use_3d && img.size_z > 1;
+            let (is_calibrated, eff_vox_json, cal_source) = if run_3d {
+                let resolved = resolve_3d_voxel_um(
+                    cli_vox,
+                    cli_um_per_px,
+                    params_val.as_ref(),
+                    "voxel_size_um",
+                    1.0,
+                    &img.calibration,
+                )?;
+                if let Some(v) = resolved.voxel_um {
+                    p.voxel_size_um = v;
+                }
+                (
+                    resolved.calibrated,
+                    resolved
+                        .voxel_um
+                        .map(|v| serde_json::json!(v))
+                        .unwrap_or(serde_json::Value::Null),
+                    resolved.calibration_source,
+                )
+            } else if let Some(v) = cli_vox {
+                p.voxel_size_um = v;
+                (true, serde_json::json!(v), "cli_voxel_size_um".to_string())
+            } else if let Some(v) =
+                extract_voxel_triple_from_json(params_val.as_ref(), "voxel_size_um", 1.0)?
+            {
+                p.voxel_size_um = v;
+                (true, serde_json::json!(v), "params".to_string())
+            } else if let Some(u) = cli_um_per_px {
+                p.voxel_size_um = [u, u, 1.0];
+                (
+                    true,
+                    serde_json::json!([u, u, 1.0]),
+                    "cli_override".to_string(),
+                )
+            } else if let Some((dx, dy_opt, _)) = valid_physical_calibration_um(&img.calibration) {
+                let dy = dy_opt.unwrap_or(dx);
+                p.voxel_size_um = [dx, dy, 1.0];
+                let src = if img.calibration.source.trim().is_empty() {
+                    "embedded_metadata".to_string()
+                } else {
+                    img.calibration.source.clone()
+                };
+                (true, serde_json::json!([dx, dy, 1.0]), src)
+            } else {
+                (false, serde_json::Value::Null, "uncalibrated".to_string())
+            };
+            let (res, dim_label) = if run_3d {
                 let (w, h, d, vol) = extract_z_volume_f64(&img, 0, 0)?;
                 (frangi_vesselness_3d(&vol, w, h, d, &p)?, "3d")
             } else {
@@ -1412,6 +2047,9 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                     "width": res.width,
                     "height": res.height,
                     "depth": res.depth,
+                    "calibrated": is_calibrated,
+                    "voxel_size_um": eff_vox_json,
+                    "calibration_source": cal_source,
                     "scales_evaluated": res.scales_evaluated,
                     "auto_c_per_scale": res.auto_c_per_scale,
                     "max_response": res.max_response,
@@ -1495,6 +2133,9 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
 
             let mut saved_model_path = None;
             if let Some(save_path) = save_model {
+                if let Some(parent) = save_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
                 fs::write(&save_path, serde_json::to_vec_pretty(&run.model)?)?;
                 saved_model_path = Some(save_path.to_string_lossy().to_string());
             }
@@ -1766,7 +2407,19 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                 None => auto_secondary_f32,
             };
 
-            let p: FishDotsParams = parse_json_arg_or_default(params.as_deref())?;
+            let params_val = parse_json_value_arg(params.as_deref())?;
+            let mut p: FishDotsParams = parse_json_arg_or_default(params.as_deref())?;
+            let um_override = resolve_2d_um_override(
+                cli_um_per_px,
+                params_val.as_ref(),
+                &["pixel_size_um"],
+                &img.calibration,
+            );
+            if let Some(um) = um_override {
+                p.pixel_size_um = um;
+            }
+            let calibrated =
+                um_override.is_some() || json_has_any_key(params_val.as_ref(), &["pixel_size_um"]);
             let report = analyze_fish_dots(
                 &label_mask,
                 &primary_f32,
@@ -1775,6 +2428,16 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                 h,
                 &p,
             )?;
+            let mut v = serde_json::to_value(report)?;
+            if !calibrated {
+                nullify_uncalibrated_physical_fields(&mut v);
+            }
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert(
+                    "calibrated".to_string(),
+                    serde_json::Value::Bool(calibrated),
+                );
+            }
             let mut inputs = vec![input];
             if let Some(sec_path) = secondary {
                 inputs.push(sec_path);
@@ -1792,14 +2455,23 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                 inputs,
                 provenance: Some(prov),
                 ruo_notice: Some(CELLBIO_RUO_NOTICE.to_string()),
-                result: serde_json::to_value(report)?,
+                result: v,
             })
         }
 
         V2AssayCommand::Comet { input, params } => {
             let (img, _, prov, _) = load_input_image(&input)?;
             let (w, h, gray_f32) = extract_plane0_f32(&img)?;
-            let p: CometAssayParams = parse_json_arg_or_default(params.as_deref())?;
+            let params_val = parse_json_value_arg(params.as_deref())?;
+            let mut p: CometAssayParams = parse_json_arg_or_default(params.as_deref())?;
+            if let Some(um) = resolve_2d_um_override(
+                cli_um_per_px,
+                params_val.as_ref(),
+                &["pixel_size_um"],
+                &img.calibration,
+            ) {
+                p.pixel_size_um = um;
+            }
             let report = analyze_comet_assay(&gray_f32, w, h, &p)?;
             let mut val = serde_json::to_value(&report)?;
             if let Some(obj) = val.as_object_mut() {
@@ -1907,11 +2579,20 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
             params,
         } => {
             let (img, _, prov, _) = load_input_image(&input)?;
+            let params_val = parse_json_value_arg(params.as_deref())?;
             let mut inputs = vec![input];
             let (sub_name, val) = match assay {
                 MicrobioAssayKind::KirbyBauer => {
                     let (w, h, gray_f32) = extract_plane0_f32(&img)?;
-                    let p: KirbyBauerParams = parse_json_arg_or_default(params.as_deref())?;
+                    let mut p: KirbyBauerParams = parse_json_arg_or_default(params.as_deref())?;
+                    if let Some(um) = resolve_2d_um_override(
+                        cli_um_per_px,
+                        params_val.as_ref(),
+                        &["pixel_size_mm"],
+                        &img.calibration,
+                    ) {
+                        p.pixel_size_mm = um / 1000.0;
+                    }
                     (
                         "kirby-bauer",
                         serde_json::to_value(analyze_kirby_bauer(&gray_f32, w, h, &p)?)?,
@@ -1919,7 +2600,15 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                 }
                 MicrobioAssayKind::ViralPlaque => {
                     let (w, h, gray_f32) = extract_plane0_f32(&img)?;
-                    let p: ViralPlaqueParams = parse_json_arg_or_default(params.as_deref())?;
+                    let mut p: ViralPlaqueParams = parse_json_arg_or_default(params.as_deref())?;
+                    if let Some(um) = resolve_2d_um_override(
+                        cli_um_per_px,
+                        params_val.as_ref(),
+                        &["pixel_size_mm"],
+                        &img.calibration,
+                    ) {
+                        p.pixel_size_mm = um / 1000.0;
+                    }
                     (
                         "viral-plaque",
                         serde_json::to_value(analyze_viral_plaque(&gray_f32, w, h, &p)?)?,
@@ -1992,7 +2681,15 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                         (w0, h0, vecs)
                     };
                     let refs: Vec<&[f32]> = planes_f32.iter().map(Vec::as_slice).collect();
-                    let p: EliSpotParams = parse_json_arg_or_default(params.as_deref())?;
+                    let mut p: EliSpotParams = parse_json_arg_or_default(params.as_deref())?;
+                    if let Some(um) = resolve_2d_um_override(
+                        cli_um_per_px,
+                        params_val.as_ref(),
+                        &["pixel_size_um"],
+                        &img.calibration,
+                    ) {
+                        p.pixel_size_um = um;
+                    }
                     (
                         "elispot",
                         serde_json::to_value(analyze_elispot(&refs, w, h, &p)?)?,
@@ -2010,7 +2707,16 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                 }
                 MicrobioAssayKind::Transwell => {
                     let (w, h, gray_f32) = extract_plane0_f32(&img)?;
-                    let p: TranswellInvasionParams = parse_json_arg_or_default(params.as_deref())?;
+                    let mut p: TranswellInvasionParams =
+                        parse_json_arg_or_default(params.as_deref())?;
+                    if let Some(um) = resolve_2d_um_override(
+                        cli_um_per_px,
+                        params_val.as_ref(),
+                        &["pixel_size_um"],
+                        &img.calibration,
+                    ) {
+                        p.pixel_size_um = um;
+                    }
                     (
                         "transwell",
                         serde_json::to_value(analyze_transwell_invasion(&gray_f32, w, h, &p)?)?,
@@ -2055,7 +2761,16 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                         Some(ref m) => Some(load_u8_mask(m, w * h)?),
                         None => None,
                     };
-                    let p: OrganoidViabilityParams = parse_json_arg_or_default(params.as_deref())?;
+                    let mut p: OrganoidViabilityParams =
+                        parse_json_arg_or_default(params.as_deref())?;
+                    if let Some(um) = resolve_2d_um_override(
+                        cli_um_per_px,
+                        params_val.as_ref(),
+                        &["pixel_size_um"],
+                        &img.calibration,
+                    ) {
+                        p.pixel_size_um = um;
+                    }
                     (
                         "organoid",
                         serde_json::to_value(analyze_organoid_viability(
@@ -2087,6 +2802,7 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
             mask,
             params,
         } => {
+            let params_val = parse_json_value_arg(params.as_deref())?;
             let (sub_name, inputs, prov, val) = match assay {
                 PathologyAssayKind::Ihc => {
                     let in_path = input.ok_or_else(|| {
@@ -2100,7 +2816,16 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                         Some(ref m) => Some(load_u32_mask(m, rgb.width * rgb.height)?),
                         None => None,
                     };
-                    let p: IhcScoringParams = parse_json_arg_or_default(params.as_deref())?;
+                    let mut p: IhcScoringParams = parse_json_arg_or_default(params.as_deref())?;
+                    if let Some(um) = resolve_2d_um_override(
+                        cli_um_per_px,
+                        params_val.as_ref(),
+                        &["um_per_px", "pixel_size_um"],
+                        &img.calibration,
+                    ) {
+                        p.um_per_px = Some(um);
+                    }
+                    let calibrated = p.um_per_px.is_some();
                     let rep = analyze_ihc_scoring(
                         &rgb.r,
                         &rgb.g,
@@ -2111,7 +2836,14 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                         None,
                         &p,
                     )?;
-                    ("ihc", vec![in_path], Some(prov), serde_json::to_value(rep)?)
+                    let mut v = serde_json::to_value(rep)?;
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert(
+                            "calibrated".to_string(),
+                            serde_json::Value::Bool(calibrated),
+                        );
+                    }
+                    ("ihc", vec![in_path], Some(prov), v)
                 }
                 PathologyAssayKind::Stain => {
                     let in_path = input.ok_or_else(|| {
@@ -2121,20 +2853,35 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                     })?;
                     let (img, _, prov, _) = load_input_image(&in_path)?;
                     let rgb = extract_rgb_f32(&img)?;
-                    let p: BrightfieldStainParams = parse_json_arg_or_default(params.as_deref())?;
+                    let mut p: BrightfieldStainParams =
+                        parse_json_arg_or_default(params.as_deref())?;
+                    if let Some(um) = resolve_2d_um_override(
+                        cli_um_per_px,
+                        params_val.as_ref(),
+                        &["pixel_size_um", "um_per_px"],
+                        &img.calibration,
+                    ) {
+                        p.pixel_size_um = Some(um);
+                    }
+                    let calibrated = p.pixel_size_um.is_some();
                     let rep = analyze_brightfield_stain(
                         &rgb.r, &rgb.g, &rgb.b, rgb.width, rgb.height, &p,
                     )?;
-                    (
-                        "stain",
-                        vec![in_path],
-                        Some(prov),
-                        serde_json::to_value(rep)?,
-                    )
+                    let mut v = serde_json::to_value(rep)?;
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert(
+                            "calibrated".to_string(),
+                            serde_json::Value::Bool(calibrated),
+                        );
+                    }
+                    ("stain", vec![in_path], Some(prov), v)
                 }
                 PathologyAssayKind::Cavalieri => {
-                    let p: CavalieriParams = parse_json_arg_or_default(params.as_deref())?;
+                    let mut p: CavalieriParams = parse_json_arg_or_default(params.as_deref())?;
                     if let Some(sec_arg) = sections {
+                        if let Some(um) = cli_um_per_px {
+                            p.pixel_size_um = Some(um);
+                        }
                         let secs: Vec<CavalieriSectionInput> = parse_json_arg(Some(&sec_arg))?
                             .ok_or_else(|| {
                                 CliError::UsageOrSchema("Invalid --sections JSON".to_string())
@@ -2143,6 +2890,22 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                         ("cavalieri", vec![sec_arg], None, serde_json::to_value(rep)?)
                     } else if let Some(in_path) = input {
                         let (img, _, prov, _) = load_input_image(&in_path)?;
+                        if let Some(um) = resolve_2d_um_override(
+                            cli_um_per_px,
+                            params_val.as_ref(),
+                            &["pixel_size_um", "um_per_px"],
+                            &img.calibration,
+                        ) {
+                            p.pixel_size_um = Some(um);
+                        }
+                        // Propagate genuine embedded Z-spacing when present; NEVER fabricate dz = dx.
+                        if p.section_spacing_um.is_none() {
+                            if let Some((_, _, Some(dz))) =
+                                valid_physical_calibration_um(&img.calibration)
+                            {
+                                p.section_spacing_um = Some(dz);
+                            }
+                        }
                         let (w, h, d, vol) = extract_z_volume_f64(&img, 0, 0)?;
                         let masks: Vec<u8> = vol.into_iter().map(|v| u8::from(v > 0.0)).collect();
                         let rep = analyze_stereology_cavalieri_masks(&masks, d, w, h, &p)?;
@@ -2197,6 +2960,16 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
             params,
         } => {
             let (img, _, prov, _) = load_input_image(&input)?;
+            let params_val = parse_json_value_arg(params.as_deref())?;
+            let em_nm_override = resolve_2d_um_override(
+                cli_um_per_px,
+                params_val.as_ref(),
+                &["nm_per_px"],
+                &img.calibration,
+            )
+            .map(|um| um * 1000.0);
+            let em_calibrated =
+                em_nm_override.is_some() || json_has_any_key(params_val.as_ref(), &["nm_per_px"]);
             let mut inputs = vec![input];
             let (sub_name, val) = match assay {
                 EmAssayKind::Mitochondria => {
@@ -2212,7 +2985,10 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                         }
                         None => None,
                     };
-                    let p: EmMitoParams = parse_json_arg_or_default(params.as_deref())?;
+                    let mut p: EmMitoParams = parse_json_arg_or_default(params.as_deref())?;
+                    if let Some(nm) = em_nm_override {
+                        p.nm_per_px = nm;
+                    }
                     let rep = analyze_em_mitochondria(&mito_mask, er_mask.as_deref(), w, h, &p)?;
                     ("mitochondria", serde_json::to_value(rep)?)
                 }
@@ -2229,24 +3005,40 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                     })?;
                     inputs.push(sec_path.clone());
                     let myelin_mask = load_u32_mask(&sec_path, w * h)?;
-                    let p: MyelinGRatioParams = parse_json_arg_or_default(params.as_deref())?;
+                    let mut p: MyelinGRatioParams = parse_json_arg_or_default(params.as_deref())?;
+                    if let Some(nm) = em_nm_override {
+                        p.nm_per_px = nm;
+                    }
                     let rep = analyze_myelin_gratio(&axon_mask, &myelin_mask, w, h, &p)?;
                     ("myelin", serde_json::to_value(rep)?)
                 }
                 EmAssayKind::Vesicles => {
                     let (w, h, gray_f32) = extract_plane0_f32(&img)?;
-                    let p: VesicleNanoparticleParams =
+                    let mut p: VesicleNanoparticleParams =
                         parse_json_arg_or_default(params.as_deref())?;
+                    if let Some(nm) = em_nm_override {
+                        p.nm_per_px = nm;
+                    }
                     let rep = analyze_vesicles_nanoparticles(&gray_f32, w, h, &p)?;
                     let mut v = serde_json::to_value(rep)?;
+                    if !em_calibrated {
+                        nullify_uncalibrated_physical_fields(&mut v);
+                    }
                     if let Some(obj) = v.as_object_mut() {
                         obj.remove("labels");
+                        obj.insert(
+                            "calibrated".to_string(),
+                            serde_json::Value::Bool(em_calibrated),
+                        );
                     }
                     ("vesicles", v)
                 }
                 EmAssayKind::FftDspacing => {
                     let (w, h, gray_f32) = extract_plane0_f32(&img)?;
-                    let p: FftDSpacingParams = parse_json_arg_or_default(params.as_deref())?;
+                    let mut p: FftDSpacingParams = parse_json_arg_or_default(params.as_deref())?;
+                    if let Some(nm) = em_nm_override {
+                        p.nm_per_px = nm;
+                    }
                     let rep = analyze_fft_d_spacing(&gray_f32, w, h, &p)?;
                     let mut v = serde_json::to_value(rep)?;
                     if let Some(obj) = v.as_object_mut() {
@@ -2274,6 +3066,7 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
             zones,
             params,
         } => {
+            let params_val = parse_json_value_arg(params.as_deref())?;
             let (sub_name, inputs, prov, val) = match assay {
                 PhysioAssayKind::Beat => {
                     let in_path = input.ok_or_else(|| {
@@ -2281,7 +3074,15 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                     })?;
                     let (img, _, prov, _) = load_input_image(&in_path)?;
                     let (n, w, h, frames) = extract_t_stack_f32(&img, 0, 0)?;
-                    let p: BeatKineticsParams = parse_json_arg_or_default(params.as_deref())?;
+                    let mut p: BeatKineticsParams = parse_json_arg_or_default(params.as_deref())?;
+                    if let Some(um) = resolve_2d_um_override(
+                        cli_um_per_px,
+                        params_val.as_ref(),
+                        &["pixel_size_um"],
+                        &img.calibration,
+                    ) {
+                        p.pixel_size_um = Some(um);
+                    }
                     let rep = analyze_beat_kinetics(&frames, n, w, h, &p)?;
                     (
                         "beat",
@@ -2298,7 +3099,15 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                     let (n, w, h, frames) = extract_t_stack_f32(&img, 0, 0)?;
                     let zone_list: Vec<ArenaZone> =
                         parse_json_arg(zones.as_deref())?.unwrap_or_default();
-                    let p: ArenaBehaviorParams = parse_json_arg_or_default(params.as_deref())?;
+                    let mut p: ArenaBehaviorParams = parse_json_arg_or_default(params.as_deref())?;
+                    if let Some(um) = resolve_2d_um_override(
+                        cli_um_per_px,
+                        params_val.as_ref(),
+                        &["px_per_cm"],
+                        &img.calibration,
+                    ) {
+                        p.px_per_cm = 10_000.0 / um;
+                    }
                     let rep = analyze_arena_behavior(&frames, n, w, h, &zone_list, &p)?;
                     let mut v = serde_json::to_value(rep)?;
                     if let Some(obj) = v.as_object_mut() {
@@ -2312,13 +3121,30 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                             .ok_or_else(|| {
                                 CliError::UsageOrSchema("Invalid --tracks JSON".to_string())
                             })?;
-                        let p: CasaParams = parse_json_arg_or_default(params.as_deref())?;
+                        let mut p: CasaParams = parse_json_arg_or_default(params.as_deref())?;
+                        if let Some(um) = cli_um_per_px {
+                            p.pixel_size_um = um;
+                        }
                         let rep = analyze_casa_motility(&tr, &p)?;
                         ("casa", vec![tracks_arg], None, serde_json::to_value(rep)?)
                     } else if let Some(in_path) = input {
                         let (img, _, prov, _) = load_input_image(&in_path)?;
                         let (n, w, h, frames) = extract_t_stack_f32(&img, 0, 0)?;
-                        let p: CasaStackParams = parse_json_arg_or_default(params.as_deref())?;
+                        let mut p: CasaStackParams = parse_json_arg_or_default(params.as_deref())?;
+                        let casa_params_explicit = params_val
+                            .as_ref()
+                            .and_then(|v| v.get("casa"))
+                            .and_then(|c| c.get("pixel_size_um"))
+                            .is_some_and(|v| !v.is_null());
+                        if let Some(um) = cli_um_per_px {
+                            p.casa.pixel_size_um = um;
+                        } else if !casa_params_explicit {
+                            if let Some((dx, _, _)) =
+                                valid_physical_calibration_um(&img.calibration)
+                            {
+                                p.casa.pixel_size_um = dx;
+                            }
+                        }
                         let rep = analyze_casa_motility_from_stack(&frames, n, w, h, &p)?;
                         (
                             "casa",
@@ -2346,7 +3172,15 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                         Some(ref s) => Some(load_u8_mask(s, w * h)?),
                         None => None,
                     };
-                    let p: DendriticSpineParams = parse_json_arg_or_default(params.as_deref())?;
+                    let mut p: DendriticSpineParams = parse_json_arg_or_default(params.as_deref())?;
+                    if let Some(um) = resolve_2d_um_override(
+                        cli_um_per_px,
+                        params_val.as_ref(),
+                        &["pixel_size_um"],
+                        &img.calibration,
+                    ) {
+                        p.pixel_size_um = um;
+                    }
                     let rep =
                         analyze_dendritic_spines(&dend_mask, shaft_mask.as_deref(), w, h, &p)?;
                     (
@@ -2377,11 +3211,13 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                 PhysioAssayKind::Plant => {
                     let mut ins = Vec::new();
                     let mut prov_opt = None;
+                    let mut plant_cal: Option<pixelogy_codecs::types::PhysicalCalibration> = None;
                     let (root_buf, rw, rh) = match input {
                         Some(ref rpath) => {
                             ins.push(rpath.clone());
                             let (im, _, pr, _) = load_input_image(rpath)?;
                             prov_opt = Some(pr);
+                            plant_cal = Some(im.calibration.clone());
                             let (w, h, g) = extract_plane0_f32(&im)?;
                             (Some(g), w, h)
                         }
@@ -2394,14 +3230,83 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                             if prov_opt.is_none() {
                                 prov_opt = Some(pr);
                             }
+                            if plant_cal.is_none() {
+                                plant_cal = Some(im.calibration.clone());
+                            }
                             let rgb_planes = extract_rgb_f32(&im)?;
                             let w = rgb_planes.width;
                             let h = rgb_planes.height;
+                            // Properly scale 16-bit (0..65535 / 12-bit 0..4095) and float32 [0..1]
+                            // leaf RGB buffers into [0..255] u8 so HSV disease segmentation is accurate.
+                            let mut min_v = f64::INFINITY;
+                            let mut max_v = f64::NEG_INFINITY;
+                            for &v in rgb_planes
+                                .r
+                                .iter()
+                                .chain(rgb_planes.g.iter())
+                                .chain(rgb_planes.b.iter())
+                            {
+                                let fv = f64::from(v);
+                                if fv.is_finite() {
+                                    min_v = min_v.min(fv);
+                                    max_v = max_v.max(fv);
+                                }
+                            }
+                            if !min_v.is_finite() || !max_v.is_finite() {
+                                min_v = 0.0;
+                                max_v = 255.0;
+                            }
+                            let p0_info = im
+                                .planes
+                                .first()
+                                .map(|p| (&p.pixels, p.effective_bit_depth));
+                            let (offset, scale) = match p0_info {
+                                Some((PixelBuffer::U8(_), _)) => (0.0, 1.0),
+                                Some((PixelBuffer::F32(_), _)) => {
+                                    if min_v >= 0.0 && max_v <= 1.05 {
+                                        (0.0, 255.0)
+                                    } else if min_v < 0.0 && max_v > min_v {
+                                        (min_v, 255.0 / (max_v - min_v))
+                                    } else if max_v > 255.5 {
+                                        (0.0, 255.0 / max_v)
+                                    } else {
+                                        (0.0, 1.0)
+                                    }
+                                }
+                                Some((PixelBuffer::U16(_) | PixelBuffer::I16(_), eff_bits)) => {
+                                    if max_v <= 255.0 && min_v >= 0.0 {
+                                        (0.0, 1.0)
+                                    } else {
+                                        let denom = match eff_bits {
+                                            9..=12 if max_v <= 4095.0 => 4095.0,
+                                            13..=14 if max_v <= 16383.0 => 16383.0,
+                                            _ => 65535.0_f64.max(max_v),
+                                        };
+                                        (0.0, 255.0 / denom)
+                                    }
+                                }
+                                None => (0.0, 1.0),
+                            };
                             let mut rgb = Vec::with_capacity(w * h * 3);
                             for i in 0..(w * h) {
-                                rgb.push(rgb_planes.r[i].round().clamp(0.0, 255.0) as u8);
-                                rgb.push(rgb_planes.g[i].round().clamp(0.0, 255.0) as u8);
-                                rgb.push(rgb_planes.b[i].round().clamp(0.0, 255.0) as u8);
+                                rgb.push(
+                                    ((f64::from(rgb_planes.r[i]) - offset) * scale)
+                                        .round()
+                                        .clamp(0.0, 255.0)
+                                        as u8,
+                                );
+                                rgb.push(
+                                    ((f64::from(rgb_planes.g[i]) - offset) * scale)
+                                        .round()
+                                        .clamp(0.0, 255.0)
+                                        as u8,
+                                );
+                                rgb.push(
+                                    ((f64::from(rgb_planes.b[i]) - offset) * scale)
+                                        .round()
+                                        .clamp(0.0, 255.0)
+                                        as u8,
+                                );
                             }
                             (Some(rgb), w, h)
                         }
@@ -2413,7 +3318,20 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                                 .to_string(),
                         ));
                     }
-                    let p: PlantMorphologyParams = parse_json_arg_or_default(params.as_deref())?;
+                    let mut p: PlantMorphologyParams =
+                        parse_json_arg_or_default(params.as_deref())?;
+                    if let Some(cal) = plant_cal.as_ref() {
+                        if let Some(um) = resolve_2d_um_override(
+                            cli_um_per_px,
+                            params_val.as_ref(),
+                            &["pixel_size_mm"],
+                            cal,
+                        ) {
+                            p.pixel_size_mm = um / 1000.0;
+                        }
+                    } else if let Some(um) = cli_um_per_px {
+                        p.pixel_size_mm = um / 1000.0;
+                    }
                     let rep = analyze_plant_morphology(
                         root_buf.as_deref(),
                         rw,
@@ -2444,8 +3362,16 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                         }
                         None => None,
                     };
-                    let p: MicrofluidicDropletParams =
+                    let mut p: MicrofluidicDropletParams =
                         parse_json_arg_or_default(params.as_deref())?;
+                    if let Some(um) = resolve_2d_um_override(
+                        cli_um_per_px,
+                        params_val.as_ref(),
+                        &["pixel_size_um"],
+                        &img.calibration,
+                    ) {
+                        p.pixel_size_um = um;
+                    }
                     let rep =
                         analyze_microfluidic_droplets(&drop_f32, cell_f32.as_deref(), w, h, &p)?;
                     let mut v = serde_json::to_value(rep)?;
@@ -2487,43 +3413,121 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
             assay,
             input,
             mask,
+            voxel_size_um,
             params,
         } => {
             let (img, _, prov, _) = load_input_image(&input)?;
+            let cli_vox = parse_voxel_size_um_arg(voxel_size_um.as_deref())?;
+            let params_val = parse_json_value_arg(params.as_deref())?;
             let (sub_name, val) = match assay {
                 PreclinicalAssayKind::Ivis => {
                     let (w, h, gray) = extract_plane0_f64(&img)?;
-                    let p: IvisFluxParams = parse_json_arg(params.as_deref())?.ok_or_else(|| {
+                    let mut p: IvisFluxParams = parse_json_arg(params.as_deref())?.ok_or_else(|| {
                         CliError::UsageOrSchema(
                             "preclinical --assay ivis requires --params <IvisFluxParams JSON with rois>"
                                 .to_string(),
                         )
                     })?;
+                    if let Some(um) = cli_um_per_px {
+                        if !json_has_any_key(params_val.as_ref(), &["fov_cm"]) {
+                            p.fov_cm = (w as f64) * um / 10_000.0;
+                        }
+                    }
                     let rep = analyze_ivis_flux(&gray, w, h, &p)?;
                     ("ivis", serde_json::to_value(rep)?)
                 }
                 PreclinicalAssayKind::MicroCt => {
+                    let resolved = resolve_3d_voxel_um(
+                        cli_vox,
+                        cli_um_per_px,
+                        params_val.as_ref(),
+                        "voxel_size_um",
+                        1.0,
+                        &img.calibration,
+                    )?;
                     let (w, h, d, vol) = extract_z_volume_f64(&img, 0, 0)?;
                     let voi_mask = match mask {
                         Some(ref m) => Some(load_bool_mask_3d(m, w * h * d)?),
                         None => None,
                     };
-                    let p: MicroCtBoneParams = parse_json_arg_or_default(params.as_deref())?;
+                    let mut p: MicroCtBoneParams = parse_json_arg_or_default(params.as_deref())?;
+                    if let Some(v) = resolved.voxel_um {
+                        p.voxel_size_um = v;
+                    }
                     let rep = analyze_micro_ct_bone(&vol, voi_mask.as_deref(), w, h, d, &p)?;
-                    ("micro-ct", serde_json::to_value(rep)?)
+                    let mut v = serde_json::to_value(rep)?;
+                    if !resolved.calibrated {
+                        nullify_uncalibrated_physical_fields(&mut v);
+                    }
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert(
+                            "calibrated".to_string(),
+                            serde_json::Value::Bool(resolved.calibrated),
+                        );
+                        obj.insert(
+                            "calibration_source".to_string(),
+                            serde_json::Value::String(resolved.calibration_source),
+                        );
+                        if !resolved.calibrated {
+                            obj.insert("voxel_size_um".to_string(), serde_json::Value::Null);
+                            obj.insert(
+                                "physical_metrics".to_string(),
+                                serde_json::json!({
+                                    "status": "refused",
+                                    "reason": resolved.refusal_reason.unwrap_or("uncalibrated_image"),
+                                    "xy_um_per_px": resolved.xy_um_per_px,
+                                    "z_spacing_um": null,
+                                }),
+                            );
+                        }
+                    }
+                    ("micro-ct", v)
                 }
                 PreclinicalAssayKind::Tumor3d => {
+                    let resolved = resolve_3d_voxel_um(
+                        cli_vox,
+                        cli_um_per_px,
+                        params_val.as_ref(),
+                        "voxel_size_mm",
+                        1000.0,
+                        &img.calibration,
+                    )?;
                     let (w, h, d, vol) = extract_z_volume_f64(&img, 0, 0)?;
                     let mask_arg = mask.ok_or_else(|| {
                         CliError::UsageOrSchema(
-                            "preclinical --assay tumor-3d requires --mask <3d_tumor_mask>"
+                            "preclinical --assay tumor3d requires --mask <3d_tumor_mask>"
                                 .to_string(),
                         )
                     })?;
                     let tumor_mask = load_bool_mask_3d(&mask_arg, w * h * d)?;
-                    let p: TumorVolume3dParams = parse_json_arg_or_default(params.as_deref())?;
+                    let mut p: TumorVolume3dParams = parse_json_arg_or_default(params.as_deref())?;
+                    if let Some([dx, dy, dz]) = resolved.voxel_um {
+                        p.voxel_size_mm = [dx / 1000.0, dy / 1000.0, dz / 1000.0];
+                    }
                     let rep = analyze_3d_tumor_volume(&vol, &tumor_mask, w, h, d, &p)?;
-                    ("tumor-3d", serde_json::to_value(rep)?)
+                    let mut v = serde_json::to_value(rep)?;
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert(
+                            "calibrated".to_string(),
+                            serde_json::Value::Bool(resolved.calibrated),
+                        );
+                        obj.insert(
+                            "calibration_source".to_string(),
+                            serde_json::Value::String(resolved.calibration_source),
+                        );
+                        if !resolved.calibrated {
+                            obj.insert(
+                                "physical_metrics".to_string(),
+                                serde_json::json!({
+                                    "status": "refused",
+                                    "reason": resolved.refusal_reason.unwrap_or("uncalibrated_image"),
+                                    "xy_um_per_px": resolved.xy_um_per_px,
+                                    "z_spacing_um": null,
+                                }),
+                            );
+                        }
+                    }
+                    ("tumor-3d", v)
                 }
             };
 
@@ -2930,7 +3934,8 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
             let w = img.size_x as usize;
             let h = img.size_y as usize;
             let mask = rasterize_polygon_mask(&poly, w, h)?;
-            let um = valid_physical_calibration_um(&img.calibration).map(|(dx, _, _)| dx);
+            let um = cli_um_per_px
+                .or_else(|| valid_physical_calibration_um(&img.calibration).map(|(dx, _, _)| dx));
             let report =
                 compute_tumor_margin_distance_bands(&mask, None, w, h, um, &edge_vals, &cell_pts)?;
             Ok(V2CommandOutput {
@@ -2960,6 +3965,13 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                 ..RegistrationConfig::default()
             };
             let tr = register_serial_slides(&[&f64_f], fw, fh, &[&f64_m], mw, mh, &cfg)?;
+            let mut res_val = serde_json::to_value(tr)?;
+            if let Some(obj) = res_val.as_object_mut() {
+                obj.insert(
+                    "ruo_notice".to_string(),
+                    serde_json::Value::String(PATHOLOGY_RUO_NOTICE.to_string()),
+                );
+            }
             Ok(V2CommandOutput {
                 assay: "register-slides".to_string(),
                 sub_assay: Some(
@@ -2972,8 +3984,8 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                 ),
                 inputs: vec![fixed, moving],
                 provenance: Some(fprov),
-                ruo_notice: None,
-                result: serde_json::to_value(tr)?,
+                ruo_notice: Some(PATHOLOGY_RUO_NOTICE.to_string()),
+                result: res_val,
             })
         }
         V2AssayCommand::SmartWand {
@@ -3005,13 +4017,20 @@ pub fn run_v2_command(cmd: V2AssayCommand) -> Result<V2CommandOutput, CliError> 
                 ..SmartWandConfig::default()
             };
             let res = run_smart_tissue_wand(&refs, w, h, &seed_pts, &cfg)?;
+            let mut res_val = serde_json::to_value(res)?;
+            if let Some(obj) = res_val.as_object_mut() {
+                obj.insert(
+                    "ruo_notice".to_string(),
+                    serde_json::Value::String(PATHOLOGY_RUO_NOTICE.to_string()),
+                );
+            }
             Ok(V2CommandOutput {
                 assay: "smart-wand".to_string(),
                 sub_assay: None,
                 inputs: vec![input],
                 provenance: Some(prov),
-                ruo_notice: None,
-                result: serde_json::to_value(res)?,
+                ruo_notice: Some(PATHOLOGY_RUO_NOTICE.to_string()),
+                result: res_val,
             })
         }
     }
@@ -3032,10 +4051,8 @@ fn valid_physical_calibration_um(
     {
         return None;
     }
-    if cal
-        .source
-        .trim()
-        .eq_ignore_ascii_case("tiff_resolution_none")
+    let src = cal.source.trim();
+    if src.eq_ignore_ascii_case("tiff_resolution_none") || src.eq_ignore_ascii_case("uncalibrated")
     {
         return None;
     }
@@ -3047,6 +4064,7 @@ fn valid_physical_calibration_um(
         "mm" | "millimeter" | "millimeters" => 1e3,
         "cm" | "centimeter" | "centimeters" => 1e4,
         "m" | "meter" | "meters" => 1e6,
+        "in" | "inch" | "inches" => 25_400.0,
         _ => return None,
     };
     let dx = cal
@@ -3098,7 +4116,17 @@ fn load_onnx_tensor_or_image(
                 .filter(|(_, cw, ch, _)| *cw == w0 && *ch == h0)
                 .map(|(_, _, _, d)| d.as_slice())
                 .collect();
-            let mut nchw = Vec::with_capacity(matching.len() * h0 * w0);
+            let total = matching
+                .len()
+                .checked_mul(h0)
+                .and_then(|ch| ch.checked_mul(w0))
+                .ok_or_else(|| {
+                    CliError::FormatOrIo(format!(
+                        "ONNX tensor dimensions {}x{h0}x{w0} overflow addressable buffer size",
+                        matching.len()
+                    ))
+                })?;
+            let mut nchw = Vec::with_capacity(total);
             for slice in &matching {
                 for &v in *slice {
                     nchw.push(v as f32);

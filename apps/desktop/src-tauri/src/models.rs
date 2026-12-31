@@ -1985,7 +1985,7 @@ mod tests {
         );
         assert!(matches!(err_unpinned, Err(DesktopError::BadRequest(_))));
 
-        // D4B-03: non-public IPs (loopback, private, link-local, CGNAT, ULA, IPv4-mapped) rejected
+        // Non-public IPs (loopback, private, link-local, CGNAT, ULA, IPv4-mapped) rejected
         assert!(is_disallowed_download_ip(IpAddr::V4(Ipv4Addr::new(
             127, 0, 0, 1
         ))));
@@ -2006,7 +2006,7 @@ mod tests {
             140, 82, 112, 4
         ))));
 
-        // D4B-03: redirect header parser extracts status + Location cleanly
+        // Redirect header parser extracts status + Location cleanly
         let (code, loc) = parse_http_status_and_location(
             "HTTP/2 302\r\nlocation: https://objects.githubusercontent.com/model.onnx\r\n\r\n",
         )
@@ -2017,7 +2017,7 @@ mod tests {
             Some("https://objects.githubusercontent.com/model.onnx")
         );
 
-        // D4B-03: streaming reader hard byte-cap aborts and deletes partial temp file
+        // Streaming reader hard byte-cap aborts and deletes partial temp file
         let capped_dest = base.join("capped.tmp");
         let oversized = vec![0x42u8; 1025];
         let cap_err =
@@ -2025,7 +2025,7 @@ mod tests {
         assert!(matches!(cap_err, Err(DesktopError::BadRequest(_))));
         assert!(!capped_dest.exists());
 
-        // D4B-07: install_onnx_model_from_file_in redacts computed SHA-256 on mismatch & rejects symlinks
+        // install_onnx_model_from_file_in redacts computed SHA-256 on mismatch & rejects symlinks
         let local_secret = base.join("secret.bin");
         let secret_payload = b"sensitive-local-file-contents";
         fs::write(&local_secret, secret_payload).unwrap();

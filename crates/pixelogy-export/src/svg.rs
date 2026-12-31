@@ -3,7 +3,8 @@
 //! Emits exact physical millimeter dimensions (`width="...mm"`, `height="...mm"`, `viewBox`),
 //! strictly lossless base64 PNG panel embedding (zero JPEG), clean `<g>` layer hierarchy,
 //! non-removable vertical blot splice dividers, calibrated `kDa`/`bp` ticks, vector scale
-//! bars, journal-compliant panel label casing, and PLOS `"X"` excluded-lane markers.
+//! bars, journal-compliant panel label casing, SVG 1.1 6-digit `#RRGGBB` + opacity attributes,
+//! and PLOS `"X"` excluded-lane markers.
 
 use std::fmt::Write as _;
 
@@ -13,9 +14,10 @@ use pixelogy_engine::math::det_hypot;
 
 use crate::error::ExportResult;
 use crate::scene::{
-    compute_scale_bar_layout, format_panel_label, journal_preset_spec, pt_to_mm, validate_scene,
-    ExportAssets, ExportOptions, FigureAnnotation, FigurePanel, FigureSceneIR, InterpolationMode,
-    JournalPresetId, SpliceMarkerStyle,
+    compute_scale_bar_layout, custom_font_family_from_options, format_kda_tick_label,
+    format_panel_label, journal_preset_spec, parse_hex_rgba, pt_to_mm, validate_journal_preflight,
+    validate_scene, ExportAssets, ExportOptions, FigureAnnotation, FigurePanel, FigureSceneIR,
+    InterpolationMode, JournalPresetId, SpliceMarkerStyle, BUNDLED_FALLBACK_FONT_FAMILY,
 };
 use crate::vector_font::{stroke_text_svg_path_d, TextAnchor};
 
@@ -37,6 +39,43 @@ fn escape_xml(input: &str) -> String {
         }
     }
     out
+}
+
+fn format_svg_alpha(alpha: u8) -> String {
+    if alpha == 0 {
+        return "0".into();
+    }
+    let op = f64::from(alpha) / 255.0;
+    let s = format!("{op:.4}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Normalize `#RRGGBB` or 8-digit `#RRGGBBAA` into strict SVG 1.1 6-digit `fill="#RRGGBB"`
+/// plus `fill-opacity="..."` when alpha < 255 (matching PDF opacity rendering).
+fn svg_fill_attrs(hex: &str) -> String {
+    let [r, g, b, a] = parse_hex_rgba(hex);
+    if a == 255 {
+        format!(r##"fill="#{r:02X}{g:02X}{b:02X}""##)
+    } else {
+        format!(
+            r##"fill="#{r:02X}{g:02X}{b:02X}" fill-opacity="{}""##,
+            format_svg_alpha(a)
+        )
+    }
+}
+
+/// Normalize `#RRGGBB` or 8-digit `#RRGGBBAA` into strict SVG 1.1 6-digit `stroke="#RRGGBB"`
+/// plus `stroke-opacity="..."` when alpha < 255 (matching PDF opacity rendering).
+fn svg_stroke_attrs(hex: &str) -> String {
+    let [r, g, b, a] = parse_hex_rgba(hex);
+    if a == 255 {
+        format!(r##"stroke="#{r:02X}{g:02X}{b:02X}""##)
+    } else {
+        format!(
+            r##"stroke="#{r:02X}{g:02X}{b:02X}" stroke-opacity="{}""##,
+            format_svg_alpha(a)
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -68,10 +107,10 @@ fn write_svg_text_or_path(
             let id_s = id_attr
                 .map(|i| format!(r#" id="{}""#, escape_xml(i)))
                 .unwrap_or_default();
+            let stroke_s = svg_stroke_attrs(fill_hex);
             let _ = writeln!(
                 svg,
-                r#"{indent}<path{id_s} d="{d}" fill="none" stroke="{}" stroke-width="{sw:.3}" stroke-linecap="round" stroke-linejoin="round"{extra_attrs} />"#,
-                escape_xml(fill_hex)
+                r#"{indent}<path{id_s} d="{d}" fill="none" {stroke_s} stroke-width="{sw:.3}" stroke-linecap="round" stroke-linejoin="round"{extra_attrs} />"#,
             );
         }
     } else {
@@ -89,32 +128,65 @@ fn write_svg_text_or_path(
             ""
         };
         let weight = if bold { "bold" } else { "normal" };
+        let fill_s = svg_fill_attrs(fill_hex);
         let _ = writeln!(
             svg,
-            r#"{indent}<text{id_s} x="{x_mm:.3}" y="{y_mm:.3}"{anchor_s}{dom_s} font-family="{font_stack}" font-size="{font_size_mm:.3}" font-weight="{weight}" fill="{}"{extra_attrs}>{}</text>"#,
-            escape_xml(fill_hex),
+            r#"{indent}<text{id_s} x="{x_mm:.3}" y="{y_mm:.3}"{anchor_s}{dom_s} font-family="{font_stack}" font-size="{font_size_mm:.3}" font-weight="{weight}" {fill_s}{extra_attrs}>{}</text>"#,
             escape_xml(text)
         );
     }
 }
 
-fn font_stack_for_preset(font_family: &str, preset: JournalPresetId) -> String {
-    match preset {
+fn format_css_family_token(family: &str) -> String {
+    let cleaned: String = family
+        .trim()
+        .chars()
+        .filter(|&c| c != '\'' && c != '"' && !c.is_control())
+        .collect();
+    let escaped = escape_xml(cleaned.trim());
+    if escaped.contains(' ') {
+        format!("'{escaped}'")
+    } else {
+        escaped
+    }
+}
+
+fn font_stack_for_preset(
+    font_family: &str,
+    preset: JournalPresetId,
+    prepend_font_family: Option<&str>,
+) -> String {
+    let base = match preset {
         JournalPresetId::Plos => {
             let lower = font_family.to_ascii_lowercase();
             if lower.contains("times") {
-                "Times, 'Times New Roman', serif".into()
+                format!("Times, 'Times New Roman', '{BUNDLED_FALLBACK_FONT_FAMILY}', serif")
             } else if lower.contains("symbol") {
-                "Symbol, Arial, sans-serif".into()
+                format!("Symbol, Arial, '{BUNDLED_FALLBACK_FONT_FAMILY}', sans-serif")
             } else {
-                "Arial, 'Liberation Sans', sans-serif".into()
+                format!("Arial, 'Liberation Sans', '{BUNDLED_FALLBACK_FONT_FAMILY}', sans-serif")
             }
         }
-        _ => format!(
-            "{}, Arial, Helvetica, 'Liberation Sans', sans-serif",
-            escape_xml(font_family)
-        ),
+        _ => {
+            let primary_tok = format_css_family_token(font_family);
+            if primary_tok.is_empty() {
+                format!(
+                    "Arial, Helvetica, 'Liberation Sans', '{BUNDLED_FALLBACK_FONT_FAMILY}', sans-serif"
+                )
+            } else {
+                format!(
+                    "{primary_tok}, Arial, Helvetica, 'Liberation Sans', '{BUNDLED_FALLBACK_FONT_FAMILY}', sans-serif"
+                )
+            }
+        }
+    };
+    if let Some(pref) = prepend_font_family.map(str::trim).filter(|s| !s.is_empty()) {
+        let pref_tok = format_css_family_token(pref);
+        if !pref_tok.is_empty() {
+            return format!("{pref_tok}, {base}");
+        }
     }
+    base
 }
 
 /// Serialize a `FigureSceneIR` and its raster panel attachments into an Illustrator/Inkscape-ready
@@ -124,7 +196,18 @@ pub fn export_svg(
     assets: &ExportAssets,
     options: &ExportOptions,
 ) -> ExportResult<String> {
-    export_svg_internal(scene, assets, options, false, false)
+    validate_scene(scene)?;
+    validate_journal_preflight(scene, options, false)?;
+    let custom_family = custom_font_family_from_options(options);
+    let vector_text_fallback = !scene.editable_text;
+    export_svg_internal(
+        scene,
+        assets,
+        options,
+        vector_text_fallback,
+        false,
+        custom_family.as_deref(),
+    )
 }
 
 fn write_svg_header(svg: &mut String, scene: &FigureSceneIR) {
@@ -147,6 +230,7 @@ fn write_panel_svg(
     assets: &ExportAssets,
     vector_text_fallback: bool,
     vector_overlay_only: bool,
+    prepend_font_family: Option<&str>,
 ) -> ExportResult<()> {
     let spec = journal_preset_spec(scene.journal_preset);
     let b = panel.bounds_mm;
@@ -158,8 +242,8 @@ fn write_panel_svg(
         panel.kind
     );
 
-    let resolved_raster = assets.resolve_for_panel(panel);
-    let raster_width_px = resolved_raster.as_ref().map(|r| r.dimensions().0);
+    let resolved_raster = assets.resolve_for_panel_checked(panel)?;
+    let raster_dims_px = resolved_raster.as_ref().map(|r| r.dimensions());
     if let Some(raster) = &resolved_raster {
         if !vector_overlay_only {
             let png_bytes = raster.to_lossless_png()?;
@@ -246,7 +330,8 @@ fn write_panel_svg(
     if !panel.kda_ticks.is_empty() {
         let _ = writeln!(svg, r#"      <g id="mw-ticks-{pid}">"#);
         let tick_font_mm = pt_to_mm(spec.min_font_pt.max(6.0));
-        let font_stack = font_stack_for_preset(spec.primary_font, scene.journal_preset);
+        let font_stack =
+            font_stack_for_preset(spec.primary_font, scene.journal_preset, prepend_font_family);
         for tick in &panel.kda_ticks {
             let ty = b.y_mm + tick.y_offset_mm;
             let tx_right = b.x_mm;
@@ -255,11 +340,7 @@ fn write_panel_svg(
                 svg,
                 r##"        <line x1="{tx_left:.3}" y1="{ty:.3}" x2="{tx_right:.3}" y2="{ty:.3}" stroke="#000000" stroke-width="0.25" />"##
             );
-            let val_str = if (tick.value - tick.value.round()).abs() < 1e-6 {
-                format!("{} {}", tick.value.round() as i64, tick.unit.as_str())
-            } else {
-                format!("{:.1} {}", tick.value, tick.unit.as_str())
-            };
+            let val_str = format_kda_tick_label(tick);
             write_svg_text_or_path(
                 svg,
                 "        ",
@@ -282,7 +363,7 @@ fn write_panel_svg(
 
     // Calibrated vector scale bar
     if let Some(sb) = &panel.scale_bar {
-        let layout = compute_scale_bar_layout(panel, sb, raster_width_px)?;
+        let layout = compute_scale_bar_layout(panel, sb, raster_dims_px)?;
         let (bx, by, bar_w, bar_h, lx, ly) = (
             layout.bar_x_mm,
             layout.bar_y_mm,
@@ -307,25 +388,28 @@ fn write_panel_svg(
                 } else {
                     by - pill_pad
                 };
+            let [pr, pg, pb, pa] = parse_hex_rgba(pill);
+            let pill_alpha = if pa == 255 { 185 } else { pa };
             let _ = writeln!(
                 svg,
-                r#"        <rect x="{:.3}" y="{:.3}" width="{:.3}" height="{:.3}" rx="0.6" fill="{}" fill-opacity="0.72" />"#,
+                r##"        <rect x="{:.3}" y="{:.3}" width="{:.3}" height="{:.3}" rx="0.6" fill="#{pr:02X}{pg:02X}{pb:02X}" fill-opacity="{}" />"##,
                 bx - pill_pad,
                 pill_y,
                 bar_w + pill_pad * 2.0,
                 pill_h,
-                escape_xml(pill)
+                format_svg_alpha(pill_alpha)
             );
         }
+        let bar_fill = svg_fill_attrs(&sb.color_hex);
         let _ = writeln!(
             svg,
-            r#"        <rect x="{bx:.3}" y="{by:.3}" width="{bar_w:.3}" height="{bar_h:.3}" fill="{}" />"#,
-            escape_xml(&sb.color_hex)
+            r#"        <rect x="{bx:.3}" y="{by:.3}" width="{bar_w:.3}" height="{bar_h:.3}" {bar_fill} />"#,
         );
         if sb.show_label {
             let lbl = layout.format_label();
             let f_mm = pt_to_mm(sb.font_pt);
-            let font_stack = font_stack_for_preset(spec.primary_font, scene.journal_preset);
+            let font_stack =
+                font_stack_for_preset(spec.primary_font, scene.journal_preset, prepend_font_family);
             write_svg_text_or_path(
                 svg,
                 "        ",
@@ -350,7 +434,12 @@ fn write_panel_svg(
     Ok(())
 }
 
-fn write_global_overlays_svg(svg: &mut String, scene: &FigureSceneIR, vector_text_fallback: bool) {
+fn write_global_overlays_svg(
+    svg: &mut String,
+    scene: &FigureSceneIR,
+    vector_text_fallback: bool,
+    prepend_font_family: Option<&str>,
+) {
     let spec = journal_preset_spec(scene.journal_preset);
     let mut has_panel_labels = false;
     let mut general_anns = Vec::new();
@@ -370,14 +459,26 @@ fn write_global_overlays_svg(svg: &mut String, scene: &FigureSceneIR, vector_tex
 
     let _ = writeln!(svg, r#"  <g id="annotations">"#);
     for ann in general_anns {
-        write_annotation_svg(svg, ann, scene.journal_preset, vector_text_fallback);
+        write_annotation_svg(
+            svg,
+            ann,
+            scene.journal_preset,
+            vector_text_fallback,
+            prepend_font_family,
+        );
     }
     let _ = writeln!(svg, "  </g>");
 
     if !excluded_x_anns.is_empty() {
         let _ = writeln!(svg, r#"  <g id="source-data-markers">"#);
         for ann in excluded_x_anns {
-            write_annotation_svg(svg, ann, scene.journal_preset, vector_text_fallback);
+            write_annotation_svg(
+                svg,
+                ann,
+                scene.journal_preset,
+                vector_text_fallback,
+                prepend_font_family,
+            );
         }
         let _ = writeln!(svg, "  </g>");
     }
@@ -386,10 +487,17 @@ fn write_global_overlays_svg(svg: &mut String, scene: &FigureSceneIR, vector_tex
     let _ = writeln!(svg, r#"  <g id="panel-labels">"#);
     if has_panel_labels {
         for ann in label_anns {
-            write_annotation_svg(svg, ann, scene.journal_preset, vector_text_fallback);
+            write_annotation_svg(
+                svg,
+                ann,
+                scene.journal_preset,
+                vector_text_fallback,
+                prepend_font_family,
+            );
         }
     } else {
-        let font_stack = font_stack_for_preset(spec.primary_font, scene.journal_preset);
+        let font_stack =
+            font_stack_for_preset(spec.primary_font, scene.journal_preset, prepend_font_family);
         let f_mm = pt_to_mm(spec.panel_label_pt);
         for (idx, panel) in scene.panels.iter().enumerate() {
             let lbl = if panel.label.is_empty() {
@@ -432,11 +540,20 @@ pub(crate) fn export_panel_overlay_svg(
     panel: &FigurePanel,
     assets: &ExportAssets,
     vector_text_fallback: bool,
+    prepend_font_family: Option<&str>,
 ) -> ExportResult<String> {
     let mut svg = String::with_capacity(4 * 1024);
     write_svg_header(&mut svg, scene);
     let _ = writeln!(svg, r#"  <g id="panels">"#);
-    write_panel_svg(&mut svg, scene, panel, assets, vector_text_fallback, true)?;
+    write_panel_svg(
+        &mut svg,
+        scene,
+        panel,
+        assets,
+        vector_text_fallback,
+        true,
+        prepend_font_family,
+    )?;
     let _ = writeln!(svg, "  </g>");
     let _ = writeln!(svg, "</svg>");
     Ok(svg)
@@ -447,25 +564,25 @@ pub(crate) fn export_panel_overlay_svg(
 pub(crate) fn export_global_overlay_svg(
     scene: &FigureSceneIR,
     vector_text_fallback: bool,
+    prepend_font_family: Option<&str>,
 ) -> ExportResult<String> {
     let mut svg = String::with_capacity(4 * 1024);
     write_svg_header(&mut svg, scene);
-    write_global_overlays_svg(&mut svg, scene, vector_text_fallback);
+    write_global_overlays_svg(&mut svg, scene, vector_text_fallback, prepend_font_family);
     let _ = writeln!(svg, "</svg>");
     Ok(svg)
 }
 
 /// Internal SVG serializer with optional vector-stroke text fallback (used by `tiff_pace`
-/// when rasterizing on fontless hosts so text labels are never silently omitted) and
-/// optional `vector_overlay_only` mode (omits opaque background and attached panel `<image>`
-/// rasters so archival 16-bit TIFF export can composite native 16-bit rasters directly and
-/// alpha-blend crisp vector overlays on top without 8-bit quantization loss).
+/// when rasterizing on fontless hosts so text labels are never silently omitted),
+/// optional `vector_overlay_only` mode, and optional prepended TrueType family name.
 pub(crate) fn export_svg_internal(
     scene: &FigureSceneIR,
     assets: &ExportAssets,
     _options: &ExportOptions,
     vector_text_fallback: bool,
     vector_overlay_only: bool,
+    prepend_font_family: Option<&str>,
 ) -> ExportResult<String> {
     validate_scene(scene)?;
     let w = scene.width_mm;
@@ -476,11 +593,11 @@ pub(crate) fn export_svg_internal(
 
     // Background opaque plate (omitted in vector_overlay_only mode so overlay pixmap stays transparent)
     if !vector_overlay_only {
+        let bg_fill = svg_fill_attrs(&scene.background_color_hex);
         let _ = writeln!(svg, r#"  <g id="background">"#);
         let _ = writeln!(
             svg,
-            r#"    <rect x="0" y="0" width="{w:.3}" height="{h:.3}" fill="{}" />"#,
-            escape_xml(&scene.background_color_hex)
+            r#"    <rect x="0" y="0" width="{w:.3}" height="{h:.3}" {bg_fill} />"#,
         );
         let _ = writeln!(svg, "  </g>");
     }
@@ -495,11 +612,12 @@ pub(crate) fn export_svg_internal(
             assets,
             vector_text_fallback,
             vector_overlay_only,
+            prepend_font_family,
         )?;
     }
     let _ = writeln!(svg, "  </g>");
 
-    write_global_overlays_svg(&mut svg, scene, vector_text_fallback);
+    write_global_overlays_svg(&mut svg, scene, vector_text_fallback, prepend_font_family);
     let _ = writeln!(svg, "</svg>");
 
     Ok(svg)
@@ -510,6 +628,7 @@ fn write_annotation_svg(
     ann: &FigureAnnotation,
     preset: JournalPresetId,
     vector_text_fallback: bool,
+    prepend_font_family: Option<&str>,
 ) {
     let spec = journal_preset_spec(preset);
     match ann {
@@ -525,7 +644,7 @@ fn write_annotation_svg(
             layer_group,
         } => {
             let f_mm = pt_to_mm(*font_pt);
-            let stack = font_stack_for_preset(font_family, preset);
+            let stack = font_stack_for_preset(font_family, preset, prepend_font_family);
             let anchor = if layer_group == "source_data_lanes" {
                 TextAnchor::Middle
             } else {
@@ -566,6 +685,7 @@ fn write_annotation_svg(
             } else {
                 ""
             };
+            let stroke_s = svg_stroke_attrs(color_hex);
             let dx = *x2_mm - *x1_mm;
             let dy = *y2_mm - *y1_mm;
             let seg_len = det_hypot(dx, dy);
@@ -582,23 +702,22 @@ fn write_annotation_svg(
                 let ly = by + ny * half_w;
                 let rx = bx - nx * half_w;
                 let ry = by - ny * half_w;
-                let color = escape_xml(color_hex);
+                let fill_s = svg_fill_attrs(color_hex);
                 let _ = writeln!(
                     svg,
-                    r#"    <line id="{}" x1="{x1_mm:.3}" y1="{y1_mm:.3}" x2="{bx:.3}" y2="{by:.3}" stroke="{color}" stroke-width="{sw:.3}"{dash_attr} />"#,
+                    r#"    <line id="{}" x1="{x1_mm:.3}" y1="{y1_mm:.3}" x2="{bx:.3}" y2="{by:.3}" {stroke_s} stroke-width="{sw:.3}"{dash_attr} />"#,
                     escape_xml(id)
                 );
                 let _ = writeln!(
                     svg,
-                    r#"    <polygon id="{}-arrow" points="{x2_mm:.3},{y2_mm:.3} {lx:.3},{ly:.3} {rx:.3},{ry:.3}" fill="{color}" />"#,
+                    r#"    <polygon id="{}-arrow" points="{x2_mm:.3},{y2_mm:.3} {lx:.3},{ly:.3} {rx:.3},{ry:.3}" {fill_s} />"#,
                     escape_xml(id)
                 );
             } else {
                 let _ = writeln!(
                     svg,
-                    r#"    <line id="{}" x1="{x1_mm:.3}" y1="{y1_mm:.3}" x2="{x2_mm:.3}" y2="{y2_mm:.3}" stroke="{}" stroke-width="{sw:.3}"{dash_attr} />"#,
+                    r#"    <line id="{}" x1="{x1_mm:.3}" y1="{y1_mm:.3}" x2="{x2_mm:.3}" y2="{y2_mm:.3}" {stroke_s} stroke-width="{sw:.3}"{dash_attr} />"#,
                     escape_xml(id),
-                    escape_xml(color_hex)
                 );
             }
         }
@@ -612,7 +731,12 @@ fn write_annotation_svg(
             ..
         } => {
             let sw = pt_to_mm(*stroke_pt);
-            let fill = fill_hex.as_deref().unwrap_or("none");
+            let fill_s = match fill_hex.as_deref().map(str::trim) {
+                None | Some("") => r#"fill="none""#.to_string(),
+                Some(fh) if fh.eq_ignore_ascii_case("none") => r#"fill="none""#.to_string(),
+                Some(fh) => svg_fill_attrs(fh),
+            };
+            let stroke_s = svg_stroke_attrs(stroke_hex);
             let dash_attr = if *dashed {
                 r#" stroke-dasharray="1.4 0.9""#
             } else {
@@ -620,14 +744,12 @@ fn write_annotation_svg(
             };
             let _ = writeln!(
                 svg,
-                r#"    <rect id="{}" x="{:.3}" y="{:.3}" width="{:.3}" height="{:.3}" fill="{}" stroke="{}" stroke-width="{sw:.3}"{dash_attr} />"#,
+                r#"    <rect id="{}" x="{:.3}" y="{:.3}" width="{:.3}" height="{:.3}" {fill_s} {stroke_s} stroke-width="{sw:.3}"{dash_attr} />"#,
                 escape_xml(id),
                 bounds_mm.x_mm,
                 bounds_mm.y_mm,
                 bounds_mm.width_mm,
                 bounds_mm.height_mm,
-                escape_xml(fill),
-                escape_xml(stroke_hex)
             );
         }
         FigureAnnotation::ExcludedLaneX {
@@ -640,7 +762,7 @@ fn write_annotation_svg(
             ..
         } => {
             let f_mm = pt_to_mm(*font_pt);
-            let stack = font_stack_for_preset(spec.primary_font, preset);
+            let stack = font_stack_for_preset(spec.primary_font, preset, prepend_font_family);
             let extra =
                 format!(r#" data-marker="plos-excluded-lane-x" data-lane-index="{lane_index}""#);
             write_svg_text_or_path(

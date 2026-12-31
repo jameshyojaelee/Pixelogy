@@ -60,6 +60,7 @@ fn split_flat_channels(
     if num_channels == 0 {
         return Err(JsValue::from_str("num_channels must be >= 1"));
     }
+    crate::check_wasm_buffer_budget(width, height, num_channels, 1).map_err(to_js_err)?;
     let plane_len = width
         .checked_mul(height)
         .filter(|&n| n > 0)

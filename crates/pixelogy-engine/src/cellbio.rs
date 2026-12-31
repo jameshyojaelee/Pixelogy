@@ -670,8 +670,8 @@ fn detect_fish_probe_puncta(
     }
 
     let n_scales = params.num_scales.clamp(1, 16);
-    let s_min = params.sigma_min_px.clamp(0.5, 16.0);
-    let s_max = params.sigma_max_px.max(s_min);
+    let s_min = params.sigma_min_px.clamp(0.5, 128.0);
+    let s_max = params.sigma_max_px.clamp(s_min, 128.0);
     let mut sigmas = Vec::with_capacity(n_scales);
     for i in 0..n_scales {
         let t = if n_scales == 1 {
@@ -877,6 +877,23 @@ fn compute_cell_break_apart_distances_um(
             }
         }
     }
+    // Symmetric check: any remaining unpaired secondary dots (e.g. 5'-deletion when probe order is
+    // primary=5', secondary=3') get distance to nearest primary dot so break-apart detection is
+    // strictly invariant to `(probe_a, probe_b)` vs `(probe_b, probe_a)` ordering.
+    for (j, &(qx, qy)) in secondary.iter().enumerate() {
+        if !used_q[j] {
+            let mut best = f64::INFINITY;
+            for &(px, py) in primary {
+                let d_um = det_hypot(px - qx, py - qy) * pixel_size_um;
+                if d_um < best {
+                    best = d_um;
+                }
+            }
+            if best.is_finite() {
+                distances.push(best);
+            }
+        }
+    }
     distances.sort_by(f64::total_cmp);
     distances
 }
@@ -999,9 +1016,10 @@ pub fn analyze_fish_dots(
         || !params.sigma_max_px.is_finite()
         || params.sigma_min_px <= 0.0
         || params.sigma_min_px > params.sigma_max_px
+        || params.sigma_max_px > 128.0
     {
         return Err(EngineError::InvalidInput(
-            "sigma_min_px and sigma_max_px must be finite with 0 < sigma_min_px <= sigma_max_px"
+            "sigma_min_px and sigma_max_px must be finite with 0 < sigma_min_px <= sigma_max_px <= 128.0"
                 .into(),
         ));
     }
@@ -1693,17 +1711,52 @@ pub fn analyze_comet_assay(
     let smooth = convolve_separable_2d(&img, width, height, &k_smooth, &k_smooth);
     let bg_smooth = median_f64(&smooth).unwrap_or(bg_global);
     let noise_smooth = mad_sigma_f64(&smooth).unwrap_or(0.0);
+    let min_smooth = smooth.iter().copied().fold(f64::INFINITY, f64::min);
     let max_smooth = smooth.iter().copied().fold(f64::NEG_INFINITY, f64::max);
 
+    // Guard against bimodal bright-border / multi-panel figure surrounds (e.g. white 255 canvas
+    // surrounding dark-field microscopy panels) where global MAD explodes and pushes
+    // `bg_smooth + threshold_sigma * noise_smooth` or `min_peak_snr * noise_global` above the
+    // sensor ceiling (`max_smooth`). Only engages when the raw auto-delta exceeds 45% of remaining
+    // headroom above `bg_smooth`, keeping normal dark-field images 0-bit identical.
+    let mut eff_bg_global = bg_global;
+    let mut eff_noise_global = noise_global;
     let threshold = match params.manual_threshold {
         Some(t) if t.is_finite() => t,
         _ => {
             let dyn_range = (max_smooth - bg_smooth).max(0.0);
             let noise_delta = params.threshold_sigma * noise_smooth;
             let frac_delta = params.min_signal_fraction.clamp(1e-5, 0.25) * dyn_range;
-            bg_smooth + noise_delta.max(frac_delta)
+            let raw_thresh = bg_smooth + noise_delta.max(frac_delta);
+            if noise_delta >= 0.45 * dyn_range && max_smooth > min_smooth + 1e-9 {
+                let mid_cut = bg_smooth.min(0.5 * (min_smooth + max_smooth));
+                let dark_smooth: Vec<f64> =
+                    smooth.iter().copied().filter(|&v| v <= mid_cut).collect();
+                if dark_smooth.len() >= 16 {
+                    let dark_bg = median_f64(&dark_smooth).unwrap_or(min_smooth);
+                    let dark_mad = mad_sigma_f64(&dark_smooth).unwrap_or(0.0);
+                    let dark_dyn = (max_smooth - dark_bg).max(0.0);
+                    let dark_frac = params.min_signal_fraction.clamp(1e-5, 0.25) * dark_dyn;
+                    let dark_delta = (params.threshold_sigma * dark_mad).max(dark_frac);
+                    eff_bg_global = dark_bg;
+                    eff_noise_global = dark_mad;
+                    (dark_bg + dark_delta).min(min_smooth + 0.85 * (max_smooth - min_smooth))
+                } else {
+                    raw_thresh.min(min_smooth + 0.85 * (max_smooth - min_smooth))
+                }
+            } else {
+                raw_thresh
+            }
         }
     };
+    if params.min_peak_snr * eff_noise_global >= 0.45 * (max_v - min_v) && max_v > min_v + 1e-9 {
+        let mid_cut = bg_global.min(0.5 * (min_v + max_v));
+        let dark_raw: Vec<f64> = img.iter().copied().filter(|&v| v <= mid_cut).collect();
+        if dark_raw.len() >= 16 {
+            eff_bg_global = median_f64(&dark_raw).unwrap_or(min_v);
+            eff_noise_global = mad_sigma_f64(&dark_raw).unwrap_or(0.0);
+        }
+    }
 
     // 8-connected components on smoothed foreground mask.
     let mut raw_labels = vec![0u32; n];
@@ -1820,9 +1873,9 @@ pub fn analyze_comet_assay(
             }
         }
         let local_bg = if bg_ring.len() >= 12 {
-            median_f64(&bg_ring).unwrap_or(bg_global)
+            median_f64(&bg_ring).unwrap_or(eff_bg_global)
         } else {
-            bg_global
+            eff_bg_global
         };
 
         let mut peak_above_bg = 0.0_f64;
@@ -1832,7 +1885,7 @@ pub fn analyze_comet_assay(
                 peak_above_bg = v;
             }
         }
-        let peak_gate = (params.min_peak_snr * noise_global).max(1e-6);
+        let peak_gate = (params.min_peak_snr * eff_noise_global).max(1e-6);
         if peak_above_bg < peak_gate {
             rejected_debris += 1;
             continue;
@@ -2092,7 +2145,7 @@ pub fn analyze_comet_assay(
         let head_dna_pct = (100.0 - tail_dna_pct).clamp(0.0, 100.0);
 
         // Compute tail center (x_tail, y_tail) from excess tail profile while gating pure-noise outer halo columns.
-        let col_noise_gate = 1.5 * noise_global * det_sqrt(bh as f64);
+        let col_noise_gate = 1.5 * eff_noise_global * det_sqrt(bh as f64);
         let mut tx_num = NeumaierSum::new();
         let mut tx_den = NeumaierSum::new();
         for (lx, &exc) in tail_col_excess.iter().enumerate() {
@@ -3345,7 +3398,7 @@ mod tests {
             rep.single_exp.immobile_fraction
         );
 
-        // Overflow check on bleach_frame_idx == usize::MAX must return Err cleanly (D3-35)
+        // Overflow check on bleach_frame_idx == usize::MAX must return Err cleanly
         let bad_params = FrapParams {
             bleach_frame_idx: usize::MAX,
             ..FrapParams::default()

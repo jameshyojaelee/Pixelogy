@@ -1559,8 +1559,7 @@ pub fn analyze_arena_behavior(
                     if first_entry_s.is_none() {
                         first_entry_s = Some(pt.time_s);
                     }
-                }
-                if let Some((px, py)) = prev_det_pos {
+                } else if let Some((px, py)) = prev_det_pos {
                     let step_cm = det_hypot(pt.x_px - px, pt.y_px - py) * inv_px_cm;
                     dist_in_zone.add(step_cm);
                 }
@@ -1913,30 +1912,6 @@ pub fn analyze_casa_motility(
             signed_lat.push(s_d);
         }
 
-        // ALH: 2 * mean(|local lateral extrema|) (exact peak-to-peak width 2A for sinusoid A*sin)
-        let mut peak_devs = Vec::new();
-        let m = signed_lat.len();
-        if m >= 3 {
-            for i in 1..(m - 1) {
-                let prev = signed_lat[i - 1];
-                let cur = signed_lat[i];
-                let next = signed_lat[i + 1];
-                if (cur > 0.0 && cur >= prev && cur > next)
-                    || (cur < 0.0 && cur <= prev && cur < next)
-                {
-                    peak_devs.push(det_fabs(cur));
-                }
-            }
-        }
-        let alh_um = if !peak_devs.is_empty() {
-            2.0 * (peak_devs.iter().sum::<f64>() / (peak_devs.len() as f64))
-        } else {
-            2.0 * signed_lat
-                .iter()
-                .map(|&v| det_fabs(v))
-                .fold(0.0_f64, f64::max)
-        };
-
         // BCF: exact zero crossings of signed lateral offset per second
         let mut crossings = 0usize;
         let mut last_sign = 0i8;
@@ -1960,6 +1935,36 @@ pub fn analyze_casa_motility(
             (crossings as f64) / interior_dur_s
         } else {
             0.0
+        };
+
+        // ALH: 2 * mean(|local lateral extrema|) (exact peak-to-peak width 2A for sinusoid A*sin).
+        // When crossings == 0 (e.g. a smooth non-oscillating circular arc where moving-average chord
+        // sagitta produces a constant one-sided offset), head beat amplitude ALH is 0.0.
+        let alh_um = if crossings == 0 {
+            0.0
+        } else {
+            let mut peak_devs = Vec::new();
+            let m = signed_lat.len();
+            if m >= 3 {
+                for i in 1..(m - 1) {
+                    let prev = signed_lat[i - 1];
+                    let cur = signed_lat[i];
+                    let next = signed_lat[i + 1];
+                    if (cur > 0.0 && cur >= prev && cur > next)
+                        || (cur < 0.0 && cur <= prev && cur < next)
+                    {
+                        peak_devs.push(det_fabs(cur));
+                    }
+                }
+            }
+            if !peak_devs.is_empty() {
+                2.0 * (peak_devs.iter().sum::<f64>() / (peak_devs.len() as f64))
+            } else {
+                2.0 * signed_lat
+                    .iter()
+                    .map(|&v| det_fabs(v))
+                    .fold(0.0_f64, f64::max)
+            }
         };
 
         let motility_class = if vcl_um_s < params.motile_vcl_min_um_s {
@@ -5732,11 +5737,12 @@ pub fn analyze_contact_angle(
     // When substrate is tilted, evaluate in baseline-aligned (u, v) coordinates where v=0 is the
     // substrate line and v>0 points upward into the drop; when level (base_slope == 0), evaluate
     // directly in image (x, y) coordinates to preserve exact 0-bit parity on level fixtures.
+    let base_y_ref = baseline_y_px;
     let cos_a = 1.0 / det_hypot(1.0, base_slope);
     let sin_a = base_slope * cos_a;
     let to_uv = |(x, y): (f64, f64)| -> (f64, f64) {
         let dx = x - base_x_ref;
-        let dy = y - baseline_y_px;
+        let dy = y - base_y_ref;
         let u = dx * cos_a + dy * sin_a;
         let v = dx * sin_a - dy * cos_a;
         (u, v)
@@ -5744,7 +5750,7 @@ pub fn analyze_contact_angle(
     let uv_to_xy = |(u, v): (f64, f64)| -> (f64, f64) {
         let dx = u * cos_a + v * sin_a;
         let dy = u * sin_a - v * cos_a;
-        (base_x_ref + dx, baseline_y_px + dy)
+        (base_x_ref + dx, base_y_ref + dy)
     };
 
     let contour_uv: Vec<(f64, f64)> = contour_pts.iter().copied().map(to_uv).collect();
@@ -5899,8 +5905,13 @@ pub fn analyze_contact_angle(
         vc_center
     };
     let half_chord = det_sqrt((radius_px * radius_px - dy_base * dy_base).max(0.0));
-    let contact_left_x_px = cx - half_chord;
-    let contact_right_x_px = cx + half_chord;
+    let (contact_left_x_px, contact_right_x_px) = if !is_tilted {
+        (cx - half_chord, cx + half_chord)
+    } else {
+        let x_l = uv_to_xy((uc_center - half_chord, 0.0)).0;
+        let x_r = uv_to_xy((uc_center + half_chord, 0.0)).0;
+        (x_l.min(x_r), x_l.max(x_r))
+    };
     let contact_width_px = 2.0 * half_chord;
     let drop_height_px = if !is_tilted {
         (baseline_y_px - (cy - radius_px)).max(0.0)

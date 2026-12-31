@@ -15,7 +15,7 @@ import { McpAuditLogger } from '../src/audit.js';
 
 const tempDirs: string[] = [];
 
-function makeTempDir(prefix = 'pixelogy-loop6-mcp-'): string {
+function makeTempDir(prefix = 'pixelogy-mcp-hardening-'): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
@@ -27,7 +27,7 @@ afterEach(() => {
   }
 });
 
-describe('Loop 6 MCP security, recursive schema validation, numerical rigor, WSI guard & metrologyQc', () => {
+describe('MCP security, recursive schema validation, numerical rigor, WSI guard & metrologyQc', () => {
   it('enforces recursive closed-schema unknown-key rejection, validates arrays >64 items, and refuses unknown assetId even with starter fixture preloaded', async () => {
     const wsDir = makeTempDir();
     const homeDir = makeTempDir();
@@ -266,7 +266,7 @@ describe('Loop 6 MCP security, recursive schema validation, numerical rigor, WSI
     // Immutable raw plane verified byte-for-byte
     expect(Uint16Array.from(server.state.getAsset(blotId).planes[0]!)).toEqual(rawBlotBefore);
 
-    // 2. P1-PX-4: <= 0 blot normalizer/reference, degenerate ladder, and unknown figureId all fail loudly
+    // 2. <= 0 blot normalizer/reference, degenerate ladder, and unknown figureId all fail loudly
     const zeroNorm = await callTool('normalize_blot', {
       targetSignals: [1000, 2000],
       normalizerSignals: [500, 0],
@@ -300,7 +300,7 @@ describe('Loop 6 MCP security, recursive schema validation, numerical rigor, WSI
     expect(missingFig.isError).toBe(true);
     expect(missingFig.structuredContent.code).toBe('FIGURE_NOT_FOUND');
 
-    // 3. P1-PX-1 & P1-PX-3: Uncalibrated 2-channel micrograph where ch0 is unsaturated, ch1 is 100% saturated;
+    // 3. Uncalibrated 2-channel micrograph where ch0 is unsaturated, ch1 is 100% saturated;
     // plus a second asset with a localized 0.2%-area flat-top clipped band (20 pixels out of 10,000 at 65535).
     server.state.assets.clear();
     const ch0Clean = new Uint16Array(64 * 64).fill(1200);
@@ -414,7 +414,7 @@ describe('Loop 6 MCP security, recursive schema validation, numerical rigor, WSI
     expect(histF32.min).toBe(-25.5);
     expect(Object.keys(histF32.bins).every((k) => Number(k) >= 0 && Number(k) < 256)).toBe(true);
 
-    // 4. P1-PX-2 & metrologyQc: 8x downsampled WSI asset blocked across V2 pathology/cellbio & V1 detect_puncta unless allowDownsampledWsi: true
+    // 4. metrologyQc: 8x downsampled WSI asset blocked across V2 pathology/cellbio & V1 detect_puncta unless allowDownsampledWsi: true
     const rgbPlane = new Uint8Array(32 * 32).fill(180);
     server.state.assets.set('img_wsi_8x', {
       assetId: 'img_wsi_8x',

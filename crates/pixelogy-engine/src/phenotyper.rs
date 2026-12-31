@@ -281,27 +281,41 @@ fn fit_softmax_model(
     let n = samples.len().max(1);
 
     let mut mean = vec![0.0_f64; dim];
+    let mut finite_cnt = vec![0usize; dim];
     for s in samples {
         for d in 0..dim {
-            mean[d] += s.features[d];
+            let v = s.features[d];
+            if v.is_finite() {
+                mean[d] += v;
+                finite_cnt[d] += 1;
+            }
         }
     }
-    for m in &mut mean {
-        *m /= n as f64;
+    for d in 0..dim {
+        if finite_cnt[d] > 0 {
+            mean[d] /= finite_cnt[d] as f64;
+        } else {
+            mean[d] = 0.0;
+        }
     }
 
     let mut var = vec![0.0_f64; dim];
     for s in samples {
         for d in 0..dim {
-            let diff = s.features[d] - mean[d];
-            var[d] += diff * diff;
+            let v = s.features[d];
+            if v.is_finite() {
+                let diff = v - mean[d];
+                var[d] += diff * diff;
+            }
         }
     }
     let inv_std: Vec<f64> = var
         .iter()
-        .map(|&v| {
-            let sd = det_sqrt((v / (n as f64)).max(0.0));
-            if sd > 1e-8 {
+        .enumerate()
+        .map(|(d, &v)| {
+            let denom = finite_cnt[d].max(1) as f64;
+            let sd = det_sqrt((v / denom).max(0.0));
+            if sd.is_finite() && sd > 1e-8 {
                 1.0 / sd
             } else {
                 1.0
@@ -334,6 +348,9 @@ fn fit_softmax_model(
     let epochs = config.epochs.clamp(10, 600);
     let lr = config.learning_rate.clamp(1e-4, 2.0);
     let l2 = config.l2_reg.max(0.0);
+    // Scale L2 penalty per sample step by 1 / N so one epoch applies epoch-level regularization `l2`
+    // invariant to training cohort size `N`.
+    let l2_per_step = l2 / (n as f64);
 
     let mut rng = deterministic_rng(config.seed);
     let mut order: Vec<usize> = (0..samples.len()).collect();
@@ -353,7 +370,12 @@ fn fit_softmax_model(
                 continue;
             };
             for d in 0..dim {
-                z_buf[d] = ((s.features[d] - mean[d]) * inv_std[d]).clamp(-10.0, 10.0);
+                let fv = s.features[d];
+                z_buf[d] = if fv.is_finite() {
+                    ((fv - mean[d]) * inv_std[d]).clamp(-10.0, 10.0)
+                } else {
+                    0.0
+                };
             }
             let mut max_l = f64::NEG_INFINITY;
             for c in 0..num_classes {
@@ -380,7 +402,7 @@ fn fit_softmax_model(
                 let err = cw * (p - if c == target { 1.0 } else { 0.0 });
                 let row = c * dim;
                 for d in 0..dim {
-                    weights[row + d] -= step_lr * (err * z_buf[d] + l2 * weights[row + d]);
+                    weights[row + d] -= step_lr * (err * z_buf[d] + l2_per_step * weights[row + d]);
                 }
                 bias[c] -= step_lr * err;
             }
@@ -411,36 +433,67 @@ pub fn predict_cell_sample(
     }
     let num_classes = model.classes.len();
     let dim = model.feature_dim;
+    if num_classes == 0 {
+        return Err(EngineError::InvalidInput(
+            "predict_cell_sample: model has zero classes".to_string(),
+        ));
+    }
     let mut logits = vec![0.0_f64; num_classes];
     let mut max_l = f64::NEG_INFINITY;
     for c in 0..num_classes {
-        let mut acc = model.bias[c];
+        let mut acc = if model.bias[c].is_finite() {
+            model.bias[c]
+        } else {
+            0.0
+        };
         let row = c * dim;
         for d in 0..dim {
-            let z = ((sample.features[d] - model.feature_mean[d]) * model.feature_inv_std[d])
-                .clamp(-10.0, 10.0);
-            acc += model.weights[row + d] * z;
+            let fv = sample.features[d];
+            let m = model.feature_mean[d];
+            let inv_s = model.feature_inv_std[d];
+            let w = model.weights[row + d];
+            let z = if fv.is_finite() && m.is_finite() && inv_s.is_finite() {
+                ((fv - m) * inv_s).clamp(-10.0, 10.0)
+            } else {
+                0.0
+            };
+            if w.is_finite() {
+                acc += w * z;
+            }
+        }
+        if !acc.is_finite() {
+            acc = 0.0;
         }
         logits[c] = acc;
         if acc > max_l {
             max_l = acc;
         }
     }
+    if !max_l.is_finite() {
+        max_l = 0.0;
+    }
     let mut probs = vec![0.0_f64; num_classes];
     let mut psum = 0.0_f64;
     for c in 0..num_classes {
         let e = det_exp((logits[c] - max_l).clamp(-40.0, 0.0));
-        probs[c] = e;
-        psum += e;
+        let e_clean = if e.is_finite() && e >= 0.0 { e } else { 0.0 };
+        probs[c] = e_clean;
+        psum += e_clean;
     }
     let mut best_c = 0usize;
     let mut best_p = -1.0_f64;
-    for (c, prob) in probs.iter_mut().enumerate().take(num_classes) {
-        *prob /= psum.max(1e-12);
-        if *prob > best_p {
-            best_p = *prob;
-            best_c = c;
+    if psum > 1e-12 && psum.is_finite() {
+        for (c, prob) in probs.iter_mut().enumerate().take(num_classes) {
+            *prob = (*prob / psum).clamp(0.0, 1.0);
+            if *prob > best_p {
+                best_p = *prob;
+                best_c = c;
+            }
         }
+    } else {
+        let unif = 1.0 / (num_classes as f64);
+        probs.fill(unif);
+        best_p = unif;
     }
     Ok(CellPhenotypePrediction {
         cell_id: sample.cell_id,
@@ -815,43 +868,140 @@ pub fn train_and_validate_cell_phenotyper(
             val_fraction,
             gap_px,
         } => {
-            let pts: Vec<(f64, f64)> = labeled.iter().map(|s| (s.x_px, s.y_px)).collect();
-            let (tr, gap_ex, va) = split_spatial_block_with_gap(&pts, val_fraction, gap_px);
+            let mut by_slide: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (idx, s) in labeled.iter().enumerate() {
+                by_slide.entry(s.slide_id.clone()).or_default().push(idx);
+            }
             let mut confusion = vec![vec![0usize; k]; k];
             let mut warnings = Vec::new();
             check_spatial_gap_warning(gap_px, &mut warnings);
-            let tr_samples: Vec<&CellFeatureSample> = tr.iter().map(|&i| labeled[i]).collect();
-            let (eval_folds, skip_folds) = if tr_samples.len() < 2
-                || distinct_class_count(&tr_samples) < 2
-                || va.is_empty()
-            {
-                warnings.push(
+
+            if by_slide.len() <= 1 {
+                let pts: Vec<(f64, f64)> = labeled
+                    .iter()
+                    .map(|s| {
+                        (
+                            if s.x_px.is_finite() { s.x_px } else { 0.0 },
+                            if s.y_px.is_finite() { s.y_px } else { 0.0 },
+                        )
+                    })
+                    .collect();
+                let (tr, gap_ex, va) = split_spatial_block_with_gap(&pts, val_fraction, gap_px);
+                let tr_samples: Vec<&CellFeatureSample> = tr.iter().map(|&i| labeled[i]).collect();
+                let (eval_folds, skip_folds) = if tr_samples.len() < 2
+                    || distinct_class_count(&tr_samples) < 2
+                    || va.is_empty()
+                {
+                    warnings.push(
                         "Insufficient multi-class samples after spatial gap exclusion for holdout validation."
                             .to_string(),
                     );
-                (0, 1)
+                    (0, 1)
+                } else {
+                    let fold_model =
+                        fit_softmax_model(&tr_samples, &class_to_idx, &classes, config);
+                    for &vi in &va {
+                        let pred = predict_cell_sample(&fold_model, labeled[vi])?;
+                        let ti = class_to_idx[labeled[vi].label.as_ref().unwrap()];
+                        let pi = class_to_idx[&pred.predicted_class];
+                        confusion[ti][pi] += 1;
+                    }
+                    (1, 0)
+                };
+                summarize_confusion(
+                    &classes,
+                    &confusion,
+                    format!("spatial_block_gap({gap_px:.0}px)"),
+                    tr.len(),
+                    gap_ex.len(),
+                    va.len(),
+                    1,
+                    eval_folds,
+                    skip_folds,
+                    warnings,
+                )
             } else {
-                let fold_model = fit_softmax_model(&tr_samples, &class_to_idx, &classes, config);
-                for &vi in &va {
-                    let pred = predict_cell_sample(&fold_model, labeled[vi])?;
-                    let ti = class_to_idx[labeled[vi].label.as_ref().unwrap()];
-                    let pi = class_to_idx[&pred.predicted_class];
-                    confusion[ti][pi] += 1;
+                // Multi-slide spatial holdout: partition each slide in its OWN local coordinate frame
+                // (never pooling local (x, y) across distinct slides) and evaluate each slide's spatial
+                // holdout block strictly against a model trained on the OTHER slides' training blocks
+                // (preventing both coordinate-space collision and same-slide batch leakage).
+                let mut per_slide_splits: Vec<[Vec<usize>; 3]> = Vec::with_capacity(by_slide.len());
+                let mut total_tr = 0usize;
+                let mut total_gap = 0usize;
+                let mut total_va = 0usize;
+
+                for idxs in by_slide.into_values() {
+                    let pts: Vec<(f64, f64)> = idxs
+                        .iter()
+                        .map(|&i| {
+                            let s = labeled[i];
+                            (
+                                if s.x_px.is_finite() { s.x_px } else { 0.0 },
+                                if s.y_px.is_finite() { s.y_px } else { 0.0 },
+                            )
+                        })
+                        .collect();
+                    let (tr_loc, gap_loc, va_loc) =
+                        split_spatial_block_with_gap(&pts, val_fraction, gap_px);
+                    let tr_g: Vec<usize> = tr_loc.into_iter().map(|l| idxs[l]).collect();
+                    let gap_g: Vec<usize> = gap_loc.into_iter().map(|l| idxs[l]).collect();
+                    let va_g: Vec<usize> = va_loc.into_iter().map(|l| idxs[l]).collect();
+                    total_tr += tr_g.len();
+                    total_gap += gap_g.len();
+                    total_va += va_g.len();
+                    per_slide_splits.push([tr_g, gap_g, va_g]);
                 }
-                (1, 0)
-            };
-            summarize_confusion(
-                &classes,
-                &confusion,
-                format!("spatial_block_gap({gap_px:.0}px)"),
-                tr.len(),
-                gap_ex.len(),
-                va.len(),
-                1,
-                eval_folds,
-                skip_folds,
-                warnings,
-            )
+
+                let total_folds = per_slide_splits.len();
+                let mut eval_folds = 0usize;
+                let mut skip_folds = 0usize;
+
+                for (held_idx, [_tr_h, _gap_h, va_h]) in per_slide_splits.iter().enumerate() {
+                    if va_h.is_empty() {
+                        skip_folds += 1;
+                        continue;
+                    }
+                    let mut tr_samples: Vec<&CellFeatureSample> = Vec::new();
+                    for (other_idx, [tr_o, _gap_o, _va_o]) in per_slide_splits.iter().enumerate() {
+                        if other_idx != held_idx {
+                            for &gi in tr_o {
+                                tr_samples.push(labeled[gi]);
+                            }
+                        }
+                    }
+                    if tr_samples.len() < 2 || distinct_class_count(&tr_samples) < 2 {
+                        skip_folds += 1;
+                        continue;
+                    }
+                    eval_folds += 1;
+                    let fold_model =
+                        fit_softmax_model(&tr_samples, &class_to_idx, &classes, config);
+                    for &vi in va_h {
+                        let pred = predict_cell_sample(&fold_model, labeled[vi])?;
+                        let ti = class_to_idx[labeled[vi].label.as_ref().unwrap()];
+                        let pi = class_to_idx[&pred.predicted_class];
+                        confusion[ti][pi] += 1;
+                    }
+                }
+                if eval_folds == 0 {
+                    warnings.push(
+                        "Insufficient cross-slide multi-class training samples after per-slide spatial gap exclusion."
+                            .to_string(),
+                    );
+                }
+                summarize_confusion(
+                    &classes,
+                    &confusion,
+                    format!("spatial_block_gap({gap_px:.0}px)"),
+                    total_tr,
+                    total_gap,
+                    total_va,
+                    total_folds,
+                    eval_folds,
+                    skip_folds,
+                    warnings,
+                )
+            }
         }
     };
 

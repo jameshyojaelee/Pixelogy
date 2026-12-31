@@ -324,7 +324,7 @@ describe('@pixelogy/cli init-agent and 6-host non-destructive install-agent', ()
     );
     expect(badScope.exitCode).toBe(EXIT_CODES.USAGE_OR_SCHEMA);
 
-    // 3. Symlinked config target is refused by default under --scope user (P0-PX-1 / P0-XS-1), leaving external target untouched
+    // 3. Symlinked config target is refused by default under --scope user, leaving external target untouched
     const realTarget = path.join(proj, 'real-claude.json');
     fs.writeFileSync(realTarget, JSON.stringify({ mcpServers: {} }, null, 2));
     const symlinkPath = path.join(home, '.claude.json');

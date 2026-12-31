@@ -103,9 +103,20 @@ pub fn check_wasm_buffer_budget(
     Ok(())
 }
 
-/// Inspect PNG/TIFF header dimensions before decoding so oversized inputs fail cleanly
-/// with a structured error rather than triggering a WASM `unreachable` OOM trap.
+/// Inspect image container header dimensions before decoding so oversized inputs fail cleanly
+/// with a structured `WASM_MEMORY_LIMIT_EXCEEDED` error rather than triggering a WASM `unreachable` OOM trap.
 pub fn preflight_decode_bytes_budget(bytes: &[u8]) -> Result<(), String> {
+    preflight_decode_bytes_budget_with_hint(bytes, None)
+}
+
+/// Format-aware preflight memory budget inspector covering PNG (including indexed palette
+/// expansion), JPEG SOF headers, BMP DIB/CORE headers, single- & multi-frame GIF streams,
+/// NIfTI-1/2 (`.nii` & `.nii.gz`), multi-page Classic TIFF / BigTIFF / OME-TIFF / ImageJ
+/// contiguous stacks, and structural WSI pyramid level selection for `.svs` & `.ndpi`.
+pub fn preflight_decode_bytes_budget_with_hint(
+    bytes: &[u8],
+    filename_hint: Option<&str>,
+) -> Result<(), String> {
     // 1. PNG IHDR header: signature (8) + length (4) + "IHDR" (4) + width (4) + height (4) + depth (1) + color_type (1)
     if bytes.len() >= 26
         && bytes[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
@@ -113,33 +124,926 @@ pub fn preflight_decode_bytes_budget(bytes: &[u8]) -> Result<(), String> {
     {
         let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
         let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
-        let bit_depth = bytes[24];
-        let color_type = bytes[25];
-        let spp = match color_type {
-            0 | 3 => 1usize,
-            2 => 3usize,
-            4 => 2usize,
-            6 => 4usize,
-            _ => 3usize,
-        };
-        let bps = if bit_depth > 8 { 2usize } else { 1usize };
-        return check_wasm_buffer_budget(width, height, spp, bps);
+        if width > 0 && height > 0 {
+            let bit_depth = bytes[24];
+            let color_type = bytes[25];
+            // Note: ColorType::Indexed (3) expands palette indices to 3-channel RGB (plus separate display alpha if tRNS).
+            let spp = match color_type {
+                0 => 1usize,
+                4 => 2usize,
+                2 | 3 => 3usize,
+                6 => 4usize,
+                _ => 3usize,
+            };
+            let bps = if bit_depth > 8 { 2usize } else { 1usize };
+            return check_wasm_buffer_budget(width, height, spp, bps);
+        }
+        return Ok(());
     }
 
-    // 2. Classic TIFF / BigTIFF IFD0 header inspection
-    if let Ok(info) = pixelogy_codecs::tiff_io::inspect_tiff_ifd0(bytes) {
-        let is_svs = info
-            .image_description
-            .as_deref()
-            .is_some_and(|d| d.contains("Aperio Image Library"));
-        if !is_svs {
-            let bps = usize::from(info.bits_per_sample).max(8).div_ceil(8);
-            return check_wasm_buffer_budget(
-                info.width as usize,
-                info.height as usize,
-                usize::from(info.samples_per_pixel.max(1)),
-                bps,
-            );
+    // 2. JPEG SOF0..SOF15 header inspection (excluding DHT 0xC4, JPG 0xC8, DAC 0xCC)
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return preflight_jpeg_budget(bytes);
+    }
+
+    // 3. BMP BITMAPCOREHEADER (12-byte) & BITMAPINFOHEADER+ (>=40-byte) inspection
+    if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
+        return preflight_bmp_budget(bytes);
+    }
+
+    // 4. GIF87a / GIF89a logical screen & multi-frame image descriptor inspection
+    if bytes.len() >= 13 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return preflight_gif_budget(bytes);
+    }
+
+    // 5. NIfTI-1 (348-byte) & NIfTI-2 (540-byte) raw `.nii` and gzipped `.nii.gz`
+    if pixelogy_codecs::medical::is_nifti_raw_magic(bytes) {
+        return preflight_nifti_header_budget(bytes);
+    }
+    if bytes.len() >= 18
+        && bytes[0] == 0x1F
+        && bytes[1] == 0x8B
+        && pixelogy_codecs::medical::is_nifti_magic(bytes)
+    {
+        if let Some(hdr) = inflate_gzip_prefix(bytes, 544) {
+            if pixelogy_codecs::medical::is_nifti_raw_magic(&hdr) {
+                preflight_nifti_header_budget(&hdr)?;
+            }
+        }
+        let isize_off = bytes.len() - 4;
+        let gz_isize = u32::from_le_bytes([
+            bytes[isize_off],
+            bytes[isize_off + 1],
+            bytes[isize_off + 2],
+            bytes[isize_off + 3],
+        ]) as u64;
+        if gz_isize > MAX_WASM_DECODED_BYTES + 65_536 {
+            let mib = (gz_isize as f64) / (1024.0 * 1024.0);
+            return Err(format!(
+                "WASM_MEMORY_LIMIT_EXCEEDED: gzipped NIfTI stream (~{mib:.1} MiB uncompressed) exceeds WebAssembly safe ceiling ({} MiB). Use native Desktop or pixelogy-hpc.",
+                MAX_WASM_DECODED_BYTES / (1024 * 1024)
+            ));
+        }
+        return Ok(());
+    }
+
+    // 6. Classic TIFF / BigTIFF / OME-TIFF / ImageJ TIFF / SVS / NDPI multi-IFD inspection
+    if bytes.len() >= 8 && (&bytes[0..2] == b"II" || &bytes[0..2] == b"MM") {
+        let ver = if &bytes[0..2] == b"II" {
+            u16::from_le_bytes([bytes[2], bytes[3]])
+        } else {
+            u16::from_be_bytes([bytes[2], bytes[3]])
+        };
+        if ver == 42 || ver == 43 {
+            return preflight_tiff_family_budget(bytes, filename_hint);
+        }
+    }
+
+    Ok(())
+}
+
+fn preflight_jpeg_budget(bytes: &[u8]) -> Result<(), String> {
+    let mut pos = 2usize;
+    while pos < bytes.len() {
+        if bytes[pos] != 0xFF {
+            pos += 1;
+            continue;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if marker == 0x00 || marker == 0x01 || marker == 0xD8 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            break;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && seg_len >= 8 {
+            let precision = bytes[pos + 2];
+            let height = u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]) as usize;
+            let width = u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]) as usize;
+            let components = bytes[pos + 7] as usize;
+            if width > 0 && height > 0 {
+                // `decode_jpeg` outputs 1-channel grayscale or 3-channel RGB.
+                let spp = if components <= 1 { 1usize } else { 3usize };
+                let bps = if precision > 8 { 2usize } else { 1usize };
+                return check_wasm_buffer_budget(width, height, spp, bps);
+            }
+            return Ok(());
+        }
+        pos += seg_len;
+    }
+    Ok(())
+}
+
+fn preflight_bmp_budget(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 26 {
+        return Ok(());
+    }
+    let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    let (width, height, bpp) = if dib_size == 12 {
+        let w = u16::from_le_bytes([bytes[18], bytes[19]]) as usize;
+        let h = u16::from_le_bytes([bytes[20], bytes[21]]) as usize;
+        let b = u16::from_le_bytes([bytes[24], bytes[25]]);
+        (w, h, b)
+    } else if dib_size >= 40 && bytes.len() >= 30 {
+        let raw_w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+        let raw_h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+        let b = u16::from_le_bytes([bytes[28], bytes[29]]);
+        if raw_w <= 0 || raw_h == 0 {
+            return Ok(());
+        }
+        (raw_w as usize, raw_h.unsigned_abs() as usize, b)
+    } else {
+        return Ok(());
+    };
+    if width > 0 && height > 0 {
+        let spp = if bpp >= 16 { 3usize } else { 1usize };
+        check_wasm_buffer_budget(width, height, spp, 1)?;
+    }
+    Ok(())
+}
+
+fn preflight_gif_budget(bytes: &[u8]) -> Result<(), String> {
+    let width = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+    let height = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    // `decode_gif` allocates a full `width * height * 4` RGBA compositing canvas.
+    check_wasm_buffer_budget(width, height, 4, 1)?;
+
+    let packed = bytes[10];
+    let mut pos = 13usize;
+    let mut gct_is_gray = true;
+    if (packed & 0x80) != 0 {
+        let gct_entries = 1usize << ((packed & 0x07) + 1);
+        let gct_bytes = gct_entries.saturating_mul(3);
+        if pos + gct_bytes > bytes.len() {
+            return Ok(());
+        }
+        for rgb in bytes[pos..pos + gct_bytes].chunks_exact(3) {
+            if rgb[0] != rgb[1] || rgb[1] != rgb[2] {
+                gct_is_gray = false;
+                break;
+            }
+        }
+        pos += gct_bytes;
+    } else {
+        gct_is_gray = false;
+    }
+
+    let mut total_plane_bytes = 0u64;
+    let mut frame_count = 0usize;
+    while pos < bytes.len() {
+        let introducer = bytes[pos];
+        pos += 1;
+        match introducer {
+            0x3B => break,
+            0x21 => {
+                if pos >= bytes.len() {
+                    break;
+                }
+                pos += 1; // extension label
+                while pos < bytes.len() {
+                    let sub_len = bytes[pos] as usize;
+                    pos += 1;
+                    if sub_len == 0 {
+                        break;
+                    }
+                    pos = pos.saturating_add(sub_len);
+                }
+            }
+            0x2C => {
+                if pos + 9 > bytes.len() {
+                    break;
+                }
+                let flags = bytes[pos + 8];
+                pos += 9;
+                let mut frame_gray = gct_is_gray;
+                if (flags & 0x80) != 0 {
+                    let lct_entries = 1usize << ((flags & 0x07) + 1);
+                    let lct_bytes = lct_entries.saturating_mul(3);
+                    if pos + lct_bytes > bytes.len() {
+                        break;
+                    }
+                    frame_gray = true;
+                    for rgb in bytes[pos..pos + lct_bytes].chunks_exact(3) {
+                        if rgb[0] != rgb[1] || rgb[1] != rgb[2] {
+                            frame_gray = false;
+                            break;
+                        }
+                    }
+                    pos += lct_bytes;
+                }
+                frame_count += 1;
+                let spp = if frame_gray { 1u64 } else { 3u64 };
+                let frame_bytes = (width as u64)
+                    .saturating_mul(height as u64)
+                    .saturating_mul(spp);
+                total_plane_bytes = total_plane_bytes.saturating_add(frame_bytes);
+                if total_plane_bytes > MAX_WASM_DECODED_BYTES {
+                    let mib = (total_plane_bytes as f64) / (1024.0 * 1024.0);
+                    return Err(format!(
+                        "WASM_MEMORY_LIMIT_EXCEEDED: multi-frame GIF {width}x{height} ({frame_count}+ frames, ~{mib:.1} MiB raw) exceeds WebAssembly safe ceiling ({} MiB). Use native Desktop or pixelogy-hpc.",
+                        MAX_WASM_DECODED_BYTES / (1024 * 1024)
+                    ));
+                }
+                if pos >= bytes.len() {
+                    break;
+                }
+                pos += 1; // LZW minimum code size
+                while pos < bytes.len() {
+                    let sub_len = bytes[pos] as usize;
+                    pos += 1;
+                    if sub_len == 0 {
+                        break;
+                    }
+                    pos = pos.saturating_add(sub_len);
+                }
+            }
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
+fn read_nifti_i16(bytes: &[u8], off: usize, be: bool) -> Option<i16> {
+    let s = bytes.get(off..off + 2)?;
+    Some(if be {
+        i16::from_be_bytes([s[0], s[1]])
+    } else {
+        i16::from_le_bytes([s[0], s[1]])
+    })
+}
+
+fn read_nifti_i64(bytes: &[u8], off: usize, be: bool) -> Option<i64> {
+    let s = bytes.get(off..off + 8)?;
+    Some(if be {
+        i64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+    } else {
+        i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+    })
+}
+
+fn read_nifti_f32(bytes: &[u8], off: usize, be: bool) -> Option<f32> {
+    let s = bytes.get(off..off + 4)?;
+    Some(if be {
+        f32::from_be_bytes([s[0], s[1], s[2], s[3]])
+    } else {
+        f32::from_le_bytes([s[0], s[1], s[2], s[3]])
+    })
+}
+
+fn read_nifti_f64(bytes: &[u8], off: usize, be: bool) -> Option<f64> {
+    let s = bytes.get(off..off + 8)?;
+    Some(if be {
+        f64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+    } else {
+        f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+    })
+}
+
+fn preflight_nifti_header_budget(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 348 {
+        return Ok(());
+    }
+    let sz_le = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let sz_be = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let (dim, datatype, scl_slope, scl_inter) = if sz_le == 348 || sz_be == 348 {
+        let be = sz_be == 348;
+        let mut d = [0i64; 8];
+        for (i, slot) in d.iter_mut().enumerate() {
+            let Some(v) = read_nifti_i16(bytes, 40 + i * 2, be) else {
+                return Ok(());
+            };
+            *slot = i64::from(v);
+        }
+        let Some(dt) = read_nifti_i16(bytes, 70, be) else {
+            return Ok(());
+        };
+        let slope = f64::from(read_nifti_f32(bytes, 112, be).unwrap_or(0.0));
+        let inter = f64::from(read_nifti_f32(bytes, 116, be).unwrap_or(0.0));
+        (d, dt, slope, inter)
+    } else if (sz_le == 540 || sz_be == 540) && bytes.len() >= 540 {
+        let be = sz_be == 540;
+        let Some(dt) = read_nifti_i16(bytes, 12, be) else {
+            return Ok(());
+        };
+        let mut d = [0i64; 8];
+        for (i, slot) in d.iter_mut().enumerate() {
+            let Some(v) = read_nifti_i64(bytes, 16 + i * 8, be) else {
+                return Ok(());
+            };
+            *slot = v;
+        }
+        let slope = read_nifti_f64(bytes, 176, be).unwrap_or(0.0);
+        let inter = read_nifti_f64(bytes, 184, be).unwrap_or(0.0);
+        (d, dt, slope, inter)
+    } else {
+        return Ok(());
+    };
+
+    let ndim = dim[0];
+    if !(2..=7).contains(&ndim) || dim[1] <= 0 || dim[2] <= 0 {
+        return Ok(());
+    }
+    let map_overflow = |_: std::num::TryFromIntError| {
+        "WASM_MEMORY_LIMIT_EXCEEDED: NIfTI dimension overflows WebAssembly usize".to_string()
+    };
+    let dim_x = usize::try_from(dim[1]).map_err(map_overflow)?;
+    let dim_y = usize::try_from(dim[2]).map_err(map_overflow)?;
+    let dim_z = if ndim >= 3 && dim[3] > 0 {
+        usize::try_from(dim[3]).map_err(map_overflow)?
+    } else {
+        1
+    };
+    let dim_t = if ndim >= 4 && dim[4] > 0 {
+        usize::try_from(dim[4]).map_err(map_overflow)?
+    } else {
+        1
+    };
+    let dim_c = if ndim >= 5 && dim[5] > 0 {
+        usize::try_from(dim[5]).map_err(map_overflow)?
+    } else {
+        1
+    };
+
+    let apply_scaling = datatype != 128
+        && scl_slope.is_finite()
+        && scl_inter.is_finite()
+        && scl_slope != 0.0
+        && ((scl_slope - 1.0).abs() > 1e-12 || scl_inter.abs() > 1e-12);
+    let (spp, out_bps): (usize, usize) = match datatype {
+        128 => (3, 1),                             // RGB24
+        2 if !apply_scaling => (1, 1),             // UINT8
+        256 | 4 | 512 if !apply_scaling => (1, 2), // INT8 (-> I16), INT16, UINT16
+        _ => (1, 4), // INT32, UINT32, FLOAT32, FLOAT64, or scaled -> F32
+    };
+
+    check_wasm_buffer_budget(dim_x, dim_y, spp, out_bps)?;
+    let total_planes = (dim_z as u64)
+        .checked_mul(dim_t as u64)
+        .and_then(|v| v.checked_mul(dim_c as u64))
+        .ok_or_else(|| "WASM_MEMORY_LIMIT_EXCEEDED: NIfTI plane count overflows u64".to_string())?;
+    let total_bytes = (dim_x as u64)
+        .checked_mul(dim_y as u64)
+        .and_then(|v| v.checked_mul(total_planes))
+        .and_then(|v| v.checked_mul(spp as u64))
+        .and_then(|v| v.checked_mul(out_bps as u64))
+        .ok_or_else(|| {
+            "WASM_MEMORY_LIMIT_EXCEEDED: NIfTI volume byte size overflows u64".to_string()
+        })?;
+    if total_bytes > MAX_WASM_DECODED_BYTES {
+        let mib = (total_bytes as f64) / (1024.0 * 1024.0);
+        return Err(format!(
+            "WASM_MEMORY_LIMIT_EXCEEDED: NIfTI volume {dim_x}x{dim_y}x{total_planes} (~{mib:.1} MiB decoded) exceeds WebAssembly safe ceiling ({} MiB). Use native Desktop or pixelogy-hpc.",
+            MAX_WASM_DECODED_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+
+/// Pure-Rust RFC 1952 / RFC 1951 prefix inflater that extracts up to `max_out` uncompressed bytes
+/// from a gzip stream (used to inspect `.nii.gz` NIfTI-1/2 headers before full decompression).
+fn inflate_gzip_prefix(gz: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    if gz.len() < 18 || gz[0] != 0x1F || gz[1] != 0x8B || gz[2] != 8 {
+        return None;
+    }
+    let flg = gz[3];
+    if (flg & 0xE0) != 0 {
+        return None;
+    }
+    let mut pos = 10usize;
+    if (flg & 0x04) != 0 {
+        let xlen = u16::from_le_bytes([*gz.get(pos)?, *gz.get(pos + 1)?]) as usize;
+        pos = pos.checked_add(2)?.checked_add(xlen)?;
+    }
+    if (flg & 0x08) != 0 {
+        while *gz.get(pos)? != 0 {
+            pos += 1;
+        }
+        pos += 1;
+    }
+    if (flg & 0x10) != 0 {
+        while *gz.get(pos)? != 0 {
+            pos += 1;
+        }
+        pos += 1;
+    }
+    if (flg & 0x02) != 0 {
+        pos = pos.checked_add(2)?;
+    }
+    let deflate = gz.get(pos..gz.len().saturating_sub(8))?;
+    inflate_raw_deflate_prefix(deflate, max_out)
+}
+
+struct DeflateBitReader<'a> {
+    data: &'a [u8],
+    byte_pos: usize,
+    bit_buf: u64,
+    bit_cnt: u32,
+}
+
+impl<'a> DeflateBitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            byte_pos: 0,
+            bit_buf: 0,
+            bit_cnt: 0,
+        }
+    }
+
+    fn ensure(&mut self, n: u32) -> bool {
+        while self.bit_cnt < n {
+            let Some(&b) = self.data.get(self.byte_pos) else {
+                return false;
+            };
+            self.byte_pos += 1;
+            self.bit_buf |= u64::from(b) << self.bit_cnt;
+            self.bit_cnt += 8;
+        }
+        true
+    }
+
+    fn read_bits(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        if !self.ensure(n) {
+            return None;
+        }
+        let val = (self.bit_buf & ((1u64 << n) - 1)) as u32;
+        self.bit_buf >>= n;
+        self.bit_cnt -= n;
+        Some(val)
+    }
+
+    fn align_byte(&mut self) {
+        let drop = self.bit_cnt & 7;
+        self.bit_buf >>= drop;
+        self.bit_cnt -= drop;
+    }
+}
+
+struct HuffTable {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl HuffTable {
+    fn build(lengths: &[u8]) -> Option<Self> {
+        let mut counts = [0u16; 16];
+        for &len in lengths {
+            if len as usize >= 16 {
+                return None;
+            }
+            if len > 0 {
+                counts[len as usize] = counts[len as usize].checked_add(1)?;
+            }
+        }
+        let mut offsets = [0u16; 16];
+        let mut total = 0u16;
+        for bits in 1..16 {
+            offsets[bits] = total;
+            total = total.checked_add(counts[bits])?;
+        }
+        let mut symbols = vec![0u16; usize::from(total)];
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                let idx = usize::from(offsets[len as usize]);
+                offsets[len as usize] += 1;
+                symbols[idx] = u16::try_from(sym).ok()?;
+            }
+        }
+        Some(Self { counts, symbols })
+    }
+
+    fn decode(&self, br: &mut DeflateBitReader<'_>) -> Option<u16> {
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0i32;
+        for bits in 1..16 {
+            let bit = br.read_bits(1)? as i32;
+            code = (code << 1) | bit;
+            let count = i32::from(self.counts[bits]);
+            if code - count < first {
+                let sym_idx = usize::try_from(index + (code - first)).ok()?;
+                return self.symbols.get(sym_idx).copied();
+            }
+            index += count;
+            first = (first + count) << 1;
+        }
+        None
+    }
+}
+
+fn inflate_raw_deflate_prefix(deflate: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    const LEN_BASE: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+    const CL_ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+
+    let mut br = DeflateBitReader::new(deflate);
+    // Keep a sliding window large enough for 32 KiB back-references plus `max_out`.
+    let mut out = Vec::with_capacity(max_out.min(4096));
+    loop {
+        if out.len() >= max_out {
+            out.truncate(max_out);
+            return Some(out);
+        }
+        let bfinal = br.read_bits(1)?;
+        let btype = br.read_bits(2)?;
+        match btype {
+            0 => {
+                br.align_byte();
+                let len = br.read_bits(16)? as usize;
+                let nlen = br.read_bits(16)? as usize;
+                if (len ^ 0xFFFF) != nlen {
+                    return None;
+                }
+                for _ in 0..len {
+                    let b = br.read_bits(8)? as u8;
+                    out.push(b);
+                    if out.len() >= max_out {
+                        return Some(out);
+                    }
+                }
+            }
+            1 | 2 => {
+                let (lit_table, dist_table) = if btype == 1 {
+                    let mut lit_lens = [0u8; 288];
+                    lit_lens[0..144].fill(8);
+                    lit_lens[144..256].fill(9);
+                    lit_lens[256..280].fill(7);
+                    lit_lens[280..288].fill(8);
+                    let dist_lens = [5u8; 32];
+                    (HuffTable::build(&lit_lens)?, HuffTable::build(&dist_lens)?)
+                } else {
+                    let hlit = (br.read_bits(5)? as usize) + 257;
+                    let hdist = (br.read_bits(5)? as usize) + 1;
+                    let hclen = (br.read_bits(4)? as usize) + 4;
+                    if hlit > 286 || hdist > 30 {
+                        return None;
+                    }
+                    let mut cl_lens = [0u8; 19];
+                    for &ord in CL_ORDER.iter().take(hclen) {
+                        cl_lens[ord] = br.read_bits(3)? as u8;
+                    }
+                    let cl_table = HuffTable::build(&cl_lens)?;
+                    let total_codes = hlit + hdist;
+                    let mut code_lens = Vec::with_capacity(total_codes);
+                    while code_lens.len() < total_codes {
+                        let sym = cl_table.decode(&mut br)?;
+                        match sym {
+                            0..=15 => code_lens.push(sym as u8),
+                            16 => {
+                                let prev = *code_lens.last()?;
+                                let rep = ((br.read_bits(2)? as usize) + 3)
+                                    .min(total_codes - code_lens.len());
+                                code_lens.resize(code_lens.len() + rep, prev);
+                            }
+                            17 => {
+                                let rep = ((br.read_bits(3)? as usize) + 3)
+                                    .min(total_codes - code_lens.len());
+                                code_lens.resize(code_lens.len() + rep, 0);
+                            }
+                            18 => {
+                                let rep = ((br.read_bits(7)? as usize) + 11)
+                                    .min(total_codes - code_lens.len());
+                                code_lens.resize(code_lens.len() + rep, 0);
+                            }
+                            _ => return None,
+                        }
+                    }
+                    (
+                        HuffTable::build(&code_lens[..hlit])?,
+                        HuffTable::build(&code_lens[hlit..])?,
+                    )
+                };
+
+                loop {
+                    let sym = lit_table.decode(&mut br)?;
+                    if sym < 256 {
+                        out.push(sym as u8);
+                        if out.len() >= max_out {
+                            return Some(out);
+                        }
+                    } else if sym == 256 {
+                        break;
+                    } else {
+                        let l_idx = usize::from(sym - 257);
+                        if l_idx >= LEN_BASE.len() {
+                            return None;
+                        }
+                        let length = LEN_BASE[l_idx] + (br.read_bits(LEN_EXTRA[l_idx])? as usize);
+                        let d_sym = usize::from(dist_table.decode(&mut br)?);
+                        if d_sym >= DIST_BASE.len() {
+                            return None;
+                        }
+                        let dist = DIST_BASE[d_sym] + (br.read_bits(DIST_EXTRA[d_sym])? as usize);
+                        if dist == 0 || dist > out.len() {
+                            return None;
+                        }
+                        for _ in 0..length {
+                            let b = out[out.len() - dist];
+                            out.push(b);
+                            if out.len() >= max_out {
+                                return Some(out);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => return None,
+        }
+        if bfinal == 1 {
+            break;
+        }
+    }
+    Some(out)
+}
+
+fn is_wsi_structural_pyramid_ifd(
+    bytes: &[u8],
+    base: &pixelogy_codecs::tiff_io::TiffIfd,
+    ifd: &pixelogy_codecs::tiff_io::TiffIfd,
+    idx: usize,
+    is_ndpi: bool,
+) -> bool {
+    let desc_lower = ifd
+        .tag_ascii(bytes, pixelogy_codecs::tiff_io::TAG_IMAGE_DESCRIPTION)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if desc_lower.contains("label")
+        || desc_lower.contains("macro")
+        || desc_lower.contains("overview")
+        || desc_lower.contains("thumbnail")
+        || (is_ndpi && desc_lower.contains("map"))
+    {
+        return false;
+    }
+    if is_ndpi {
+        if let Some(lens) = ifd.tag_f64(bytes, pixelogy_codecs::tiff_io::TAG_NDPI_SOURCE_LENS) {
+            if lens <= 0.0 {
+                return false;
+            }
+        }
+    }
+    if idx == 1 && !ifd.is_tiled() {
+        return false;
+    }
+    if ifd.width == 0 || ifd.height == 0 || ifd.width >= base.width || ifd.height >= base.height {
+        return false;
+    }
+    if (base.width > 512 || base.height > 512) && !ifd.is_tiled() {
+        return false;
+    }
+    let expected_w_from_y =
+        f64::from(base.width) * (f64::from(ifd.height) / f64::from(base.height));
+    let expected_h_from_x = f64::from(base.height) * (f64::from(ifd.width) / f64::from(base.width));
+    if !expected_w_from_y.is_finite() || !expected_h_from_x.is_finite() {
+        return false;
+    }
+    let w_ok =
+        (f64::from(ifd.width) - expected_w_from_y).abs() <= (expected_w_from_y * 0.05).max(1.5);
+    let h_ok =
+        (f64::from(ifd.height) - expected_h_from_x).abs() <= (expected_h_from_x * 0.05).max(1.5);
+    w_ok && h_ok
+}
+
+fn ifd_sample_bytes(
+    ifd: &pixelogy_codecs::tiff_io::TiffIfd,
+    format: pixelogy_codecs::DetectedFormat,
+) -> usize {
+    if format == pixelogy_codecs::DetectedFormat::CytivaGel {
+        return 4; // MD square-root compressed 16-bit decodes to f32
+    }
+    let bps = usize::from(ifd.primary_bits_per_sample())
+        .max(8)
+        .div_ceil(8);
+    if ifd.is_signed_8bit() {
+        bps.max(2)
+    } else {
+        bps
+    }
+}
+
+fn parse_imagej_kv_usize(desc: &str, key: &str) -> Option<usize> {
+    for line in desc.lines() {
+        if let Some((k, v)) = line.trim().split_once('=') {
+            if k.trim() == key {
+                return v.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    None
+}
+
+fn preflight_tiff_family_budget(bytes: &[u8], filename_hint: Option<&str>) -> Result<(), String> {
+    let Ok(doc) = pixelogy_codecs::tiff_io::TiffDocument::parse(bytes) else {
+        return Ok(());
+    };
+    if doc.ifds.is_empty() {
+        return Ok(());
+    }
+    let sniff = sniff_format(bytes, filename_hint);
+
+    // Whole-slide Aperio SVS & Hamamatsu NDPI select the highest-resolution structural pyramid
+    // IFD that fits within `MAX_DECODED_IMAGE_BYTES` (512 MiB). Validate that exact chosen IFD
+    // against the WASM budget so fake single-IFD `"Aperio Image Library"` files cannot bypass it.
+    if matches!(
+        sniff.format,
+        pixelogy_codecs::DetectedFormat::AperioSvs | pixelogy_codecs::DetectedFormat::HamamatsuNdpi
+    ) {
+        let is_ndpi = sniff.format == pixelogy_codecs::DetectedFormat::HamamatsuNdpi;
+        let base = &doc.ifds[0];
+        let mut candidates: Vec<(usize, usize, u64)> = vec![(
+            0usize,
+            0usize,
+            u64::from(base.width).saturating_mul(u64::from(base.height)),
+        )];
+        let mut level_counter = 1usize;
+        for (idx, ifd) in doc.ifds.iter().enumerate().skip(1) {
+            if is_wsi_structural_pyramid_ifd(bytes, base, ifd, idx, is_ndpi) {
+                let area = u64::from(ifd.width).saturating_mul(u64::from(ifd.height));
+                candidates.push((level_counter, idx, area));
+                level_counter += 1;
+            }
+        }
+        candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+        let selected = candidates.iter().find(|&&(_, ifd_idx, _)| {
+            doc.ifds
+                .get(ifd_idx)
+                .and_then(pixelogy_codecs::tiff_io::estimate_ifd_decoded_bytes)
+                .is_some_and(|b| b <= pixelogy_codecs::tiff_io::MAX_DECODED_IMAGE_BYTES)
+        });
+        let Some(&(_, chosen_ifd_idx, _)) = selected else {
+            return Err(format!(
+                "WASM_MEMORY_LIMIT_EXCEEDED: WSI slide {}x{} has no pyramid tier within WebAssembly safe ceiling ({} MiB). Use native Desktop, pixelogy-hpc, or tiled pyramid streaming.",
+                base.width,
+                base.height,
+                MAX_WASM_DECODED_BYTES / (1024 * 1024)
+            ));
+        };
+        let chosen = &doc.ifds[chosen_ifd_idx];
+        let bps = ifd_sample_bytes(chosen, sniff.format);
+        return check_wasm_buffer_budget(
+            chosen.width as usize,
+            chosen.height as usize,
+            usize::from(chosen.samples_per_pixel.max(1)),
+            bps,
+        );
+    }
+
+    // OME-XML logical dimension & total hyperstack volume budget check
+    let ifd0 = &doc.ifds[0];
+    if let Some(desc0) = ifd0.tag_ascii(bytes, pixelogy_codecs::tiff_io::TAG_IMAGE_DESCRIPTION) {
+        if (desc0.contains("<OME") || sniff.format == pixelogy_codecs::DetectedFormat::OmeTiff)
+            && desc0.contains("Pixels")
+        {
+            if let Ok(ome) = pixelogy_codecs::ome::parse_ome_xml(&desc0) {
+                if ome.size_x > 0 && ome.size_y > 0 {
+                    let ome_bps = match ome.pixel_type {
+                        Some(pixelogy_codecs::PixelType::U8) => 1usize,
+                        Some(
+                            pixelogy_codecs::PixelType::U12
+                            | pixelogy_codecs::PixelType::U16
+                            | pixelogy_codecs::PixelType::I16,
+                        ) => 2usize,
+                        Some(
+                            pixelogy_codecs::PixelType::F16
+                            | pixelogy_codecs::PixelType::F32
+                            | pixelogy_codecs::PixelType::F64,
+                        ) => 4usize,
+                        None => ifd_sample_bytes(ifd0, sniff.format),
+                    };
+                    check_wasm_buffer_budget(ome.size_x as usize, ome.size_y as usize, 1, ome_bps)?;
+                    let total_planes = (ome.size_z.max(1) as u64)
+                        .checked_mul(ome.size_c.max(1) as u64)
+                        .and_then(|v| v.checked_mul(ome.size_t.max(1) as u64))
+                        .ok_or_else(|| {
+                            "WASM_MEMORY_LIMIT_EXCEEDED: OME-TIFF plane count overflows u64"
+                                .to_string()
+                        })?;
+                    let total_ome_bytes = (ome.size_x as u64)
+                        .checked_mul(ome.size_y as u64)
+                        .and_then(|v| v.checked_mul(total_planes))
+                        .and_then(|v| v.checked_mul(ome_bps as u64))
+                        .ok_or_else(|| {
+                            "WASM_MEMORY_LIMIT_EXCEEDED: OME-TIFF total byte size overflows u64"
+                                .to_string()
+                        })?;
+                    if total_ome_bytes > MAX_WASM_DECODED_BYTES {
+                        let mib = (total_ome_bytes as f64) / (1024.0 * 1024.0);
+                        return Err(format!(
+                            "WASM_MEMORY_LIMIT_EXCEEDED: OME-TIFF hyperstack {}x{} ({total_planes} planes, ~{mib:.1} MiB raw) exceeds WebAssembly safe ceiling ({} MiB). Use native Desktop or pixelogy-hpc.",
+                            ome.size_x,
+                            ome.size_y,
+                            MAX_WASM_DECODED_BYTES / (1024 * 1024)
+                        ));
+                    }
+                }
+            }
+        }
+
+        // ImageJ single-IFD contiguous raw stack check (`ImageJ=...\nimages=N`)
+        if doc.ifds.len() == 1
+            && (desc0.starts_with("ImageJ=")
+                || sniff.format == pixelogy_codecs::DetectedFormat::ImageJTiff)
+        {
+            let ij_images = parse_imagej_kv_usize(&desc0, "images").unwrap_or_else(|| {
+                let c = parse_imagej_kv_usize(&desc0, "channels").unwrap_or(1);
+                let z = parse_imagej_kv_usize(&desc0, "slices").unwrap_or(1);
+                let t = parse_imagej_kv_usize(&desc0, "frames").unwrap_or(1);
+                c.saturating_mul(z).saturating_mul(t)
+            });
+            if ij_images > 1 {
+                let bps = ifd_sample_bytes(ifd0, sniff.format);
+                let spp = usize::from(ifd0.samples_per_pixel.max(1));
+                check_wasm_buffer_budget(ifd0.width as usize, ifd0.height as usize, spp, bps)?;
+                let stack_bytes = (ifd0.width as u64)
+                    .checked_mul(ifd0.height as u64)
+                    .and_then(|v| v.checked_mul(spp as u64))
+                    .and_then(|v| v.checked_mul(bps as u64))
+                    .and_then(|v| v.checked_mul(ij_images as u64))
+                    .ok_or_else(|| {
+                        "WASM_MEMORY_LIMIT_EXCEEDED: ImageJ stack byte size overflows u64"
+                            .to_string()
+                    })?;
+                if stack_bytes > MAX_WASM_DECODED_BYTES {
+                    let mib = (stack_bytes as f64) / (1024.0 * 1024.0);
+                    return Err(format!(
+                        "WASM_MEMORY_LIMIT_EXCEEDED: ImageJ stack {}x{}x{ij_images} (~{mib:.1} MiB raw) exceeds WebAssembly safe ceiling ({} MiB). Use native Desktop or pixelogy-hpc.",
+                        ifd0.width,
+                        ifd0.height,
+                        MAX_WASM_DECODED_BYTES / (1024 * 1024)
+                    ));
+                }
+            }
+        }
+    }
+
+    // Per-IFD and cumulative multi-page TIFF / BigTIFF decoded byte ceiling
+    let has_full_res = doc.ifds.iter().any(|i| (i.new_subfile_type & 1) == 0);
+    let mut cumulative_bytes = 0u64;
+    let mut active_ifd_count = 0usize;
+    for ifd in &doc.ifds {
+        if has_full_res && (ifd.new_subfile_type & 1) != 0 {
+            continue;
+        }
+        let spp = usize::from(ifd.samples_per_pixel.max(1));
+        let bps = ifd_sample_bytes(ifd, sniff.format);
+        check_wasm_buffer_budget(ifd.width as usize, ifd.height as usize, spp, bps)?;
+        let plane_bytes = (ifd.width as u64)
+            .checked_mul(ifd.height as u64)
+            .and_then(|v| v.checked_mul(spp as u64))
+            .and_then(|v| v.checked_mul(bps as u64))
+            .ok_or_else(|| {
+                "WASM_MEMORY_LIMIT_EXCEEDED: TIFF IFD byte size overflows u64".to_string()
+            })?;
+        cumulative_bytes = cumulative_bytes.checked_add(plane_bytes).ok_or_else(|| {
+            "WASM_MEMORY_LIMIT_EXCEEDED: multi-page TIFF byte size overflows u64".to_string()
+        })?;
+        active_ifd_count += 1;
+        if cumulative_bytes > MAX_WASM_DECODED_BYTES {
+            let mib = (cumulative_bytes as f64) / (1024.0 * 1024.0);
+            return Err(format!(
+                "WASM_MEMORY_LIMIT_EXCEEDED: multi-page TIFF ({active_ifd_count}+ pages, ~{mib:.1} MiB raw) exceeds WebAssembly safe ceiling ({} MiB). Use native Desktop or pixelogy-hpc.",
+                MAX_WASM_DECODED_BYTES / (1024 * 1024)
+            ));
         }
     }
 
@@ -725,7 +1629,7 @@ pub fn decode_bytes_wasm(
     bytes: &[u8],
     filename_hint: Option<String>,
 ) -> Result<WasmDecodedImage, JsValue> {
-    preflight_decode_bytes_budget(bytes).map_err(to_js_err)?;
+    preflight_decode_bytes_budget_with_hint(bytes, filename_hint.as_deref()).map_err(to_js_err)?;
     let inner = decode_bytes(bytes, filename_hint.as_deref()).map_err(to_js_err)?;
     let provenance = hash_decoded_image(&inner);
     Ok(WasmDecodedImage {
@@ -741,7 +1645,7 @@ pub fn decode_bytes_for_display_wasm(
     bytes: &[u8],
     filename_hint: Option<String>,
 ) -> Result<WasmDecodedImage, JsValue> {
-    preflight_decode_bytes_budget(bytes).map_err(to_js_err)?;
+    preflight_decode_bytes_budget_with_hint(bytes, filename_hint.as_deref()).map_err(to_js_err)?;
     let (inner, png_alpha) =
         decode_bytes_with_png_alpha(bytes, filename_hint.as_deref()).map_err(to_js_err)?;
     let provenance = hash_decoded_image(&inner);
@@ -1647,7 +2551,7 @@ pub fn run_scratch_wound_assay_json(
 }
 
 // ---------------------------------------------------------------------------
-// Wave 1 Track A: Drift, Flat-Field, Spectral Unmixing, Standard Curve,
+// Track A: Drift, Flat-Field, Spectral Unmixing, Standard Curve,
 // Stain Vectors, Magic Wand, Tracking, Skeleton/Sholl, Kinetics/FRET, HCS/Cell-Cycle
 // ---------------------------------------------------------------------------
 
@@ -1996,6 +2900,7 @@ pub fn decode_instanseg_2d_wasm(
     width: usize,
     params_json: &str,
 ) -> Result<String, JsValue> {
+    check_wasm_buffer_budget(width, height, 4, 1).map_err(to_js_err)?;
     let params: InstanSeg2DParams = if params_json.trim().is_empty() {
         InstanSeg2DParams::default()
     } else {
@@ -2021,6 +2926,7 @@ pub fn decode_spotiflow_2d_wasm(
     prob_thresh: f32,
     min_distance_px: usize,
 ) -> Result<String, JsValue> {
+    check_wasm_buffer_budget(width, height, 4, 1).map_err(to_js_err)?;
     let result = decode_spotiflow_2d(
         prob_map,
         flow_s0,
@@ -2042,6 +2948,7 @@ pub fn blend_image_to_image_tiles_wasm(
     full_height: usize,
     full_width: usize,
 ) -> Result<Vec<f32>, JsValue> {
+    check_wasm_buffer_budget(full_width, full_height, 1, 4).map_err(to_js_err)?;
     let tiles: Vec<ImageToImageTile> = serde_json::from_str(tiles_json).map_err(to_js_err)?;
     blend_image_to_image_tiles(&tiles, full_height, full_width).map_err(to_js_err)
 }
@@ -2056,6 +2963,7 @@ pub fn decode_boundary_watershed_2d_wasm(
     fg_thresh: f32,
     min_area_px: usize,
 ) -> Result<String, JsValue> {
+    check_wasm_buffer_budget(width, height, 2, 1).map_err(to_js_err)?;
     let result = decode_boundary_watershed_2d(
         fg_prob,
         boundary_prob,
@@ -2352,6 +3260,144 @@ mod native_tests {
         assert!(
             png_err.contains("WASM_MEMORY_LIMIT_EXCEEDED"),
             "png_err={png_err}"
+        );
+    }
+
+    #[test]
+    fn preflight_blocks_fake_svs_multipage_tiff_ome_jpeg_bmp_gif_and_nifti_bombs() {
+        // 1. Fake SVS: single-IFD TIFF declaring 8000x6000 RGB with "Aperio Image Library" must NOT bypass preflight!
+        let mut fake_svs = Vec::new();
+        let desc = b"Aperio Image Library v12.0.15\n8000x6000|AppMag = 20|MPP = 0.50\0";
+        fake_svs.extend_from_slice(b"II");
+        fake_svs.extend_from_slice(&42u16.to_le_bytes());
+        fake_svs.extend_from_slice(&8u32.to_le_bytes()); // IFD0 at offset 8
+        fake_svs.extend_from_slice(&5u16.to_le_bytes()); // 5 tags
+        let desc_offset = 8u32 + 2 + 5 * 12 + 4;
+        // Tag 256 ImageWidth = 8000
+        fake_svs.extend_from_slice(&256u16.to_le_bytes());
+        fake_svs.extend_from_slice(&4u16.to_le_bytes());
+        fake_svs.extend_from_slice(&1u32.to_le_bytes());
+        fake_svs.extend_from_slice(&8000u32.to_le_bytes());
+        // Tag 257 ImageLength = 6000
+        fake_svs.extend_from_slice(&257u16.to_le_bytes());
+        fake_svs.extend_from_slice(&4u16.to_le_bytes());
+        fake_svs.extend_from_slice(&1u32.to_le_bytes());
+        fake_svs.extend_from_slice(&6000u32.to_le_bytes());
+        // Tag 258 BitsPerSample = 8
+        fake_svs.extend_from_slice(&258u16.to_le_bytes());
+        fake_svs.extend_from_slice(&3u16.to_le_bytes());
+        fake_svs.extend_from_slice(&1u32.to_le_bytes());
+        fake_svs.extend_from_slice(&8u16.to_le_bytes());
+        fake_svs.extend_from_slice(&0u16.to_le_bytes());
+        // Tag 270 ImageDescription
+        fake_svs.extend_from_slice(&270u16.to_le_bytes());
+        fake_svs.extend_from_slice(&2u16.to_le_bytes());
+        fake_svs.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+        fake_svs.extend_from_slice(&desc_offset.to_le_bytes());
+        // Tag 277 SamplesPerPixel = 3
+        fake_svs.extend_from_slice(&277u16.to_le_bytes());
+        fake_svs.extend_from_slice(&3u16.to_le_bytes());
+        fake_svs.extend_from_slice(&1u32.to_le_bytes());
+        fake_svs.extend_from_slice(&3u16.to_le_bytes());
+        fake_svs.extend_from_slice(&0u16.to_le_bytes());
+        // next_ifd = 0
+        fake_svs.extend_from_slice(&0u32.to_le_bytes());
+        fake_svs.extend_from_slice(desc);
+        let svs_err =
+            preflight_decode_bytes_budget_with_hint(&fake_svs, Some("fake.svs")).unwrap_err();
+        assert!(
+            svs_err.contains("WASM_MEMORY_LIMIT_EXCEEDED"),
+            "svs_err={svs_err}"
+        );
+
+        // 2. Multi-page TIFF where IFD0 is tiny (64x64) but IFD1 is 8000x6000 must fail preflight!
+        let mut mp_tiff = Vec::new();
+        mp_tiff.extend_from_slice(b"II");
+        mp_tiff.extend_from_slice(&42u16.to_le_bytes());
+        mp_tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 at 8
+        let ifd1_offset = 8u32 + 2 + 2 * 12 + 4;
+        // IFD0: 64x64
+        mp_tiff.extend_from_slice(&2u16.to_le_bytes());
+        mp_tiff.extend_from_slice(&256u16.to_le_bytes());
+        mp_tiff.extend_from_slice(&4u16.to_le_bytes());
+        mp_tiff.extend_from_slice(&1u32.to_le_bytes());
+        mp_tiff.extend_from_slice(&64u32.to_le_bytes());
+        mp_tiff.extend_from_slice(&257u16.to_le_bytes());
+        mp_tiff.extend_from_slice(&4u16.to_le_bytes());
+        mp_tiff.extend_from_slice(&1u32.to_le_bytes());
+        mp_tiff.extend_from_slice(&64u32.to_le_bytes());
+        mp_tiff.extend_from_slice(&ifd1_offset.to_le_bytes());
+        // IFD1: 8000x6000
+        mp_tiff.extend_from_slice(&2u16.to_le_bytes());
+        mp_tiff.extend_from_slice(&256u16.to_le_bytes());
+        mp_tiff.extend_from_slice(&4u16.to_le_bytes());
+        mp_tiff.extend_from_slice(&1u32.to_le_bytes());
+        mp_tiff.extend_from_slice(&8000u32.to_le_bytes());
+        mp_tiff.extend_from_slice(&257u16.to_le_bytes());
+        mp_tiff.extend_from_slice(&4u16.to_le_bytes());
+        mp_tiff.extend_from_slice(&1u32.to_le_bytes());
+        mp_tiff.extend_from_slice(&6000u32.to_le_bytes());
+        mp_tiff.extend_from_slice(&0u32.to_le_bytes());
+        let mp_err = preflight_decode_bytes_budget(&mp_tiff).unwrap_err();
+        assert!(
+            mp_err.contains("WASM_MEMORY_LIMIT_EXCEEDED"),
+            "mp_err={mp_err}"
+        );
+
+        // 3. JPEG SOF0 declaring 8000x6000 RGB must fail preflight cleanly
+        let fake_jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x17, 0x70, // height = 6000
+            0x1F, 0x40, // width = 8000
+            0x03, // 3 components
+            0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xFF, 0xD9,
+        ];
+        let jpg_err = preflight_decode_bytes_budget(&fake_jpeg).unwrap_err();
+        assert!(
+            jpg_err.contains("WASM_MEMORY_LIMIT_EXCEEDED"),
+            "jpg_err={jpg_err}"
+        );
+
+        // 4. BMP header declaring 8000x6000 24-bit RGB must fail preflight cleanly
+        let mut fake_bmp = vec![0u8; 54];
+        fake_bmp[0..2].copy_from_slice(b"BM");
+        fake_bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        fake_bmp[14..18].copy_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER
+        fake_bmp[18..22].copy_from_slice(&8000i32.to_le_bytes());
+        fake_bmp[22..26].copy_from_slice(&6000i32.to_le_bytes());
+        fake_bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        fake_bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        let bmp_err = preflight_decode_bytes_budget(&fake_bmp).unwrap_err();
+        assert!(
+            bmp_err.contains("WASM_MEMORY_LIMIT_EXCEEDED"),
+            "bmp_err={bmp_err}"
+        );
+
+        // 5. GIF89a header declaring 6000x6000 (36M px * 4 RGBA = 144 MiB) must fail preflight cleanly
+        let mut fake_gif = vec![0u8; 16];
+        fake_gif[0..6].copy_from_slice(b"GIF89a");
+        fake_gif[6..8].copy_from_slice(&6000u16.to_le_bytes());
+        fake_gif[8..10].copy_from_slice(&6000u16.to_le_bytes());
+        fake_gif[13] = 0x3B;
+        let gif_err = preflight_decode_bytes_budget(&fake_gif).unwrap_err();
+        assert!(
+            gif_err.contains("WASM_MEMORY_LIMIT_EXCEEDED"),
+            "gif_err={gif_err}"
+        );
+
+        // 6. NIfTI-1 header declaring 512x512x256 float32 (256 MiB > 96 MiB) must fail preflight cleanly
+        let mut fake_nii = vec![0u8; 352];
+        fake_nii[0..4].copy_from_slice(&348i32.to_le_bytes());
+        fake_nii[40..42].copy_from_slice(&3i16.to_le_bytes()); // ndim = 3
+        fake_nii[42..44].copy_from_slice(&512i16.to_le_bytes()); // X
+        fake_nii[44..46].copy_from_slice(&512i16.to_le_bytes()); // Y
+        fake_nii[46..48].copy_from_slice(&256i16.to_le_bytes()); // Z
+        fake_nii[70..72].copy_from_slice(&16i16.to_le_bytes()); // FLOAT32
+        fake_nii[72..74].copy_from_slice(&32i16.to_le_bytes());
+        fake_nii[344..348].copy_from_slice(b"n+1\0");
+        let nii_err = preflight_decode_bytes_budget(&fake_nii).unwrap_err();
+        assert!(
+            nii_err.contains("WASM_MEMORY_LIMIT_EXCEEDED"),
+            "nii_err={nii_err}"
         );
     }
 }

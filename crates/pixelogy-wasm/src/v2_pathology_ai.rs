@@ -36,6 +36,7 @@ fn split_flat_channels(
     if num_channels == 0 {
         return Err(JsValue::from_str("num_channels must be >= 1"));
     }
+    crate::check_wasm_buffer_budget(width, height, num_channels, 1).map_err(to_js_err)?;
     let plane_len = width
         .checked_mul(height)
         .filter(|&n| n > 0)
@@ -72,6 +73,7 @@ pub fn rasterize_polygon_mask_wasm(
     width: usize,
     height: usize,
 ) -> Result<Vec<u8>, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 1, 1).map_err(to_js_err)?;
     let poly: Vec<(f64, f64)> = serde_json::from_str(polygon_json).map_err(to_js_err)?;
     let mask = rasterize_polygon_mask(&poly, width, height).map_err(to_js_err)?;
     Ok(mask.into_iter().map(u8::from).collect())
@@ -89,6 +91,8 @@ pub fn compute_tumor_margin_bands_wasm(
     band_edges_json: &str,
     cells_json: &str,
 ) -> Result<String, JsValue> {
+    let planes = 1 + usize::from(tissue_mask.is_some());
+    crate::check_wasm_buffer_budget(width, height, planes, 1).map_err(to_js_err)?;
     let rmask: Vec<bool> = region_mask.iter().map(|&v| v != 0).collect();
     let tmask: Option<Vec<bool>> = tissue_mask.map(|m| m.into_iter().map(|v| v != 0).collect());
     let edges: Vec<f64> = serde_json::from_str(band_edges_json).map_err(to_js_err)?;
@@ -305,6 +309,10 @@ pub fn warp_plane_to_fixed_wasm(
     let transform: RegistrationTransform =
         serde_json::from_str(transform_json).map_err(to_js_err)?;
     transform.validate().map_err(to_js_err)?;
+    crate::check_wasm_buffer_budget(transform.moving_width, transform.moving_height, 1, 1)
+        .map_err(to_js_err)?;
+    crate::check_wasm_buffer_budget(transform.fixed_width, transform.fixed_height, 1, 1)
+        .map_err(to_js_err)?;
     let warped = warp_plane_moving_to_fixed(moving_plane, &transform).map_err(to_js_err)?;
     Ok(Float64Array::from(warped.as_slice()))
 }

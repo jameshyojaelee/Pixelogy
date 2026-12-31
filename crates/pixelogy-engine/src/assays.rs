@@ -13,11 +13,12 @@ use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
+use crate::blot::detect_blot_polarity;
 pub use crate::blot::PolarityMode;
-use crate::blot::{detect_blot_polarity, resolve_light_background};
 use crate::error::{EngineError, EngineResult};
 use crate::math::{
-    det_fabs, det_hypot, det_log10, det_sqrt, mean_std_f64, median_f64, NeumaierSum, PI,
+    det_ceil, det_fabs, det_floor, det_hypot, det_ln, det_log10, det_round, det_sqrt, mean_std_f64,
+    median_f64, NeumaierSum, PI,
 };
 use crate::microscopy::{
     connected_components_2d, euclidean_distance_transform_2d, h_maxima_2d, threshold_otsu,
@@ -157,6 +158,202 @@ fn binary_fill_holes(mask: &[bool], width: usize, height: usize) -> Vec<bool> {
     exterior.into_iter().map(|ext| !ext).collect()
 }
 
+/// Fast $O(1)$/pixel local box mean via shifted 2D summed-area table.
+fn local_box_mean_2d(image: &[f64], width: usize, height: usize, half_win: usize) -> Vec<f64> {
+    let n = width * height;
+    if n == 0 || half_win == 0 {
+        return image.to_vec();
+    }
+    let sw = width + 1;
+    let sh = height + 1;
+    let mut sat = vec![0.0_f64; sw * sh];
+    for y in 0..height {
+        let mut row_s = 0.0;
+        for x in 0..width {
+            row_s += image[y * width + x];
+            sat[(y + 1) * sw + (x + 1)] = sat[y * sw + (x + 1)] + row_s;
+        }
+    }
+    let mut out = vec![0.0_f64; n];
+    for y in 0..height {
+        let y0 = y.saturating_sub(half_win);
+        let y1 = (y + half_win + 1).min(height);
+        for x in 0..width {
+            let x0 = x.saturating_sub(half_win);
+            let x1 = (x + half_win + 1).min(width);
+            let area = ((x1 - x0) * (y1 - y0)) as f64;
+            let s = sat[y1 * sw + x1] - sat[y0 * sw + x1] - sat[y1 * sw + x0] + sat[y0 * sw + x0];
+            out[y * width + x] = s / area;
+        }
+    }
+    out
+}
+
+/// Fast $O(N)$ 1D sliding minimum over window `[i - half_win ..= i + half_win]`.
+fn sliding_min_1d(src: &[f64], half_win: usize, dst: &mut [f64]) {
+    let n = src.len();
+    if n == 0 {
+        return;
+    }
+    if half_win == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let mut dq: VecDeque<usize> = VecDeque::with_capacity(2 * half_win + 2);
+    let mut r = 0usize;
+    for (i, slot) in dst.iter_mut().enumerate().take(n) {
+        let r_end = (i + half_win).min(n - 1);
+        while r <= r_end {
+            while let Some(&back) = dq.back() {
+                if src[back] >= src[r] {
+                    dq.pop_back();
+                } else {
+                    break;
+                }
+            }
+            dq.push_back(r);
+            r += 1;
+        }
+        let l_start = i.saturating_sub(half_win);
+        while let Some(&front) = dq.front() {
+            if front < l_start {
+                dq.pop_front();
+            } else {
+                break;
+            }
+        }
+        *slot = src[*dq.front().unwrap()];
+    }
+}
+
+/// Fast $O(N)$ 1D sliding maximum over window `[i - half_win ..= i + half_win]`.
+fn sliding_max_1d(src: &[f64], half_win: usize, dst: &mut [f64]) {
+    let n = src.len();
+    if n == 0 {
+        return;
+    }
+    if half_win == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let mut dq: VecDeque<usize> = VecDeque::with_capacity(2 * half_win + 2);
+    let mut r = 0usize;
+    for (i, slot) in dst.iter_mut().enumerate().take(n) {
+        let r_end = (i + half_win).min(n - 1);
+        while r <= r_end {
+            while let Some(&back) = dq.back() {
+                if src[back] <= src[r] {
+                    dq.pop_back();
+                } else {
+                    break;
+                }
+            }
+            dq.push_back(r);
+            r += 1;
+        }
+        let l_start = i.saturating_sub(half_win);
+        while let Some(&front) = dq.front() {
+            if front < l_start {
+                dq.pop_front();
+            } else {
+                break;
+            }
+        }
+        *slot = src[*dq.front().unwrap()];
+    }
+}
+
+/// Suppress straight horizontal and vertical printed Wolffhügel counting-grid lines on dark-field
+/// Petri-dish photographs via 1D directional morphological openings of chord length `2*half_len+1`
+/// (much longer than any colony diameter, so circular colonies are 100% preserved).
+fn suppress_orthogonal_counting_grid(
+    image: &[f64],
+    dish_pad_mask: &[bool],
+    agar_fill: f64,
+    width: usize,
+    height: usize,
+    half_len: usize,
+) -> Vec<f64> {
+    let n = width * height;
+    let mut padded = vec![agar_fill; n];
+    for i in 0..n {
+        if dish_pad_mask[i] {
+            padded[i] = image[i];
+        }
+    }
+
+    // Horizontal 1D opening: dilate(erode(row, half_len), half_len)
+    let mut open_x = vec![0.0_f64; n];
+    let mut row_tmp = vec![0.0_f64; width];
+    for y in 0..height {
+        let s = y * width;
+        sliding_min_1d(&padded[s..s + width], half_len, &mut row_tmp);
+        sliding_max_1d(&row_tmp, half_len, &mut open_x[s..s + width]);
+    }
+
+    // Vertical 1D opening: dilate(erode(col, half_len), half_len)
+    let mut open_y = vec![0.0_f64; n];
+    let mut col_in = vec![0.0_f64; height];
+    let mut col_er = vec![0.0_f64; height];
+    let mut col_op = vec![0.0_f64; height];
+    for x in 0..width {
+        for y in 0..height {
+            col_in[y] = padded[y * width + x];
+        }
+        sliding_min_1d(&col_in, half_len, &mut col_er);
+        sliding_max_1d(&col_er, half_len, &mut col_op);
+        for y in 0..height {
+            open_y[y * width + x] = col_op[y];
+        }
+    }
+
+    // Local smooth agar baseline via longer 2D separable box average of min(open_x, open_y)
+    let min_xy: Vec<f64> = open_x
+        .iter()
+        .zip(open_y.iter())
+        .map(|(&ox, &oy)| ox.min(oy))
+        .collect();
+    let agar_base = local_box_mean_2d(&min_xy, width, height, (half_len / 2).max(8));
+
+    // Dilate horizontal line excess perpendicularly along Y and vertical line excess along X to cover
+    // out-of-focus bokeh shoulders of beneath-dish grid lines, then sum X + Y contributions so `+`
+    // grid intersections (`I_agar + dI_x + dI_y`) cancel without leaving bright corner blobs.
+    let dil_r = (width.min(height) / 340).clamp(2, 10);
+    let mut exc_x = vec![0.0_f64; n];
+    let mut exc_y = vec![0.0_f64; n];
+    for i in 0..n {
+        exc_x[i] = (open_x[i] - agar_base[i]).max(0.0);
+        exc_y[i] = (open_y[i] - agar_base[i]).max(0.0);
+    }
+    let mut exc_x_dil = vec![0.0_f64; n];
+    for x in 0..width {
+        for y in 0..height {
+            col_in[y] = exc_x[y * width + x];
+        }
+        sliding_max_1d(&col_in, dil_r, &mut col_op);
+        for y in 0..height {
+            exc_x_dil[y * width + x] = col_op[y];
+        }
+    }
+    let mut exc_y_dil = vec![0.0_f64; n];
+    for y in 0..height {
+        let s = y * width;
+        sliding_max_1d(&exc_y[s..s + width], dil_r, &mut exc_y_dil[s..s + width]);
+    }
+
+    let mut out = image.to_vec();
+    for i in 0..n {
+        if dish_pad_mask[i] {
+            let g_sum = exc_x_dil[i] + exc_y_dil[i];
+            let no_grid = (image[i] - 1.25 * g_sum).max(agar_base[i]);
+            // Flatten low-frequency radial Petri-dish illumination shading relative to `agar_base`
+            // so bright outer-ring agar shading never triggers false colonies above global `bg_ref`.
+            out[i] = agar_fill + (no_grid - agar_base[i]).max(0.0);
+        }
+    }
+    out
+}
+
 /// Fast $O(1)$/pixel local variance & standard deviation via shifted 2D summed-area tables.
 fn local_std_map_2d(image: &[f64], width: usize, height: usize, half_win: usize) -> Vec<f64> {
     let n = width * height;
@@ -258,19 +455,33 @@ pub struct WellColonyResult {
     pub dose: f64,
     pub seeded_cells: f64,
     pub well_area_px: usize,
+    #[serde(default)]
+    pub nominal_well_area_px: usize,
+    #[serde(default = "default_one_f64")]
+    pub inspected_area_fraction: f64,
     pub colony_count: usize,
+    #[serde(default)]
+    pub area_corrected_colony_count: f64,
     pub mean_colony_area_px: f64,
     pub mean_colony_area_mm2: f64,
     pub total_colony_area_px: usize,
     pub total_colony_area_mm2: f64,
     pub pct_area_covered: f64,
     pub plating_efficiency: Option<f64>,
+    #[serde(default)]
+    pub area_corrected_plating_efficiency: Option<f64>,
     pub surviving_fraction: Option<f64>,
+}
+
+fn default_one_f64() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColonyPlateReport {
     pub control_plating_efficiency: f64,
+    #[serde(default)]
+    pub area_corrected_control_plating_efficiency: f64,
     pub wells: Vec<WellColonyResult>,
 }
 
@@ -285,6 +496,7 @@ fn quantify_colony_region(
     cw: usize,
     ch: usize,
     roi_mask: &[bool],
+    nominal_well_area_px: usize,
     well_id: &str,
     dose: f64,
     seeded_cells: f64,
@@ -303,12 +515,15 @@ fn quantify_colony_region(
     if well_area_px == 0 {
         return Err(EngineError::EmptyData("well mask has zero pixels".into()));
     }
+    let nom_area = nominal_well_area_px.max(well_area_px);
+    let inspected_area_fraction = ((well_area_px as f64) / (nom_area as f64)).clamp(1e-6, 1.0);
 
     // Convert brightfield intensity to Beer-Lambert Optical Density relative to well background I_0
+    // (scale-free `.max(1e-6)` so normalized `[0, 1]` float32 images are never clamped to 1.0!).
     let bg_ref = if dark_on_light {
         crate::math::percentile_f64(&well_raw_vals, 85.0)
             .unwrap_or(255.0)
-            .max(1.0)
+            .max(1e-6)
     } else {
         crate::math::percentile_f64(&well_raw_vals, 15.0).unwrap_or(0.0)
     };
@@ -323,7 +538,7 @@ fn quantify_colony_region(
             }
             let raw = image[(y + y0) * width + (x + x0)];
             let s = if dark_on_light {
-                let ratio = (raw.max(1e-3) / bg_ref).clamp(1e-4, 10.0);
+                let ratio = (raw.max(bg_ref * 1e-4) / bg_ref).clamp(1e-4, 10.0);
                 (-det_log10(ratio)).max(0.0)
             } else {
                 (raw - bg_ref).max(0.0)
@@ -335,12 +550,18 @@ fn quantify_colony_region(
 
     // Determine foreground threshold using lower-Otsu background class noise estimate
     // (robust even when >50% of well area is covered by dense colonies), gating brightfield
-    // OD floors strictly on `dark_on_light == true`.
+    // OD floors on `dark_on_light == true` and sterile dark-field agar mottling on `!dark_on_light`.
     let max_sig = in_well_sig.iter().copied().fold(0.0_f64, f64::max);
+    let full_mad = crate::math::mad_sigma_f64(&in_well_sig).unwrap_or(0.0);
+    let rel_floor = if bg_ref >= 20.0 { 0.34 } else { 0.26 };
+    let darkfield_min_peak = (rel_floor * bg_ref.abs()).max(5.5 * full_mad);
     let thresh = match params.manual_threshold {
         Some(t) => t,
         None => {
-            if (dark_on_light && max_sig < 0.05) || max_sig <= 1e-12 {
+            if (dark_on_light && max_sig < 0.05)
+                || (!dark_on_light && max_sig <= darkfield_min_peak)
+                || max_sig <= 1e-12
+            {
                 f64::INFINITY
             } else {
                 let otsu = threshold_otsu(&in_well_sig).unwrap_or(if dark_on_light {
@@ -361,7 +582,8 @@ fn quantify_colony_region(
                 let noise_floor = if dark_on_light {
                     (bg_med + 4.0 * bg_mad.max(0.01)).max(0.04)
                 } else {
-                    bg_med + 4.0 * bg_mad
+                    (bg_med + 4.5 * bg_mad.max(full_mad * 0.5))
+                        .max((rel_floor - 0.02) * bg_ref.abs())
                 };
                 otsu.max(noise_floor)
             }
@@ -371,6 +593,30 @@ fn quantify_colony_region(
     let fg_raw: Vec<bool> = (0..(cw * ch))
         .map(|i| roi_mask[i] && signal[i] > thresh)
         .collect();
+    if !fg_raw.iter().any(|&b| b) {
+        let pe = if seeded_cells > 0.0 { Some(0.0) } else { None };
+        return Ok((
+            WellColonyResult {
+                well_id: well_id.to_string(),
+                dose,
+                seeded_cells,
+                well_area_px,
+                nominal_well_area_px: nom_area,
+                inspected_area_fraction,
+                colony_count: 0,
+                area_corrected_colony_count: 0.0,
+                mean_colony_area_px: 0.0,
+                mean_colony_area_mm2: 0.0,
+                total_colony_area_px: 0,
+                total_colony_area_mm2: 0.0,
+                pct_area_covered: 0.0,
+                plating_efficiency: pe,
+                area_corrected_plating_efficiency: pe,
+                surviving_fraction: None,
+            },
+            vec![0u32; cw * ch],
+        ));
+    }
     // Light opening (radius 1) if min_colony_area_px >= 9 to clean 1-px noise specks
     let fg = if params.min_colony_area_px >= 9 {
         binary_open(&fg_raw, cw, ch, 1)
@@ -430,6 +676,7 @@ fn quantify_colony_region(
         .collect();
 
     let colony_count = next_id as usize;
+    let area_corrected_colony_count = (colony_count as f64) / inspected_area_fraction;
     let mean_colony_area_px = if colony_count > 0 {
         (total_colony_area_px as f64) / (colony_count as f64)
     } else {
@@ -441,34 +688,221 @@ fn quantify_colony_region(
     } else {
         None
     };
+    let area_corrected_pe = if seeded_cells > 0.0 {
+        Some(area_corrected_colony_count / seeded_cells)
+    } else {
+        None
+    };
 
     let res = WellColonyResult {
         well_id: well_id.to_string(),
         dose,
         seeded_cells,
         well_area_px,
+        nominal_well_area_px: nom_area,
+        inspected_area_fraction,
         colony_count,
+        area_corrected_colony_count,
         mean_colony_area_px,
         mean_colony_area_mm2: mean_colony_area_px * px_mm2,
         total_colony_area_px,
         total_colony_area_mm2: (total_colony_area_px as f64) * px_mm2,
         pct_area_covered: 100.0 * (total_colony_area_px as f64) / (well_area_px as f64),
         plating_efficiency: pe,
+        area_corrected_plating_efficiency: area_corrected_pe,
         surviving_fraction: None,
     };
     Ok((res, compact_labels))
 }
 
-fn resolve_colony_polarity(
-    image: &[f64],
-    width: usize,
-    height: usize,
+/// Resolve colony polarity strictly from pixels INSIDE the active well/dish mask so dark imaging
+/// trays or dark lab benches surrounding brightfield wells never invert `PolarityMode::Auto`.
+fn resolve_colony_polarity_in_mask(
+    mask_vals: &[f64],
     params: &ColonyAssayParams,
 ) -> EngineResult<bool> {
     match params.polarity {
-        Some(mode) => resolve_light_background(image, width, height, mode),
         None => Ok(params.dark_colonies_on_light_bg),
+        Some(PolarityMode::DarkOnLight) => Ok(true),
+        Some(PolarityMode::LightOnDark) => Ok(false),
+        Some(PolarityMode::Auto) => {
+            let finite: Vec<f64> = mask_vals
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .collect();
+            if finite.is_empty() {
+                return Err(EngineError::EmptyData(
+                    "no finite pixels in colony ROI".into(),
+                ));
+            }
+            let min_v = finite.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_v = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let med = median_f64(&finite).unwrap_or(0.0);
+            let p002 = crate::math::percentile_f64(&finite, 0.2).unwrap_or(min_v);
+            let p998 = crate::math::percentile_f64(&finite, 99.8).unwrap_or(max_v);
+            let mid = 0.5 * (p002 + p998);
+            let tail_low = (med - p002).max(0.0);
+            let tail_high = (p998 - med).max(0.0);
+            // Require clear lower-tail dominance (`tail_low > 1.35 * tail_high`) so medium-gray
+            // dark-field agar dishes (`med ~ 115..160`) with bright colonies/grids (`250`) resolve
+            // cleanly to `LightOnDark` (`false`).
+            let light_bg = (med > mid && tail_low > 1.35 * tail_high)
+                || (med > 0.55 * (min_v + max_v) && (med - min_v) > 2.2 * (max_v - med).max(0.0));
+            Ok(light_bg)
+        }
     }
+}
+
+/// Detect circular Petri dish `(roi_mask, pad_mask, nominal_area_px)` when photographed inside a
+/// dark or bright outer bench frame; returns full-frame all-`true` masks on borderless agar crops.
+fn detect_single_petri_dish_masks(
+    image: &[f64],
+    width: usize,
+    height: usize,
+    rim_erosion_fraction: f64,
+) -> Option<(Vec<bool>, Vec<bool>, usize)> {
+    let n = width * height;
+    if width < 48 || height < 48 {
+        return None;
+    }
+    let cw = (width / 16).max(2);
+    let ch = (height / 16).max(2);
+    let mut corners = Vec::with_capacity(4 * cw * ch);
+    for &(x0, y0) in &[
+        (0usize, 0usize),
+        (width - cw, 0),
+        (0, height - ch),
+        (width - cw, height - ch),
+    ] {
+        for y in y0..(y0 + ch) {
+            for x in x0..(x0 + cw) {
+                let v = image[y * width + x];
+                if v.is_finite() {
+                    corners.push(v);
+                }
+            }
+        }
+    }
+    let mut center = Vec::new();
+    let step = (width.min(height) / 80).max(1);
+    for y in ((height / 4)..((height * 3) / 4)).step_by(step) {
+        for x in ((width / 4)..((width * 3) / 4)).step_by(step) {
+            let v = image[y * width + x];
+            if v.is_finite() {
+                center.push(v);
+            }
+        }
+    }
+    if corners.is_empty() || center.is_empty() {
+        return None;
+    }
+    let corner_med = median_f64(&corners).unwrap_or(0.0);
+    let corner_mad = crate::math::mad_sigma_f64(&corners).unwrap_or(0.0);
+    let int_p20 = crate::math::percentile_f64(&center, 20.0).unwrap_or(corner_med);
+    let int_med = median_f64(&center).unwrap_or(corner_med);
+    let int_p80 = crate::math::percentile_f64(&center, 80.0).unwrap_or(corner_med);
+    let min_v = image
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f64::INFINITY, f64::min);
+    let max_v = image
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let span = (max_v - min_v).max(1e-6);
+
+    let dark_bench =
+        corner_med < int_p20 - 0.14 * span && corner_mad < 0.08 * span && int_med > corner_med;
+    let bright_bench = corner_med >= min_v + 0.88 * span
+        && corner_med > int_p80 + 0.20 * span
+        && corner_mad < 0.05 * span
+        && int_med < corner_med;
+    if !dark_bench && !bright_bench {
+        return None;
+    }
+
+    let thr = if dark_bench {
+        0.5 * (corner_med + int_p20)
+    } else {
+        0.5 * (corner_med + int_p80)
+    };
+    let raw: Vec<bool> = if dark_bench {
+        image.iter().map(|&v| v.is_finite() && v > thr).collect()
+    } else {
+        image.iter().map(|&v| v.is_finite() && v < thr).collect()
+    };
+    let filled = binary_fill_holes(&raw, width, height);
+    let (cc, cnt) = connected_components_2d(&filled, width, height);
+    if cnt == 0 {
+        return None;
+    }
+    let mut areas = vec![0usize; (cnt as usize) + 1];
+    for &l in &cc {
+        if l > 0 {
+            areas[l as usize] += 1;
+        }
+    }
+    let (best_l, &best_area) = areas.iter().enumerate().skip(1).max_by_key(|&(_, &a)| a)?;
+    let best_l = best_l as u32;
+    if best_area < n / 5 {
+        return None;
+    }
+    if cc[0] == best_l
+        || cc[width - 1] == best_l
+        || cc[(height - 1) * width] == best_l
+        || cc[n - 1] == best_l
+    {
+        return None;
+    }
+
+    let mut sum_x = 0.0_f64;
+    let mut sum_y = 0.0_f64;
+    for y in 0..height {
+        for x in 0..width {
+            if cc[y * width + x] == best_l {
+                sum_x += x as f64;
+                sum_y += y as f64;
+            }
+        }
+    }
+    let cx = sum_x / (best_area as f64);
+    let cy = sum_y / (best_area as f64);
+    let r_dish = det_sqrt((best_area as f64) / PI);
+    // Plastic Petri dish wall + specular bevel + molded bottom stacking ribs & recycling numbers
+    // span outer ~26-27% of dish outer silhouette
+    let erode_frac = rim_erosion_fraction.clamp(0.0, 0.4).max(0.27);
+    let r_roi = (r_dish * (1.0 - erode_frac)).max(4.0);
+    let r_pad = (r_dish * 0.90).max(r_roi);
+    let r_roi2 = r_roi * r_roi;
+    let r_pad2 = r_pad * r_pad;
+
+    let mut roi_mask = vec![false; n];
+    let mut pad_mask = vec![false; n];
+    for y in 0..height {
+        let dy = (y as f64) - cy;
+        for x in 0..width {
+            let dx = (x as f64) - cx;
+            let d2 = dx * dx + dy * dy;
+            let idx = y * width + x;
+            if d2 <= r_pad2 && cc[idx] == best_l {
+                pad_mask[idx] = true;
+                if d2 <= r_roi2 {
+                    roi_mask[idx] = true;
+                }
+            }
+        }
+    }
+    let roi_cnt = roi_mask.iter().filter(|&&b| b).count();
+    if roi_cnt < 64 {
+        return None;
+    }
+    // Nominal flat agar bed inside plastic wall is ~0.88 * r_dish
+    let r_agar_nom = (r_dish * 0.88).max(r_roi);
+    let nom_area = det_round(PI * r_agar_nom * r_agar_nom) as usize;
+    Some((roi_mask, pad_mask, nom_area.max(roi_cnt)))
 }
 
 /// Quantify colonies inside a single circular well with inner rim meniscus exclusion,
@@ -538,19 +972,40 @@ fn quantify_clonogenic_well_submask(
         ));
     }
 
+    let r_nom = well.radius_px;
+    let r_nom2 = r_nom * r_nom;
+    let nx0 = det_floor(well.center_x - r_nom).max(0.0) as usize;
+    let ny0 = det_floor(well.center_y - r_nom).max(0.0) as usize;
+    let nx1 = (det_ceil(well.center_x + r_nom) as usize).min(width.saturating_sub(1));
+    let ny1 = (det_ceil(well.center_y + r_nom) as usize).min(height.saturating_sub(1));
+    let mut nominal_well_area_px = 0usize;
+    if nx0 <= nx1 && ny0 <= ny1 {
+        for gy in ny0..=ny1 {
+            let dy = (gy as f64) - well.center_y;
+            for gx in nx0..=nx1 {
+                let dx = (gx as f64) - well.center_x;
+                if dx * dx + dy * dy <= r_nom2 {
+                    nominal_well_area_px += 1;
+                }
+            }
+        }
+    }
+
     let r2 = eff_r * eff_r;
     let mut well_mask = vec![false; cw * ch];
+    let mut well_vals = Vec::new();
     for y in 0..ch {
         let dy = ((y + y0) as f64) - well.center_y;
         for x in 0..cw {
             let dx = ((x + x0) as f64) - well.center_x;
             if dx * dx + dy * dy <= r2 {
                 well_mask[y * cw + x] = true;
+                well_vals.push(image[(y + y0) * width + (x + x0)]);
             }
         }
     }
 
-    let dark_on_light = resolve_colony_polarity(image, width, height, params)?;
+    let dark_on_light = resolve_colony_polarity_in_mask(&well_vals, params)?;
     let (res, sub_labels) = quantify_colony_region(
         image,
         width,
@@ -559,6 +1014,7 @@ fn quantify_clonogenic_well_submask(
         cw,
         ch,
         &well_mask,
+        nominal_well_area_px,
         &well.well_id,
         well.dose,
         well.seeded_cells,
@@ -598,25 +1054,91 @@ pub fn quantify_clonogenic_plate_with_mask(
 
     // Single-dish / full-frame fallback when no explicit well grid is specified
     if wells.is_empty() {
-        let dark_on_light = resolve_colony_polarity(image, width, height, params)?;
-        let full_mask = vec![true; n];
-        let (res, full_labels) = quantify_colony_region(
-            image,
+        let detected_dish =
+            detect_single_petri_dish_masks(image, width, height, params.rim_erosion_fraction);
+        let is_framed_dish = detected_dish.is_some();
+        let (roi_mask, pad_mask, nom_area) =
+            detected_dish.unwrap_or_else(|| (vec![true; n], vec![true; n], n));
+        let mask_vals: Vec<f64> = (0..n).filter(|&i| roi_mask[i]).map(|i| image[i]).collect();
+        let dark_on_light = resolve_colony_polarity_in_mask(&mask_vals, params)?;
+        let work_img: Vec<f64>;
+        let img_ref: &[f64] = if !dark_on_light && width.min(height) >= 256 {
+            let agar_med = median_f64(&mask_vals).unwrap_or(0.0);
+            let half_len = (det_round(0.03 * (width.min(height) as f64)) as usize).clamp(18, 110);
+            work_img = suppress_orthogonal_counting_grid(
+                image, &pad_mask, agar_med, width, height, half_len,
+            );
+            &work_img
+        } else {
+            image
+        };
+
+        // Scale physical minimum colony area on high-resolution framed Petri-dish photographs so
+        // microscopic (<0.35 mm) plastic scratches/lint flecks on 8-MP dishes are rejected when
+        // caller left the low-res 8-px default.
+        let mut eff_params = params.clone();
+        if is_framed_dish && width.min(height) >= 1200 && eff_params.min_colony_area_px <= 16 {
+            eff_params.min_colony_area_px = eff_params
+                .min_colony_area_px
+                .max((nom_area / 20_000).max(96));
+        }
+
+        // Crop tight bounding box around `roi_mask` so EDT/watershed does not scan empty frame borders
+        let mut x0 = width;
+        let mut y0 = height;
+        let mut x1 = 0usize;
+        let mut y1 = 0usize;
+        for y in 0..height {
+            for x in 0..width {
+                if roi_mask[y * width + x] {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        if x0 > x1 || y0 > y1 {
+            return Err(EngineError::EmptyData("dish mask has zero pixels".into()));
+        }
+        let cw = x1 - x0 + 1;
+        let ch = y1 - y0 + 1;
+        let mut sub_roi = vec![false; cw * ch];
+        for sy in 0..ch {
+            for sx in 0..cw {
+                sub_roi[sy * cw + sx] = roi_mask[(y0 + sy) * width + (x0 + sx)];
+            }
+        }
+        let (res, sub_labels) = quantify_colony_region(
+            img_ref,
             width,
-            0,
-            0,
-            width,
-            height,
-            &full_mask,
+            x0,
+            y0,
+            cw,
+            ch,
+            &sub_roi,
+            nom_area,
             "full_frame",
             0.0,
             0.0,
             dark_on_light,
-            params,
+            &eff_params,
         )?;
+        let mut full_labels = vec![0u32; n];
+        if res.colony_count > 0 {
+            for sy in 0..ch {
+                for sx in 0..cw {
+                    let l = sub_labels[sy * cw + sx];
+                    if l > 0 {
+                        full_labels[(y0 + sy) * width + (x0 + sx)] = l;
+                    }
+                }
+            }
+        }
         return Ok((
             ColonyPlateReport {
                 control_plating_efficiency: 0.0,
+                area_corrected_control_plating_efficiency: 0.0,
                 wells: vec![res],
             },
             full_labels,
@@ -660,6 +1182,21 @@ pub fn quantify_clonogenic_plate_with_mask(
             .unwrap_or(1.0)
     };
 
+    let ctrl_corr_pes: Vec<f64> = wells
+        .iter()
+        .zip(results.iter())
+        .filter(|(w, _)| w.is_control)
+        .filter_map(|(_, r)| r.area_corrected_plating_efficiency)
+        .collect();
+    let area_corrected_ctrl_pe = if !ctrl_corr_pes.is_empty() {
+        ctrl_corr_pes.iter().sum::<f64>() / (ctrl_corr_pes.len() as f64)
+    } else {
+        results
+            .first()
+            .and_then(|r| r.area_corrected_plating_efficiency)
+            .unwrap_or(ctrl_pe)
+    };
+
     for r in &mut results {
         if ctrl_pe > 1e-12 && r.seeded_cells > 0.0 {
             r.surviving_fraction = Some((r.colony_count as f64) / (r.seeded_cells * ctrl_pe));
@@ -669,6 +1206,7 @@ pub fn quantify_clonogenic_plate_with_mask(
     Ok((
         ColonyPlateReport {
             control_plating_efficiency: ctrl_pe,
+            area_corrected_control_plating_efficiency: area_corrected_ctrl_pe,
             wells: results,
         },
         full_labels,
@@ -754,6 +1292,53 @@ pub fn quantify_spheroid(
     .0)
 }
 
+/// Compute isotropic 8-direction Cauchy-Crofton perimeter across axial `(1,0), (0,1)`,
+/// diagonal `(1,1), (-1,1)`, and knight `(2,1), (1,2), (-1,2), (-2,1)` lattice lines.
+/// Eliminates the 21.5% Manhattan axis-alignment bias so circles (`~1.00`), axis-aligned squares
+/// (`~0.80`), and 45°-rotated diamonds (`~0.80`) have rotation-invariant circularity.
+fn cauchy_crofton_perimeter_8dir(mask: &[bool], width: usize, height: usize) -> f64 {
+    let dirs: &[(isize, isize, f64)] = &[
+        // delta_theta / L:
+        // axial: atan(1/2) / 1.0 = 0.4636476090008061
+        (1, 0, 0.463_647_609_000_806_1),
+        (0, 1, 0.463_647_609_000_806_1),
+        // diagonal: (pi/4 - atan(1/2)) / sqrt(2) = 0.22751200282192205
+        (1, 1, 0.227_512_002_821_922_05),
+        (-1, 1, 0.227_512_002_821_922_05),
+        // knight: (pi/8) / sqrt(5) = 0.17562036827601843
+        (2, 1, 0.175_620_368_276_018_43),
+        (1, 2, 0.175_620_368_276_018_43),
+        (-1, 2, 0.175_620_368_276_018_43),
+        (-2, 1, 0.175_620_368_276_018_43),
+    ];
+    let w_i = width as isize;
+    let h_i = height as isize;
+    let pad = 2isize;
+    let mut sum = 0.0_f64;
+    for &(dx, dy, weight) in dirs {
+        let mut crossings = 0usize;
+        for y in -pad..(h_i + pad) {
+            let in_y0 = y >= 0 && y < h_i;
+            let y1 = y + dy;
+            let in_y1 = y1 >= 0 && y1 < h_i;
+            if !in_y0 && !in_y1 {
+                continue;
+            }
+            for x in -pad..(w_i + pad) {
+                let b0 = in_y0 && x >= 0 && x < w_i && mask[(y as usize) * width + (x as usize)];
+                let x1 = x + dx;
+                let b1 =
+                    in_y1 && x1 >= 0 && x1 < w_i && mask[(y1 as usize) * width + (x1 as usize)];
+                if b0 != b1 {
+                    crossings += 1;
+                }
+            }
+        }
+        sum += (crossings as f64) * weight;
+    }
+    0.5 * sum
+}
+
 /// Halo-robust spheroid/organoid quantifier returning BOTH `SpheroidResult` AND the exact
 /// full-image `u32` label mask (`0 = background`, `1 = viable spheroid rim`, `2 = necrotic core`).
 pub fn quantify_spheroid_with_mask(
@@ -782,23 +1367,109 @@ pub fn quantify_spheroid_with_mask(
         ));
     }
 
-    // Fused halo-robust boundary-energy map: normalized Scharr gradient + 5x5 local SD
-    let grad = scharr_gradient_magnitude(brightfield, width, height);
-    let lstd = local_std_map_2d(brightfield, width, height, 2);
-    let max_g = grad.iter().copied().fold(1e-9_f64, f64::max);
-    let max_s = lstd.iter().copied().fold(1e-9_f64, f64::max);
-    let energy: Vec<f64> = grad
-        .iter()
-        .zip(lstd.iter())
-        .map(|(&g, &s)| 0.5 * (g / max_g) + 0.5 * (s / max_s))
-        .collect();
+    // Primary absorptive silhouette segmentation: uses log-compressed negative contrast relative to
+    // outer border background (`dark_sig = max(0, bg_med - I)`), which:
+    //   1. Cancels bright outer phase-contrast diffraction halos (`I > bg_med => dark_sig == 0`)!
+    //   2. Captures asymmetric / soft out-of-focus spheroid rims without needing a closed gradient ring!
+    //   3. Avoids 5x5 local-SD window dilation on small spheroids (`r = 5..15 px`) and sharp shapes!
+    let bx = (width / 20).clamp(1, 8);
+    let by = (height / 20).clamp(1, 8);
+    let mut border_vals = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            if x < bx || x + bx >= width || y < by || y + by >= height {
+                let v = brightfield[y * width + x];
+                if v.is_finite() {
+                    border_vals.push(v);
+                }
+            }
+        }
+    }
+    let bg_med = median_f64(&border_vals).unwrap_or(255.0);
+    let bg_mad = crate::math::mad_sigma_f64(&border_vals).unwrap_or(0.0);
 
-    let thresh = threshold_otsu(&energy)?;
-    let raw_edges: Vec<bool> = energy.iter().map(|&e| e > thresh).collect();
-    let closed = binary_close(&raw_edges, width, height, 3);
-    // Erode by 2 px after hole-filling to compensate for outward halo + local-SD window expansion
-    let filled_raw = binary_fill_holes(&closed, width, height);
-    let filled = binary_erode_disk(&filled_raw, width, height, 2);
+    let mut dark_sig = vec![0.0_f64; n];
+    let mut max_dark = 0.0_f64;
+    for i in 0..n {
+        let d = (bg_med - brightfield[i]).max(0.0);
+        dark_sig[i] = d;
+        if d > max_dark {
+            max_dark = d;
+        }
+    }
+
+    let mut filled: Option<Vec<bool>> = None;
+    if max_dark > (4.5 * bg_mad).max(1e-6) {
+        // Core-winsorized linear absorptive contrast: cap the darkest 30% of above-noise foreground
+        // pixels so a pitch-black necrotic core never starves Otsu from including a lighter viable
+        // shell, while keeping linear `[0 .. fg_p70]` edge profiles so soft blurred rims segment
+        // right at their 50% half-maximum contour instead of flaring outward.
+        let fg_gate = (3.5 * bg_mad).max(max_dark * 0.05);
+        let fg_samples: Vec<f64> = dark_sig.iter().copied().filter(|&d| d > fg_gate).collect();
+        let cap_dark = if fg_samples.len() >= 16 {
+            crate::math::percentile_f64(&fg_samples, 70.0)
+                .unwrap_or(max_dark)
+                .max(fg_gate * 2.0)
+        } else {
+            max_dark
+        };
+        let win_dark: Vec<f64> = dark_sig.iter().map(|&d| d.min(cap_dark)).collect();
+        if let Ok(t_win) = threshold_otsu(&win_dark) {
+            let eff_t = t_win.max(3.5 * bg_mad);
+            let raw_dark: Vec<bool> = win_dark.iter().map(|&v| v > eff_t).collect();
+            let raw_area = raw_dark.iter().filter(|&&b| b).count();
+            if raw_area >= 4 && raw_area * 10 < n * 9 {
+                let est_r = det_sqrt((raw_area as f64) / PI);
+                let close_r = if est_r < 14.0 {
+                    0
+                } else if est_r < 32.0 {
+                    1
+                } else {
+                    2
+                };
+                let closed = binary_close(&raw_dark, width, height, close_r);
+                let cand = binary_fill_holes(&closed, width, height);
+                if cand.iter().any(|&b| b) {
+                    filled = Some(cand);
+                }
+            }
+        }
+    }
+
+    // Fallback for purely zero-mean phase-texture organoids (no net brightfield absorption)
+    let filled = match filled {
+        Some(f) => f,
+        None => {
+            let grad = scharr_gradient_magnitude(brightfield, width, height);
+            let lstd = local_std_map_2d(brightfield, width, height, 2);
+            let max_g = grad.iter().copied().fold(1e-9_f64, f64::max);
+            let max_s = lstd.iter().copied().fold(1e-9_f64, f64::max);
+            let energy: Vec<f64> = grad
+                .iter()
+                .zip(lstd.iter())
+                .map(|(&g, &s)| 0.5 * (g / max_g) + 0.5 * (s / max_s))
+                .collect();
+            let thresh = threshold_otsu(&energy)?;
+            let raw_edges: Vec<bool> = energy.iter().map(|&e| e > thresh).collect();
+            let prelim_area = raw_edges.iter().filter(|&&b| b).count();
+            let est_r = det_sqrt((prelim_area as f64) / PI);
+            let close_r = if est_r < 12.0 {
+                1
+            } else if est_r < 24.0 {
+                2
+            } else {
+                3
+            };
+            let closed = binary_close(&raw_edges, width, height, close_r);
+            let filled_raw = binary_fill_holes(&closed, width, height);
+            let eroded = binary_erode_disk(&filled_raw, width, height, close_r.min(2));
+            if eroded.iter().any(|&b| b) {
+                eroded
+            } else {
+                filled_raw
+            }
+        }
+    };
 
     let (labels, count) = connected_components_2d(&filled, width, height);
     if count == 0 {
@@ -819,24 +1490,10 @@ pub fn quantify_spheroid_with_mask(
     let sph_mask: Vec<bool> = labels.iter().map(|&l| l == best_lbl as u32).collect();
 
     let mut coords = Vec::new();
-    let mut exposed_edges = 0usize;
     for y in 0..height {
         for x in 0..width {
-            let idx = y * width + x;
-            if sph_mask[idx] {
+            if sph_mask[y * width + x] {
                 coords.push((x, y));
-                if x == 0 || !sph_mask[idx - 1] {
-                    exposed_edges += 1;
-                }
-                if x + 1 == width || !sph_mask[idx + 1] {
-                    exposed_edges += 1;
-                }
-                if y == 0 || !sph_mask[idx - width] {
-                    exposed_edges += 1;
-                }
-                if y + 1 == height || !sph_mask[idx + width] {
-                    exposed_edges += 1;
-                }
             }
         }
     }
@@ -869,7 +1526,8 @@ pub fn quantify_spheroid_with_mask(
         (PI / 6.0) * equiv_diameter_um * equiv_diameter_um * equiv_diameter_um;
     let prolate_volume_um3 = (PI / 6.0) * major_um * minor_um * minor_um;
 
-    let perim_px = ((exposed_edges as f64) * (PI / 4.0)).max(det_sqrt(4.0 * PI * area_f));
+    let perim_px =
+        cauchy_crofton_perimeter_8dir(&sph_mask, width, height).max(det_sqrt(4.0 * PI * area_f));
     let circularity = ((4.0 * PI * area_f) / (perim_px * perim_px)).clamp(0.0, 1.0);
     let hull_area = convex_hull_area_px(&coords);
     let solidity = (area_f / hull_area).clamp(0.0, 1.0);
@@ -923,30 +1581,73 @@ pub fn quantify_spheroid_with_mask(
             ((dead_area as f64) / area_f, Some(int_ratio), false)
         }
         _ => {
-            // Brightfield OD proxy inside spheroid interior
+            // Brightfield OD proxy inside spheroid interior: subtract expected 3D Beer-Lambert
+            // spherical chord attenuation `k_shell * sqrt(u * (2 - u))` estimated from the viable
+            // outer shell (`u = edt / edt_max in [0.12, 0.42]`) so healthy translucent 3D spheres
+            // are not falsely flagged ~60% necrotic solely from thicker center path length.
             let mut bg_vals = Vec::new();
             for i in 0..n {
                 if !sph_mask[i] {
                     bg_vals.push(brightfield[i]);
                 }
             }
-            let i0 = median_f64(&bg_vals).unwrap_or(255.0).max(1.0);
+            let i0 = median_f64(&bg_vals).unwrap_or(255.0).max(1e-6);
+            let edt = euclidean_distance_transform_2d(&sph_mask, width, height);
+            let d_max = edt
+                .iter()
+                .zip(sph_mask.iter())
+                .filter(|(_, &m)| m)
+                .map(|(&d, _)| d)
+                .fold(0.0_f64, f64::max)
+                .max(1.0);
+
             let mut od_in = Vec::with_capacity(area_px);
             let mut od_indices = Vec::with_capacity(area_px);
+            let mut u_in = Vec::with_capacity(area_px);
+            let mut chord_in = Vec::with_capacity(area_px);
+            let mut shell_mu = Vec::new();
+
             for i in 0..n {
                 if sph_mask[i] {
-                    let ratio = (brightfield[i].max(1e-3) / i0).clamp(1e-4, 10.0);
-                    od_in.push((-det_log10(ratio)).max(0.0));
+                    let ratio = (brightfield[i].max(i0 * 1e-4) / i0).clamp(1e-4, 10.0);
+                    let od = (-det_log10(ratio)).max(0.0);
+                    let u = (edt[i] / d_max).clamp(0.0, 1.0);
+                    let chord = det_sqrt((u * (2.0 - u)).max(1e-6));
+                    if (0.12..=0.42).contains(&u) {
+                        shell_mu.push(od / chord);
+                    }
+                    od_in.push(od);
                     od_indices.push(i);
+                    u_in.push(u);
+                    chord_in.push(chord);
                 }
             }
-            let od_floor = 0.25_f64;
-            let od_max = od_in.iter().copied().fold(0.0_f64, f64::max);
+
+            let k_shell = if shell_mu.len() >= 8 {
+                crate::math::percentile_f64(&shell_mu, 75.0).unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let excess_od: Vec<f64> = od_in
+                .iter()
+                .zip(chord_in.iter())
+                .zip(u_in.iter())
+                .map(|((&od, &ch), &u)| {
+                    if u >= 0.14 {
+                        (od - k_shell * ch).max(0.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+
+            let od_floor = 0.20_f64;
+            let excess_max = excess_od.iter().copied().fold(0.0_f64, f64::max);
             let mut core_area = 0usize;
-            if od_max > od_floor {
-                if let Ok(t) = threshold_otsu(&od_in) {
+            if excess_max > od_floor {
+                if let Ok(t) = threshold_otsu(&excess_od) {
                     let eff_t = t.max(od_floor);
-                    for (&v, &idx) in od_in.iter().zip(od_indices.iter()) {
+                    for (&v, &idx) in excess_od.iter().zip(od_indices.iter()) {
                         if v > eff_t {
                             core_area += 1;
                             label_mask[idx] = 2;
@@ -1087,30 +1788,164 @@ pub fn quantify_scratch_wound_series_with_masks(
     }
 
     let hw = params.texture_half_window_px.clamp(2, 25);
-    let tex0 = local_std_map_2d(frames[0], width, height, hw);
-    let locked_thresh = match params.locked_texture_threshold {
-        Some(t) => t,
-        None => threshold_otsu(&tex0)?,
+    let high_res_auto = width.min(height) >= 768 && params.locked_texture_threshold.is_none();
+    let hw_macro = if high_res_auto {
+        (width.min(height) / 64).clamp(hw, 36)
+    } else {
+        hw
+    };
+    let morph_r = if high_res_auto {
+        (width.min(height) / 512).clamp(2, 5)
+    } else {
+        2
+    };
+
+    // Detect dark microscope objective vignetting on high-resolution brightfield/phase images
+    // (e.g. dark left margin < 38% of sheet median) so vignette shadows are never merged into wound.
+    let detect_vignette = |frame: &[f64]| -> Vec<bool> {
+        if !high_res_auto {
+            return vec![false; n];
+        }
+        let stride = (width.min(height) / 256).max(2);
+        let mut samp = Vec::new();
+        for y in (0..height).step_by(stride) {
+            for x in (0..width).step_by(stride) {
+                let v = frame[y * width + x];
+                if v.is_finite() {
+                    samp.push(v);
+                }
+            }
+        }
+        let f_med = median_f64(&samp).unwrap_or(0.0);
+        let f_p03 = crate::math::percentile_f64(&samp, 3.0).unwrap_or(f_med);
+        if f_med > 30.0 && f_p03 < 0.36 * f_med {
+            let v_gate = 0.40 * f_med;
+            let raw_v: Vec<bool> = frame.iter().map(|&v| v < v_gate).collect();
+            binary_dilate_disk(&raw_v, width, height, 4)
+        } else {
+            vec![false; n]
+        }
+    };
+
+    let vig0 = detect_vignette(frames[0]);
+    let tex_fine0 = local_std_map_2d(frames[0], width, height, hw);
+    let (tex0, log_scale_ref, log_cap_val, locked_thresh) = if high_res_auto {
+        let mut nv_vals = Vec::new();
+        let step = (n / 65_536).max(1);
+        for i in (0..n).step_by(step) {
+            if !vig0[i] {
+                nv_vals.push(tex_fine0[i]);
+            }
+        }
+        let p10 = crate::math::percentile_f64(&nv_vals, 10.0).unwrap_or(1.0);
+        let p92 = crate::math::percentile_f64(&nv_vals, 92.0).unwrap_or(10.0);
+        let s_ref = (p10 * 0.5).max(0.25);
+        let c_val = p92.max(s_ref * 2.0);
+        let log_map: Vec<f64> = tex_fine0
+            .iter()
+            .map(|&t| det_ln(1.0 + t.min(c_val) / s_ref))
+            .collect();
+        let pooled = local_box_mean_2d(&log_map, width, height, hw_macro);
+        let non_vig_pooled: Vec<f64> = (0..n).filter(|&i| !vig0[i]).map(|i| pooled[i]).collect();
+        let thr = if non_vig_pooled.len() >= 16 {
+            threshold_otsu(&non_vig_pooled)?
+        } else {
+            threshold_otsu(&pooled)?
+        };
+        (pooled, s_ref, c_val, thr)
+    } else {
+        let thr = match params.locked_texture_threshold {
+            Some(t) => t,
+            None => threshold_otsu(&tex_fine0)?,
+        };
+        (tex_fine0.clone(), 1.0, f64::INFINITY, thr)
     };
 
     let mut timepoints = Vec::with_capacity(frames.len());
     let mut frame_masks = Vec::with_capacity(frames.len());
     let mut initial_area: usize = 0;
     let mut initial_wound_mask = vec![false; n];
+    let mut mono_ref_t0 = 1.0_f64;
     let mut is_horizontal = false;
     let mut length_min = 0usize;
     let mut length_max = height.saturating_sub(1);
     let mut wound_length_px = height as f64;
+    let mut tilt_cos_theta = 1.0_f64;
+    let mut unclipped_span: Option<(usize, usize)> = None;
     let px_um2 = params.pixel_size_um * params.pixel_size_um;
 
     for (t_idx, frame) in frames.iter().enumerate() {
+        let vig = if t_idx == 0 {
+            vig0.clone()
+        } else {
+            detect_vignette(frame)
+        };
         let tex = if t_idx == 0 {
             tex0.clone()
+        } else if high_res_auto {
+            let mut fine_t = local_std_map_2d(frame, width, height, hw);
+            // Normalize inter-frame lamp / contrast gain on the intact outer monolayer flanks
+            // (`!initial_wound_mask && !vig`) so exposure/focus drift never collapses 24h closure.
+            let step = (n / 32_768).max(1);
+            let mut flank_vals = Vec::new();
+            for i in (0..n).step_by(step) {
+                if !initial_wound_mask[i] && !vig[i] {
+                    flank_vals.push(fine_t[i]);
+                }
+            }
+            if flank_vals.len() >= 32 && mono_ref_t0 > 1e-6 {
+                let mono_t = median_f64(&flank_vals).unwrap_or(mono_ref_t0);
+                if mono_t > 1e-6 {
+                    let gain = (mono_ref_t0 / mono_t).clamp(0.5, 2.0);
+                    for v in &mut fine_t {
+                        *v *= gain;
+                    }
+                }
+            }
+            let log_map: Vec<f64> = fine_t
+                .iter()
+                .map(|&t| det_ln(1.0 + t.min(log_cap_val) / log_scale_ref))
+                .collect();
+            local_box_mean_2d(&log_map, width, height, hw_macro)
         } else {
             local_std_map_2d(frame, width, height, hw)
         };
-        let low_tex: Vec<bool> = tex.iter().map(|&s| s < locked_thresh).collect();
-        let cleaned = binary_close(&binary_open(&low_tex, width, height, 2), width, height, 2);
+
+        let low_tex: Vec<bool> = (0..n).map(|i| !vig[i] && tex[i] < locked_thresh).collect();
+        let mut cleaned = binary_close(
+            &binary_open(&low_tex, width, height, morph_r),
+            width,
+            height,
+            morph_r,
+        );
+        if high_res_auto {
+            // Fill small isolated floating dead-cell / debris islands enclosed strictly inside the
+            // wound gap without altering monolayer borders or genuine healed cell bridges.
+            let max_debris_area = (n / 600).max(64);
+            let inv: Vec<bool> = cleaned.iter().map(|&b| !b).collect();
+            let (inv_lbl, inv_cnt) = connected_components_2d(&inv, width, height);
+            if inv_cnt > 0 {
+                let mut inv_area = vec![0usize; (inv_cnt as usize) + 1];
+                let mut touches_border = vec![false; (inv_cnt as usize) + 1];
+                for y in 0..height {
+                    for x in 0..width {
+                        let l = inv_lbl[y * width + x] as usize;
+                        if l > 0 {
+                            inv_area[l] += 1;
+                            if x == 0 || x + 1 == width || y == 0 || y + 1 == height {
+                                touches_border[l] = true;
+                            }
+                        }
+                    }
+                }
+                for i in 0..n {
+                    let l = inv_lbl[i] as usize;
+                    if l > 0 && !touches_border[l] && inv_area[l] <= max_debris_area {
+                        cleaned[i] = true;
+                    }
+                }
+            }
+        }
 
         let (labels, count) = connected_components_2d(&cleaned, width, height);
         let mut active_labels = vec![false; (count as usize) + 1];
@@ -1187,6 +2022,18 @@ pub fn quantify_scratch_wound_series_with_masks(
             for i in 0..n {
                 initial_wound_mask[i] = labels[i] == best_label;
             }
+            if high_res_auto {
+                let step = (n / 32_768).max(1);
+                let mut flank_vals = Vec::new();
+                for i in (0..n).step_by(step) {
+                    if !initial_wound_mask[i] && !vig[i] {
+                        flank_vals.push(tex_fine0[i]);
+                    }
+                }
+                if flank_vals.len() >= 32 {
+                    mono_ref_t0 = median_f64(&flank_vals).unwrap_or(1.0);
+                }
+            }
             let (x_min, x_max, y_min, y_max) = best_bounds;
             let x_span = x_max.saturating_sub(x_min) + 1;
             let y_span = y_max.saturating_sub(y_min) + 1;
@@ -1203,6 +2050,79 @@ pub fn quantify_scratch_wound_series_with_masks(
                 length_min = y_min;
                 length_max = y_max;
                 wound_length_px = (y_span.max(1)) as f64;
+            }
+
+            // Estimate wound centerline tilt angle `theta` from unclipped interior cross-sections
+            // at t=0 so tilted wounds (`10°..45°`) multiply slice chords by `cos(theta)` instead of
+            // inflating width and front migration velocity by `sec(theta)`.
+            let mut slice_centers: Vec<(usize, f64)> = Vec::new();
+            if is_horizontal {
+                for x in length_min..=length_max {
+                    let mut y_lo = height;
+                    let mut y_hi = 0usize;
+                    let mut cnt = 0usize;
+                    let mut sum_y = 0.0;
+                    for y in 0..height {
+                        if initial_wound_mask[y * width + x] {
+                            cnt += 1;
+                            sum_y += y as f64;
+                            if y < y_lo {
+                                y_lo = y;
+                            }
+                            if y > y_hi {
+                                y_hi = y;
+                            }
+                        }
+                    }
+                    if cnt >= 3 && y_lo > 1 && y_hi + 2 < height {
+                        slice_centers.push((x, sum_y / (cnt as f64)));
+                    }
+                }
+            } else {
+                for y in length_min..=length_max {
+                    let mut x_lo = width;
+                    let mut x_hi = 0usize;
+                    let mut cnt = 0usize;
+                    let mut sum_x = 0.0;
+                    for x in 0..width {
+                        if initial_wound_mask[y * width + x] {
+                            cnt += 1;
+                            sum_x += x as f64;
+                            if x < x_lo {
+                                x_lo = x;
+                            }
+                            if x > x_hi {
+                                x_hi = x;
+                            }
+                        }
+                    }
+                    if cnt >= 3 && x_lo > 1 && x_hi + 2 < width {
+                        slice_centers.push((y, sum_x / (cnt as f64)));
+                    }
+                }
+            }
+            if slice_centers.len() >= 10 {
+                let trim = slice_centers.len() / 10;
+                let core = &slice_centers[trim..(slice_centers.len() - trim)];
+                if core.len() >= 8 {
+                    let nf = core.len() as f64;
+                    let mu_u = core.iter().map(|p| p.0 as f64).sum::<f64>() / nf;
+                    let mu_v = core.iter().map(|p| p.1).sum::<f64>() / nf;
+                    let mut suu = 0.0;
+                    let mut suv = 0.0;
+                    for &(u, v) in core {
+                        let du = (u as f64) - mu_u;
+                        suu += du * du;
+                        suv += du * (v - mu_v);
+                    }
+                    if suu > 1e-9 {
+                        let slope = suv / suu;
+                        if det_fabs(slope) >= 0.03 && det_fabs(slope) <= 3.0 {
+                            tilt_cos_theta = 1.0 / det_sqrt(1.0 + slope * slope);
+                            unclipped_span = Some((core[0].0, core[core.len() - 1].0));
+                        }
+                    }
+                }
             }
         } else {
             // For t > 0, include ALL cleaned gap components intersecting the t=0 wound footprint
@@ -1225,28 +2145,29 @@ pub fn quantify_scratch_wound_series_with_masks(
             }
         }
 
+        let (slice_lo, slice_hi) = unclipped_span.unwrap_or((length_min, length_max));
         let cross_widths: Vec<f64> = if is_horizontal {
-            let mut cols = Vec::with_capacity(length_max.saturating_sub(length_min) + 1);
-            for x in length_min..=length_max {
+            let mut cols = Vec::with_capacity(slice_hi.saturating_sub(slice_lo) + 1);
+            for x in slice_lo..=slice_hi {
                 let mut col_h = 0usize;
                 for y in 0..height {
                     if frame_mask[y * width + x] != 0 {
                         col_h += 1;
                     }
                 }
-                cols.push(col_h as f64);
+                cols.push((col_h as f64) * tilt_cos_theta);
             }
             cols
         } else {
-            let mut rows = Vec::with_capacity(length_max.saturating_sub(length_min) + 1);
-            for y in length_min..=length_max {
+            let mut rows = Vec::with_capacity(slice_hi.saturating_sub(slice_lo) + 1);
+            for y in slice_lo..=slice_hi {
                 let mut row_w = 0usize;
                 for x in 0..width {
                     if frame_mask[y * width + x] != 0 {
                         row_w += 1;
                     }
                 }
-                rows.push(row_w as f64);
+                rows.push((row_w as f64) * tilt_cos_theta);
             }
             rows
         };
@@ -1260,8 +2181,15 @@ pub fn quantify_scratch_wound_series_with_masks(
             }
             initial_area = wound_area_px;
         }
-        let mean_width_px = (wound_area_px as f64) / wound_length_px.max(1.0);
-        let (_, width_std_px) = mean_std_f64(&cross_widths).unwrap_or((mean_width_px, 0.0));
+        let (slice_mean_w, width_std_px) = mean_std_f64(&cross_widths).unwrap_or((0.0, 0.0));
+        let mean_width_px = if unclipped_span.is_some() && !cross_widths.is_empty() {
+            slice_mean_w
+        } else {
+            (wound_area_px as f64) * tilt_cos_theta / wound_length_px.max(1.0)
+        };
+        if t_idx == 0 && unclipped_span.is_some() && mean_width_px > 1e-6 {
+            wound_length_px = (initial_area as f64) / mean_width_px;
+        }
         let pct_closure =
             (100.0 * (1.0 - (wound_area_px as f64) / (initial_area as f64))).clamp(-100.0, 100.0);
 

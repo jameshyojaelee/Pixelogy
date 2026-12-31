@@ -72,6 +72,8 @@ pub fn run_em_mitochondria_json(
     height: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    let planes = 1 + usize::from(er_mask.is_some());
+    crate::check_wasm_buffer_budget(width, height, planes, 1).map_err(to_js_err)?;
     let params: EmMitoParams = parse_partial_params(params_json)?;
     let report = analyze_em_mitochondria(mito_mask, er_mask.as_deref(), width, height, &params)
         .map_err(to_js_err)?;
@@ -87,6 +89,7 @@ pub fn run_myelin_gratio_json(
     height: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 2, 1).map_err(to_js_err)?;
     let params: MyelinGRatioParams = parse_partial_params(params_json)?;
     let report =
         analyze_myelin_gratio(axon_mask, myelin_mask, width, height, &params).map_err(to_js_err)?;
@@ -174,6 +177,7 @@ pub fn run_vesicles_nanoparticles_wasm(
     height: usize,
     params_json: Option<String>,
 ) -> Result<WasmVesicleNanoparticleResult, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 1, 1).map_err(to_js_err)?;
     let params: VesicleNanoparticleParams = parse_partial_params(params_json)?;
     let inner = analyze_vesicles_nanoparticles(image, width, height, &params).map_err(to_js_err)?;
     Ok(WasmVesicleNanoparticleResult { inner })
@@ -236,6 +240,7 @@ pub fn run_fft_d_spacing_wasm(
     height: usize,
     params_json: Option<String>,
 ) -> Result<WasmFftDSpacingResult, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 1, 1).map_err(to_js_err)?;
     let params: FftDSpacingParams = parse_partial_params(params_json)?;
     let inner = analyze_fft_d_spacing(image, width, height, &params).map_err(to_js_err)?;
     Ok(WasmFftDSpacingResult { inner })
@@ -254,6 +259,8 @@ pub fn run_beat_kinetics_json(
     height: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    let bps = if frame_count > 1 { 4 } else { 1 };
+    crate::check_wasm_buffer_budget(width, height, frame_count.max(1), bps).map_err(to_js_err)?;
     let params: BeatKineticsParams = parse_partial_params(params_json)?;
     let report =
         analyze_beat_kinetics(frames, frame_count, width, height, &params).map_err(to_js_err)?;
@@ -338,6 +345,8 @@ pub fn run_arena_behavior_wasm(
     zones_json: Option<String>,
     params_json: Option<String>,
 ) -> Result<WasmArenaBehaviorResult, JsValue> {
+    let bps = if frame_count > 1 { 4 } else { 1 };
+    crate::check_wasm_buffer_budget(width, height, frame_count.max(1), bps).map_err(to_js_err)?;
     let zones: Vec<ArenaZone> = match zones_json {
         Some(text) if !text.trim().is_empty() => serde_json::from_str(&text).map_err(to_js_err)?,
         _ => Vec::new(),
@@ -369,6 +378,8 @@ pub fn run_casa_motility_stack_json(
     height: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    let bps = if frame_count > 1 { 4 } else { 1 };
+    crate::check_wasm_buffer_budget(width, height, frame_count.max(1), bps).map_err(to_js_err)?;
     let params: CasaStackParams = parse_partial_params(params_json)?;
     let report = analyze_casa_motility_from_stack(frames, frame_count, width, height, &params)
         .map_err(to_js_err)?;
@@ -384,6 +395,8 @@ pub fn run_dendritic_spines_json(
     height: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    let planes = 1 + usize::from(shaft_mask.is_some());
+    crate::check_wasm_buffer_budget(width, height, planes, 1).map_err(to_js_err)?;
     let params: DendriticSpineParams = parse_partial_params(params_json)?;
     let report =
         analyze_dendritic_spines(dendrite_mask, shaft_mask.as_deref(), width, height, &params)
@@ -461,6 +474,8 @@ pub fn run_miniscope_cnmf_wasm(
     height: usize,
     params_json: Option<String>,
 ) -> Result<WasmMiniscopeCnmfResult, JsValue> {
+    let bps = if frame_count > 1 { 4 } else { 1 };
+    crate::check_wasm_buffer_budget(width, height, frame_count.max(1), bps).map_err(to_js_err)?;
     let params: MiniscopeCnmfParams = parse_partial_params(params_json)?;
     let inner = extract_miniscope_footprints(frames, frame_count, width, height, &params)
         .map_err(to_js_err)?;
@@ -545,6 +560,12 @@ pub fn run_plant_morphology_wasm(
     leaf_height: usize,
     params_json: Option<String>,
 ) -> Result<WasmPlantMorphologyResult, JsValue> {
+    if root_image.is_some() {
+        crate::check_wasm_buffer_budget(root_width, root_height, 1, 1).map_err(to_js_err)?;
+    }
+    if leaf_rgb.is_some() {
+        crate::check_wasm_buffer_budget(leaf_width, leaf_height, 3, 1).map_err(to_js_err)?;
+    }
     let params: PlantMorphologyParams = parse_partial_params(params_json)?;
     let inner = analyze_plant_morphology(
         root_image.as_deref(),
@@ -637,6 +658,8 @@ pub fn run_microfluidic_droplets_wasm(
     height: usize,
     params_json: Option<String>,
 ) -> Result<WasmMicrofluidicDropletResult, JsValue> {
+    let planes = 1 + usize::from(cell_channel.is_some());
+    crate::check_wasm_buffer_budget(width, height, planes, 1).map_err(to_js_err)?;
     let params: MicrofluidicDropletParams = parse_partial_params(params_json)?;
     let inner = analyze_microfluidic_droplets(
         droplet_image,
@@ -657,6 +680,7 @@ pub fn run_contact_angle_json(
     height: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 1, 1).map_err(to_js_err)?;
     let params: ContactAngleParams = parse_partial_params(params_json)?;
     let report = analyze_contact_angle(image, width, height, &params).map_err(to_js_err)?;
     serde_json::to_string(&report).map_err(to_js_err)

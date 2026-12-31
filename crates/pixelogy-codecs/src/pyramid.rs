@@ -117,11 +117,7 @@ fn ifd_pixel_info(ifd: &TiffIfd) -> Result<(PixelType, u8), CodecError> {
         Ok((PixelType::U8, 8))
     } else {
         let pt = ifd.pixel_type()?;
-        let bd = if ifd.is_signed_8bit() {
-            8
-        } else {
-            pt.default_effective_bit_depth()
-        };
+        let bd = ifd.effective_bit_depth()?;
         Ok((pt, bd))
     }
 }
@@ -146,6 +142,8 @@ fn collect_tiff_pyramid_levels(
         .to_ascii_lowercase();
     let is_aperio = desc0.starts_with("aperio");
     let is_qptiff = desc0.contains("perkinelmer-qpi-imagedescription");
+    let is_ndpi = base.has_tag(crate::ndpi::TAG_NDPI_FORMAT_FLAG)
+        || base.has_tag(crate::ndpi::TAG_NDPI_SOURCE_LENS);
 
     let mut raw_levels: Vec<(&TiffIfd, IfdLocator)> = vec![(base, IfdLocator::Main(0))];
 
@@ -178,6 +176,13 @@ fn collect_tiff_pyramid_levels(
                     .unwrap_or_default()
                     .to_ascii_lowercase();
                 crate::svs::is_structural_svs_pyramid_level(base, ifd, idx, &d)
+            } else if is_ndpi {
+                let d = ifd
+                    .tag_ascii(bytes, TAG_IMAGE_DESCRIPTION)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let lens = ifd.tag_f64(bytes, crate::ndpi::TAG_NDPI_SOURCE_LENS);
+                crate::ndpi::is_structural_ndpi_pyramid_level(base, ifd, &d, lens)
             } else if is_qptiff {
                 let d = ifd
                     .tag_ascii(bytes, TAG_IMAGE_DESCRIPTION)
@@ -277,6 +282,8 @@ fn collect_tiff_pyramid_levels_reader<R: Read + Seek>(
         .to_ascii_lowercase();
     let is_aperio = desc0.starts_with("aperio");
     let is_qptiff = desc0.contains("perkinelmer-qpi-imagedescription");
+    let is_ndpi = base.has_tag(crate::ndpi::TAG_NDPI_FORMAT_FLAG)
+        || base.has_tag(crate::ndpi::TAG_NDPI_SOURCE_LENS);
 
     let mut raw_levels: Vec<(&TiffIfd, IfdLocator)> = vec![(base, IfdLocator::Main(0))];
 
@@ -305,6 +312,12 @@ fn collect_tiff_pyramid_levels_reader<R: Read + Seek>(
             let is_reduced = (ifd.new_subfile_type & 1) != 0;
             let include = if is_aperio {
                 crate::svs::is_structural_svs_pyramid_level(base, ifd, idx, &d)
+            } else if is_ndpi {
+                let lens_raw =
+                    ifd.tag_raw_bytes_reader(reader, crate::ndpi::TAG_NDPI_SOURCE_LENS, 8)?;
+                let lens = lens_raw
+                    .and_then(|raw| ifd.decode_tag_f64(crate::ndpi::TAG_NDPI_SOURCE_LENS, &raw));
+                crate::ndpi::is_structural_ndpi_pyramid_level(base, ifd, &d, lens)
             } else if is_qptiff {
                 is_reduced || d.contains("reducedresolution")
             } else {

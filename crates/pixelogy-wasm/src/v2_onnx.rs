@@ -53,6 +53,8 @@ pub fn decode_stardist_2d_json(
     n_rays: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, n_rays.saturating_add(1), 1)
+        .map_err(to_js_err)?;
     let params: StarDist2DParams = parse_optional_json(params_json)?;
     let result =
         decode_stardist_2d(prob, dist, height, width, n_rays, &params).map_err(to_js_err)?;
@@ -71,6 +73,8 @@ pub fn decode_microsam_mask_json(
     predicted_iou: Option<f32>,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    crate::check_wasm_buffer_budget(logit_width, logit_height, 1, 1).map_err(to_js_err)?;
+    crate::check_wasm_buffer_budget(target_width, target_height, 1, 1).map_err(to_js_err)?;
     let params: MicroSamParams = parse_optional_json(params_json)?;
     let result = decode_microsam_mask(
         logits,
@@ -106,6 +110,7 @@ pub fn stitch_tile_instances_json(
     tiles_json: &str,
     iou_match_thresh: f64,
 ) -> Result<String, JsValue> {
+    crate::check_wasm_buffer_budget(image_width, image_height, 1, 1).map_err(to_js_err)?;
     let tiles: Vec<TileInstanceLabels> = serde_json::from_str(tiles_json).map_err(to_js_err)?;
     let stitched = stitch_tile_instances(image_height, image_width, &tiles, iou_match_thresh)
         .map_err(to_js_err)?;

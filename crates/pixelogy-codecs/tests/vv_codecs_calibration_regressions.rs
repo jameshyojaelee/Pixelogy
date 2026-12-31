@@ -1,4 +1,4 @@
-//! Regression tests for Track 3A real-world V&V codec & calibration fixes:
+//! Regression tests for real-world V&V codec & calibration fixes:
 //! - 16-bit 3D TIFF LZW early-change boundary EOI quirk (BBBC024)
 //! - OME-TIFF missing external companion fallback to local IFDs (Fluorescein.tif)
 //! - Windows BMP decoder (8-bit grayscale/palette, 24-bit BGR, 32-bit BGRA, top-down/bottom-up, calibration)

@@ -329,7 +329,7 @@ describe('Zero-Lock-In Transpiler (Python & Hardened Headless ImageJ Macro)', ()
   it('duplicates rawTitle to maskTitle before Convert to Mask, redirects Analyze Particles to rawTitle, fixes manual else branch, adds _select_2d_plane, and auto-detects empty lanes in blot.quantifyBands', () => {
     const segAndBlotRecipe: RecipeV1 = {
       ...SAMPLE_RECIPE,
-      recipeId: 'rcp_wave2_transpiler',
+      recipeId: 'rcp_transpiler_regressions',
       steps: [
         { stepId: 's_open', op: 'io.open', params: {} },
         { stepId: 's_thresh', op: 'segment.threshold', params: { method: 'manual', threshold: 1200 } },

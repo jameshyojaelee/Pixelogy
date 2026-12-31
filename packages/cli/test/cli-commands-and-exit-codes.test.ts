@@ -603,7 +603,7 @@ describe('@pixelogy/cli deterministic exit codes (0/2/3/4/5) and subcommands', (
     expect(negMinNcc.envelope.error?.code).toBe('INVALID_MIN_NCC');
   });
 
-  it('P0-PX-5: recipe run fails non-zero on unsupported ops, honors expectedLanes, and executes segment.watershed', async () => {
+  it('recipe run fails non-zero on unsupported ops, honors expectedLanes, and executes segment.watershed', async () => {
     const dir = makeTempDir();
 
     // 1. Unsupported/unimplemented recipe step MUST fail non-zero (never silent ok: true!)
@@ -665,5 +665,17 @@ describe('@pixelogy/cli deterministic exit codes (0/2/3/4/5) and subcommands', (
     ).executedSteps[0]!;
     expect(segStep.cellCount).toBeGreaterThanOrEqual(8);
     expect(segStep.labelsSha256).toMatch(/^[0-9a-f]{64}$/);
+
+    // 4. --version and --help reflect dynamic package.json version (never stale 0.2.0)
+    const pkgJson = JSON.parse(
+      fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+    ) as { version: string };
+    const verRes = await runCli(['--version', '--json'], { cwd: dir });
+    expect(verRes.exitCode).toBe(EXIT_CODES.OK);
+    expect((verRes.envelope.data as { version: string }).version).toBe(pkgJson.version);
+    const helpRes = await runCli(['--help'], { cwd: dir });
+    expect(helpRes.exitCode).toBe(EXIT_CODES.OK);
+    expect(helpRes.stdoutText).toContain(`(v${pkgJson.version})`);
+    expect(helpRes.stdoutText).not.toContain('(v0.2.0)');
   });
 });

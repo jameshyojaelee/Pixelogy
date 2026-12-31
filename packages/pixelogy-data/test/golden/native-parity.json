@@ -9,8 +9,8 @@
       "dimensions_summary": "1024x768x3C uint16"
     },
     "provenance": {
-      "sha256": "7e9f36efc068b3023d901bd77a8cff72e6a1bffd8379125d1a0db31f7c4a7b50",
-      "blake3": "eca61150113a29583e42cc0844507b070a4245320b4d3d4ab7254aa70891321d",
+      "sha256": "92bf520f0ee86429a4a6c13e2c271eb37abc92af37d840acc1136d53130e32e5",
+      "blake3": "93b133d79de8b82299be858151f85728983cfc66d693abb0c90eae8969af16cb",
       "byte_len": 4718592,
       "dtype": "uint16",
       "plane_hashes": [
@@ -610,12 +610,12 @@
       "lane_count": 8,
       "lane_areas": [
         -0.0,
-        23955699.075482402,
-        11204671.511036532,
-        5299462.355329003,
-        2059641.4480082528,
-        735873.093410602,
-        54949258.713853456,
+        26197878.736044403,
+        13081508.859150251,
+        6854466.653114492,
+        3250617.105131667,
+        1612503.1781753937,
+        58486019.146915235,
         -0.0
       ]
     }
@@ -630,8 +630,8 @@
       "dimensions_summary": "1024x768x1C uint16"
     },
     "provenance": {
-      "sha256": "2cde6f90d316cf00e92e6d1a1645ab2b8c881c411f7d1fd2887ded03b99d2584",
-      "blake3": "2278da2afabc27f6cac95dc3010dbf17756b7a0d199fc51788692ed9fa4628c3",
+      "sha256": "c8e716ea09441806f19fab5930987a1fc3953a834aa6ca400ed5b6bb7efabda7",
+      "blake3": "87f6ff25e1ecaae100cec4b382399b5e5b56a763b4a9f8f106a87d417b2ae16b",
       "byte_len": 1572864,
       "dtype": "uint16",
       "plane_hashes": [
@@ -1227,8 +1227,8 @@
       "dimensions_summary": "256x256x16Zx4C uint16"
     },
     "provenance": {
-      "sha256": "7fbb4a5dbdb26c09c6a64ce5acbc33fce5bf26de8ac649dac1914510c321ed94",
-      "blake3": "361fdf64b09251be5f55a285a4288646048cdde0bbbe689e21086eb9aec279b7",
+      "sha256": "8c4e1979cdf2728f3a33809985e429e9627ec0471c2ca1c0e765fe4b080b9f47",
+      "blake3": "8fe0c80bc1c7a0456c4c73ce8569000a33d9d172e532df6b798a55bd80fe038f",
       "byte_len": 8388608,
       "dtype": "uint16",
       "plane_hashes": [
@@ -2507,13 +2507,13 @@
       "costes_thresholds_valid": true,
       "costes_slope_a": 0.6005948905246031,
       "costes_intercept_b": -97.50398928158359,
-      "costes_threshold_a": 521.9891039393842,
-      "costes_threshold_b": 215.9999994539266,
+      "costes_threshold_a": 521.9891023818657,
+      "costes_threshold_b": 215.9999985184889,
       "costes_psf_block_size_px": 8,
       "costes_p_value": 0.038461538461538464,
-      "costes_z_score": 35.51868890287946,
-      "costes_null_mean_r": 0.004619395628407095,
-      "costes_null_std_r": 0.01739053680683488,
+      "costes_z_score": 35.51868934533815,
+      "costes_null_mean_r": 0.004619395668991047,
+      "costes_null_std_r": 0.01739053658905719,
       "li_icq": 0.290771484375,
       "unmasked_background_warning": true
     }
@@ -2528,8 +2528,8 @@
       "dimensions_summary": "512x512x12C uint16"
     },
     "provenance": {
-      "sha256": "3929d5c58bd524ee0f97a6d771cbc217f5d057191000eea88adef985c08ab5a2",
-      "blake3": "60824f185173407531f312ae112f1b2e8b506cb38d8c15db4d287a5d7965d202",
+      "sha256": "f3f7e37441eeac4bef216e786943b4f6f3e7c90b6b3743a4b6b5d4e6aafa4eab",
+      "blake3": "06a0b6426166eb3bbd979fbd63d626618a8e4162eafaf518ec1b0c72e3933135",
       "byte_len": 6291456,
       "dtype": "uint16",
       "plane_hashes": [
@@ -3225,8 +3225,8 @@
     },
     "quant_probe": {
       "kind": "multiplex_watershed",
-      "object_count": 294,
-      "labels_sha256": "d554c7b9ab2afcfb0347fd74e7c6e31a78d02a530031c27add5f5d3ee936a35c"
+      "object_count": 320,
+      "labels_sha256": "034cc5085c5d767c0f4facf26ceb2b05ebee7c8efd2f1b9603d527d72921a51e"
     }
   },
   {
@@ -3239,8 +3239,8 @@
       "dimensions_summary": "512x512x13T u8 + 900x600 u8 plate"
     },
     "provenance": {
-      "sha256": "2dbcdfec191e07560d695c0fd69fb53c612fde17755860dcc1e649a4a5c51e1b",
-      "blake3": "377a507045c7d070f83c4c492b819477ab80fa1fde49c81b5be8ec342a203745",
+      "sha256": "1bea2e22d69b7313d325a8a3802c276d7c59f690f8a19f655fc26fbc889aa50f",
+      "blake3": "5617dd37713c2df03231c8b5170548869fc18d4e90f48e06e03ca0e252f07787",
       "byte_len": 3407872,
       "dtype": "uint8",
       "plane_hashes": [
@@ -3391,8 +3391,8 @@
     },
     "companion_provenances": [
       {
-        "sha256": "efb4999eb0f0f110834c2e5be78f9661c6ff45526df847f024e27fc46db523e0",
-        "blake3": "fd4b84e9d8e6e047a3a7e7d46fb1502a50d1ed8cbcea5489584b1acaa031f7e0",
+        "sha256": "1bc79ca1da27248e296d970d1400f1ee58d2434fa47b24904a9351a9626254e4",
+        "blake3": "b9fa90bdb41cc985ef8e8cd5dc1107c41bbe71418d33b02cdb6c40b9d81fd003",
         "byte_len": 540000,
         "dtype": "uint8",
         "plane_hashes": [

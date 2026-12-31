@@ -180,11 +180,18 @@ pub fn parse_slidedat_ini(raw: &[u8]) -> Result<MrxsSlideConfig, CodecError> {
             .ok_or_else(|| {
                 CodecError::MalformedHeader(format!("MRXS level {lvl} missing DIGITIZER_HEIGHT"))
             })?;
-        let downsample_pow = 1u32.checked_shl(lvl as u32).unwrap_or(u32::MAX);
+        let downsample_pow = u32::try_from(lvl)
+            .ok()
+            .and_then(|s| 1u32.checked_shl(s))
+            .ok_or(CodecError::OutOfBounds)?;
         let grid_cols = image_number_x.div_ceil(downsample_pow).max(1);
         let grid_rows = image_number_y.div_ceil(downsample_pow).max(1);
-        let width = grid_cols.saturating_mul(tile_w);
-        let height = grid_rows.saturating_mul(tile_h);
+        let width = grid_cols
+            .checked_mul(tile_w)
+            .ok_or(CodecError::OutOfBounds)?;
+        let height = grid_rows
+            .checked_mul(tile_h)
+            .ok_or(CodecError::OutOfBounds)?;
         let um_x = sec
             .get("MICROMETER_PER_PIXEL_X")
             .and_then(|s| s.parse::<f64>().ok())
@@ -236,7 +243,8 @@ fn decode_ini_text(raw: &[u8]) -> String {
 }
 
 fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, CodecError> {
-    let slice = bytes.get(off..off + 4).ok_or(CodecError::OutOfBounds)?;
+    let end = off.checked_add(4).ok_or(CodecError::OutOfBounds)?;
+    let slice = bytes.get(off..end).ok_or(CodecError::OutOfBounds)?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
@@ -257,13 +265,19 @@ pub fn parse_index_dat_level(
     if level >= config.levels.len() {
         return Err(CodecError::OutOfBounds);
     }
-    let header_len = config.slide_version.len() + config.slide_id.len();
+    let header_len = config
+        .slide_version
+        .len()
+        .checked_add(config.slide_id.len())
+        .ok_or(CodecError::OutOfBounds)?;
     let hier_root_ptr_off = header_len;
-    let hier_root = read_u32_le(index_bytes, hier_root_ptr_off)? as usize;
+    let hier_root = usize::try_from(read_u32_le(index_bytes, hier_root_ptr_off)?)
+        .map_err(|_| CodecError::OutOfBounds)?;
     let level_ptr_off = hier_root
         .checked_add(level.checked_mul(4).ok_or(CodecError::OutOfBounds)?)
         .ok_or(CodecError::OutOfBounds)?;
-    let mut page_off = read_u32_le(index_bytes, level_ptr_off)? as usize;
+    let mut page_off = usize::try_from(read_u32_le(index_bytes, level_ptr_off)?)
+        .map_err(|_| CodecError::OutOfBounds)?;
 
     let mut records = Vec::new();
     let mut visited_pages = 0usize;
@@ -274,9 +288,12 @@ pub fn parse_index_dat_level(
                 "MRXS Index.dat page chain exceeded loop guard".to_string(),
             ));
         }
-        let count = read_u32_le(index_bytes, page_off)? as usize;
-        let next_page = read_u32_le(index_bytes, page_off + 4)? as usize;
-        let mut cursor = page_off + 8;
+        let count = usize::try_from(read_u32_le(index_bytes, page_off)?)
+            .map_err(|_| CodecError::OutOfBounds)?;
+        let next_off = page_off.checked_add(4).ok_or(CodecError::OutOfBounds)?;
+        let next_page = usize::try_from(read_u32_le(index_bytes, next_off)?)
+            .map_err(|_| CodecError::OutOfBounds)?;
+        let mut cursor = page_off.checked_add(8).ok_or(CodecError::OutOfBounds)?;
         for _ in 0..count {
             if records.len() >= MAX_MRXS_TILES_PER_LEVEL {
                 return Err(CodecError::MalformedHeader(
@@ -284,10 +301,13 @@ pub fn parse_index_dat_level(
                 ));
             }
             let image_index = read_u32_le(index_bytes, cursor)?;
-            let data_offset = read_u32_le(index_bytes, cursor + 4)?;
-            let data_length = read_u32_le(index_bytes, cursor + 8)?;
-            let file_number = read_u32_le(index_bytes, cursor + 12)?;
-            cursor += 16;
+            let c4 = cursor.checked_add(4).ok_or(CodecError::OutOfBounds)?;
+            let c8 = cursor.checked_add(8).ok_or(CodecError::OutOfBounds)?;
+            let c12 = cursor.checked_add(12).ok_or(CodecError::OutOfBounds)?;
+            let data_offset = read_u32_le(index_bytes, c4)?;
+            let data_length = read_u32_le(index_bytes, c8)?;
+            let file_number = read_u32_le(index_bytes, c12)?;
+            cursor = cursor.checked_add(16).ok_or(CodecError::OutOfBounds)?;
             if data_length > 0 {
                 records.push(MrxsTileRecord {
                     image_index,
@@ -394,10 +414,20 @@ fn composite_mrxs_tiles(
     records: &[MrxsTileRecord],
     mut fetch: impl FnMut(&MrxsTileRecord) -> Result<Vec<u8>, CodecError>,
 ) -> Result<(Vec<u8>, MrxsTileStats), CodecError> {
-    let w = chosen.width as usize;
-    let h = chosen.height as usize;
-    let mut canvas = vec![255u8; w.saturating_mul(h).saturating_mul(3)];
-    let step = 1u32.checked_shl(chosen.level as u32).unwrap_or(1);
+    let w = usize::try_from(chosen.width).map_err(|_| CodecError::OutOfBounds)?;
+    let h = usize::try_from(chosen.height).map_err(|_| CodecError::OutOfBounds)?;
+    let canvas_bytes = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or(CodecError::OutOfBounds)?;
+    if canvas_bytes == 0 || canvas_bytes > MAX_DECODED_IMAGE_BYTES {
+        return Err(CodecError::OutOfBounds);
+    }
+    let mut canvas = vec![255u8; canvas_bytes];
+    let step = u32::try_from(chosen.level)
+        .ok()
+        .and_then(|s| 1u32.checked_shl(s))
+        .unwrap_or(1);
     let mut stats = MrxsTileStats::default();
     let mut indexed_cells: BTreeSet<(usize, usize)> = BTreeSet::new();
 
@@ -716,7 +746,9 @@ pub fn decode_mrxs_bytes(bytes: &[u8], name: &str) -> Result<DecodedImage, Codec
             // One byte past the limit is enough for the size checks to reject the entry.
             let mut buf = Vec::new();
             entry.take(limit as u64 + 1).read_to_end(&mut buf)?;
-            total_bytes = total_bytes.saturating_add(buf.len());
+            total_bytes = total_bytes
+                .checked_add(buf.len())
+                .ok_or(CodecError::OutOfBounds)?;
             if total_bytes > MAX_DECODED_IMAGE_BYTES {
                 return Err(CodecError::UnsupportedFormat(
                     "MRXS ZIP archive exceeds 512 MiB safety limit".to_string(),
@@ -734,32 +766,86 @@ pub fn decode_mrxs_bytes(bytes: &[u8], name: &str) -> Result<DecodedImage, Codec
 
 #[cfg(not(target_arch = "wasm32"))]
 fn resolve_mrxs_dir(path: &Path) -> Result<PathBuf, CodecError> {
-    if path.is_dir() {
-        return Ok(path.to_path_buf());
+    let path_lmeta = fs::symlink_metadata(path)?;
+    if path_lmeta.file_type().is_symlink() {
+        return Err(CodecError::MalformedHeader(format!(
+            "SYMLINK_REFUSED: MRXS path cannot be a symlink: {}",
+            path.display()
+        )));
+    }
+    if path_lmeta.file_type().is_dir() {
+        return Ok(fs::canonicalize(path)?);
     }
     let stem = path
         .file_stem()
         .ok_or_else(|| CodecError::MalformedHeader("Invalid .mrxs file path".to_string()))?;
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_canon = fs::canonicalize(parent)?;
     let candidate = parent.join(stem);
-    if candidate.is_dir() {
-        Ok(candidate)
-    } else {
-        Err(CodecError::MalformedHeader(format!(
+    let cand_lmeta = fs::symlink_metadata(&candidate).map_err(|_| {
+        CodecError::MalformedHeader(format!(
             "3DHISTECH .mrxs companion folder not found at {}",
             candidate.display()
-        )))
+        ))
+    })?;
+    if cand_lmeta.file_type().is_symlink() {
+        return Err(CodecError::MalformedHeader(format!(
+            "SYMLINK_REFUSED: MRXS companion directory cannot be a symlink: {}",
+            candidate.display()
+        )));
     }
+    if !cand_lmeta.file_type().is_dir() {
+        return Err(CodecError::MalformedHeader(format!(
+            "3DHISTECH .mrxs companion folder is not a directory at {}",
+            candidate.display()
+        )));
+    }
+    let dir_canon = fs::canonicalize(&candidate)?;
+    if !dir_canon.starts_with(&parent_canon) {
+        return Err(CodecError::MalformedHeader(
+            "MRXS companion directory escapes slide parent directory".to_string(),
+        ));
+    }
+    Ok(dir_canon)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn safe_companion_file(dir_canon: &Path, filename: &str) -> Result<PathBuf, CodecError> {
-    if filename.contains('/') || filename.contains('\\') || filename.contains("..") {
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains('\0')
+        || filename == "."
+        || filename == ".."
+    {
         return Err(CodecError::MalformedHeader(format!(
             "Invalid MRXS companion filename: {filename}"
         )));
     }
+    let mut comps = Path::new(filename).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => {
+            return Err(CodecError::MalformedHeader(format!(
+                "Invalid MRXS companion filename: {filename}"
+            )));
+        }
+    }
     let joined = dir_canon.join(filename);
+    let lmeta = fs::symlink_metadata(&joined)?;
+    if lmeta.file_type().is_symlink() {
+        return Err(CodecError::MalformedHeader(format!(
+            "SYMLINK_REFUSED: MRXS companion file cannot be a symlink: {filename}"
+        )));
+    }
+    if !lmeta.file_type().is_file() {
+        return Err(CodecError::MalformedHeader(format!(
+            "MRXS companion entry is not a regular file: {filename}"
+        )));
+    }
     let canon = fs::canonicalize(&joined)?;
     if !canon.starts_with(dir_canon) {
         return Err(CodecError::MalformedHeader(
@@ -788,8 +874,7 @@ fn read_mrxs_companion(
 /// Decode a local 3DHISTECH `.mrxs` file (with companion directory) or slide folder.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn decode_mrxs_path(path: &Path) -> Result<DecodedImage, CodecError> {
-    let dir = resolve_mrxs_dir(path)?;
-    let dir_canon = fs::canonicalize(&dir)?;
+    let dir_canon = resolve_mrxs_dir(path)?;
     let slidedat_path = safe_companion_file(&dir_canon, "Slidedat.ini")?;
     let index_path = safe_companion_file(&dir_canon, "Index.dat")?;
 

@@ -2,13 +2,25 @@
 //! `@pixelogy/data`'s `packages/pixelogy-data/src/schemas/figure.ts` 1:1 in physical
 //! millimeters and typographic points, plus lossless panel raster attachment buffers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pixelogy_codecs::types::{ImagePlane, PixelBuffer};
 use pixelogy_engine::histogram::map_linear_lut;
+use resvg::usvg;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ExportError, ExportResult};
+
+/// Bundled subset of DejaVu Sans Book v2.37 (Bitstream Vera + Public Domain; see `assets/LICENSE.txt`).
+pub(crate) const BUNDLED_REGULAR_FONT_TTF: &[u8] =
+    include_bytes!("../assets/DejaVuSans-Subset.ttf");
+
+/// Bundled subset of DejaVu Sans Bold v2.37 (Bitstream Vera + Public Domain; see `assets/LICENSE.txt`).
+pub(crate) const BUNDLED_BOLD_FONT_TTF: &[u8] =
+    include_bytes!("../assets/DejaVuSans-Bold-Subset.ttf");
+
+/// Canonical family name of the bundled fallback TrueType font.
+pub(crate) const BUNDLED_FALLBACK_FONT_FAMILY: &str = "DejaVu Sans";
 
 /// Exact conversion factor from physical millimeters to PostScript/PDF points (`72 / 25.4`).
 pub const MM_TO_PT: f64 = 72.0 / 25.4;
@@ -104,7 +116,7 @@ pub fn journal_preset_spec(id: JournalPresetId) -> JournalPresetSpec {
         JournalPresetId::Science => JournalPresetSpec {
             id,
             display_name: "Science (AAAS)",
-            single_col_mm: 55.0,
+            single_col_mm: 57.0,
             double_col_mm: 184.0,
             max_height_mm: 220.0,
             min_font_pt: 6.0,
@@ -113,7 +125,7 @@ pub fn journal_preset_spec(id: JournalPresetId) -> JournalPresetSpec {
             panel_label_pt: 10.0,
             min_dpi: 300,
             max_dpi: None,
-            requires_editable_vector_text: false,
+            requires_editable_vector_text: true,
             requires_flat_lzw_tiff_no_alpha: false,
             requires_excluded_lane_x: false,
             primary_font: "Helvetica",
@@ -552,7 +564,32 @@ pub fn validate_scene(scene: &FigureSceneIR) -> ExportResult<()> {
             "lossy figure serialization is forbidden; losslessOnly must be true".into(),
         ));
     }
+    let mut seen_panel_ids = BTreeSet::new();
+    let mut seen_annotation_ids = BTreeSet::new();
+    let mut seen_xml_ids = BTreeSet::new();
+
     for p in &scene.panels {
+        if p.panel_id.trim().is_empty() {
+            return Err(ExportError::InvalidScene(
+                "panelId must not be empty".into(),
+            ));
+        }
+        if !seen_panel_ids.insert(p.panel_id.as_str()) {
+            return Err(ExportError::InvalidScene(format!(
+                "duplicate panelId '{}' in figure scene",
+                p.panel_id
+            )));
+        }
+        seen_xml_ids.insert(format!("panel-{}", p.panel_id));
+        if !p.splice_markers.is_empty() {
+            seen_xml_ids.insert(format!("splice-markers-{}", p.panel_id));
+        }
+        if !p.kda_ticks.is_empty() {
+            seen_xml_ids.insert(format!("mw-ticks-{}", p.panel_id));
+        }
+        if p.scale_bar.is_some() {
+            seen_xml_ids.insert(format!("scale-bar-{}", p.panel_id));
+        }
         if !p.bounds_mm.x_mm.is_finite()
             || !p.bounds_mm.y_mm.is_finite()
             || !p.bounds_mm.width_mm.is_finite()
@@ -576,11 +613,13 @@ pub fn validate_scene(scene: &FigureSceneIR) -> ExportResult<()> {
                 || !c.y.is_finite()
                 || !c.width.is_finite()
                 || !c.height.is_finite()
+                || c.x < 0.0
+                || c.y < 0.0
                 || c.width <= 0.0
                 || c.height <= 0.0
             {
                 return Err(ExportError::InvalidScene(format!(
-                    "panel '{}' has non-finite or non-positive sourceCropPx",
+                    "panel '{}' has non-finite, negative, or non-positive sourceCropPx",
                     p.panel_id
                 )));
             }
@@ -603,7 +642,7 @@ pub fn validate_scene(scene: &FigureSceneIR) -> ExportResult<()> {
             }
         }
         for sm in &p.splice_markers {
-            if !sm.x_offset_mm.is_finite() {
+            if !sm.x_offset_mm.is_finite() || sm.x_offset_mm < 0.0 {
                 return Err(ExportError::InvalidScene(format!(
                     "panel '{}' has invalid spliceMarker geometry",
                     p.panel_id
@@ -611,15 +650,39 @@ pub fn validate_scene(scene: &FigureSceneIR) -> ExportResult<()> {
             }
         }
         for tick in &p.kda_ticks {
-            if !tick.value.is_finite() || !tick.y_offset_mm.is_finite() {
+            if !tick.value.is_finite() || tick.value <= 0.0 || !tick.y_offset_mm.is_finite() {
                 return Err(ExportError::InvalidScene(format!(
-                    "panel '{}' has non-finite kdaTick geometry",
+                    "panel '{}' has non-finite or non-positive kdaTick geometry",
                     p.panel_id
                 )));
             }
         }
     }
     for ann in &scene.annotations {
+        let (ann_id, has_arrow) = match ann {
+            FigureAnnotation::Text { id, .. }
+            | FigureAnnotation::Rect { id, .. }
+            | FigureAnnotation::ExcludedLaneX { id, .. } => (id.as_str(), false),
+            FigureAnnotation::Line { id, arrow_head, .. } => (id.as_str(), *arrow_head),
+        };
+        if ann_id.trim().is_empty() {
+            return Err(ExportError::InvalidScene(
+                "annotation id must not be empty".into(),
+            ));
+        }
+        if !seen_annotation_ids.insert(ann_id)
+            || seen_panel_ids.contains(ann_id)
+            || !seen_xml_ids.insert(ann_id.to_string())
+        {
+            return Err(ExportError::InvalidScene(format!(
+                "duplicate annotation or XML element id '{ann_id}'"
+            )));
+        }
+        if has_arrow && !seen_xml_ids.insert(format!("{ann_id}-arrow")) {
+            return Err(ExportError::InvalidScene(format!(
+                "duplicate arrow XML element id '{ann_id}-arrow'"
+            )));
+        }
         match ann {
             FigureAnnotation::Text {
                 id,
@@ -695,6 +758,125 @@ pub fn validate_scene(scene: &FigureSceneIR) -> ExportResult<()> {
     Ok(())
 }
 
+/// Enforce journal technical preflight requirements (physical dimensions, minimum font size,
+/// editable vector text policy, target and panel raster DPI, and blot splice legend disclosure)
+/// whenever `options.enforce_journal_preflight` is enabled.
+pub(crate) fn validate_journal_preflight(
+    scene: &FigureSceneIR,
+    options: &ExportOptions,
+    is_raster_tiff: bool,
+) -> ExportResult<()> {
+    if !options.enforce_journal_preflight {
+        return Ok(());
+    }
+    let spec = journal_preset_spec(scene.journal_preset);
+
+    // 1. Physical figure artboard bounds
+    if scene.width_mm > spec.double_col_mm + 0.5 {
+        return Err(ExportError::PreflightError(format!(
+            "{} maximum double-column width is {:.1} mm (got {:.2} mm)",
+            spec.display_name, spec.double_col_mm, scene.width_mm
+        )));
+    }
+    if scene.height_mm > spec.max_height_mm + 0.5 {
+        return Err(ExportError::PreflightError(format!(
+            "{} maximum figure height is {:.1} mm (got {:.2} mm)",
+            spec.display_name, spec.max_height_mm, scene.height_mm
+        )));
+    }
+
+    // 2. Editable vector text policy
+    if spec.requires_editable_vector_text && !scene.editable_text {
+        return Err(ExportError::PreflightError(format!(
+            "{} requires editable vector text (editableText must be true)",
+            spec.display_name
+        )));
+    }
+
+    // 3. Target and panel raster DPI
+    let dpi = options.dpi_override.unwrap_or(scene.target_dpi);
+    if dpi < spec.min_dpi {
+        return Err(ExportError::PreflightError(format!(
+            "{} requires >= {} DPI (got {})",
+            spec.display_name, spec.min_dpi, dpi
+        )));
+    }
+    if let Some(max_d) = spec.max_dpi {
+        if dpi > max_d {
+            return Err(ExportError::PreflightError(format!(
+                "{} requires <= {} DPI (got {})",
+                spec.display_name, max_d, dpi
+            )));
+        }
+    }
+    if is_raster_tiff && scene.journal_preset == JournalPresetId::Plos && options.bit_depth_16 {
+        return Err(ExportError::PreflightError(
+            "PLOS PACE main figures require 8-bit RGB flattened LZW TIFF".into(),
+        ));
+    }
+    for panel in &scene.panels {
+        if !matches!(panel.kind, FigurePanelKind::QuantPlot)
+            && panel.effective_dpi + 1e-6 < (spec.min_dpi as f64)
+        {
+            return Err(ExportError::PreflightError(format!(
+                "{} requires panel '{}' effectiveDpi >= {} (got {:.1})",
+                spec.display_name, panel.panel_id, spec.min_dpi, panel.effective_dpi
+            )));
+        }
+    }
+
+    // 4. Typography minimum point size
+    for panel in &scene.panels {
+        if let Some(sb) = &panel.scale_bar {
+            if sb.show_label && sb.font_pt + 1e-6 < spec.min_font_pt {
+                return Err(ExportError::PreflightError(format!(
+                    "{} requires scale-bar font size >= {:.1} pt on panel '{}' (got {:.2} pt)",
+                    spec.display_name, spec.min_font_pt, panel.panel_id, sb.font_pt
+                )));
+            }
+        }
+    }
+    for ann in &scene.annotations {
+        match ann {
+            FigureAnnotation::Text {
+                id, font_pt, text, ..
+            } => {
+                if !text.trim().is_empty() && *font_pt + 1e-6 < spec.min_font_pt {
+                    return Err(ExportError::PreflightError(format!(
+                        "{} requires annotation '{}' font size >= {:.1} pt (got {:.2} pt)",
+                        spec.display_name, id, spec.min_font_pt, font_pt
+                    )));
+                }
+            }
+            FigureAnnotation::ExcludedLaneX { id, font_pt, .. } => {
+                if *font_pt + 1e-6 < spec.min_font_pt {
+                    return Err(ExportError::PreflightError(format!(
+                        "{} requires excluded-lane marker '{}' font size >= {:.1} pt (got {:.2} pt)",
+                        spec.display_name, id, spec.min_font_pt, font_pt
+                    )));
+                }
+            }
+            FigureAnnotation::Line { .. } | FigureAnnotation::Rect { .. } => {}
+        }
+    }
+
+    // 5. Blot / gel splice disclosure in figure legend
+    let has_splices = scene.panels.iter().any(|p| !p.splice_markers.is_empty());
+    let has_legend_disclosure = scene
+        .legend_draft
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_splices && !has_legend_disclosure {
+        return Err(ExportError::PreflightError(format!(
+            "{} preflight requires non-empty legendDraft disclosure whenever panels contain spliceMarkers",
+            spec.display_name
+        )));
+    }
+
+    Ok(())
+}
+
 /// Parse `#RRGGBB` or `#RRGGBBAA` hex color string into `[r, g, b, a]` bytes.
 pub fn parse_hex_rgba(hex: &str) -> [u8; 4] {
     let s = hex.trim().trim_start_matches('#');
@@ -756,10 +938,123 @@ impl PanelRasterBuffer {
         }
     }
 
+    #[inline]
+    fn channels(&self) -> usize {
+        match self {
+            Self::Rgb8 { .. } | Self::Rgb16 { .. } => 3,
+            Self::Gray8 { .. } | Self::Gray16 { .. } => 1,
+        }
+    }
+
+    #[inline]
+    fn sample_len(&self) -> usize {
+        match self {
+            Self::Rgb8 { data, .. } | Self::Gray8 { data, .. } => data.len(),
+            Self::Rgb16 { data, .. } | Self::Gray16 { data, .. } => data.len(),
+        }
+    }
+
+    /// Validate that `width > 0`, `height > 0`, `width * height * channels` does not overflow
+    /// `usize`, and the backing `data` slice matches the exact expected sample count.
+    pub fn validate(&self) -> ExportResult<()> {
+        let (w, h) = self.dimensions();
+        if w == 0 || h == 0 {
+            return Err(ExportError::InvalidScene(format!(
+                "raster buffer has zero dimension ({w}x{h})"
+            )));
+        }
+        let ch = self.channels();
+        let expected = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(ch))
+            .ok_or_else(|| {
+                ExportError::InvalidScene(format!(
+                    "raster buffer dimensions {w}x{h}x{ch} overflow usize"
+                ))
+            })?;
+        let actual = self.sample_len();
+        if actual != expected {
+            return Err(ExportError::InvalidScene(format!(
+                "malformed raster buffer length for {w}x{h} ({ch} ch): expected {expected} samples, got {actual}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Strictly validated conversion from a decoded `ImagePlane` into a lossless 8-bit or 16-bit
+    /// RGB `PanelRasterBuffer`. Rejects zero/overflowing dimensions, truncated pixel buffers,
+    /// non-finite `display_min`/`display_max`/`tint_rgb`, and `NaN`/`Inf` in `PixelBuffer::F32`.
+    pub fn try_from_decoded_plane(
+        plane: &ImagePlane,
+        display_min: f64,
+        display_max: f64,
+        invert: bool,
+        tint_rgb: [f64; 3],
+        high_bit_depth_16: bool,
+    ) -> ExportResult<Self> {
+        let w = plane.width;
+        let h = plane.height;
+        if w == 0 || h == 0 {
+            return Err(ExportError::InvalidScene(format!(
+                "cannot build PanelRasterBuffer from {w}x{h} plane"
+            )));
+        }
+        if !display_min.is_finite()
+            || !display_max.is_finite()
+            || !(display_max - display_min).is_finite()
+        {
+            return Err(ExportError::InvalidScene(format!(
+                "non-finite display bounds [{display_min}, {display_max}]"
+            )));
+        }
+        if !tint_rgb.iter().all(|c| c.is_finite()) {
+            return Err(ExportError::InvalidScene(
+                "non-finite tint_rgb component".into(),
+            ));
+        }
+        let spp = (plane.samples_per_pixel.max(1)) as usize;
+        let pixel_count = (w as usize).checked_mul(h as usize).ok_or_else(|| {
+            ExportError::InvalidScene(format!("plane dimensions {w}x{h} overflow usize"))
+        })?;
+        let required_in = pixel_count.checked_mul(spp).ok_or_else(|| {
+            ExportError::InvalidScene(format!("plane sample count {w}x{h}x{spp} overflows usize"))
+        })?;
+        let _required_out = pixel_count.checked_mul(3).ok_or_else(|| {
+            ExportError::InvalidScene(format!("RGB output count {w}x{h}x3 overflows usize"))
+        })?;
+        let actual_in = match &plane.pixels {
+            PixelBuffer::U8(v) => v.len(),
+            PixelBuffer::U16(v) => v.len(),
+            PixelBuffer::I16(v) => v.len(),
+            PixelBuffer::F32(v) => {
+                if v.iter().take(required_in).any(|x| !x.is_finite()) {
+                    return Err(ExportError::InvalidScene(
+                        "F32 ImagePlane contains NaN or Inf sample values".into(),
+                    ));
+                }
+                v.len()
+            }
+        };
+        if actual_in < required_in {
+            return Err(ExportError::InvalidScene(format!(
+                "truncated ImagePlane buffer: expected at least {required_in} samples for {w}x{h}x{spp}, got {actual_in}"
+            )));
+        }
+        Ok(Self::from_decoded_plane(
+            plane,
+            display_min,
+            display_max,
+            invert,
+            tint_rgb,
+            high_bit_depth_16,
+        ))
+    }
+
     /// Map a raw `ImagePlane` linearly into an 8-bit or 16-bit lossless RGB panel buffer
     /// using `[display_min, display_max]`, optional invert (for Western blots), and `[r, g, b]` tint.
     /// Properly handles single-channel grayscale (`samples_per_pixel == 1`), Gray+Alpha (`2`),
-    /// and interleaved RGB/RGBA (`>= 3`) planes without inflating pixel count.
+    /// and interleaved RGB/RGBA (`>= 3`) planes without inflating pixel count, while guarding
+    /// `checked_mul` overflow, `NaN`/`Inf` inputs, and truncated plane buffers.
     pub fn from_decoded_plane(
         plane: &ImagePlane,
         display_min: f64,
@@ -771,42 +1066,113 @@ impl PanelRasterBuffer {
         let w = plane.width;
         let h = plane.height;
         let spp = plane.samples_per_pixel.max(1) as usize;
-        let vals: Vec<f64> = match &plane.pixels {
-            PixelBuffer::U8(v) => v.iter().map(|&x| x as f64).collect(),
-            PixelBuffer::U16(v) => v.iter().map(|&x| x as f64).collect(),
-            PixelBuffer::I16(v) => v.iter().map(|&x| x as f64).collect(),
-            PixelBuffer::F32(v) => v.iter().map(|&x| x as f64).collect(),
+        let Some(pixel_count) = (w as usize).checked_mul(h as usize) else {
+            return if high_bit_depth_16 {
+                Self::Rgb16 {
+                    width: 0,
+                    height: 0,
+                    data: Vec::new(),
+                }
+            } else {
+                Self::Rgb8 {
+                    width: 0,
+                    height: 0,
+                    data: Vec::new(),
+                }
+            };
         };
-        let tr = tint_rgb[0].clamp(0.0, 1.0);
-        let tg = tint_rgb[1].clamp(0.0, 1.0);
-        let tb = tint_rgb[2].clamp(0.0, 1.0);
+        let Some(out_cap) = pixel_count.checked_mul(3) else {
+            return if high_bit_depth_16 {
+                Self::Rgb16 {
+                    width: 0,
+                    height: 0,
+                    data: Vec::new(),
+                }
+            } else {
+                Self::Rgb8 {
+                    width: 0,
+                    height: 0,
+                    data: Vec::new(),
+                }
+            };
+        };
 
-        let pixel_count = (w as usize).saturating_mul(h as usize);
+        let bounds_valid = display_min.is_finite()
+            && display_max.is_finite()
+            && (display_max - display_min).is_finite();
+        let clean_tint = |c: f64| -> f64 {
+            if c.is_finite() {
+                c.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let tr = clean_tint(tint_rgb[0]);
+        let tg = clean_tint(tint_rgb[1]);
+        let tb = clean_tint(tint_rgb[2]);
+        let map_sample = |v: f64| -> f64 {
+            if !bounds_valid || !v.is_finite() {
+                return 0.0;
+            }
+            let t = map_linear_lut(v, display_min, display_max, 1.0, invert);
+            if t.is_finite() {
+                t.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+
+        let vals: Vec<f64> = match &plane.pixels {
+            PixelBuffer::U8(v) => v
+                .iter()
+                .take(pixel_count.saturating_mul(spp))
+                .map(|&x| x as f64)
+                .collect(),
+            PixelBuffer::U16(v) => v
+                .iter()
+                .take(pixel_count.saturating_mul(spp))
+                .map(|&x| x as f64)
+                .collect(),
+            PixelBuffer::I16(v) => v
+                .iter()
+                .take(pixel_count.saturating_mul(spp))
+                .map(|&x| x as f64)
+                .collect(),
+            PixelBuffer::F32(v) => v
+                .iter()
+                .take(pixel_count.saturating_mul(spp))
+                .map(|&x| if x.is_finite() { x as f64 } else { f64::NAN })
+                .collect(),
+        };
+
         if high_bit_depth_16 {
-            let mut out = Vec::with_capacity(pixel_count * 3);
+            let mut out = Vec::with_capacity(out_cap);
             if spp >= 3 {
                 for px in vals.chunks_exact(spp).take(pixel_count) {
-                    let r = map_linear_lut(px[0], display_min, display_max, 1.0, invert);
-                    let g = map_linear_lut(px[1], display_min, display_max, 1.0, invert);
-                    let b = map_linear_lut(px[2], display_min, display_max, 1.0, invert);
-                    out.push(((r * tr) * 65535.0).round() as u16);
-                    out.push(((g * tg) * 65535.0).round() as u16);
-                    out.push(((b * tb) * 65535.0).round() as u16);
+                    let r = map_sample(px[0]);
+                    let g = map_sample(px[1]);
+                    let b = map_sample(px[2]);
+                    out.push(((r * tr) * 65535.0).round().clamp(0.0, 65535.0) as u16);
+                    out.push(((g * tg) * 65535.0).round().clamp(0.0, 65535.0) as u16);
+                    out.push(((b * tb) * 65535.0).round().clamp(0.0, 65535.0) as u16);
                 }
             } else if spp == 2 {
                 for px in vals.chunks_exact(2).take(pixel_count) {
-                    let t = map_linear_lut(px[0], display_min, display_max, 1.0, invert);
-                    out.push(((t * tr) * 65535.0).round() as u16);
-                    out.push(((t * tg) * 65535.0).round() as u16);
-                    out.push(((t * tb) * 65535.0).round() as u16);
+                    let t = map_sample(px[0]);
+                    out.push(((t * tr) * 65535.0).round().clamp(0.0, 65535.0) as u16);
+                    out.push(((t * tg) * 65535.0).round().clamp(0.0, 65535.0) as u16);
+                    out.push(((t * tb) * 65535.0).round().clamp(0.0, 65535.0) as u16);
                 }
             } else {
                 for &v in vals.iter().take(pixel_count) {
-                    let t = map_linear_lut(v, display_min, display_max, 1.0, invert);
-                    out.push(((t * tr) * 65535.0).round() as u16);
-                    out.push(((t * tg) * 65535.0).round() as u16);
-                    out.push(((t * tb) * 65535.0).round() as u16);
+                    let t = map_sample(v);
+                    out.push(((t * tr) * 65535.0).round().clamp(0.0, 65535.0) as u16);
+                    out.push(((t * tg) * 65535.0).round().clamp(0.0, 65535.0) as u16);
+                    out.push(((t * tb) * 65535.0).round().clamp(0.0, 65535.0) as u16);
                 }
+            }
+            if out.len() < out_cap {
+                out.resize(out_cap, 0u16);
             }
             Self::Rgb16 {
                 width: w,
@@ -814,30 +1180,33 @@ impl PanelRasterBuffer {
                 data: out,
             }
         } else {
-            let mut out = Vec::with_capacity(pixel_count * 3);
+            let mut out = Vec::with_capacity(out_cap);
             if spp >= 3 {
                 for px in vals.chunks_exact(spp).take(pixel_count) {
-                    let r = map_linear_lut(px[0], display_min, display_max, 1.0, invert);
-                    let g = map_linear_lut(px[1], display_min, display_max, 1.0, invert);
-                    let b = map_linear_lut(px[2], display_min, display_max, 1.0, invert);
-                    out.push(((r * tr) * 255.0).round() as u8);
-                    out.push(((g * tg) * 255.0).round() as u8);
-                    out.push(((b * tb) * 255.0).round() as u8);
+                    let r = map_sample(px[0]);
+                    let g = map_sample(px[1]);
+                    let b = map_sample(px[2]);
+                    out.push(((r * tr) * 255.0).round().clamp(0.0, 255.0) as u8);
+                    out.push(((g * tg) * 255.0).round().clamp(0.0, 255.0) as u8);
+                    out.push(((b * tb) * 255.0).round().clamp(0.0, 255.0) as u8);
                 }
             } else if spp == 2 {
                 for px in vals.chunks_exact(2).take(pixel_count) {
-                    let t = map_linear_lut(px[0], display_min, display_max, 1.0, invert);
-                    out.push(((t * tr) * 255.0).round() as u8);
-                    out.push(((t * tg) * 255.0).round() as u8);
-                    out.push(((t * tb) * 255.0).round() as u8);
+                    let t = map_sample(px[0]);
+                    out.push(((t * tr) * 255.0).round().clamp(0.0, 255.0) as u8);
+                    out.push(((t * tg) * 255.0).round().clamp(0.0, 255.0) as u8);
+                    out.push(((t * tb) * 255.0).round().clamp(0.0, 255.0) as u8);
                 }
             } else {
                 for &v in vals.iter().take(pixel_count) {
-                    let t = map_linear_lut(v, display_min, display_max, 1.0, invert);
-                    out.push(((t * tr) * 255.0).round() as u8);
-                    out.push(((t * tg) * 255.0).round() as u8);
-                    out.push(((t * tb) * 255.0).round() as u8);
+                    let t = map_sample(v);
+                    out.push(((t * tr) * 255.0).round().clamp(0.0, 255.0) as u8);
+                    out.push(((t * tg) * 255.0).round().clamp(0.0, 255.0) as u8);
+                    out.push(((t * tb) * 255.0).round().clamp(0.0, 255.0) as u8);
                 }
+            }
+            if out.len() < out_cap {
+                out.resize(out_cap, 0u8);
             }
             Self::Rgb8 {
                 width: w,
@@ -847,8 +1216,57 @@ impl PanelRasterBuffer {
         }
     }
 
+    /// Validated sub-region crop that rejects malformed backing buffers and out-of-bounds
+    /// `SourceCropPx` coordinates rather than silently smearing a 1-pixel edge.
+    pub(crate) fn crop_checked(&self, rect: SourceCropPx, panel_id: &str) -> ExportResult<Self> {
+        self.validate()?;
+        let (w, h) = self.dimensions();
+        let wf = f64::from(w);
+        let hf = f64::from(h);
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+            || rect.x < -1e-6
+            || rect.y < -1e-6
+            || rect.width <= 0.0
+            || rect.height <= 0.0
+            || rect.x >= wf
+            || rect.y >= hf
+            || rect.x + rect.width > wf + 0.5
+            || rect.y + rect.height > hf + 0.5
+        {
+            return Err(ExportError::InvalidScene(format!(
+                "panel '{}' sourceCropPx (x={}, y={}, width={}, height={}) is out of bounds for {}x{} source raster",
+                panel_id, rect.x, rect.y, rect.width, rect.height, w, h
+            )));
+        }
+        let x0_f = rect.x.max(0.0).floor();
+        let y0_f = rect.y.max(0.0).floor();
+        if x0_f >= wf || y0_f >= hf {
+            return Err(ExportError::InvalidScene(format!(
+                "panel '{}' sourceCropPx origin ({}, {}) falls outside {}x{} source raster",
+                panel_id, rect.x, rect.y, w, h
+            )));
+        }
+        let x0 = x0_f as u32;
+        let y0 = y0_f as u32;
+        let cw_f = rect.width.round().max(1.0);
+        let ch_f = rect.height.round().max(1.0);
+        if cw_f > f64::from(w - x0) || ch_f > f64::from(h - y0) {
+            return Err(ExportError::InvalidScene(format!(
+                "panel '{}' rounded sourceCropPx ({x0}+{}, {y0}+{}) exceeds {}x{} source raster",
+                panel_id, cw_f, ch_f, w, h
+            )));
+        }
+        Ok(self.crop(rect))
+    }
+
     /// Crop a sub-region `[x, y, width, height]` cleanly (clamped to image bounds).
     pub fn crop(&self, rect: SourceCropPx) -> Self {
+        if self.validate().is_err() {
+            return self.clone();
+        }
         let (w, h) = self.dimensions();
         if w == 0
             || h == 0
@@ -856,6 +1274,10 @@ impl PanelRasterBuffer {
             || !rect.y.is_finite()
             || !rect.width.is_finite()
             || !rect.height.is_finite()
+            || rect.x < 0.0
+            || rect.y < 0.0
+            || rect.width <= 0.0
+            || rect.height <= 0.0
         {
             return self.clone();
         }
@@ -989,6 +1411,8 @@ impl PanelRasterBuffer {
                 "cannot encode 0x0 raster buffer".into(),
             ));
         }
+        self.validate()
+            .map_err(|e| ExportError::PngError(e.to_string()))?;
         let mut buf = Vec::new();
         let mut enc = png::Encoder::new(&mut buf, w, h);
         match self {
@@ -1018,7 +1442,11 @@ impl PanelRasterBuffer {
                 let mut writer = enc
                     .write_header()
                     .map_err(|e| ExportError::PngError(e.to_string()))?;
-                let mut be = Vec::with_capacity(data.len() * 2);
+                let byte_cap = data
+                    .len()
+                    .checked_mul(2)
+                    .ok_or_else(|| ExportError::PngError("16-bit PNG byte size overflow".into()))?;
+                let mut be = Vec::with_capacity(byte_cap);
                 for &v in data {
                     be.extend_from_slice(&v.to_be_bytes());
                 }
@@ -1032,7 +1460,11 @@ impl PanelRasterBuffer {
                 let mut writer = enc
                     .write_header()
                     .map_err(|e| ExportError::PngError(e.to_string()))?;
-                let mut be = Vec::with_capacity(data.len() * 2);
+                let byte_cap = data
+                    .len()
+                    .checked_mul(2)
+                    .ok_or_else(|| ExportError::PngError("16-bit PNG byte size overflow".into()))?;
+                let mut be = Vec::with_capacity(byte_cap);
                 for &v in data {
                     be.extend_from_slice(&v.to_be_bytes());
                 }
@@ -1044,35 +1476,48 @@ impl PanelRasterBuffer {
         Ok(buf)
     }
 
-    /// Convert any buffer to flat opaque 16-bit RGB (`width * height * 3` `u16`).
-    pub fn to_rgb16(&self) -> (u32, u32, Vec<u16>) {
+    /// Validated conversion to flat opaque 16-bit RGB (`width * height * 3` `u16`).
+    pub(crate) fn to_rgb16_checked(&self) -> ExportResult<(u32, u32, Vec<u16>)> {
+        self.validate()?;
         let (w, h) = self.dimensions();
+        let rgb_len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| {
+                ExportError::InvalidScene(format!("16-bit RGB size {w}x{h}x3 overflows usize"))
+            })?;
         match self {
-            Self::Rgb16 { data, .. } => (w, h, data.clone()),
+            Self::Rgb16 { data, .. } => Ok((w, h, data.clone())),
             Self::Rgb8 { data, .. } => {
                 let out = data.iter().map(|&b| (b as u16) * 257).collect();
-                (w, h, out)
+                Ok((w, h, out))
             }
             Self::Gray8 { data, .. } => {
-                let mut out = Vec::with_capacity(data.len() * 3);
+                let mut out = Vec::with_capacity(rgb_len);
                 for &b in data {
                     let v = (b as u16) * 257;
                     out.push(v);
                     out.push(v);
                     out.push(v);
                 }
-                (w, h, out)
+                Ok((w, h, out))
             }
             Self::Gray16 { data, .. } => {
-                let mut out = Vec::with_capacity(data.len() * 3);
+                let mut out = Vec::with_capacity(rgb_len);
                 for &v in data {
                     out.push(v);
                     out.push(v);
                     out.push(v);
                 }
-                (w, h, out)
+                Ok((w, h, out))
             }
         }
+    }
+
+    /// Convert any buffer to flat opaque 16-bit RGB (`width * height * 3` `u16`).
+    /// Returns `(0, 0, Vec::new())` if the buffer fails `validate()`.
+    pub fn to_rgb16(&self) -> (u32, u32, Vec<u16>) {
+        self.to_rgb16_checked().unwrap_or((0, 0, Vec::new()))
     }
 }
 
@@ -1105,14 +1550,35 @@ impl ExportAssets {
             None => raw.clone(),
         })
     }
+
+    /// Resolve and strictly validate the raster for a panel, rejecting truncated/malformed
+    /// `PanelRasterBuffer` slices and out-of-bounds `sourceCropPx` regions with `ExportError`.
+    pub(crate) fn resolve_for_panel_checked(
+        &self,
+        panel: &FigurePanel,
+    ) -> ExportResult<Option<PanelRasterBuffer>> {
+        let Some(raw) = self.rasters.get(&panel.panel_id).or_else(|| {
+            panel
+                .source_asset_id
+                .as_deref()
+                .and_then(|id| self.rasters.get(id))
+        }) else {
+            return Ok(None);
+        };
+        raw.validate()?;
+        match panel.source_crop_px {
+            Some(crop) => raw.crop_checked(crop, &panel.panel_id).map(Some),
+            None => Ok(Some(raw.clone())),
+        }
+    }
 }
 
 /// Configuration knobs for SVG, PDF, and PLOS-PACE LZW TIFF publication export.
 #[derive(Debug, Clone, Default)]
 pub struct ExportOptions {
-    /// Optional TrueType/OpenType regular font bytes (falls back to system Arial/Helvetica/Liberation Sans on native).
+    /// Optional TrueType/OpenType regular font bytes (falls back to bundled permissive DejaVu Sans subset).
     pub regular_font_bytes: Option<Vec<u8>>,
-    /// Optional TrueType/OpenType bold font bytes.
+    /// Optional TrueType/OpenType bold font bytes (falls back to bundled permissive DejaVu Sans Bold subset).
     pub bold_font_bytes: Option<Vec<u8>>,
     /// Optional DPI override (otherwise `scene.target_dpi` is used).
     pub dpi_override: Option<u32>,
@@ -1120,6 +1586,48 @@ pub struct ExportOptions {
     pub bit_depth_16: bool,
     /// Enforce strict journal DPI/dimension preflight checks before export.
     pub enforce_journal_preflight: bool,
+}
+
+/// Format a strictly positive physical metric number (scale bar length or molecular-weight tick)
+/// without ever underflowing to `"0"`/`""` or saturating `as i64` on huge magnitudes.
+pub(crate) fn format_positive_metric_number(val: f64) -> String {
+    if !val.is_finite() || val <= 0.0 {
+        return "0".into();
+    }
+    const MAX_EXACT_INT: f64 = 1_000_000_000_000.0; // 10^12 (well inside 2^53 and i64::MAX)
+    if (1.0..=MAX_EXACT_INT).contains(&val) && (val - val.round()).abs() < 1e-6 {
+        return format!("{}", val.round() as i64);
+    }
+    if (1e-3..MAX_EXACT_INT).contains(&val) {
+        let s = format!("{val:.4}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if !trimmed.is_empty() && trimmed != "0" && trimmed != "-0" {
+            return trimmed.to_string();
+        }
+    }
+    // Clean scientific notation (`< 1e-3` or `>= 1e12`) so non-zero bars NEVER print "0" or saturate i64
+    let mut exp = val.log10().floor() as i32;
+    let mut mant = val / 10_f64.powi(exp);
+    if mant >= 9.999_95 {
+        mant = 1.0;
+        exp += 1;
+    }
+    let mant_s = if (mant - mant.round()).abs() < 1e-5 {
+        format!("{}", mant.round() as i64)
+    } else {
+        let s = format!("{mant:.3}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    };
+    format!("{mant_s}e{exp}")
+}
+
+/// Format a calibrated `kDa` / `bp` tick label without `as i64` overflow saturation.
+pub(crate) fn format_kda_tick_label(tick: &KdaTickSpec) -> String {
+    format!(
+        "{} {}",
+        format_positive_metric_number(tick.value),
+        tick.unit.as_str()
+    )
 }
 
 /// Calibrated vector scale-bar layout and verified display label returned by `compute_scale_bar_layout`.
@@ -1137,34 +1645,37 @@ pub(crate) struct ScaleBarLayout {
 
 impl ScaleBarLayout {
     pub(crate) fn format_label(&self) -> String {
-        let len = self.display_length;
-        if (len - len.round()).abs() < 1e-6 {
-            format!(
-                "{} {}",
-                len.round() as i64,
-                self.display_unit.display_suffix()
-            )
-        } else {
-            let trimmed = format!("{:.3}", len);
-            let trimmed = trimmed.trim_end_matches('0').trim_end_matches('.');
-            format!("{} {}", trimmed, self.display_unit.display_suffix())
-        }
+        format!(
+            "{} {}",
+            format_positive_metric_number(self.display_length),
+            self.display_unit.display_suffix()
+        )
+    }
+}
+
+fn normalize_um_to_display_unit(length_um: f64) -> (f64, ScaleBarUnit) {
+    if length_um < 1.0 {
+        (length_um * 1e3, ScaleBarUnit::Nm)
+    } else if length_um >= 1000.0 {
+        (length_um * 1e-3, ScaleBarUnit::Mm)
+    } else {
+        (length_um, ScaleBarUnit::Um)
     }
 }
 
 /// Compute strictly calibrated scale-bar geometry inside a panel rectangle.
 ///
 /// Guarantees:
-/// - **Refuses (`PreflightError`)** whenever `sb.physical_size_um_per_px` or FOV pixel width
-///   (resolved raster width, or `source_crop_px.width` for a vector-only layout) is absent.
-/// - **Never silently clamps `bar_w` independently of `display_length`**: if the requested physical
-///   length falls outside printable bounds `[0.5 mm, 0.90 * panel_width_mm]`, selects a clean
-///   `1 / 2 / 5 × 10^k` calibrated length whose exact 1:1 physical width fits in bounds and
-///   returns the updated `(bar_w_mm, display_length, display_unit)` tuple (or errors if none fits).
+/// - **Refuses (`PreflightError`)** whenever `sb.physical_size_um_per_px` or FOV pixel dimensions
+///   (resolved raster dimensions, or `source_crop_px` for a vector-only layout) are absent.
+/// - **Refuses (`PreflightError`)** whenever the panel stretches the source pixel aspect ratio
+///   anisotropically (`> 5%` X vs Y magnification mismatch), which would falsify a scalar scale bar.
+/// - **Never emits `"0 mm"` / `"0 nm"`** on non-zero-width bars and **never silently clamps `bar_w`
+///   independently of `display_length`**.
 pub(crate) fn compute_scale_bar_layout(
     panel: &FigurePanel,
     sb: &ScaleBarSpec,
-    raster_width_px: Option<u32>,
+    raster_dims_px: Option<(u32, u32)>,
 ) -> ExportResult<ScaleBarLayout> {
     let b = panel.bounds_mm;
     let bar_um = match sb.unit {
@@ -1172,11 +1683,11 @@ pub(crate) fn compute_scale_bar_layout(
         ScaleBarUnit::Um => sb.physical_length,
         ScaleBarUnit::Mm => sb.physical_length * 1e3,
     };
-    // The exported crop may have been rounded to whole pixels or clipped at the image edge.
-    let fov_width_px = raster_width_px
-        .map(f64::from)
-        .or_else(|| panel.source_crop_px.map(|crop| crop.width))
-        .filter(|&w| w.is_finite() && w > 0.0);
+    // The exported crop may have been rounded to whole pixels.
+    let fov_dims_px = raster_dims_px
+        .map(|(w, h)| (f64::from(w), f64::from(h)))
+        .or_else(|| panel.source_crop_px.map(|crop| (crop.width, crop.height)))
+        .filter(|&(w, h)| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0);
 
     let um_per_px = sb
         .physical_size_um_per_px
@@ -1187,9 +1698,9 @@ pub(crate) fn compute_scale_bar_layout(
                 panel.panel_id
             ))
         })?;
-    let w_px = fov_width_px.ok_or_else(|| {
+    let (w_px, h_px) = fov_dims_px.ok_or_else(|| {
         ExportError::PreflightError(format!(
-            "Panel '{}' specifies a scale bar without verified FOV pixel width (sourceCropPx or attached raster required; uncalibrated scale bar fabrication is refused)",
+            "Panel '{}' specifies a scale bar without verified FOV pixel dimensions (sourceCropPx or attached raster required; uncalibrated scale bar fabrication is refused)",
             panel.panel_id
         ))
     })?;
@@ -1197,6 +1708,26 @@ pub(crate) fn compute_scale_bar_layout(
         return Err(ExportError::PreflightError(format!(
             "Panel '{}' has non-positive or non-finite scale bar physical length",
             panel.panel_id
+        )));
+    }
+
+    // Guard against anisotropic aspect stretching (> 5% X/Y scale distortion falsifies a 1D scale bar)
+    let ar_mm = b.width_mm / b.height_mm;
+    let ar_px = w_px / h_px;
+    if !ar_mm.is_finite() || !ar_px.is_finite() || ar_mm <= 0.0 || ar_px <= 0.0 {
+        return Err(ExportError::PreflightError(format!(
+            "Panel '{}' has non-finite aspect ratio",
+            panel.panel_id
+        )));
+    }
+    let stretch_ratio = (ar_mm / ar_px).max(ar_px / ar_mm);
+    if stretch_ratio > 1.05 {
+        return Err(ExportError::PreflightError(format!(
+            "Panel '{}' stretches source aspect ratio ({w_px:.1}x{h_px:.1} px) anisotropically into {:.2}x{:.2} mm ({:.1}% X/Y scale mismatch > 5.0%); scalar scale bar is refused",
+            panel.panel_id,
+            b.width_mm,
+            b.height_mm,
+            (stretch_ratio - 1.0) * 100.0
         )));
     }
 
@@ -1219,7 +1750,13 @@ pub(crate) fn compute_scale_bar_layout(
 
     let raw_w = b.width_mm * (bar_um / fov_um);
     let (bar_w, display_length, display_unit) = if raw_w >= min_w && raw_w <= max_w {
-        (raw_w, sb.physical_length, sb.unit)
+        // Normalize sub-0.01 or huge >=1e6 lengths into natural scientific sub-units (e.g. 0.0002 mm -> 200 nm)
+        let (disp_len, disp_unit) = if !(0.01..1_000_000.0).contains(&sb.physical_length) {
+            normalize_um_to_display_unit(bar_um)
+        } else {
+            (sb.physical_length, sb.unit)
+        };
+        (raw_w, disp_len, disp_unit)
     } else {
         // Auto-select a clean 1 / 2 / 5 × 10^k calibrated length whose exact width fits in [min_w, max_w]
         let min_um = fov_um * (min_w / b.width_mm);
@@ -1228,7 +1765,7 @@ pub(crate) fn compute_scale_bar_layout(
         let min_exp = (min_um.log10().floor() as i32) - 1;
         let max_exp = (max_um.log10().ceil() as i32) + 1;
 
-        let mut best: Option<(f64, f64, f64)> = None; // (log_diff, cand_um, cand_w_mm)
+        let mut best: Option<(f64, i32, f64, f64)> = None; // (log_diff, exp, mult, cand_w_mm)
         for exp in min_exp..=max_exp {
             let base = 10_f64.powi(exp);
             for mult in [1.0_f64, 2.0_f64, 5.0_f64] {
@@ -1241,23 +1778,23 @@ pub(crate) fn compute_scale_bar_layout(
                     continue;
                 }
                 let diff = (cand_um / target_um).log10().abs();
-                if best.is_none_or(|(b_diff, _, _)| diff < b_diff) {
-                    best = Some((diff, cand_um, cand_w));
+                if best.is_none_or(|(b_diff, _, _, _)| diff < b_diff) {
+                    best = Some((diff, exp, mult, cand_w));
                 }
             }
         }
-        let (_, chosen_um, chosen_w) = best.ok_or_else(|| {
+        let (_, chosen_exp, chosen_mult, chosen_w) = best.ok_or_else(|| {
             ExportError::PreflightError(format!(
                 "Panel '{}' FOV ({fov_um:.4} um across {:.2} mm) has no representable calibrated 1/2/5 scale bar in [{min_w:.2}, {max_w:.2}] mm",
                 panel.panel_id, b.width_mm
             ))
         })?;
-        let (disp_len, disp_unit) = if chosen_um < 1.0 {
-            ((chosen_um * 1e3 * 1e6).round() / 1e6, ScaleBarUnit::Nm)
-        } else if chosen_um >= 1000.0 {
-            ((chosen_um * 1e-3 * 1e6).round() / 1e6, ScaleBarUnit::Mm)
+        let (disp_len, disp_unit) = if chosen_exp < 0 {
+            (chosen_mult * 10_f64.powi(chosen_exp + 3), ScaleBarUnit::Nm)
+        } else if chosen_exp >= 3 {
+            (chosen_mult * 10_f64.powi(chosen_exp - 3), ScaleBarUnit::Mm)
         } else {
-            ((chosen_um * 1e6).round() / 1e6, ScaleBarUnit::Um)
+            (chosen_mult * 10_f64.powi(chosen_exp), ScaleBarUnit::Um)
         };
         (chosen_w, disp_len, disp_unit)
     };
@@ -1304,38 +1841,41 @@ pub(crate) fn compute_scale_bar_layout(
     })
 }
 
-/// Probe standard OS system fonts (Arial / Helvetica / Liberation Sans / DejaVu Sans) on native targets.
-#[cfg(not(target_arch = "wasm32"))]
+/// Return deterministic bundled permissive TrueType fallback font bytes (`DejaVu Sans` Regular/Bold)
+/// identically across Linux, macOS, Windows, and `wasm32-unknown-unknown`.
 pub(crate) fn load_default_system_font(bold: bool) -> Option<Vec<u8>> {
-    let candidates: &[&str] = if bold {
-        &[
-            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "C:\\Windows\\Fonts\\arialbd.ttf",
-            "/System/Library/Fonts/Supplemental/Arial.ttf",
-        ]
+    if bold {
+        Some(BUNDLED_BOLD_FONT_TTF.to_vec())
     } else {
-        &[
-            "/System/Library/Fonts/Supplemental/Arial.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "C:\\Windows\\Fonts\\arial.ttf",
-        ]
-    };
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            if !bytes.is_empty() {
-                return Some(bytes);
-            }
-        }
+        Some(BUNDLED_REGULAR_FONT_TTF.to_vec())
     }
-    None
 }
 
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn load_default_system_font(_bold: bool) -> Option<Vec<u8>> {
-    None
+/// Extract the primary family name from a TrueType/OpenType font binary via `usvg::fontdb`.
+pub(crate) fn extract_font_family_name(font_bytes: &[u8]) -> Option<String> {
+    if font_bytes.is_empty() {
+        return None;
+    }
+    let mut db = usvg::fontdb::Database::new();
+    db.load_font_data(font_bytes.to_vec());
+    let family = db
+        .faces()
+        .next()
+        .and_then(|face| face.families.first().map(|(name, _)| name.clone()))
+        .filter(|name| !name.trim().is_empty());
+    family
+}
+
+/// Extract an explicit custom font family name from `ExportOptions`, if caller provided custom font bytes.
+pub(crate) fn custom_font_family_from_options(options: &ExportOptions) -> Option<String> {
+    options
+        .regular_font_bytes
+        .as_deref()
+        .and_then(extract_font_family_name)
+        .or_else(|| {
+            options
+                .bold_font_bytes
+                .as_deref()
+                .and_then(extract_font_family_name)
+        })
 }

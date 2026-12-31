@@ -2200,7 +2200,25 @@ export function Workbench({
   const timeCount = d.timepoints?.length ?? 1
   const activeSlicePlanes = d.planes[s.z] ?? d.planes[0] ?? []
   const isFloatPlane = activeSlicePlanes.some((p) => p instanceof Float32Array)
-  const validDetector = !isFloatPlane && Number.isFinite(d.ceiling) && s.projection === 'Slice'
+  const detectorLimit = Number.isFinite(s.detector) && s.detector > 0 ? s.detector : d.ceiling
+  const validDetector = !isFloatPlane && Number.isFinite(detectorLimit) && s.projection === 'Slice'
+  const hiloDisplaySat = useMemo(() => {
+    if (!validDetector || detectorLimit === d.ceiling) {
+      return { count: satCount, frac: satFrac }
+    }
+    const plane = activeSlicePlanes[ch] ?? activeSlicePlanes[0]
+    if (!plane) return { count: 0, frac: 0 }
+    let clipped = 0
+    let total = 0
+    for (let i = 0; i < plane.length; i++) {
+      const val = plane[i]!
+      if (Number.isFinite(val)) {
+        total++
+        if (val >= detectorLimit) clipped++
+      }
+    }
+    return { count: clipped, frac: total > 0 ? clipped / total : 0 }
+  }, [validDetector, detectorLimit, d.ceiling, satCount, satFrac, activeSlicePlanes, ch])
 
   return (
     <main
@@ -2243,14 +2261,14 @@ export function Workbench({
           click={() => v.restore(v.index + 1)}
         />
         <button
-          title={satCount + ' / ' + q.summary.count + ' raw pixels at or above ' + s.detector}
-          className={'ml-auto ' + (validDetector && satCount && d.mode !== modes[3] ? 'amber' : '')}
+          title={hiloDisplaySat.count + ' / ' + q.summary.count + ' raw pixels at or above ' + detectorLimit}
+          className={'ml-auto ' + (validDetector && hiloDisplaySat.count && d.mode !== modes[3] ? 'amber' : '')}
           disabled={!validDetector}
           onClick={() => change({ hilo: !s.hilo })}
           aria-pressed={validDetector && s.hilo}
         >
           <Activity />
-          HiLo {validDetector ? pct(satFrac) : 'N/A'}
+          HiLo {validDetector ? pct(hiloDisplaySat.frac) : 'N/A'}
         </button>
         {mobileHost && (
           <>

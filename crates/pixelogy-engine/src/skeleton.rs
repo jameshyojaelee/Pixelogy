@@ -285,7 +285,10 @@ fn count_sholl_intersections(
                 continue;
             }
             let d = det_hypot((x as f64) - cx, dy);
-            if det_fabs(d - r) <= 0.65 {
+            // Half the radial step between consecutive 45° diagonal pixels `(k, k)` and `(k+1, k+1)`
+            // is `sqrt(2)/2 = 0.70710678`; using `0.72 > sqrt(2)/2` eliminates diagonal blind spots
+            // while 8-adjacent component grouping below merges any 2-pixel radial overlap into 1 hit.
+            if det_fabs(d - r) <= 0.72 {
                 ring_hits.push((x, y));
             }
         }
@@ -521,11 +524,19 @@ pub fn analyze_skeleton_sholl(
         .filter(|r| r.is_finite() && *r > 0.0)
         .unwrap_or(max_skel_r);
 
+    const MAX_SHOLL_BINS: usize = 65_536;
+    if max_r > 0.0 && (max_r / params.sholl_step_px) > (MAX_SHOLL_BINS as f64) {
+        return Err(EngineError::InvalidInput(format!(
+            "Sholl ring count ({:.0}) exceeds maximum {MAX_SHOLL_BINS}; increase sholl_step_px",
+            max_r / params.sholl_step_px
+        )));
+    }
+
     let mut sholl_profile = Vec::new();
     let mut max_intersections = 0usize;
     let mut critical_radius_um = 0.0_f64;
     let mut step_idx = 1usize;
-    while step_idx <= 512 {
+    while step_idx <= MAX_SHOLL_BINS {
         let r = (step_idx as f64) * params.sholl_step_px;
         if r > max_r + 1e-9 {
             break;

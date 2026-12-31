@@ -1527,7 +1527,7 @@ const MAX_AI_HTTP_ERROR_SNIPPET = 300;
 /**
  * Redacts literal & URL-encoded secrets, API key prefixes (`sk-`, `sk-ant-`, `AIza`, `ghp_`,
  * `github_pat_`, `ntn_`, `secret_`, `xoxb-`), `Bearer` tokens, and `x-api-key`/`api_key`
- * headers/assignments from HTTP error bodies and CLI subprocess output (P0-PX-3).
+ * headers/assignments from HTTP error bodies and CLI subprocess output.
  */
 export function redactAiSecrets(
   text: string,

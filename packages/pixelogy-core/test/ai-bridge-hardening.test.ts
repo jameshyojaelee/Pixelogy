@@ -18,7 +18,7 @@ import {
 
 const tempDirs: string[] = [];
 
-function makeTempDir(prefix = 'pixelogy-loop6-core-'): string {
+function makeTempDir(prefix = 'pixelogy-core-hardening-'): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
@@ -30,7 +30,7 @@ afterEach(() => {
   }
 });
 
-describe('Loop 6 PixelogyAiClient secret redaction/SSRF & BioSuite bridge hardening (P0-PX-3, P0-XS-5, P1-XS-1, P1-XS-4)', () => {
+describe('PixelogyAiClient secret redaction/SSRF & BioSuite bridge hardening', () => {
   it('redacts API keys/tokens in HTTP error bodies, truncates oversized bodies, and blocks cleartext HTTP & SSRF direct_api baseUrls', async () => {
     const secretKey = 'sk-proj-superSecretKey1234567890ABCDEF';
     const googleKey = ['AIza', 'SyDummySecretKey1234567890123456789'].join('');

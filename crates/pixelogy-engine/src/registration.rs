@@ -11,8 +11,12 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::deconv::fft_2d as fast_fft_2d;
 use crate::error::{EngineError, EngineResult};
-use crate::math::{det_cos, det_floor, det_hypot, det_sin, det_sqrt, fft_2d, NeumaierSum, PI};
+use crate::math::{det_cos, det_fabs, det_floor, det_hypot, det_sin, det_sqrt, NeumaierSum, PI};
+
+const MAX_REGISTRATION_PIXELS: usize = 67_108_864;
+const MAX_REGISTRATION_CHANNELS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -146,12 +150,19 @@ fn build_stain_invariant_edge_map(
     width: usize,
     height: usize,
 ) -> EngineResult<Vec<f64>> {
-    if planes.is_empty() || width < 4 || height < 4 {
+    if planes.is_empty() || planes.len() > MAX_REGISTRATION_CHANNELS || width < 4 || height < 4 {
         return Err(EngineError::InvalidInput(
-            "registration: images must be at least 4x4 with >= 1 channel".to_string(),
+            "registration: images must be at least 4x4 with 1..=64 channels".to_string(),
         ));
     }
-    let npix = width.saturating_mul(height);
+    let npix = width
+        .checked_mul(height)
+        .filter(|&n| n > 0 && n <= MAX_REGISTRATION_PIXELS)
+        .ok_or_else(|| {
+            EngineError::InvalidInput(format!(
+                "registration: image dimensions {width}x{height} exceed supported bounds"
+            ))
+        })?;
     for p in planes {
         if p.len() != npix {
             return Err(EngineError::DimensionMismatch {
@@ -166,6 +177,8 @@ fn build_stain_invariant_edge_map(
     for p in planes {
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
+        let mut fin_sum = NeumaierSum::new();
+        let mut fin_cnt = 0usize;
         for &v in *p {
             if v.is_finite() {
                 if v < lo {
@@ -174,12 +187,54 @@ fn build_stain_invariant_edge_map(
                 if v > hi {
                     hi = v;
                 }
+                fin_sum.add(v);
+                fin_cnt += 1;
             }
         }
+        if fin_cnt == 0 || !lo.is_finite() || !hi.is_finite() {
+            return Err(EngineError::InvalidInput(
+                "registration: image channel contains no finite pixel values".to_string(),
+            ));
+        }
+        let ch_mean = fin_sum.total() / (fin_cnt as f64);
         let span = if hi > lo { hi - lo } else { 1.0 };
-        for i in 0..npix {
-            let norm = ((p[i] - lo) / span).clamp(0.0, 1.0);
-            lum[i] += norm * inv_c;
+        for y in 0..height {
+            let row = y * width;
+            for x in 0..width {
+                let idx = row + x;
+                let raw = p[idx];
+                let val = if raw.is_finite() {
+                    raw
+                } else {
+                    // Impute isolated NaN/Inf pixel from finite 4-neighbors (fallback: channel mean)
+                    // so neither NaN poisoning nor synthetic high-contrast spike corrupts Sobel edges.
+                    let mut nsum = 0.0_f64;
+                    let mut ncnt = 0usize;
+                    if x > 0 && p[idx - 1].is_finite() {
+                        nsum += p[idx - 1];
+                        ncnt += 1;
+                    }
+                    if x + 1 < width && p[idx + 1].is_finite() {
+                        nsum += p[idx + 1];
+                        ncnt += 1;
+                    }
+                    if y > 0 && p[idx - width].is_finite() {
+                        nsum += p[idx - width];
+                        ncnt += 1;
+                    }
+                    if y + 1 < height && p[idx + width].is_finite() {
+                        nsum += p[idx + width];
+                        ncnt += 1;
+                    }
+                    if ncnt > 0 {
+                        nsum / (ncnt as f64)
+                    } else {
+                        ch_mean
+                    }
+                };
+                let norm = ((val - lo) / span).clamp(0.0, 1.0);
+                lum[idx] += norm * inv_c;
+            }
         }
     }
 
@@ -309,63 +364,122 @@ fn ncc_score(a: &[f64], b: &[f64]) -> f64 {
     }
 }
 
-/// 2D FFT cross-correlation translation estimate between `fixed` and `rotated_moving` (same size).
-fn fft_best_shift(fixed: &[f64], moving: &[f64], w: usize, h: usize) -> (f64, f64, f64) {
-    let pw = next_pow2(w).min(512);
-    let ph = next_pow2(h).min(512);
-    let sx = (w as f64) / (pw as f64);
-    let sy = (h as f64) / (ph as f64);
+/// Anti-aliased integer-factor box downsampling (`ds >= 1`) preserving thin Sobel tissue edges.
+fn box_downsample_2d(src: &[f64], w: usize, h: usize, ds: usize) -> (Vec<f64>, usize, usize) {
+    if ds <= 1 {
+        return (src.to_vec(), w, h);
+    }
+    let sw = w.div_ceil(ds);
+    let sh = h.div_ceil(ds);
+    let mut dst = vec![0.0_f64; sw * sh];
+    for sy in 0..sh {
+        let y0 = sy * ds;
+        let y1 = (y0 + ds).min(h);
+        for sx in 0..sw {
+            let x0 = sx * ds;
+            let x1 = (x0 + ds).min(w);
+            let mut acc = 0.0_f64;
+            for y in y0..y1 {
+                let row = y * w;
+                for x in x0..x1 {
+                    acc += src[row + x];
+                }
+            }
+            let cnt = ((y1 - y0) * (x1 - x0)).max(1) as f64;
+            dst[sy * sw + sx] = acc / cnt;
+        }
+    }
+    (dst, sw, sh)
+}
 
-    let mut fa_re = vec![0.0_f64; pw * ph];
-    let mut fa_im = vec![0.0_f64; pw * ph];
-    let mut fb_re = vec![0.0_f64; pw * ph];
-    let mut fb_im = vec![0.0_f64; pw * ph];
+#[inline]
+fn parabolic_subpixel_1d(vm: f64, v0: f64, vp: f64) -> f64 {
+    let denom = vm - 2.0 * v0 + vp;
+    if det_fabs(denom) > 1e-12 && denom < 0.0 {
+        (0.5 * (vm - vp) / denom).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    }
+}
+
+/// Zero-padded linear 2D FFT cross-correlation + 2D parabolic sub-pixel peak fit between
+/// same-sized `(w x h)` planes (`w, h <= 512`, zero-padded to `(2*w, 2*h)` power-of-two so
+/// circular wraparound bias is eliminated).
+fn fft_linear_best_shift_subpixel(
+    fixed: &[f64],
+    moving: &[f64],
+    w: usize,
+    h: usize,
+    max_shift_x: Option<isize>,
+    max_shift_y: Option<isize>,
+) -> (f64, f64, f64) {
+    let n = w * h;
+    if n == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let pw = next_pow2((2 * w).max(4));
+    let ph = next_pow2((2 * h).max(4));
+    let npad = pw * ph;
 
     let mut mean_a = NeumaierSum::new();
     let mut mean_b = NeumaierSum::new();
-    for y in 0..ph {
-        let fy = ((y as f64) * sy).min((h - 1) as f64);
-        for x in 0..pw {
-            let fx = ((x as f64) * sx).min((w - 1) as f64);
-            let va = bilinear_sample(fixed, w, h, fx, fy);
-            let vb = bilinear_sample(moving, w, h, fx, fy);
-            fa_re[y * pw + x] = va;
-            fb_re[y * pw + x] = vb;
-            mean_a.add(va);
-            mean_b.add(vb);
+    mean_a.add_slice(fixed);
+    mean_b.add_slice(moving);
+    let ma = mean_a.total() / (n as f64);
+    let mb = mean_b.total() / (n as f64);
+
+    let mut fa_re = vec![0.0_f64; npad];
+    let mut fa_im = vec![0.0_f64; npad];
+    let mut fb_re = vec![0.0_f64; npad];
+    let mut fb_im = vec![0.0_f64; npad];
+    for y in 0..h {
+        let srow = y * w;
+        let prow = y * pw;
+        for x in 0..w {
+            fa_re[prow + x] = fixed[srow + x] - ma;
+            fb_re[prow + x] = moving[srow + x] - mb;
         }
     }
-    let ma = mean_a.total() / ((pw * ph) as f64);
-    let mb = mean_b.total() / ((pw * ph) as f64);
-    for i in 0..(pw * ph) {
-        fa_re[i] -= ma;
-        fb_re[i] -= mb;
-    }
 
-    fft_2d(&mut fa_re, &mut fa_im, pw, ph, false);
-    fft_2d(&mut fb_re, &mut fb_im, pw, ph, false);
+    let _ = fast_fft_2d(&mut fa_re, &mut fa_im, pw, ph, false);
+    let _ = fast_fft_2d(&mut fb_re, &mut fb_im, pw, ph, false);
 
-    // Zero-mean FFT cross-correlation: F_fixed * conj(F_moving) directly maximizes NCC without
-    // amplifying high-frequency bilinear rotation noise.
-    let mut c_re = vec![0.0_f64; pw * ph];
-    let mut c_im = vec![0.0_f64; pw * ph];
-    for i in 0..(pw * ph) {
+    for i in 0..npad {
         let ar = fa_re[i];
         let ai = fa_im[i];
         let br = fb_re[i];
-        let bi = -fb_im[i]; // conj
-        c_re[i] = ar * br - ai * bi;
-        c_im[i] = ar * bi + ai * br;
+        let bi = -fb_im[i];
+        fa_re[i] = ar * br - ai * bi;
+        fa_im[i] = ar * bi + ai * br;
     }
+    let _ = fast_fft_2d(&mut fa_re, &mut fa_im, pw, ph, true);
 
-    fft_2d(&mut c_re, &mut c_im, pw, ph, true);
+    let lim_x = max_shift_x.unwrap_or(((w * 3) / 4).max(2) as isize);
+    let lim_y = max_shift_y.unwrap_or(((h * 3) / 4).max(2) as isize);
 
     let mut best_x = 0usize;
     let mut best_y = 0usize;
     let mut best_val = f64::NEG_INFINITY;
     for y in 0..ph {
+        let sy = if y > ph / 2 {
+            (y as isize) - (ph as isize)
+        } else {
+            y as isize
+        };
+        if sy.abs() > lim_y {
+            continue;
+        }
+        let row = y * pw;
         for x in 0..pw {
-            let v = c_re[y * pw + x];
+            let sx = if x > pw / 2 {
+                (x as isize) - (pw as isize)
+            } else {
+                x as isize
+            };
+            if sx.abs() > lim_x {
+                continue;
+            }
+            let v = fa_re[row + x];
             if v > best_val {
                 best_val = v;
                 best_x = x;
@@ -373,21 +487,68 @@ fn fft_best_shift(fixed: &[f64], moving: &[f64], w: usize, h: usize) -> (f64, f6
             }
         }
     }
-    let shift_x_grid = if best_x > pw / 2 {
+
+    let xm = if best_x == 0 { pw - 1 } else { best_x - 1 };
+    let xp = if best_x + 1 == pw { 0 } else { best_x + 1 };
+    let ym = if best_y == 0 { ph - 1 } else { best_y - 1 };
+    let yp = if best_y + 1 == ph { 0 } else { best_y + 1 };
+    let v0 = fa_re[best_y * pw + best_x];
+    let sub_x = parabolic_subpixel_1d(fa_re[best_y * pw + xm], v0, fa_re[best_y * pw + xp]);
+    let sub_y = parabolic_subpixel_1d(fa_re[ym * pw + best_x], v0, fa_re[yp * pw + best_x]);
+
+    let ix = if best_x > pw / 2 {
         (best_x as isize) - (pw as isize)
     } else {
         best_x as isize
     };
-    let shift_y_grid = if best_y > ph / 2 {
+    let iy = if best_y > ph / 2 {
         (best_y as isize) - (ph as isize)
     } else {
         best_y as isize
     };
-    (
-        (shift_x_grid as f64) * sx,
-        (shift_y_grid as f64) * sy,
-        best_val,
-    )
+    ((ix as f64) + sub_x, (iy as f64) + sub_y, best_val)
+}
+
+/// Refine a coarse `(tx_est, ty_est)` shift at full 1x pixel resolution with sub-pixel parabolic PCC.
+fn refine_shift_full_res_subpixel(
+    fixed_edge: &[f64],
+    rotated_moving_at_est: &[f64],
+    fw: usize,
+    fh: usize,
+    search_radius_px: isize,
+) -> (f64, f64) {
+    if fw <= 512 && fh <= 512 {
+        let (rx, ry, _) = fft_linear_best_shift_subpixel(
+            fixed_edge,
+            rotated_moving_at_est,
+            fw,
+            fh,
+            Some(search_radius_px),
+            Some(search_radius_px),
+        );
+        return (rx, ry);
+    }
+    // Extract central overlapping ROI up to 512x512 for fast exact 1x sub-pixel FFT refinement
+    let cw = fw.min(512);
+    let ch = fh.min(512);
+    let x0 = (fw - cw) / 2;
+    let y0 = (fh - ch) / 2;
+    let mut f_crop = Vec::with_capacity(cw * ch);
+    let mut m_crop = Vec::with_capacity(cw * ch);
+    for y in y0..(y0 + ch) {
+        let row = y * fw + x0;
+        f_crop.extend_from_slice(&fixed_edge[row..row + cw]);
+        m_crop.extend_from_slice(&rotated_moving_at_est[row..row + cw]);
+    }
+    let (rx, ry, _) = fft_linear_best_shift_subpixel(
+        &f_crop,
+        &m_crop,
+        cw,
+        ch,
+        Some(search_radius_px),
+        Some(search_radius_px),
+    );
+    (rx, ry)
 }
 
 /// Register a moving slide onto a fixed reference slide (supports brightfield H&E <-> IHC <-> Multiplex IF).
@@ -415,7 +576,7 @@ pub fn register_serial_slides(
     );
     let ncc_before = ncc_score(&fixed_edge, &baseline_warp);
 
-    // Stage 1: Coarse angle sweep + FFT phase correlation translation
+    // Stage 1: Coarse angle sweep on anti-aliased box-downsampled pyramid + linear FFT PCC
     if !config.max_rotation_deg.is_finite() || config.max_rotation_deg < 0.0 {
         return Err(EngineError::InvalidInput(
             "registration: max_rotation_deg must be finite and >= 0".to_string(),
@@ -445,81 +606,223 @@ pub fn register_serial_slides(
         }
     }
 
+    let ds = fixed_width
+        .max(fixed_height)
+        .max(moving_width)
+        .max(moving_height)
+        .div_ceil(256)
+        .max(1);
+    let (fixed_pyr, fpw, fph) = box_downsample_2d(&fixed_edge, fixed_width, fixed_height, ds);
+    let (moving_pyr, mpw, mph) = box_downsample_2d(&moving_edge, moving_width, moving_height, ds);
+    let ds_f = ds as f64;
+
+    let mut coarse_candidates: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(angles.len());
+    for &ang in &angles {
+        let rot_p = rotate_and_shift_to_fixed(&moving_pyr, mpw, mph, fpw, fph, ang, 0.0, 0.0);
+        let (dx_p, dy_p, _) =
+            fft_linear_best_shift_subpixel(&fixed_pyr, &rot_p, fpw, fph, None, None);
+        let shifted_p = rotate_and_shift_to_fixed(&moving_pyr, mpw, mph, fpw, fph, ang, dx_p, dy_p);
+        let sc_p = ncc_score(&fixed_pyr, &shifted_p);
+        coarse_candidates.push((sc_p, ang, dx_p * ds_f, dy_p * ds_f));
+    }
+    coarse_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+
     let mut best_angle = 0.0_f64;
     let mut best_tx = 0.0_f64;
     let mut best_ty = 0.0_f64;
     let mut best_ncc = ncc_before;
 
-    for &ang in &angles {
-        let rot = rotate_and_shift_to_fixed(
+    // Evaluate top coarse pyramid candidates at full resolution with subpixel FFT refinement
+    let top_k = coarse_candidates.len().min(3);
+    let refine_rad = ((ds * 3) as isize).max(6);
+    for &(_, ang, tx_c, ty_c) in &coarse_candidates[..top_k] {
+        let warped_c = rotate_and_shift_to_fixed(
             &moving_edge,
             moving_width,
             moving_height,
             fixed_width,
             fixed_height,
             ang,
-            0.0,
-            0.0,
+            tx_c,
+            ty_c,
         );
-        let (dx, dy, _) = fft_best_shift(&fixed_edge, &rot, fixed_width, fixed_height);
-        let shifted = rotate_and_shift_to_fixed(
+        let (ddx, ddy) = refine_shift_full_res_subpixel(
+            &fixed_edge,
+            &warped_c,
+            fixed_width,
+            fixed_height,
+            refine_rad,
+        );
+        let tx_f = tx_c + ddx;
+        let ty_f = ty_c + ddy;
+        let warped_f = rotate_and_shift_to_fixed(
             &moving_edge,
             moving_width,
             moving_height,
             fixed_width,
             fixed_height,
             ang,
-            dx,
-            dy,
+            tx_f,
+            ty_f,
         );
-        let score = ncc_score(&fixed_edge, &shifted);
-        if score > best_ncc {
-            best_ncc = score;
+        let sc = ncc_score(&fixed_edge, &warped_f);
+        if sc > best_ncc {
+            best_ncc = sc;
             best_angle = ang;
-            best_tx = dx;
-            best_ty = dy;
+            best_tx = tx_f;
+            best_ty = ty_f;
+        }
+        // Also check unrefined coarse estimate in case edge crop had lower support
+        let sc_c = ncc_score(&fixed_edge, &warped_c);
+        if sc_c > best_ncc {
+            best_ncc = sc_c;
+            best_angle = ang;
+            best_tx = tx_c;
+            best_ty = ty_c;
         }
     }
 
-    // Fine rotation & 1-pixel translation coordinate polish (strictly respecting max_rotation_deg)
-    for fine_step in [1.0_f64, 0.25_f64] {
-        let rot_deltas: Vec<f64> = if max_rot <= 0.0 {
-            vec![0.0]
-        } else {
+    // Fine rotation polish on pyramid + full-resolution subpixel FFT lock (strictly respecting max_rotation_deg)
+    if max_rot > 0.0 {
+        let mut pyr_best_angle = best_angle;
+        let mut pyr_tx = best_tx / ds_f;
+        let mut pyr_ty = best_ty / ds_f;
+        let init_p = rotate_and_shift_to_fixed(
+            &moving_pyr,
+            mpw,
+            mph,
+            fpw,
+            fph,
+            pyr_best_angle,
+            pyr_tx,
+            pyr_ty,
+        );
+        let mut pyr_best_sc = ncc_score(&fixed_pyr, &init_p);
+
+        for fine_step in [1.0_f64, 0.25_f64] {
             let a_step = fine_step.min(step_rot).min(max_rot);
-            if a_step > 1e-9 {
-                vec![-a_step, 0.0, a_step]
-            } else {
-                vec![0.0]
+            if a_step <= 1e-9 {
+                continue;
             }
-        };
-        for da in rot_deltas {
-            let cand_a = (best_angle + da).clamp(-max_rot, max_rot);
-            for dty in [-1.0_f64, 0.0, 1.0_f64] {
-                for dtx in [-1.0_f64, 0.0, 1.0_f64] {
-                    if (cand_a - best_angle).abs() <= 1e-12 && dtx == 0.0 && dty == 0.0 {
-                        continue;
-                    }
-                    let cand_tx = best_tx + dtx;
-                    let cand_ty = best_ty + dty;
-                    let warped = rotate_and_shift_to_fixed(
-                        &moving_edge,
-                        moving_width,
-                        moving_height,
-                        fixed_width,
-                        fixed_height,
-                        cand_a,
-                        cand_tx,
-                        cand_ty,
-                    );
-                    let sc = ncc_score(&fixed_edge, &warped);
-                    if sc > best_ncc {
-                        best_ncc = sc;
-                        best_angle = cand_a;
-                        best_tx = cand_tx;
-                        best_ty = cand_ty;
-                    }
+            for da in [-a_step, a_step] {
+                let cand_a = (pyr_best_angle + da).clamp(-max_rot, max_rot);
+                if (cand_a - pyr_best_angle).abs() <= 1e-12 {
+                    continue;
                 }
+                let warped_p = rotate_and_shift_to_fixed(
+                    &moving_pyr,
+                    mpw,
+                    mph,
+                    fpw,
+                    fph,
+                    cand_a,
+                    pyr_tx,
+                    pyr_ty,
+                );
+                let (rx_p, ry_p, _) = fft_linear_best_shift_subpixel(
+                    &fixed_pyr,
+                    &warped_p,
+                    fpw,
+                    fph,
+                    Some(4),
+                    Some(4),
+                );
+                let cand_tx_p = pyr_tx + rx_p;
+                let cand_ty_p = pyr_ty + ry_p;
+                let shifted_p = rotate_and_shift_to_fixed(
+                    &moving_pyr,
+                    mpw,
+                    mph,
+                    fpw,
+                    fph,
+                    cand_a,
+                    cand_tx_p,
+                    cand_ty_p,
+                );
+                let sc_p = ncc_score(&fixed_pyr, &shifted_p);
+                if sc_p > pyr_best_sc {
+                    pyr_best_sc = sc_p;
+                    pyr_best_angle = cand_a;
+                    pyr_tx = cand_tx_p;
+                    pyr_ty = cand_ty_p;
+                }
+            }
+        }
+
+        if (pyr_best_angle - best_angle).abs() > 1e-9 {
+            let tx_est = pyr_tx * ds_f;
+            let ty_est = pyr_ty * ds_f;
+            let warped_est = rotate_and_shift_to_fixed(
+                &moving_edge,
+                moving_width,
+                moving_height,
+                fixed_width,
+                fixed_height,
+                pyr_best_angle,
+                tx_est,
+                ty_est,
+            );
+            let (ddx, ddy) = refine_shift_full_res_subpixel(
+                &fixed_edge,
+                &warped_est,
+                fixed_width,
+                fixed_height,
+                refine_rad,
+            );
+            let cand_tx = tx_est + ddx;
+            let cand_ty = ty_est + ddy;
+            let warped_fine = rotate_and_shift_to_fixed(
+                &moving_edge,
+                moving_width,
+                moving_height,
+                fixed_width,
+                fixed_height,
+                pyr_best_angle,
+                cand_tx,
+                cand_ty,
+            );
+            let sc_fine = ncc_score(&fixed_edge, &warped_fine);
+            if sc_fine > best_ncc {
+                best_ncc = sc_fine;
+                best_angle = pyr_best_angle;
+                best_tx = cand_tx;
+                best_ty = cand_ty;
+            }
+        }
+    }
+
+    // Final sub-pixel local translation polish on full-resolution image if needed
+    {
+        let cur_warp = rotate_and_shift_to_fixed(
+            &moving_edge,
+            moving_width,
+            moving_height,
+            fixed_width,
+            fixed_height,
+            best_angle,
+            best_tx,
+            best_ty,
+        );
+        let (ddx, ddy) =
+            refine_shift_full_res_subpixel(&fixed_edge, &cur_warp, fixed_width, fixed_height, 4);
+        if det_hypot(ddx, ddy) > 1e-3 {
+            let cand_tx = best_tx + ddx;
+            let cand_ty = best_ty + ddy;
+            let cand_warp = rotate_and_shift_to_fixed(
+                &moving_edge,
+                moving_width,
+                moving_height,
+                fixed_width,
+                fixed_height,
+                best_angle,
+                cand_tx,
+                cand_ty,
+            );
+            let sc = ncc_score(&fixed_edge, &cand_warp);
+            if sc >= best_ncc - 1e-4 {
+                best_ncc = sc.max(best_ncc);
+                best_tx = cand_tx;
+                best_ty = cand_ty;
             }
         }
     }

@@ -219,7 +219,9 @@ fn parse_czi_xml(xml: &str) -> CziXmlMeta {
                             CziChannelScope::Info => out.channels.len(),
                             CziChannelScope::Display => display_channels.len(),
                         };
-                        current_channel = Some((scope, build_channel(idx, &attrs)));
+                        if idx < MAX_CHANNELS {
+                            current_channel = Some((scope, build_channel(idx, &attrs)));
+                        }
                     }
                 }
                 stack.push(local);
@@ -237,12 +239,16 @@ fn parse_czi_xml(xml: &str) -> CziXmlMeta {
                         }
                         match scope {
                             CziChannelScope::Info => {
-                                let idx = out.channels.len();
-                                out.channels.push(build_channel(idx, &attrs));
+                                if out.channels.len() < MAX_CHANNELS {
+                                    let idx = out.channels.len();
+                                    out.channels.push(build_channel(idx, &attrs));
+                                }
                             }
                             CziChannelScope::Display => {
-                                let idx = display_channels.len();
-                                display_channels.push(build_channel(idx, &attrs));
+                                if display_channels.len() < MAX_CHANNELS {
+                                    let idx = display_channels.len();
+                                    display_channels.push(build_channel(idx, &attrs));
+                                }
                             }
                         }
                     }
@@ -299,8 +305,16 @@ fn parse_czi_xml(xml: &str) -> CziXmlMeta {
                 } else if local == "Channel" {
                     if let Some((scope, ch)) = current_channel.take() {
                         match scope {
-                            CziChannelScope::Info => out.channels.push(ch),
-                            CziChannelScope::Display => display_channels.push(ch),
+                            CziChannelScope::Info => {
+                                if out.channels.len() < MAX_CHANNELS {
+                                    out.channels.push(ch);
+                                }
+                            }
+                            CziChannelScope::Display => {
+                                if display_channels.len() < MAX_CHANNELS {
+                                    display_channels.push(ch);
+                                }
+                            }
                         }
                     }
                 }
@@ -811,11 +825,15 @@ pub fn decode_czi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         });
     }
 
-    let size_c = (max_c + 1).max(xml_meta.channels.len()).max(1);
+    let mut channels = xml_meta.channels;
+    channels.truncate(MAX_CHANNELS);
+    let size_c = (max_c + 1).max(channels.len()).max(1);
+    if size_c > MAX_CHANNELS {
+        return Err(CodecError::OutOfBounds);
+    }
     let size_z = max_z + 1;
     let size_t = max_t + 1;
 
-    let mut channels = xml_meta.channels;
     while channels.len() < size_c {
         let idx = channels.len();
         channels.push(ChannelMeta {

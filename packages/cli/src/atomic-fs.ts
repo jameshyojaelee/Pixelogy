@@ -85,7 +85,7 @@ function isSystemRootAlias(candidate: string): boolean {
 
 /**
  * Rejects any live or dangling symlink along `targetPath` (from `stopAtDir` down to leaf)
- * using `fs.lstatSync` (P0-PX-1 / P0-XS-1).
+ * using `fs.lstatSync`.
  */
 export function assertNoSymlinkComponents(targetPath: string, stopAtDir?: string): void {
   const resolved = path.resolve(targetPath);
@@ -125,7 +125,7 @@ export function assertNoSymlinkComponents(targetPath: string, stopAtDir?: string
 
 /**
  * Reads an existing regular file strictly with `O_NOFOLLOW | O_NONBLOCK` and bounded size
- * (refusing symlinks, FIFOs, sockets, and directories — P0-PX-1 / P0-XS-1).
+ * (refusing symlinks, FIFOs, sockets, and directories).
  */
 export function readRegularFileNoFollow(filePath: string, maxBytes = 8 * 1024 * 1024): Buffer {
   const resolved = path.resolve(filePath);
@@ -277,7 +277,7 @@ export function assertPathContainedInRoot(
 }
 
 /**
- * Non-destructive surgical write (P0-PX-1 / P0-XS-1 / P2-XS-1):
+ * Non-destructive surgical write:
  * 1. Validates replacement content before touching disk or creating `.bak`.
  * 2. Refuses live and dangling symlinks on target and ancestor directories by default
  *    (unless `allowFollowSymlinks: true` AND strictly contained within `allowedRootDir`).

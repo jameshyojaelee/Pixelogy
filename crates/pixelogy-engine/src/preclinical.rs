@@ -394,6 +394,11 @@ pub struct IvisFluxParams {
     /// Optional vertical FOV in cm; when `None`, square pixels (`fov_cm * height / width`) are used.
     #[serde(default)]
     pub fov_height_cm: Option<f64>,
+    /// Physical CCD sensor active width in cm used for optical magnification `M = sensor_width_cm / fov_cm`
+    /// and étendue-conserving object-space solid angle `Omega_obj = M^2 * pi / (4 * f_stop^2)` in
+    /// `RawCounts` mode (default `12.8` cm = 1:1 reference scale for 12.8 cm back-thinned macro reference).
+    #[serde(default = "default_ivis_sensor_width_cm")]
+    pub sensor_width_cm: f64,
     /// Direct radiance vs raw-count optical calibration settings.
     #[serde(default)]
     pub calibration: IvisInputCalibration,
@@ -415,11 +420,16 @@ fn default_fov_cm() -> f64 {
     12.5
 }
 
+fn default_ivis_sensor_width_cm() -> f64 {
+    12.8
+}
+
 impl Default for IvisFluxParams {
     fn default() -> Self {
         Self {
             fov_cm: default_fov_cm(),
             fov_height_cm: None,
+            sensor_width_cm: default_ivis_sensor_width_cm(),
             calibration: IvisInputCalibration::DirectRadiance,
             emission_geometry: IvisEmissionGeometry::Isotropic4Pi,
             manual_background_radiance: None,
@@ -674,7 +684,18 @@ pub fn analyze_ivis_flux(
                     "dark_offset_counts must be finite".into(),
                 ));
             }
-            let omega_lens = PI / (4.0 * f_stop * f_stop);
+            if !params.sensor_width_cm.is_finite() || params.sensor_width_cm <= 0.0 {
+                return Err(EngineError::CalibrationError(format!(
+                    "sensor_width_cm must be finite and > 0 (got {})",
+                    params.sensor_width_cm
+                )));
+            }
+            // Optical étendue conservation: A_px_obj * Omega_obj == A_px_det * Omega_det.
+            // With lateral magnification M = sensor_width_cm / fov_cm, the object-space collection
+            // solid angle scales as M^2 * pi / (4 * f_stop^2), making surface radiance FOV-invariant
+            // for uniform CCD counts while total integrated flux scales physically with FOV^2.
+            let mag = params.sensor_width_cm / params.fov_cm;
+            let omega_lens = (mag * mag) * (PI / (4.0 * f_stop * f_stop));
             let b_scale = match binning_mode {
                 BinningReadoutMode::Sum => 1.0,
                 BinningReadoutMode::Average => f64::from(*binning) * f64::from(*binning),

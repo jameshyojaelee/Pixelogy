@@ -11,6 +11,7 @@ import {
   buildNlRecipePrompt,
   buildResolveFindingPrompt,
   enforcePrivacyShield,
+  isLoopbackUrl,
   isSafeAiModelId,
   normalizeEffortForOptions,
   parseCopilotTurnResponse,
@@ -364,16 +365,58 @@ function buildProviderConfig(
   }
 }
 
+export function isLoopbackOllamaProvider(provider: string, baseUrl = local[provider]): boolean {
+  return provider === 'Ollama' && Boolean(baseUrl) && isLoopbackUrl(baseUrl!)
+}
+
+const KNOWN_POSIX_ROOT_DIR =
+  '(?:Users|home|var|tmp|private|Volumes|opt|etc|mnt|media|srv|run|root|scratch|gpfs|nfs|lustre|data|work|projects|storage|shared|groups|Library|Applications|System|proc|sys|dev|usr|bin|sbin|lib|lib64)'
+
+const PATH_FILE_EXT =
+  '\\.(?:ome\\.tiff?|nii\\.gz|tif|tiff|png|jpe?g|bmp|gif|webp|svs|ndpi|mrxs|scn|bif|vms|vmu|czi|lif|nd2|oir|ims|lsm|stk|dv|mrc|map|rec|dm[34]|dcm|dicom|nii|nrrd|mha|mhd|zarr|h5|hdf5|mat|npy|npz|csv|tsv|txt|json|xml|pzfx|fcs|pdf|svg|md|log)'
+
+// Quoted local/network paths (preserving surrounding quotes while redacting embedded spaces).
+const QUOTED_LOCAL_PATH_RE = new RegExp(
+  `(["'])(?:file:\\/\\/[^"'\\r\\n]+|~[\\\\/][^"'\\r\\n]+|[a-z]:[\\\\/][^"'\\r\\n]+|\\\\\\\\[a-z0-9_.-]+[\\\\/][^"'\\r\\n]+|\\/${KNOWN_POSIX_ROOT_DIR}(?:\\/[^"'\\r\\n]*)?|\\/[a-z0-9_.-]{2,}\\/[a-z0-9_. -]*${PATH_FILE_EXT})\\1`,
+  'gi',
+)
+
+// Unquoted local/network paths:
+// - Never matches single-slash scientific unit denominators such as "(/µm)", "(/mm²)", "ΔF /F0", "1 / 2"
+//   or parenthesized compound units such as "(/s/cm²/sr)".
+// - Allows space-separated path segments only when followed by another path separator or a known file extension.
+const UNQUOTED_SPACE_CONTINUATION = `(?:[ \\t]+[A-Za-z0-9_.-]+(?:[\\\\/][^\\s"'<>|;\`)\\],]+)+|[ \\t]+[A-Za-z0-9_.-]+${PATH_FILE_EXT}\\b)*`
+const UNQUOTED_LOCAL_PATH_RE = new RegExp(
+  `(?<![\\w/\\\\])(?:` +
+    `file:\\/\\/[^\\s"'<>|;\`)\\],]+${UNQUOTED_SPACE_CONTINUATION}` +
+    `|~[\\\\/][^\\s"'<>|;\`)\\],]+${UNQUOTED_SPACE_CONTINUATION}` +
+    `|[a-z]:[\\\\/][^\\s"'<>|;\`)\\],]+${UNQUOTED_SPACE_CONTINUATION}` +
+    `|\\\\\\\\[a-z0-9_.-]+[\\\\/][^\\s"'<>|;\`)\\],]+${UNQUOTED_SPACE_CONTINUATION}` +
+    `|\\/${KNOWN_POSIX_ROOT_DIR}\\/[^\\s"'<>|;\`)\\],]+${UNQUOTED_SPACE_CONTINUATION}` +
+    `|(?<!\\()\\/[A-Za-z0-9_.-]{2,}\\/[A-Za-z0-9_.-]+(?:\\/[^\\s"'<>|;\`)\\],]+)*${UNQUOTED_SPACE_CONTINUATION}` +
+    `|\\/[A-Za-z0-9_.-]{2,}(?:\\/[^\\s"'<>|;\`)\\],]+)+${PATH_FILE_EXT}\\b` +
+    `)`,
+  'gi',
+)
+
 // Treat prior turns exactly like the new prompt. Redact whole path values,
-// including basenames and embedded spaces, and labeled clinical identifiers.
-function scrubPrompt(text: string) {
-  const path = /(?<![\w/])(?:file:\/\/)?(?:[a-z]:[\\/]|\\\\|\/\/?(?=\S))[^\r\n"<>|;`]+/gi
+// including basenames and embedded spaces, and labeled clinical identifiers,
+// while preserving scientific units ("(/µm)", "ΔF /F0") and skipping redaction
+// when targeting a local loopback Ollama runtime.
+export function scrubPrompt(
+  text: string,
+  options?: { provider?: string; baseUrl?: string },
+): string {
+  if (options?.provider && isLoopbackOllamaProvider(options.provider, options.baseUrl)) {
+    return text
+  }
   const field =
     /\b(?:patient|subject|participant|medical[ _-]*record|birth|date[ _-]*of[ _-]*birth|dob|mrn|ssn|operator|acquisition[ _-]*date|institution|hospital|physician|clinician|accession)(?:[ _-]*(?:name|id|date|no|number))?["']?(?:\s*[:=#_-]\s*|\s+)["']?[^\r\n;"<>|`]+/gi
   const identifier =
     /\b(?:mrn|ssn|dob|patient|subject)\d[\w-]*\b|\b\d{3}-\d{2}-\d{4}\b|[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi
   return text
-    .replace(path, '[REDACTED_PATH]')
+    .replace(QUOTED_LOCAL_PATH_RE, '$1[REDACTED_PATH]$1')
+    .replace(UNQUOTED_LOCAL_PATH_RE, '[REDACTED_PATH]')
     .replace(field, '[REDACTED_PHI]')
     .replace(identifier, '[REDACTED_PHI]')
 }
@@ -418,9 +461,18 @@ export async function chat(
     hasPixelAttachment: Boolean(base64Only),
   })
 
-  const scrubbedPrompt = scrubPrompt(prompt)
-  const scrubbedSystem = options?.systemPrompt && scrubPrompt(options.systemPrompt)
-  const safeMeta = metadataContext && scrubPhiMetadata(metadataContext)
+  const skipLocalOllamaRedaction = isLoopbackOllamaProvider(provider)
+  const scrubbedPrompt = skipLocalOllamaRedaction ? prompt : scrubPrompt(prompt)
+  const scrubbedSystem = options?.systemPrompt
+    ? skipLocalOllamaRedaction
+      ? options.systemPrompt
+      : scrubPrompt(options.systemPrompt)
+    : undefined
+  const safeMeta = metadataContext
+    ? skipLocalOllamaRedaction && privacy !== 'Metrics only'
+      ? metadataContext
+      : scrubPhiMetadata(metadataContext)
+    : undefined
   if (isCli && isTauriDesktop()) {
     signal.throwIfAborted()
     const cli = personalClis[provider]!

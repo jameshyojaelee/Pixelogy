@@ -30,7 +30,12 @@ import {
   updateSavedModelForProvider,
   type StoredAiPrefs,
 } from './lib/aiPrefs'
-import type { AiEffortLevel, DirectApiProviderId, PersonalAiCliId } from '@pixelogy/core'
+import {
+  PIXELOGY_VERSION,
+  type AiEffortLevel,
+  type DirectApiProviderId,
+  type PersonalAiCliId,
+} from '@pixelogy/core'
 import {
   checkForUpdates,
   readCheckUpdatesOnStartup,
@@ -1028,7 +1033,7 @@ export function useSession(u: Studio, source: Dataset) {
   const d = useMemo(() => {
     if (s.woundView && source.wound) {
       const {frames,width,height,pixelSize}=source.wound
-      return {...source, width, height:height??frames[0].length/width, pixelSize, planes:[[frames[s.t]]], names:['Wound'], timepoints:frames.map(f=>[[f]]), ceiling:s.detector, sha256:undefined, blake3:undefined}
+      return {...source, width, height:height??frames[0].length/width, pixelSize, planes:[[frames[s.t]]], names:['Wound'], timepoints:frames.map(f=>[[f]]), sha256:undefined, blake3:undefined}
     }
     const frames = preprocessed?.timepoints ?? source.timepoints
     const basePlanes = preprocessed?.planes ?? source.planes
@@ -1046,10 +1051,9 @@ export function useSession(u: Studio, source: Dataset) {
       ...source,
       planes: frames?.[s.t] ?? basePlanes,
       timepoints: frames,
-      ceiling: s.detector,
       wound,
     }
-  }, [source, preprocessed, s.detector, s.t, s.z, s.dtHours, ch, s.woundView])
+  }, [source, preprocessed, s.t, s.z, s.dtHours, ch, s.woundView])
   const [split, setSplit] = useState(false)
   const [ortho, setOrtho] = useState(false)
   const [selected, select] = useState(-1)
@@ -1471,7 +1475,7 @@ export function buildSessionRecipe({
     recipeId: 'session-' + createdAt.replace(/[^a-zA-Z0-9]/g, '').slice(0, 14),
     name: d.name,
     createdAt,
-    engineVersion: '0.2.0',
+    engineVersion: PIXELOGY_VERSION,
     determinism: {
       prng: 'chacha8',
       floatPolicy: 'exact-u64-i128-and-neumaier-f64',
@@ -1516,7 +1520,7 @@ export function buildSessionRecipe({
         stepId: 'qc',
         op: 'audit.checkSaturation',
         inputs: ['source'],
-        params: { ceiling: Number.isFinite(s.detector) ? s.detector : null },
+        params: { ceiling: Number.isFinite(d.ceiling) ? d.ceiling : null },
       },
       ...(d.mode === modes[0]
         ? [

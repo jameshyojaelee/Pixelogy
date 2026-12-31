@@ -6,10 +6,11 @@ use crate::exit_codes::{
     EXIT_USAGE_OR_SCHEMA,
 };
 use crate::quantify::{
-    run_audit_command, run_quantification_with_options, QuantMode, QuantifyOptions, StainOption,
+    run_quantification_and_optional_audit, validate_um_per_px, QuantMode, QuantifyOptions,
+    StainOption,
 };
 use crate::slurm::{build_bounded_rayon_pool, partition_shard, SlurmResources};
-use pixelogy_codecs::tiff_io::inspect_tiff_ifd0_reader;
+use pixelogy_codecs::tiff_io::{inspect_tiff_ifd0_reader, TiffDocument};
 use pixelogy_engine::provenance::hash_bytes_sha256;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -77,62 +78,99 @@ impl Drop for MemoryBudgetPermit<'_> {
     }
 }
 
+/// Inspect PNG/TIFF header dimensions without decoding full pixel buffers.
+/// Returns `(plane0_pixels, total_decoded_bytes, file_size_bytes)` when recognized.
+fn inspect_input_geometry(path: &Path) -> Option<(u64, u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file_size = meta.len();
+
+    // 1. Inspect PNG IHDR header without reading full file into memory
+    if let Ok(mut file) = File::open(path) {
+        let mut head = [0u8; 26];
+        if let Ok(n) = file.read(&mut head) {
+            if n >= 26
+                && head[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+                && &head[12..16] == b"IHDR"
+            {
+                let w = u64::from(u32::from_be_bytes([head[16], head[17], head[18], head[19]]));
+                let h = u64::from(u32::from_be_bytes([head[20], head[21], head[22], head[23]]));
+                let bit_depth = head[24];
+                let color_type = head[25];
+                let spp: u64 = match color_type {
+                    0 | 3 => 1,
+                    2 => 3,
+                    4 => 2,
+                    6 => 4,
+                    _ => 3,
+                };
+                let bps: u64 = if bit_depth > 8 { 2 } else { 1 };
+                let pixels = w.saturating_mul(h);
+                let decoded = pixels.saturating_mul(spp).saturating_mul(bps);
+                if pixels > 0 && decoded > 0 {
+                    return Some((pixels, decoded, file_size));
+                }
+            }
+        }
+    }
+
+    // 2. Inspect multi-page TIFF / BigTIFF IFD chain so 3D/5D stacks account for all IFDs
+    if let Ok(mut file) = File::open(path) {
+        if let Ok((doc, _)) = TiffDocument::parse_reader(&mut file) {
+            let plane0_pixels = doc
+                .ifds
+                .first()
+                .map(|ifd| u64::from(ifd.width).saturating_mul(u64::from(ifd.height)))
+                .unwrap_or(0);
+            let total_decoded: u64 = doc.ifds.iter().fold(0u64, |acc, ifd| {
+                let bps_bits = ifd.bits_per_sample.first().copied().unwrap_or(8).max(8);
+                let bps = u64::from(bps_bits.div_ceil(8));
+                let spp = u64::from(ifd.samples_per_pixel.max(1));
+                let plane_bytes = u64::from(ifd.width)
+                    .saturating_mul(u64::from(ifd.height))
+                    .saturating_mul(spp)
+                    .saturating_mul(bps);
+                acc.saturating_add(plane_bytes)
+            });
+            if total_decoded > 0 {
+                return Some((plane0_pixels, total_decoded, file_size));
+            }
+        }
+    }
+
+    // 3. Fallback to IFD0-only header inspection (e.g. truncated/partial TIFF)
+    if let Ok(mut file) = File::open(path) {
+        if let Ok(info) = inspect_tiff_ifd0_reader(&mut file) {
+            let bps = u64::from(info.bits_per_sample.max(8).div_ceil(8));
+            let spp = u64::from(info.samples_per_pixel.max(1));
+            let pixels = u64::from(info.width).saturating_mul(u64::from(info.height));
+            let decoded = pixels.saturating_mul(spp).saturating_mul(bps);
+            if pixels > 0 && decoded > 0 {
+                return Some((pixels, decoded, file_size));
+            }
+        }
+    }
+
+    None
+}
+
 /// Estimate decoded + analysis working-set RAM bytes from image header dimensions
 /// (`width * height * spp * bytes_per_sample * 4`) so compressed TIFFs/PNGs cannot blow past
 /// `--max-memory-mb` or Slurm RAM limits.
 pub fn estimate_item_bytes(input: &str) -> u64 {
     let path = Path::new(input);
+    if let Some((_, total_decoded, file_size)) = inspect_input_geometry(path) {
+        let est = total_decoded
+            .saturating_mul(4)
+            .max(file_size.saturating_mul(4));
+        if est > 0 {
+            return est.max(1024 * 1024);
+        }
+    }
     if let Ok(meta) = fs::metadata(path) {
         if meta.is_file() {
-            // 1. Inspect TIFF / BigTIFF IFD0 header without reading full file into memory
-            if let Ok(mut file) = File::open(path) {
-                let mut head = [0u8; 26];
-                if let Ok(n) = file.read(&mut head) {
-                    // PNG IHDR header
-                    if n >= 26
-                        && head[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
-                        && &head[12..16] == b"IHDR"
-                    {
-                        let w =
-                            u64::from(u32::from_be_bytes([head[16], head[17], head[18], head[19]]));
-                        let h =
-                            u64::from(u32::from_be_bytes([head[20], head[21], head[22], head[23]]));
-                        let bit_depth = head[24];
-                        let color_type = head[25];
-                        let spp: u64 = match color_type {
-                            0 | 3 => 1,
-                            2 => 3,
-                            4 => 2,
-                            6 => 4,
-                            _ => 3,
-                        };
-                        let bps: u64 = if bit_depth > 8 { 2 } else { 1 };
-                        let est = w
-                            .saturating_mul(h)
-                            .saturating_mul(spp)
-                            .saturating_mul(bps)
-                            .saturating_mul(4);
-                        if est > 0 {
-                            return est.max(1024 * 1024);
-                        }
-                    }
-                }
-            }
-            if let Ok(mut file) = File::open(path) {
-                if let Ok(info) = inspect_tiff_ifd0_reader(&mut file) {
-                    let bps = u64::from(info.bits_per_sample.max(8).div_ceil(8));
-                    let spp = u64::from(info.samples_per_pixel.max(1));
-                    let est = u64::from(info.width)
-                        .saturating_mul(u64::from(info.height))
-                        .saturating_mul(spp)
-                        .saturating_mul(bps)
-                        .saturating_mul(4);
-                    if est > 0 {
-                        return est.max(1024 * 1024);
-                    }
-                }
-            }
-            // Fallback for other formats: conservative 4x on-disk size (min 1 MiB)
             return meta.len().saturating_mul(4).max(1024 * 1024);
         }
     }
@@ -140,11 +178,32 @@ pub fn estimate_item_bytes(input: &str) -> u64 {
     4 * 1024 * 1024
 }
 
+/// Estimate mode-aware working-set RAM bytes, accounting for 2D watershed buffers
+/// (`~60 bytes/pixel + 32 MiB` overhead for `segment`, `histology`, and `spatial`).
+pub fn estimate_item_bytes_for_mode(input: &str, mode: QuantMode) -> u64 {
+    let base = estimate_item_bytes(input);
+    if matches!(
+        mode,
+        QuantMode::Segment | QuantMode::Histology | QuantMode::Spatial
+    ) {
+        if let Some((plane0_pixels, _, _)) = inspect_input_geometry(Path::new(input)) {
+            if plane0_pixels > 0 {
+                let watershed_est = plane0_pixels
+                    .saturating_mul(60)
+                    .saturating_add(32 * 1024 * 1024);
+                return base.max(watershed_est);
+            }
+        }
+    }
+    base
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BatchRunOptions {
     pub stain: Option<StainOption>,
     pub recipe_path: Option<PathBuf>,
     pub allow_flagged: bool,
+    pub um_per_px: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +217,8 @@ pub struct BatchManifestItem {
     pub stain: Option<String>,
     #[serde(default)]
     pub recipe: Option<String>,
+    #[serde(default)]
+    pub um_per_px: Option<f64>,
     #[serde(default)]
     pub sample_id: Option<String>,
     #[serde(default)]
@@ -251,8 +312,15 @@ pub fn run_batch_cohort_with_options(
         resources.shard_count,
     )?;
 
-    // Pre-validate CLI recipe & stain conflicts against manifest items before spawning workers.
+    if let Some(um) = options.um_per_px {
+        validate_um_per_px(um)?;
+    }
+
+    // Pre-validate CLI recipe, calibration & stain conflicts against manifest items before spawning workers.
     for (_, item) in &assigned {
+        if let Some(um) = item.um_per_px {
+            validate_um_per_px(um)?;
+        }
         if let (Some(cli_stain), Some(item_stain_raw)) = (options.stain, item.stain.as_deref()) {
             let item_stain = StainOption::parse_str(item_stain_raw)?;
             if cli_stain != item_stain {
@@ -392,7 +460,7 @@ fn process_single_item(
     options: &BatchRunOptions,
 ) -> BatchItemResult {
     let _permit = if let Some(gate) = memory_gate {
-        match gate.acquire(estimate_item_bytes(&item.input)) {
+        match gate.acquire(estimate_item_bytes_for_mode(&item.input, item.mode)) {
             Ok(p) => Some(p),
             Err(e) => return make_error_result(global_index, item, e),
         }
@@ -429,6 +497,7 @@ fn process_single_item(
     let quant_opts = QuantifyOptions {
         stain: item_stain,
         recipe_path: item_recipe,
+        um_per_px: item.um_per_px.or(options.um_per_px),
         mask_output_prefix: if matches!(
             item.mode,
             QuantMode::Segment | QuantMode::Spatial | QuantMode::Histology
@@ -440,21 +509,14 @@ fn process_single_item(
         ..QuantifyOptions::default()
     };
 
-    match run_quantification_with_options(&item.input, item.mode, &quant_opts) {
-        Ok(quant_out) => {
-            let mut item_exit = EXIT_OK;
-            let mut audit_json = None;
-            if item.run_audit {
-                // Always evaluate audit strictly so item status and `flagged_integrity`
-                // accurately record blockers; `--allow-flagged` only overrides the cohort exit code.
-                match run_audit_command(&item.input, false) {
-                    Ok((audit_out, code)) => {
-                        item_exit = code;
-                        audit_json = serde_json::to_value(audit_out).ok();
-                    }
-                    Err(e) => return make_error_result(global_index, item, e),
-                }
-            }
+    // Single decode + single SHA-256 hash even when `item.run_audit` is enabled.
+    match run_quantification_and_optional_audit(&item.input, item.mode, &quant_opts, item.run_audit)
+    {
+        Ok((quant_out, audit_opt)) => {
+            let (item_exit, audit_json) = match audit_opt {
+                Some((audit_out, code)) => (code, serde_json::to_value(audit_out).ok()),
+                None => (EXIT_OK, None),
+            };
 
             let mask_arts = quant_out.mask_artifacts.clone().unwrap_or_default();
             let payload = serde_json::json!({

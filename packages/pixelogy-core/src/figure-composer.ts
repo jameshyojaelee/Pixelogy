@@ -13,6 +13,7 @@ import {
   SpliceMarkerSpec,
 } from '@pixelogy/data';
 import { deepClone } from './utils/hash.js';
+import { PIXELOGY_VERSION } from './version.js';
 
 // ---------------------------------------------------------------------------
 // Errors & Types
@@ -1407,7 +1408,7 @@ function generateSourceDataMethodsBoilerplate(
     .join('; ');
 
   const sentences: string[] = [
-    `Raw unprocessed blot/gel image files (${logs.length} source membrane${logs.length === 1 ? '' : 's'}) were verified by SHA-256 checksums and analyzed non-destructively in Pixelogy v0.2.0 (${totalSat} saturated pixels within quantified regions).`,
+    `Raw unprocessed blot/gel image files (${logs.length} source membrane${logs.length === 1 ? '' : 's'}) were verified by SHA-256 checksums and analyzed non-destructively in Pixelogy v${PIXELOGY_VERSION} (${totalSat} saturated pixels within quantified regions).`,
     `For visualization only, global linear intensity scaling was applied uniformly across each full membrane without altering quantitative pixel arrays: ${rangeNotes}.`,
   ];
   if (hasCutMembranes) {

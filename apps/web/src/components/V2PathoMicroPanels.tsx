@@ -33,6 +33,7 @@ import {
 } from '@pixelogy/data'
 import { Download, Play } from 'lucide-react'
 import type { Session } from '../studio'
+import { stainPresetFor } from '../lib/data'
 import { download, effectivePixelSize } from '../lib/model'
 import {
   activePlaneF32,
@@ -74,6 +75,7 @@ export function IhcScoringPanel({ v }: { v: Session }) {
       const rep = await runIhcScoringWasm(r, g, b, d.width, d.height, {
         params: {
           mode: ihcMode,
+          stain_preset: stainPresetFor(s.stain, s.customStainMatrix),
           tier_1_od: s.tiers[0],
           tier_2_od: s.tiers[1],
           tier_3_od: s.tiers[2],

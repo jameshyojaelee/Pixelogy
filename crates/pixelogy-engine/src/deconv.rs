@@ -23,11 +23,32 @@ use crate::math::{det_cos, det_exp, det_fabs, det_sin, det_sqrt, NeumaierSum, PI
 // 1. Deterministic `libm` 1D / 2D / 3D FFT (Radix-2 + Bluestein)
 // ---------------------------------------------------------------------------
 
+const MAX_PSF_AXIS: usize = 513;
+const MAX_PSF_VOXELS: usize = 16_777_216;
+const MAX_FFT_VOXELS: usize = 134_217_728;
+const FFT_TILE: usize = 16;
+#[cfg(not(target_arch = "wasm32"))]
+const Z_TRANSPOSE_Y_SLAB: usize = 32;
+#[cfg(not(target_arch = "wasm32"))]
+const PARALLEL_MIN_VOXELS: usize = 32_768;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn worker_count_for_voxels(voxels: usize) -> usize {
+    if voxels < PARALLEL_MIN_VOXELS {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 16))
+        .unwrap_or(1)
+}
+
 struct Radix2Plan {
     n: usize,
     inverse: bool,
-    twiddle_re: Vec<f64>,
-    twiddle_im: Vec<f64>,
+    bitrev_pairs: Vec<(u32, u32)>,
+    stage_tw_re: Vec<f64>,
+    stage_tw_im: Vec<f64>,
 }
 
 impl Radix2Plan {
@@ -43,11 +64,44 @@ impl Radix2Plan {
             twiddle_re.push(det_cos(ang));
             twiddle_im.push(det_sin(ang));
         }
+
+        let mut bitrev_pairs = Vec::with_capacity(half);
+        if n > 1 {
+            let mut j = 0usize;
+            for i in 1..n {
+                let mut bit = n >> 1;
+                while (j & bit) != 0 {
+                    j ^= bit;
+                    bit >>= 1;
+                }
+                j ^= bit;
+                if i < j {
+                    bitrev_pairs.push((i as u32, j as u32));
+                }
+            }
+        }
+
+        let total_stage_tw = n.saturating_sub(1);
+        let mut stage_tw_re = Vec::with_capacity(total_stage_tw);
+        let mut stage_tw_im = Vec::with_capacity(total_stage_tw);
+        let mut len = 2usize;
+        while len <= n {
+            let st_half = len >> 1;
+            let stride = n / len;
+            for k in 0..st_half {
+                let tw = k * stride;
+                stage_tw_re.push(twiddle_re[tw]);
+                stage_tw_im.push(twiddle_im[tw]);
+            }
+            len <<= 1;
+        }
+
         Self {
             n,
             inverse,
-            twiddle_re,
-            twiddle_im,
+            bitrev_pairs,
+            stage_tw_re,
+            stage_tw_im,
         }
     }
 
@@ -59,55 +113,54 @@ impl Radix2Plan {
             return;
         }
 
-        // Bit-reversal permutation
-        let mut j = 0usize;
-        for i in 1..n {
-            let mut bit = n >> 1;
-            while (j & bit) != 0 {
-                j ^= bit;
-                bit >>= 1;
-            }
-            j ^= bit;
-            if i < j {
-                re.swap(i, j);
-                im.swap(i, j);
-            }
+        for &(i, j) in &self.bitrev_pairs {
+            let iu = i as usize;
+            let ju = j as usize;
+            re.swap(iu, ju);
+            im.swap(iu, ju);
         }
 
         let mut len = 2usize;
+        let mut tw_off = 0usize;
         while len <= n {
             let half = len >> 1;
-            let stride = n / len;
-            let mut start = 0usize;
-            while start < n {
+            let tw_re = &self.stage_tw_re[tw_off..tw_off + half];
+            let tw_im = &self.stage_tw_im[tw_off..tw_off + half];
+            for (chunk_re, chunk_im) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+                let (re_lo, re_hi) = chunk_re.split_at_mut(half);
+                let (im_lo, im_hi) = chunk_im.split_at_mut(half);
                 for k in 0..half {
-                    let tw = k * stride;
-                    let wr = self.twiddle_re[tw];
-                    let wi = self.twiddle_im[tw];
-                    let idx1 = start + k;
-                    let idx2 = idx1 + half;
-                    let tr = wr * re[idx2] - wi * im[idx2];
-                    let ti = wr * im[idx2] + wi * re[idx2];
-                    re[idx2] = re[idx1] - tr;
-                    im[idx2] = im[idx1] - ti;
-                    re[idx1] += tr;
-                    im[idx1] += ti;
+                    let wr = tw_re[k];
+                    let wi = tw_im[k];
+                    let r2 = re_hi[k];
+                    let i2 = im_hi[k];
+                    let tr = wr * r2 - wi * i2;
+                    let ti = wr * i2 + wi * r2;
+                    let r1 = re_lo[k];
+                    let i1 = im_lo[k];
+                    re_hi[k] = r1 - tr;
+                    im_hi[k] = i1 - ti;
+                    re_lo[k] = r1 + tr;
+                    im_lo[k] = i1 + ti;
                 }
-                start += len;
             }
+            tw_off += half;
             len <<= 1;
         }
 
         if self.inverse {
             let inv_n = 1.0 / (n as f64);
-            for i in 0..n {
-                re[i] *= inv_n;
-                im[i] *= inv_n;
+            for v in re.iter_mut() {
+                *v *= inv_n;
+            }
+            for v in im.iter_mut() {
+                *v *= inv_n;
             }
         }
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Fft1dPlan {
     Trivial,
     Radix2(Radix2Plan),
@@ -236,6 +289,13 @@ pub fn fft_1d(re: &mut [f64], im: &mut [f64], inverse: bool) -> EngineResult<()>
             actual: im.len().to_string(),
         });
     }
+    if re.len() > MAX_FFT_VOXELS {
+        return Err(EngineError::InvalidInput(format!(
+            "1D FFT length {} exceeds maximum bound {}",
+            re.len(),
+            MAX_FFT_VOXELS
+        )));
+    }
     let plan = Fft1dPlan::new(re.len(), inverse);
     let mut s_re = vec![0.0_f64; plan.scratch_len()];
     let mut s_im = vec![0.0_f64; plan.scratch_len()];
@@ -254,6 +314,62 @@ pub fn fft_2d(
     fft_3d(re, im, width, height, 1, inverse)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn execute_xy_slice_fft(
+    re_slice: &mut [f64],
+    im_slice: &mut [f64],
+    w: usize,
+    h: usize,
+    plan_x: &Fft1dPlan,
+    plan_y: &Fft1dPlan,
+    tile_re: &mut [f64],
+    tile_im: &mut [f64],
+    s_re: &mut [f64],
+    s_im: &mut [f64],
+) {
+    if w > 1 {
+        for y in 0..h {
+            let row = y * w;
+            plan_x.execute(
+                &mut re_slice[row..row + w],
+                &mut im_slice[row..row + w],
+                s_re,
+                s_im,
+            );
+        }
+    }
+    if h > 1 {
+        let mut x0 = 0usize;
+        while x0 < w {
+            let bw = (w - x0).min(FFT_TILE);
+            for y in 0..h {
+                let row = y * w + x0;
+                for bx in 0..bw {
+                    tile_re[bx * h + y] = re_slice[row + bx];
+                    tile_im[bx * h + y] = im_slice[row + bx];
+                }
+            }
+            for bx in 0..bw {
+                let off = bx * h;
+                plan_y.execute(
+                    &mut tile_re[off..off + h],
+                    &mut tile_im[off..off + h],
+                    s_re,
+                    s_im,
+                );
+            }
+            for y in 0..h {
+                let row = y * w + x0;
+                for bx in 0..bw {
+                    re_slice[row + bx] = tile_re[bx * h + y];
+                    im_slice[row + bx] = tile_im[bx * h + y];
+                }
+            }
+            x0 += bw;
+        }
+    }
+}
+
 /// Deterministic 3D FFT (`depth x height x width`, index `(z * height + y) * width + x`)
 /// using `libm::{sin, cos}`.
 pub fn fft_3d(
@@ -268,6 +384,11 @@ pub fn fft_3d(
         .checked_mul(height)
         .and_then(|n| n.checked_mul(depth))
         .ok_or_else(|| EngineError::InvalidInput("3D FFT dimensions overflow usize".into()))?;
+    if expected > MAX_FFT_VOXELS {
+        return Err(EngineError::InvalidInput(format!(
+            "3D FFT volume {width}x{height}x{depth} ({expected} voxels) exceeds maximum bound {MAX_FFT_VOXELS}"
+        )));
+    }
     if re.len() != expected || im.len() != expected {
         return Err(EngineError::DimensionMismatch {
             expected: format!("{width}x{height}x{depth} ({expected})"),
@@ -278,83 +399,13 @@ pub fn fft_3d(
         return Ok(());
     }
 
-    let plan_x = Fft1dPlan::new(width, inverse);
-    let plan_y = Fft1dPlan::new(height, inverse);
-    let plan_z = Fft1dPlan::new(depth, inverse);
-    let max_scratch = plan_x
-        .scratch_len()
-        .max(plan_y.scratch_len())
-        .max(plan_z.scratch_len());
-    let mut s_re = vec![0.0_f64; max_scratch];
-    let mut s_im = vec![0.0_f64; max_scratch];
-
-    let slice_stride = width * height;
-
-    // 1. Along X
-    if width > 1 {
-        for z in 0..depth {
-            let z_base = z * slice_stride;
-            for y in 0..height {
-                let row = z_base + y * width;
-                plan_x.execute(
-                    &mut re[row..row + width],
-                    &mut im[row..row + width],
-                    &mut s_re,
-                    &mut s_im,
-                );
-            }
-        }
-    }
-
-    // 2. Along Y
-    if height > 1 {
-        let mut col_re = vec![0.0_f64; height];
-        let mut col_im = vec![0.0_f64; height];
-        for z in 0..depth {
-            let z_base = z * slice_stride;
-            for x in 0..width {
-                for y in 0..height {
-                    let idx = z_base + y * width + x;
-                    col_re[y] = re[idx];
-                    col_im[y] = im[idx];
-                }
-                plan_y.execute(&mut col_re, &mut col_im, &mut s_re, &mut s_im);
-                for y in 0..height {
-                    let idx = z_base + y * width + x;
-                    re[idx] = col_re[y];
-                    im[idx] = col_im[y];
-                }
-            }
-        }
-    }
-
-    // 3. Along Z
-    if depth > 1 {
-        let mut pil_re = vec![0.0_f64; depth];
-        let mut pil_im = vec![0.0_f64; depth];
-        for y in 0..height {
-            let y_base = y * width;
-            for x in 0..width {
-                let xy = y_base + x;
-                for z in 0..depth {
-                    let idx = z * slice_stride + xy;
-                    pil_re[z] = re[idx];
-                    pil_im[z] = im[idx];
-                }
-                plan_z.execute(&mut pil_re, &mut pil_im, &mut s_re, &mut s_im);
-                for z in 0..depth {
-                    let idx = z * slice_stride + xy;
-                    re[idx] = pil_re[z];
-                    im[idx] = pil_im[z];
-                }
-            }
-        }
-    }
-
+    let mut ws = Fft3dWorkspace::new(width, height, depth);
+    ws.execute(re, im, inverse);
     Ok(())
 }
 
-// Reusable 3D FFT executor for iterative RL loops (avoids re-allocating plans & buffers each step).
+// Reusable 3D FFT executor for iterative RL loops (zero per-call heap allocations, cache-tiled
+// Y/Z gathers, and optional deterministic slice parallelism on native targets with 0-bit WASM parity).
 struct Fft3dWorkspace {
     width: usize,
     height: usize,
@@ -365,12 +416,16 @@ struct Fft3dWorkspace {
     inv_x: Fft1dPlan,
     inv_y: Fft1dPlan,
     inv_z: Fft1dPlan,
-    col_re: Vec<f64>,
-    col_im: Vec<f64>,
-    pil_re: Vec<f64>,
-    pil_im: Vec<f64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    max_scratch: usize,
+    tile_re: Vec<f64>,
+    tile_im: Vec<f64>,
     s_re: Vec<f64>,
     s_im: Vec<f64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    z_slab_re: Vec<f64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    z_slab_im: Vec<f64>,
 }
 
 impl Fft3dWorkspace {
@@ -388,6 +443,16 @@ impl Fft3dWorkspace {
             .max(inv_x.scratch_len())
             .max(inv_y.scratch_len())
             .max(inv_z.scratch_len());
+        let tile_len = FFT_TILE * height.max(depth).max(1);
+        #[cfg(not(target_arch = "wasm32"))]
+        let slab_len = {
+            let slab_rows = if depth > 1 {
+                height.min(Z_TRANSPOSE_Y_SLAB)
+            } else {
+                0
+            };
+            slab_rows * depth * width
+        };
         Self {
             width,
             height,
@@ -398,12 +463,16 @@ impl Fft3dWorkspace {
             inv_x,
             inv_y,
             inv_z,
-            col_re: vec![0.0_f64; height],
-            col_im: vec![0.0_f64; height],
-            pil_re: vec![0.0_f64; depth],
-            pil_im: vec![0.0_f64; depth],
+            #[cfg(not(target_arch = "wasm32"))]
+            max_scratch,
+            tile_re: vec![0.0_f64; tile_len],
+            tile_im: vec![0.0_f64; tile_len],
             s_re: vec![0.0_f64; max_scratch],
             s_im: vec![0.0_f64; max_scratch],
+            #[cfg(not(target_arch = "wasm32"))]
+            z_slab_re: vec![0.0_f64; slab_len],
+            #[cfg(not(target_arch = "wasm32"))]
+            z_slab_im: vec![0.0_f64; slab_len],
         }
     }
 
@@ -417,67 +486,213 @@ impl Fft3dWorkspace {
         let h = self.height;
         let d = self.depth;
         let slice_stride = w * h;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_scratch = self.max_scratch;
 
-        if w > 1 {
-            for z in 0..d {
-                let z_base = z * slice_stride;
-                for y in 0..h {
-                    let row = z_base + y * w;
-                    plan_x.execute(
-                        &mut re[row..row + w],
-                        &mut im[row..row + w],
+        #[cfg(not(target_arch = "wasm32"))]
+        let workers = worker_count_for_voxels(w * h * d);
+
+        // 1 & 2. Fused per-Z-slice X and cache-tiled Y transforms
+        if w > 1 || h > 1 {
+            #[cfg(not(target_arch = "wasm32"))]
+            if workers > 1 && d > 1 {
+                let z_per_worker = d.div_ceil(workers);
+                let chunk_elems = z_per_worker * slice_stride;
+                std::thread::scope(|scope| {
+                    for (re_ch, im_ch) in re.chunks_mut(chunk_elems).zip(im.chunks_mut(chunk_elems))
+                    {
+                        scope.spawn(move || {
+                            let mut t_re = vec![0.0_f64; FFT_TILE * h.max(1)];
+                            let mut t_im = vec![0.0_f64; FFT_TILE * h.max(1)];
+                            let mut sr = vec![0.0_f64; max_scratch];
+                            let mut si = vec![0.0_f64; max_scratch];
+                            for (rs, is) in re_ch
+                                .chunks_exact_mut(slice_stride)
+                                .zip(im_ch.chunks_exact_mut(slice_stride))
+                            {
+                                execute_xy_slice_fft(
+                                    rs, is, w, h, plan_x, plan_y, &mut t_re, &mut t_im, &mut sr,
+                                    &mut si,
+                                );
+                            }
+                        });
+                    }
+                });
+            } else {
+                for z in 0..d {
+                    let z0 = z * slice_stride;
+                    execute_xy_slice_fft(
+                        &mut re[z0..z0 + slice_stride],
+                        &mut im[z0..z0 + slice_stride],
+                        w,
+                        h,
+                        plan_x,
+                        plan_y,
+                        &mut self.tile_re,
+                        &mut self.tile_im,
                         &mut self.s_re,
                         &mut self.s_im,
                     );
                 }
             }
-        }
-
-        if h > 1 {
+            #[cfg(target_arch = "wasm32")]
             for z in 0..d {
-                let z_base = z * slice_stride;
-                for x in 0..w {
-                    for y in 0..h {
-                        let idx = z_base + y * w + x;
-                        self.col_re[y] = re[idx];
-                        self.col_im[y] = im[idx];
-                    }
-                    plan_y.execute(
-                        &mut self.col_re,
-                        &mut self.col_im,
-                        &mut self.s_re,
-                        &mut self.s_im,
-                    );
-                    for y in 0..h {
-                        let idx = z_base + y * w + x;
-                        re[idx] = self.col_re[y];
-                        im[idx] = self.col_im[y];
-                    }
-                }
+                let z0 = z * slice_stride;
+                execute_xy_slice_fft(
+                    &mut re[z0..z0 + slice_stride],
+                    &mut im[z0..z0 + slice_stride],
+                    w,
+                    h,
+                    plan_x,
+                    plan_y,
+                    &mut self.tile_re,
+                    &mut self.tile_im,
+                    &mut self.s_re,
+                    &mut self.s_im,
+                );
             }
         }
 
+        // 3. Cache-tiled Z transform (with L3-resident Y-slab transpose on multi-thread native)
         if d > 1 {
+            #[cfg(not(target_arch = "wasm32"))]
+            if workers > 1 && h >= 4 {
+                let row_slab_stride = d * w;
+                let mut y_base = 0usize;
+                while y_base < h {
+                    let slab_h = (h - y_base).min(Z_TRANSPOSE_Y_SLAB);
+                    let active_len = slab_h * row_slab_stride;
+                    let slab_re = &mut self.z_slab_re[..active_len];
+                    let slab_im = &mut self.z_slab_im[..active_len];
+
+                    // Phase A: parallel over rows `ly in 0..slab_h`, reading `&re, &im`
+                    {
+                        let re_ref: &[f64] = re;
+                        let im_ref: &[f64] = im;
+                        let rows_per_worker = slab_h.div_ceil(workers).max(1);
+                        let chunk_len = rows_per_worker * row_slab_stride;
+                        std::thread::scope(|scope| {
+                            for (chunk_idx, (sr_ch, si_ch)) in slab_re
+                                .chunks_mut(chunk_len)
+                                .zip(slab_im.chunks_mut(chunk_len))
+                                .enumerate()
+                            {
+                                let ly_start = chunk_idx * rows_per_worker;
+                                scope.spawn(move || {
+                                    let mut t_re = vec![0.0_f64; FFT_TILE * d];
+                                    let mut t_im = vec![0.0_f64; FFT_TILE * d];
+                                    let mut scr_re = vec![0.0_f64; max_scratch];
+                                    let mut scr_im = vec![0.0_f64; max_scratch];
+                                    for (off_y, (dst_r_row, dst_i_row)) in sr_ch
+                                        .chunks_exact_mut(row_slab_stride)
+                                        .zip(si_ch.chunks_exact_mut(row_slab_stride))
+                                        .enumerate()
+                                    {
+                                        let y = y_base + ly_start + off_y;
+                                        let y_off = y * w;
+                                        let mut x0 = 0usize;
+                                        while x0 < w {
+                                            let bw = (w - x0).min(FFT_TILE);
+                                            for z in 0..d {
+                                                let src_row = z * slice_stride + y_off + x0;
+                                                for bx in 0..bw {
+                                                    t_re[bx * d + z] = re_ref[src_row + bx];
+                                                    t_im[bx * d + z] = im_ref[src_row + bx];
+                                                }
+                                            }
+                                            for bx in 0..bw {
+                                                let p_off = bx * d;
+                                                plan_z.execute(
+                                                    &mut t_re[p_off..p_off + d],
+                                                    &mut t_im[p_off..p_off + d],
+                                                    &mut scr_re,
+                                                    &mut scr_im,
+                                                );
+                                            }
+                                            for z in 0..d {
+                                                let dst_off = z * w + x0;
+                                                for bx in 0..bw {
+                                                    dst_r_row[dst_off + bx] = t_re[bx * d + z];
+                                                    dst_i_row[dst_off + bx] = t_im[bx * d + z];
+                                                }
+                                            }
+                                            x0 += bw;
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
+
+                    // Phase B: parallel scatter back across `z in 0..d` via unit-stride memcpy
+                    {
+                        let sr_ref: &[f64] = slab_re;
+                        let si_ref: &[f64] = slab_im;
+                        let z_per_worker = d.div_ceil(workers).max(1);
+                        let z_chunk_elems = z_per_worker * slice_stride;
+                        std::thread::scope(|scope| {
+                            for (chunk_idx, (re_zch, im_zch)) in re
+                                .chunks_mut(z_chunk_elems)
+                                .zip(im.chunks_mut(z_chunk_elems))
+                                .enumerate()
+                            {
+                                let z_start = chunk_idx * z_per_worker;
+                                scope.spawn(move || {
+                                    for (dz, (re_sl, im_sl)) in re_zch
+                                        .chunks_exact_mut(slice_stride)
+                                        .zip(im_zch.chunks_exact_mut(slice_stride))
+                                        .enumerate()
+                                    {
+                                        let z = z_start + dz;
+                                        for ly in 0..slab_h {
+                                            let src_off = (ly * d + z) * w;
+                                            let dst_off = (y_base + ly) * w;
+                                            re_sl[dst_off..dst_off + w]
+                                                .copy_from_slice(&sr_ref[src_off..src_off + w]);
+                                            im_sl[dst_off..dst_off + w]
+                                                .copy_from_slice(&si_ref[src_off..src_off + w]);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
+
+                    y_base += slab_h;
+                }
+                return;
+            }
+
+            // Single-thread cache-tiled Z pass (WASM & small volumes)
             for y in 0..h {
                 let y_base = y * w;
-                for x in 0..w {
-                    let xy = y_base + x;
+                let mut x0 = 0usize;
+                while x0 < w {
+                    let bw = (w - x0).min(FFT_TILE);
                     for z in 0..d {
-                        let idx = z * slice_stride + xy;
-                        self.pil_re[z] = re[idx];
-                        self.pil_im[z] = im[idx];
+                        let row = z * slice_stride + y_base + x0;
+                        for bx in 0..bw {
+                            self.tile_re[bx * d + z] = re[row + bx];
+                            self.tile_im[bx * d + z] = im[row + bx];
+                        }
                     }
-                    plan_z.execute(
-                        &mut self.pil_re,
-                        &mut self.pil_im,
-                        &mut self.s_re,
-                        &mut self.s_im,
-                    );
+                    for bx in 0..bw {
+                        let off = bx * d;
+                        plan_z.execute(
+                            &mut self.tile_re[off..off + d],
+                            &mut self.tile_im[off..off + d],
+                            &mut self.s_re,
+                            &mut self.s_im,
+                        );
+                    }
                     for z in 0..d {
-                        let idx = z * slice_stride + xy;
-                        re[idx] = self.pil_re[z];
-                        im[idx] = self.pil_im[z];
+                        let row = z * slice_stride + y_base + x0;
+                        for bx in 0..bw {
+                            re[row + bx] = self.tile_re[bx * d + z];
+                            im[row + bx] = self.tile_im[bx * d + z];
+                        }
                     }
+                    x0 += bw;
                 }
             }
         }
@@ -649,10 +864,15 @@ pub fn generate_gaussian_psf_3d(
     sigma_y: f64,
     sigma_z: f64,
 ) -> EngineResult<Vec<f64>> {
+    if width > MAX_PSF_AXIS || height > MAX_PSF_AXIS || depth > MAX_PSF_AXIS {
+        return Err(EngineError::InvalidInput(format!(
+            "PSF dimensions {width}x{height}x{depth} exceed max axis bound {MAX_PSF_AXIS}"
+        )));
+    }
     let total = width
         .checked_mul(height)
         .and_then(|n| n.checked_mul(depth))
-        .filter(|&n| n > 0)
+        .filter(|&n| n > 0 && n <= MAX_PSF_VOXELS)
         .ok_or_else(|| {
             EngineError::InvalidInput(format!("invalid PSF dimensions {width}x{height}x{depth}"))
         })?;
@@ -725,10 +945,15 @@ pub fn generate_gibson_lanni_psf_3d(params: &GibsonLanniPsfParams) -> EngineResu
     let w = params.size_x;
     let h = params.size_y;
     let d = params.size_z;
+    if w > MAX_PSF_AXIS || h > MAX_PSF_AXIS || d > MAX_PSF_AXIS {
+        return Err(EngineError::InvalidInput(format!(
+            "Gibson-Lanni PSF dimensions {w}x{h}x{d} exceed max axis bound {MAX_PSF_AXIS}"
+        )));
+    }
     let total = w
         .checked_mul(h)
         .and_then(|n| n.checked_mul(d))
-        .filter(|&n| n > 0)
+        .filter(|&n| n > 0 && n <= MAX_PSF_VOXELS)
         .ok_or_else(|| {
             EngineError::InvalidInput(format!("invalid Gibson-Lanni PSF dimensions {w}x{h}x{d}"))
         })?;
@@ -940,14 +1165,26 @@ fn reflect_index(idx: isize, len: usize) -> usize {
     m as usize
 }
 
-fn compute_pad_axis(len: usize, psf_len: usize, boundary: BoundaryMode) -> (usize, usize, usize) {
+fn compute_pad_axis(
+    len: usize,
+    psf_len: usize,
+    boundary: BoundaryMode,
+) -> EngineResult<(usize, usize, usize)> {
+    if psf_len > MAX_PSF_AXIS {
+        return Err(EngineError::InvalidInput(format!(
+            "PSF axis length {psf_len} exceeds maximum bound {MAX_PSF_AXIS}"
+        )));
+    }
     if len <= 1 || psf_len <= 1 || boundary == BoundaryMode::Periodic {
-        return (len, 0, 0);
+        return Ok((len, 0, 0));
     }
     let r = psf_len / 2;
-    let padded = (len + 2 * r).next_power_of_two();
+    let padded = len
+        .checked_add(2 * r)
+        .and_then(usize::checked_next_power_of_two)
+        .ok_or_else(|| EngineError::InvalidInput("padded FFT axis overflows usize".into()))?;
     let offset = (padded - len) / 2;
-    (padded, offset, r)
+    Ok((padded, offset, r))
 }
 
 struct PadLayout3d {
@@ -958,16 +1195,31 @@ struct PadLayout3d {
 }
 
 impl PadLayout3d {
-    fn new(dims: [usize; 3], psf_dims: [usize; 3], boundary: BoundaryMode) -> Self {
-        let (pw, off_x, rx) = compute_pad_axis(dims[0], psf_dims[0], boundary);
-        let (ph, off_y, ry) = compute_pad_axis(dims[1], psf_dims[1], boundary);
-        let (pd, off_z, rz) = compute_pad_axis(dims[2], psf_dims[2], boundary);
-        Self {
+    fn try_new(
+        dims: [usize; 3],
+        psf_dims: [usize; 3],
+        boundary: BoundaryMode,
+    ) -> EngineResult<Self> {
+        let (pw, off_x, rx) = compute_pad_axis(dims[0], psf_dims[0], boundary)?;
+        let (ph, off_y, ry) = compute_pad_axis(dims[1], psf_dims[1], boundary)?;
+        let (pd, off_z, rz) = compute_pad_axis(dims[2], psf_dims[2], boundary)?;
+        let n_pad = pw
+            .checked_mul(ph)
+            .and_then(|v| v.checked_mul(pd))
+            .ok_or_else(|| {
+                EngineError::InvalidInput("padded 3D FFT volume overflows usize".into())
+            })?;
+        if n_pad > MAX_FFT_VOXELS {
+            return Err(EngineError::InvalidInput(format!(
+                "padded 3D FFT volume {pw}x{ph}x{pd} ({n_pad} voxels) exceeds OOM guard {MAX_FFT_VOXELS}"
+            )));
+        }
+        Ok(Self {
             dims,
             padded: [pw, ph, pd],
             offset: [off_x, off_y, off_z],
             radius: [rx, ry, rz],
-        }
+        })
     }
 }
 
@@ -1084,10 +1336,15 @@ fn effective_psf_for_depth<'a>(
     psf_d: usize,
     depth: usize,
 ) -> EngineResult<(Cow<'a, [f64]>, usize)> {
+    if psf_w > MAX_PSF_AXIS || psf_h > MAX_PSF_AXIS || psf_d > MAX_PSF_AXIS {
+        return Err(EngineError::InvalidInput(format!(
+            "PSF dimensions {psf_w}x{psf_h}x{psf_d} exceed max axis bound {MAX_PSF_AXIS}"
+        )));
+    }
     let expected = psf_w
         .checked_mul(psf_h)
         .and_then(|n| n.checked_mul(psf_d))
-        .filter(|&n| n > 0)
+        .filter(|&n| n > 0 && n <= MAX_PSF_VOXELS)
         .ok_or_else(|| EngineError::InvalidInput("invalid PSF dimensions".into()))?;
     if psf.len() != expected {
         return Err(EngineError::DimensionMismatch {
@@ -1228,13 +1485,18 @@ pub fn convolve_3d_fft(
             actual: volume.len().to_string(),
         });
     }
+    if !volume.iter().any(|v| v.is_finite()) {
+        return Err(EngineError::InvalidInput(
+            "convolve_3d_fft: input volume contains no finite values".into(),
+        ));
+    }
 
     let (eff_psf, eff_psf_d) = effective_psf_for_depth(psf, psf_w, psf_h, psf_d, depth)?;
     let sanitized: Vec<f64> = volume
         .iter()
         .map(|&v| if v.is_finite() { v } else { 0.0 })
         .collect();
-    let layout = PadLayout3d::new([width, height, depth], [psf_w, psf_h, eff_psf_d], boundary);
+    let layout = PadLayout3d::try_new([width, height, depth], [psf_w, psf_h, eff_psf_d], boundary)?;
     let [pw, ph, pd] = layout.padded;
     let [off_x, off_y, off_z] = layout.offset;
 
@@ -1270,8 +1532,26 @@ pub fn convolve_3d_fft(
 // 4. Total Variation (TV) Divergence & Iterative Richardson–Lucy 2D/3D
 // ---------------------------------------------------------------------------
 
+struct TvWorkspace {
+    px: Vec<f64>,
+    py: Vec<f64>,
+    pz: Vec<f64>,
+    div: Vec<f64>,
+}
+
+impl TvWorkspace {
+    fn new(n: usize) -> Self {
+        Self {
+            px: vec![0.0_f64; n],
+            py: vec![0.0_f64; n],
+            pz: vec![0.0_f64; n],
+            div: vec![0.0_f64; n],
+        }
+    }
+}
+
 /// Compute normalized Total Variation divergence `div(grad(x) / sqrt(|grad(x)|^2 + eps^2))`
-/// with zero-flux Neumann boundary conditions and physical voxel spacing weights.
+/// with zero-flux Neumann boundary conditions, physical voxel spacing weights, and zero allocations.
 fn compute_tv_divergence_3d(
     x: &[f64],
     w: usize,
@@ -1279,9 +1559,8 @@ fn compute_tv_divergence_3d(
     d: usize,
     voxel_size_um: [f64; 3],
     tv_eps: f64,
-    out_div: &mut [f64],
+    tv: &mut TvWorkspace,
 ) {
-    let n = w * h * d;
     let slice_stride = w * h;
     let min_v = voxel_size_um[0]
         .min(voxel_size_um[1])
@@ -1300,17 +1579,14 @@ fn compute_tv_divergence_3d(
     };
     let eps2 = tv_eps * tv_eps;
 
-    let mut px = vec![0.0_f64; n];
-    let mut py = vec![0.0_f64; n];
-    let mut pz = vec![0.0_f64; n];
-
-    // Forward differences normalized by gradient magnitude
-    for z in 0..d {
+    let compute_grad_slice = |z: usize, px_s: &mut [f64], py_s: &mut [f64], pz_s: &mut [f64]| {
         let z_base = z * slice_stride;
         for y in 0..h {
-            let row = z_base + y * w;
+            let row = y * w;
+            let g_row = z_base + row;
             for xi in 0..w {
-                let idx = row + xi;
+                let l_idx = row + xi;
+                let idx = g_row + xi;
                 let cur = x[idx];
                 let gx = if xi + 1 < w {
                     (x[idx + 1] - cur) * inv_dx
@@ -1328,20 +1604,74 @@ fn compute_tv_divergence_3d(
                     0.0
                 };
                 let norm = det_sqrt(gx * gx + gy * gy + gz * gz + eps2);
-                px[idx] = gx / norm;
-                py[idx] = gy / norm;
-                pz[idx] = gz / norm;
+                px_s[l_idx] = gx / norm;
+                py_s[l_idx] = gy / norm;
+                pz_s[l_idx] = gz / norm;
             }
         }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let workers = worker_count_for_voxels(w * h * d);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if workers > 1 && d > 1 {
+        let z_per_w = d.div_ceil(workers);
+        let chunk_elems = z_per_w * slice_stride;
+        std::thread::scope(|scope| {
+            for (ci, ((px_ch, py_ch), pz_ch)) in tv
+                .px
+                .chunks_mut(chunk_elems)
+                .zip(tv.py.chunks_mut(chunk_elems))
+                .zip(tv.pz.chunks_mut(chunk_elems))
+                .enumerate()
+            {
+                let z0 = ci * z_per_w;
+                scope.spawn(move || {
+                    for (dz, ((px_s, py_s), pz_s)) in px_ch
+                        .chunks_exact_mut(slice_stride)
+                        .zip(py_ch.chunks_exact_mut(slice_stride))
+                        .zip(pz_ch.chunks_exact_mut(slice_stride))
+                        .enumerate()
+                    {
+                        compute_grad_slice(z0 + dz, px_s, py_s, pz_s);
+                    }
+                });
+            }
+        });
+    } else {
+        for z in 0..d {
+            let z0 = z * slice_stride;
+            compute_grad_slice(
+                z,
+                &mut tv.px[z0..z0 + slice_stride],
+                &mut tv.py[z0..z0 + slice_stride],
+                &mut tv.pz[z0..z0 + slice_stride],
+            );
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    for z in 0..d {
+        let z0 = z * slice_stride;
+        compute_grad_slice(
+            z,
+            &mut tv.px[z0..z0 + slice_stride],
+            &mut tv.py[z0..z0 + slice_stride],
+            &mut tv.pz[z0..z0 + slice_stride],
+        );
     }
 
-    // Backward divergence (negative adjoint of forward gradient)
-    for z in 0..d {
+    let px = &tv.px[..];
+    let py = &tv.py[..];
+    let pz = &tv.pz[..];
+    let compute_div_slice = |z: usize, div_s: &mut [f64]| {
         let z_base = z * slice_stride;
         for y in 0..h {
-            let row = z_base + y * w;
+            let row = y * w;
+            let g_row = z_base + row;
             for xi in 0..w {
-                let idx = row + xi;
+                let l_idx = row + xi;
+                let idx = g_row + xi;
                 let dx_term = if xi == 0 {
                     px[idx]
                 } else if xi + 1 == w {
@@ -1365,9 +1695,35 @@ fn compute_tv_divergence_3d(
                 } else {
                     pz[idx] - pz[idx - slice_stride]
                 };
-                out_div[idx] = dx_term * inv_dx + dy_term * inv_dy + dz_term * inv_dz;
+                div_s[l_idx] = dx_term * inv_dx + dy_term * inv_dy + dz_term * inv_dz;
             }
         }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if workers > 1 && d > 1 {
+        let z_per_w = d.div_ceil(workers);
+        let chunk_elems = z_per_w * slice_stride;
+        std::thread::scope(|scope| {
+            for (ci, div_ch) in tv.div.chunks_mut(chunk_elems).enumerate() {
+                let z0 = ci * z_per_w;
+                scope.spawn(move || {
+                    for (dz, div_s) in div_ch.chunks_exact_mut(slice_stride).enumerate() {
+                        compute_div_slice(z0 + dz, div_s);
+                    }
+                });
+            }
+        });
+    } else {
+        for z in 0..d {
+            let z0 = z * slice_stride;
+            compute_div_slice(z, &mut tv.div[z0..z0 + slice_stride]);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    for z in 0..d {
+        let z0 = z * slice_stride;
+        compute_div_slice(z, &mut tv.div[z0..z0 + slice_stride]);
     }
 }
 
@@ -1518,31 +1874,36 @@ pub fn richardson_lucy_3d(
         ));
     }
 
-    // Sanitize input: non-finite and negative values are clamped to 0 (non-negative photon model).
+    // Sanitize input: reject all-non-finite volumes; isolated non-finite and negative values are clamped to 0.
     let mut y_clean = vec![0.0_f64; n];
     let mut flux_in_acc = NeumaierSum::new();
     let mut initial_peak = 0.0_f64;
+    let mut has_finite = false;
     for (dst, &src) in y_clean.iter_mut().zip(volume.iter()) {
-        let v = if src.is_finite() && src > 0.0 {
-            src
-        } else {
-            0.0
-        };
-        *dst = v;
-        flux_in_acc.add(v);
-        if v > initial_peak {
-            initial_peak = v;
+        if src.is_finite() {
+            has_finite = true;
+            let v = if src > 0.0 { src } else { 0.0 };
+            *dst = v;
+            flux_in_acc.add(v);
+            if v > initial_peak {
+                initial_peak = v;
+            }
         }
+    }
+    if !has_finite {
+        return Err(EngineError::InvalidInput(
+            "richardson_lucy_3d: input volume contains no finite values".into(),
+        ));
     }
     let flux_input = flux_in_acc.total();
 
     // Validate PSF before potential early return on zero image so invalid PSFs are always caught.
     let (eff_psf, eff_psf_d) = effective_psf_for_depth(psf, psf_w, psf_h, psf_d, depth)?;
-    let layout = PadLayout3d::new(
+    let layout = PadLayout3d::try_new(
         [width, height, depth],
         [psf_w, psf_h, eff_psf_d],
         params.boundary,
-    );
+    )?;
     let [pw, ph, pd] = layout.padded;
     let [off_x, off_y, off_z] = layout.offset;
     let mut ws = Fft3dWorkspace::new(pw, ph, pd);
@@ -1581,10 +1942,10 @@ pub fn richardson_lucy_3d(
     let mut x_next = vec![0.0_f64; n_pad];
     let mut buf_re = vec![0.0_f64; n_pad];
     let mut buf_im = vec![0.0_f64; n_pad];
-    let mut tv_div = if params.tv_lambda > 0.0 {
-        vec![0.0_f64; n_pad]
+    let mut tv_ws = if params.tv_lambda > 0.0 {
+        Some(TvWorkspace::new(n_pad))
     } else {
-        Vec::new()
+        None
     };
 
     let mut history = Vec::with_capacity(params.iterations);
@@ -1645,33 +2006,31 @@ pub fn richardson_lucy_3d(
         }
         ws.execute(&mut buf_re, &mut buf_im, true);
 
-        // 3. Optional Total Variation denominator
-        if use_tv {
-            compute_tv_divergence_3d(
-                &x,
-                pw,
-                ph,
-                pd,
-                params.voxel_size_um,
-                params.tv_eps,
-                &mut tv_div,
-            );
-        }
-
-        // 4. Multiplicative strictly non-negative update
-        for i in 0..n_pad {
-            let corr = buf_re[i].max(0.0);
-            let denom = if use_tv {
-                (1.0 - params.tv_lambda * tv_div[i]).max(0.25)
-            } else {
-                1.0
-            };
-            let updated = x[i] * (corr / denom);
-            x_next[i] = if updated.is_finite() && updated > 0.0 {
-                updated
-            } else {
-                0.0
-            };
+        // 3. Optional Total Variation denominator + 4. Multiplicative strictly non-negative update
+        if let Some(ref mut tv) = tv_ws {
+            compute_tv_divergence_3d(&x, pw, ph, pd, params.voxel_size_um, params.tv_eps, tv);
+            let tv_div = &tv.div;
+            let tv_lam = params.tv_lambda;
+            for i in 0..n_pad {
+                let corr = buf_re[i].max(0.0);
+                let denom = (1.0 - tv_lam * tv_div[i]).max(0.25);
+                let updated = x[i] * (corr / denom);
+                x_next[i] = if updated.is_finite() && updated > 0.0 {
+                    updated
+                } else {
+                    0.0
+                };
+            }
+        } else {
+            for i in 0..n_pad {
+                let corr = buf_re[i].max(0.0);
+                let updated = x[i] * corr;
+                x_next[i] = if updated.is_finite() && updated > 0.0 {
+                    updated
+                } else {
+                    0.0
+                };
+            }
         }
 
         // 5. ROI convergence, peak & flux metrics
@@ -1732,14 +2091,38 @@ pub fn richardson_lucy_3d(
         }
     }
 
-    let flux_output = flux_out_acc.total();
-    let flux_relative_error = det_fabs(flux_output - flux_input) / flux_input.max(1e-15);
+    let mut flux_output = flux_out_acc.total();
+    let mut flux_relative_error = det_fabs(flux_output - flux_input) / flux_input.max(1e-15);
+    let iterations_run = history.len();
+
+    // Renormalize ROI photon flux when ZeroPad boundary halo leakage or Dey-TV nonlinear
+    // denominator drift alters total ROI photon conservation.
+    if flux_output > 0.0
+        && flux_input > 0.0
+        && (params.boundary == BoundaryMode::ZeroPad
+            || (use_tv
+                && (flux_relative_error > 1e-2
+                    || params.tv_lambda * (iterations_run as f64) >= 0.05)))
+    {
+        let scale = flux_input / flux_output;
+        let mut renorm_acc = NeumaierSum::new();
+        final_peak = 0.0;
+        for v in &mut restored {
+            *v *= scale;
+            renorm_acc.add(*v);
+            if *v > final_peak {
+                final_peak = *v;
+            }
+        }
+        flux_output = renorm_acc.total();
+        flux_relative_error = det_fabs(flux_output - flux_input) / flux_input.max(1e-15);
+    }
+
     let sharpening_ratio = if initial_peak > 0.0 {
         final_peak / initial_peak
     } else {
         0.0
     };
-    let iterations_run = history.len();
 
     Ok(DeconvResult {
         width,

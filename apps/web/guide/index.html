@@ -36,7 +36,7 @@
             <img src="../pixelogy-icon.svg" alt="Pixelogy" />
             <span>Pixelogy</span>
           </a>
-          <span class="guide-pill">Guide Book · v0.2.4</span>
+          <span class="guide-pill">Guide Book · v0.2.5</span>
         </div>
 
         <div class="search-wrap" id="guide-search-wrap">
@@ -192,7 +192,7 @@
         <section class="hero" aria-label="Guide book overview">
           <div class="hero-eyebrow">
             <i aria-hidden="true"></i>
-            <span>Open Science Infra · Pixelogy v0.2.4 · MIT License · Offline Ready</span>
+            <span>Open Science Infra · Pixelogy v0.2.5 · MIT License · Offline Ready</span>
           </div>
           <h1>Pixelogy User Guide Book</h1>
           <p class="hero-lead">
@@ -203,7 +203,7 @@
           <div class="hero-meta">
             <span class="meta-pill"><strong>9</strong> Chapters</span>
             <span class="meta-pill"><strong>8</strong> Studio Modes · 35+ Assays</span>
-            <span class="meta-pill"><strong>BBBC039 r = 0.9491</strong> Ground-Truth Nuclei</span>
+            <span class="meta-pill"><strong>BBBC039 AP@0.5 = 0.8586 · r = 0.9775</strong></span>
             <span class="meta-pill"><strong>0%</strong> GPL/LGPL/NC</span>
             <span class="meta-pill">Press <kbd>/</kbd> to Search</span>
           </div>
@@ -213,20 +213,20 @@
             <a class="nav-btn" href="#lab-cheat-sheet">Jump to 1-Page Cheat Sheet</a>
             <button type="button" class="nav-btn" data-action="print-full">Save Full Guide as PDF</button>
           </div>
-          <div class="moat-strip">
-            <div class="moat-item">
+          <div class="pillar-strip">
+            <div class="pillar-item">
               <strong>0-Bit Drift Core</strong>
               <span>Same Rust math in Desktop, WebGPU WASM, and static HPC CLI.</span>
             </div>
-            <div class="moat-item">
+            <div class="pillar-item">
               <strong>Display &ne; Quant</strong>
               <span>Contrast and gamma never alter raw 16-bit measurements.</span>
             </div>
-            <div class="moat-item">
+            <div class="pillar-item">
               <strong>Local Integrity</strong>
               <span>Cross-folder duplicate &amp; splice screening with zero uploads.</span>
             </div>
-            <div class="moat-item">
+            <div class="pillar-item">
               <strong>Open Science Infra</strong>
               <span>Live bridges with pStash, SigCurve, FlowCyto, and FigSmith.</span>
             </div>
@@ -279,12 +279,14 @@
           </div>
 
           <div class="callout amber">
-            <div class="callout-title">macOS First-Launch Tip (Ad-Hoc Signed Build)</div>
+            <div class="callout-title">macOS Signing Note (Ad-Hoc .dmg Download · Ed25519 In-App Updater)</div>
             <p>
-              Release macOS <code>.dmg</code> builds are ad-hoc signed rather than Apple Developer notarized. After
-              dragging <code>Pixelogy.app</code> into <code>/Applications</code>, either allow it once in
-              <strong>System Settings &rarr; Privacy &amp; Security &rarr; Open Anyway</strong>, or clear the
-              quarantine attribute once in Terminal: <code>xattr -cr /Applications/Pixelogy.app</code>.
+              Initial macOS <code>.dmg</code> / <code>Pixelogy.app</code> downloads are ad-hoc signed rather than Apple
+              Developer ID notarized, whereas subsequent <strong>in-app Tauri updater bundles are Ed25519-cryptographically
+              signed</strong> and verified before installation. After dragging <code>Pixelogy.app</code> into
+              <code>/Applications</code>, allow it once in <strong>System Settings &rarr; Privacy &amp; Security &rarr;
+              Open Anyway</strong>, or clear the quarantine attribute once in Terminal:
+              <code>xattr -cr /Applications/Pixelogy.app</code>.
             </p>
           </div>
 
@@ -301,7 +303,7 @@
                 <text x="125" y="64" text-anchor="middle" fill="#ffffff" font-size="15" font-weight="700" font-family="system-ui, sans-serif">Pure-Rust Core</text>
                 <text x="125" y="88" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace, monospace">pixelogy-codecs</text>
                 <text x="125" y="106" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace, monospace">pixelogy-engine</text>
-                <text x="125" y="124" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace, monospace">100% MIT · 0% GPL</text>
+                <text x="125" y="124" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace, monospace">MIT Core · 0% GPL</text>
                 <rect x="46" y="144" width="158" height="26" rx="13" fill="rgba(255,255,255,0.16)" />
                 <text x="125" y="161" text-anchor="middle" fill="#ffffff" font-size="11" font-weight="600" font-family="ui-monospace, monospace">0-bit SHA-256 Parity</text>
 
@@ -415,19 +417,19 @@
               </thead>
               <tbody>
                 <tr>
-                  <td><strong>Blots &amp; Gels</strong></td>
-                  <td>16-bit TIFF, Bio-Rad <code>.scn</code>, Cytiva <code>.gel</code>, LI-COR <code>.tif</code>/<code>.zip</code>, PNG/JPEG</td>
+                  <td><strong>Blots, Gels &amp; Raster</strong></td>
+                  <td>16-bit TIFF, Bio-Rad <code>.scn</code>, Cytiva <code>.gel</code>, LI-COR <code>.tif</code>/<code>.zip</code>, PNG/JPEG/GIF/Windows <code>.bmp</code></td>
                   <td>Automatic square-root linearization (<code>I = raw^2 * scale</code>) on Cytiva Molecular Dynamics <code>.gel</code> files; exact raw detector ceiling tracking (8/12/14/16-bit).</td>
                 </tr>
                 <tr>
                   <td><strong>Microscopy &amp; WSI</strong></td>
-                  <td>OME-TIFF, BigTIFF, OME-Zarr v0.4/v0.5, Zeiss <code>.czi</code> &amp; <code>.lsm</code>, Nikon <code>.nd2</code>, Leica <code>.lif</code>, Olympus <code>.oir</code>/<code>.vsi</code>/<code>.oib</code>, Aperio <code>.svs</code> (JPEG &amp; JP2), Hamamatsu <code>.ndpi</code>, 3DHISTECH <code>.mrxs</code>, Akoya <code>.qptiff</code></td>
-                  <td>Preserves physical pixel calibration (um/px), Z/T/C axes, and multi-resolution pyramid tiles without downsampling raw intensities.</td>
+                  <td>OME-TIFF, BigTIFF, OME-Zarr v0.4/v0.5, Zeiss <code>.czi</code> &amp; <code>.lsm</code>, Nikon <code>.nd2</code>, Leica <code>.lif</code>, Olympus <code>.oir</code>/<code>.vsi</code>/<code>.oib</code>, Aperio <code>.svs</code> (JPEG &amp; JP2), Hamamatsu <code>.ndpi</code>, 3DHISTECH <code>.mrxs</code>, Akoya <code>.qptiff</code>, Leica <code>.scn</code> WSI (Tier-3 bridge)</td>
+                  <td>Preserves verified physical pixel calibration (um/px), Z/T/C axes, and multi-resolution pyramid tiles without downsampling raw intensities (rejecting unitless TIFF <code>ResolutionUnit=1</code>).</td>
                 </tr>
                 <tr>
                   <td><strong>Medical &amp; Video</strong></td>
                   <td>DICOM <code>.dcm</code>, NIfTI <code>.nii</code>/<code>.nii.gz</code>, RIFF <code>.avi</code> (<code>MJPG</code>/<code>BI_RGB</code>/<code>Y800</code>), browser <code>.mp4</code>/<code>.webm</code></td>
-                  <td>3D voxel spacing preserved for Micro-CT and tumor volume; browser video frame sampling for behavior arenas and motility assays.</td>
+                  <td>3D voxel spacing preserved for Micro-CT and tumor volume *(RUO)*; browser video frame sampling for behavior arenas and motility assays.</td>
                 </tr>
                 <tr>
                   <td><strong>ROIs &amp; Provenance</strong></td>
@@ -439,14 +441,18 @@
           </div>
 
           <div class="callout amber">
-            <div class="callout-title">Vendor Format Validation Status</div>
+            <div class="callout-title">31-Codec Validation Status</div>
             <p>
-              The <code>.czi</code>, <code>.nd2</code>, and <code>.lif</code> readers have been verified on 13 published
-              Zenodo microscopy records (21 real instrument files via Issue #7). The <code>.qptiff</code>,
-              <code>.gel</code>, LI-COR, OME-Zarr, AVI, <code>.scn</code>, <code>.lsm</code>, <code>.ndpi</code>,
-              <code>.mrxs</code>, <code>.oir</code>, <code>.vsi</code>, and <code>.oib</code> readers have only been
-              verified on synthetic test files until validated on real vendor captures, so compare initial outputs
-              against vendor software.
+              Verified on real public files (<code>T1a</code>/<code>T1b</code>) for TIFF (including 16-bit 3D LZW),
+              OME-TIFF, OME-Zarr v0.4 HCS plates, ImageJ 5D TIFF, PNG, JPEG, GIF, Windows <code>.bmp</code>,
+              <code>.svs</code>, <code>.qptiff</code>, <code>.czi</code>, <code>.lsm</code>, <code>.nd2</code>,
+              <code>.lif</code>, <code>.vsi</code> (primary IFD), DICOM, NIfTI, and AVI. Real tiled Olympus FluoView
+              <code>REF_LSM0</code> <code>.oir</code> files (1 honest V&amp;V gap), multi-GB <code>.vsi</code>
+              companion <code>.ets</code> pyramids, and Tier-3 Leica <code>.scn</code> WSI return structured
+              <code>exit 3</code> (<code>ExternalBridgeRequired</code>) recommending 16-bit OME-TIFF export or
+              <code>bioformats2raw</code>. Cytiva <code>.gel</code>, LI-COR, Bio-Rad <code>.scn</code>,
+              <code>.oib</code>, OME-Zarr v0.5, standalone &gt;4 GB BigTIFF, and uncached <code>.ndpi</code> /
+              <code>.mrxs</code> slides remain synthetic- or oracle-verified—compare initial outputs against vendor software.
             </p>
           </div>
 
@@ -605,8 +611,8 @@
                 <p>Pure-Rust iterative deconvolution with Gaussian or Gibson-Lanni PSF models and optional Total Variation regularization.</p>
               </div>
               <div class="info-card">
-                <h4>3D Objects &amp; Morphometry <span class="badge">3D Watershed</span></h4>
-                <p>3D connected-components and watershed segmentation reporting calibrated volume (um3), surface area, sphericity, and centroid coordinates.</p>
+                <h4>3D Objects &amp; Morphometry <span class="badge">~8.4 s · F1 0.999</span></h4>
+                <p>3D connected-components and watershed reporting calibrated volume (um3), Crofton surface area, and sphericity (~8.4 s single-thread vs. 19.8 s scikit-image &amp; 2.6&times; less RAM on BBBC024 simulated 3D phantoms).</p>
               </div>
               <div class="info-card">
                 <h4>FRAP, FISH (RUO), FLIM &amp; SMLM <span class="badge amber">Biophysics</span></h4>
@@ -702,7 +708,7 @@
               </div>
               <pre><code>pixelogy models list --json
 pixelogy models inspect instanseg-2d-brightfield-nuclei-onnx --json
-pixelogy-hpc v2 onnx-run --input ./nuclei.tif --model ./my-instanseg.onnx --manifest ./my-instanseg.manifest.json --mode instanseg2d --json</code></pre>
+pixelogy-hpc v2 onnx-run --input ./he_biopsy_rgb.tif --model ./instanseg-2d-brightfield-nuclei-onnx.onnx --manifest ./instanseg-2d-brightfield-nuclei-onnx.manifest.json --mode instanseg2d --json</code></pre>
             </div>
             <p>
               See <a href="https://github.com/jameshyojaelee/Pixelogy/blob/main/docs/BYO_ONNX_EXPORT_GUIDE.md" target="_blank" rel="noopener noreferrer"><code>docs/BYO_ONNX_EXPORT_GUIDE.md</code></a>
@@ -727,9 +733,10 @@ pixelogy-hpc v2 onnx-run --input ./nuclei.tif --model ./my-instanseg.onnx --mani
           <div class="callout rose">
             <div class="callout-title">Research Use Only (RUO) Notice</div>
             <p>
-              All pathology (IHC, Ki-67, HER2, PD-L1, Allred, stereology), cytogenetics (FISH, micronucleus), and
-              preclinical imaging tools are strictly for <strong>Research Use Only</strong> and are not cleared for
-              clinical diagnosis.
+              All pathology (IHC scoring for Ki-67, HER2, ER/PR Allred, PD-L1, special stains, stereology, pathology AI),
+              cytogenetics (FISH, micronucleus), and preclinical imaging (IVIS, Micro-CT, 3D tumor volume) tools are
+              strictly for <strong>Research Use Only</strong> and are not cleared for clinical diagnosis. V2 pathology,
+              FISH, preclinical, similarity, and margin-band CLI/MCP tools embed <code>ruo_notice</code> in outputs.
             </p>
           </div>
 
@@ -817,30 +824,37 @@ pixelogy-hpc v2 onnx-run --input ./nuclei.tif --model ./my-instanseg.onnx --mani
           <div class="sub-block">
             <h3 id="manuscript-scanner">Running the Local Manuscript Integrity Scanner</h3>
             <p>
-              Drop a folder of figure panels into Mode 8 inside Studio, or run <code>scan-manuscript</code> from the CLI
-              or CI pipeline. The scanner detects duplicates across all 8 dihedral symmetries (0&deg;/90&deg;/180&deg;/270&deg;
-              rotations + H/V flips), partial sub-panel crops, intra-panel clone stamping, and 1D vertical/horizontal
-              blot-splice seams.
+              Drop either a <strong>folder of separate figure panels</strong> or a <strong>single multi-panel composite
+              figure</strong> into Mode 8 inside Studio, or run <code>scan-manuscript</code> from the CLI or CI
+              pipeline. The scanner detects duplicates across all <strong>8 orthogonal dihedral symmetries</strong>
+              (0&deg;/90&deg;/180&deg;/270&deg; rotations + H/V flips), partial sub-panel crops, rescaling, contrast
+              shifts, JPEG recompression, intra-panel clone stamping, and 1D vertical/horizontal blot-splice seams
+              (note: matching covers 90&deg;-increment dihedral symmetries, <strong>not arbitrary non-90&deg; free-angle
+              rotations</strong>).
             </p>
 
             <div class="callout teal">
-              <div class="callout-title">Lossless TIFF vs. Lossy JPEG/GIF Tip</div>
+              <div class="callout-title">Multi-Panel Composites, Lossless TIFF &amp; <code>--no-splice</code> Tip</div>
               <p>
-                Verified at <strong>5/5 fault-injection recall</strong> and <strong>0/10 false positives</strong> on
-                real 16-bit lossless TIFFs. When screening lossy 8-bit JPEG/GIF mixed figures, pass
-                <code>--no-splice</code> so 8&times;8 JPEG DCT block boundaries are not mistaken for vertical blot splices.
+                Verified at <strong>0/60 (0.0%) clean multi-modality FPR</strong>, <strong>0/30 (0.0%) clean FPR on
+                zero-gutter (0 px) and padded (6 px) 4-panel composites</strong> (Tweet 5 audit), <strong>0.0% (0/120)
+                lossless 16-bit TIFF FPR</strong> (Pillar 4), and <strong>100% recall on 90&deg;/180&deg;/270&deg;
+                rotations (16/16) and JPEG Q = 60&ndash;90 (18/18)</strong> (92.37% overall recall). Pass
+                <code>--no-splice</code> when screening abutting non-blot multi-panel composites or lossy 8-bit
+                JPEG/GIF figures so panel borders and 8&times;8 JPEG DCT blocks are not flagged as 1D blot splices.
               </p>
             </div>
 
             <div class="code-block">
               <div class="code-head">
-                <span>Local pre-submission folder scan &amp; CI audit gate</span>
+                <span>Local pre-submission folder / composite scan &amp; CI audit gate</span>
                 <button type="button" class="copy-btn">Copy</button>
               </div>
               <pre><code># Exits with code 4 if duplicates or splices are detected (override after human review via --allow-flagged)
 pixelogy-hpc scan-manuscript ./manuscript_panels/ --json
 
-# Recommended for lossy JPEG/GIF mixed folders
+# Recommended for single multi-panel non-blot composites or lossy JPEG/GIF mixed folders
+pixelogy-hpc scan-manuscript ./figure2_composite.png --no-splice --json
 pixelogy scan-manuscript ./mixed_figures/ --no-splice --json
 
 # Enforce 11-rule journal preflight in CI
@@ -857,23 +871,27 @@ pixelogy audit ./study.pixelogy.json --journal jbc --json</code></pre>
           </div>
 
           <div class="sub-block">
-            <h3 id="verified-benchmarks">Public Benchmarks: Ground-Truth Accuracy &amp; Execution Smoke Tests</h3>
+            <h3 id="verified-benchmarks">Public Benchmarks: <code>T1a</code> Ground-Truth Accuracy vs. <code>T1b</code> Execution Checks</h3>
             <ul>
-              <li><strong>Ground-Truth Accuracy (human-annotated masks, pure deterministic Rust):</strong> Broad <code>BBBC039v1</code> (<code>n = 197</code> fields, 23,617 nuclei, Pearson <strong>r = 0.9491</strong>, R2 = 0.9007), Broad <code>BBBC038v1</code> fluorescence (<code>n = 549</code>, <strong>r = 0.9168</strong>), Broad <code>BBBC038v1</code> brightfield H&amp;E (<code>n = 121</code>, <strong>r = 0.7132</strong>), and held-out Random Forest pixel-classifier transfer on <code>BBBC039v1</code> (GT <code>4.53%</code> vs. predicted <code>4.48%</code>).</li>
-              <li><strong>Crash-Free Execution Smoke Tests:</strong> <code>1,088</code> real V1 public files (662.39 MB across 8 strictly permissive collections: Broad BBBC, OME 2016-06, NIH ImageJ, OpenSlide Aperio, CMMI/scikit-image) plus <code>82</code> V2 execution, determinism, and codec checks (including NiBabel) ran on <code>pixelogy-hpc 0.1.0</code> with <code>0</code> crashes and <code>0</code> NaN/Inf outputs. Execution smoke tests include cross-modality runs (such as Kirby-Bauer on <code>Dot_Blot.jpg</code> or Comet on undamaged nuclei) and verify stability and RUO enforcement rather than ground-truth assay accuracy.</li>
+              <li><strong><code>T1a</code> 2D Fluorescence &amp; Brightfield Ground-Truth Accuracy (human-annotated masks, pure deterministic Rust):</strong> Broad <code>BBBC039v1</code> (<code>n = 200</code> fields, 23,617 nuclei, <strong>AP@0.5 = 0.8586</strong>, <strong>PQ = 0.8425</strong>, F1@0.5 = 0.9199, count Pearson <strong>r = 0.9775</strong>), Broad <code>BBBC038v1</code> Stage-1 train fluorescence (<code>n = 549</code>, <strong>AP@0.5 = 0.7891</strong>, PQ = 0.7426, <strong>r = 0.9683</strong>), Broad <code>BBBC038v1</code> brightfield H&amp;E (<code>n = 121</code>, <strong>AP@0.5 = 0.4232&ndash;0.4254</strong>, PQ = 0.4377, <strong>r = 0.7679&ndash;0.7701</strong>; classical zero-ML baseline across heterogeneous H&amp;E/Giemsa/phase slides&mdash;use opt-in local BYO-ONNX <code>InstanSeg</code> DL for higher dense-histology precision), and held-out Random Forest pixel-classifier transfer on <code>BBBC039v1</code> (GT <code>4.53%</code> vs. predicted <code>4.48%</code>).</li>
+              <li><strong><code>T1a</code> DeepLIIF Breast Ki-67 IHC *(RUO)* (<code>451</code> tiles across held-out OOS train + validation, <code>41</code> base fields):</strong> Dual-channel H+DAB scoring achieves <strong>MAE = 8.11&ndash;8.59 percentage points</strong>, <strong>0.0% false-100% tiles</strong>, median object nuclear recall <strong>0.759</strong>, and median Ki-67+ object recall <strong>0.832</strong> (<code>r = 0.9514&ndash;0.9596</code>; supports external/BYO-ONNX <code>--mask</code>).</li>
+              <li><strong>3D Volumetric (<code>T2</code> Simulated Phantoms vs. <code>T1b</code> Real Wet-Lab Confocal):</strong> On <strong><code>BBBC024</code> simulated 3D HL60 phantoms</strong> (<code>129</code> Z; alongside <strong><code>BBBC035</code> simulated 3D phantoms</strong>), <code>v2 objects3d</code> reaches <strong>F1 = 0.999</strong> in <strong>~8.4 s single-thread vs. 19.8 s <code>scikit-image</code></strong> (2.4&times; faster, <strong>2.6&times; lower peak RAM</strong>), and decodes/segments real wet-lab confocal stacks (<code>BBBC034</code> hiPSC <code>52</code> Z, NIH ImageJ <code>confocal-series.tif</code> <code>25</code> Z).</li>
+              <li><strong><code>T1b</code> Execution &amp; Format Checks (6-Pillar V&amp;V Suite: 143/144 PASS):</strong> <code>993</code> cached V1 public files (plus <code>1,088</code> in the V1 baseline) and <code>68/69</code> 14-domain real-dataset checks ran with <code>0</code> crashes and <code>0</code> NaN/Inf outputs (1 honest bridge gap on real tiled FluoView <code>REF_LSM0</code> <code>.oir</code> returning <code>exit 3</code>). <strong>Never conflate <code>T1b</code> format/execution checks with clinical or diagnostic accuracy.</strong></li>
             </ul>
 
             <figure class="figure">
               <img
                 src="./ground-truth-nuclei-accuracy.webp"
-                alt="Scatter plots showing Pixelogy pure-Rust nuclear count accuracy on Broad BBBC039v1 (r = 0.9491 across 23,617 nuclei) and BBBC038v1 (fluorescence r = 0.9168)"
+                alt="Scatter plots showing Pixelogy pure-Rust nuclear count accuracy on Broad BBBC039v1 and BBBC038v1 (v0.2.4 baseline plot; v0.2.5 pure-Rust watershed reaches r = 0.9775 on BBBC039v1 and r = 0.9683 on BBBC038v1 fluorescence)"
                 decoding="async"
               />
               <figcaption>
-                <strong>Ground-truth accuracy with zero deep learning:</strong> pure-Rust deterministic watershed reaches
-                <strong>Pearson r = 0.9491</strong> (R2 = 0.9007, 97.0% of fields within &plusmn;25%) on Broad
-                <code>BBBC039v1</code> (23,617 human-annotated nuclei), <strong>r = 0.9168</strong> across 549
-                fluorescence images in <code>BBBC038v1</code>, and <strong>r = 0.7132</strong> across 121 brightfield H&amp;E images.
+                <strong>Ground-truth accuracy with zero deep learning:</strong> <code>v0.2.4</code> baseline scatter plot
+                (<code>r = 0.9491</code> / <code>0.9168</code>); <code>v0.2.5</code> raises pure-Rust watershed to
+                <strong>AP@0.5 = 0.8586</strong> (PQ = 0.8425, <strong>r = 0.9775</strong>) on Broad
+                <code>BBBC039v1</code> (23,617 human-annotated nuclei), <strong>AP@0.5 = 0.7891</strong>
+                (<strong>r = 0.9683</strong>) across 549 fluorescence images in <code>BBBC038v1</code>, and
+                <strong>AP@0.5 = 0.4232&ndash;0.4254</strong> across 121 brightfield H&amp;E images.
               </figcaption>
             </figure>
           </div>
@@ -932,7 +950,16 @@ pixelogy doctor --json</code></pre>
           </div>
 
           <div class="sub-block">
-            <h3 id="privacy-shield">3-Tier Privacy Shield</h3>
+            <h3 id="privacy-shield">3-Tier Privacy Shield &amp; Network Transparency</h3>
+            <p>
+              <strong>Zero image data, file paths, pixel statistics, or personal identifiers ever leave your device</strong>
+              during local analysis. On deployed HTTPS web origins, the browser Web Studio sends one anonymous,
+              cookie-free <code>studio_open</code> session ping per tab session to
+              <code>https://openscienceinfra.com/api/event</code> (plus optional cookie-free Cloudflare Web Analytics on
+              hosted GitHub Pages); Desktop update checks query the Ed25519-signed manifest at
+              <code>https://openscienceinfra.com/api/updates/pixelogy/latest.json</code> with version, OS, and CPU arch
+              only (opt-out in Preferences, hard-blocked in Air-Gapped mode, and absent from <code>pixelogy-hpc</code>).
+            </p>
             <div class="table-wrap">
               <table>
                 <thead>
@@ -946,8 +973,8 @@ pixelogy doctor --json</code></pre>
                 <tbody>
                   <tr>
                     <td><strong>Open Local</strong><br /><code>--privacy open</code></td>
-                    <td>Calibrated downsampled PNG previews allowed to your chosen host</td>
-                    <td>No image telemetry; optional update checks query <code>https://openscienceinfra.com/api/updates/pixelogy</code> (version, OS, CPU arch; disableable in Preferences and disabled in Air-Gapped mode)</td>
+                    <td>Calibrated downsampled PNG previews allowed only to your chosen host</td>
+                    <td>Zero image telemetry; Desktop signed-release update checks query <code>openscienceinfra.com/api/updates/pixelogy/latest.json</code> (version, OS, CPU arch; disableable in Preferences and disabled in Air-Gapped mode)</td>
                     <td>Interactive academic bench work with personal Claude/ChatGPT/Gemini</td>
                   </tr>
                   <tr>
@@ -977,15 +1004,23 @@ pixelogy doctor --json</code></pre>
             </p>
             <div class="code-block">
               <div class="code-head">
-                <span>Zero-GUI static Linux HPC CLI &amp; standalone script ejection</span>
+                <span>First-run CLI recipes, static Linux HPC CLI &amp; standalone script ejection</span>
                 <button type="button" class="copy-btn">Copy</button>
               </div>
               <pre><code># Unpack static musl binary on any Linux cluster node (no root, glibc, or Conda required)
 tar -xzf pixelogy-hpc-linux-x64.tar.gz
 
-# Run V2 engines headlessly (22 native Rust subcommands) or batch-process Slurm array shards
+# First-run CLI essentials: fluorescence nuclei, brightfield H&amp;E, Ki-67 (RUO) default &amp; --mask, 3D, and scanner
+./pixelogy-hpc quantify ./nuclei_16bit.tif --mode segment --json
+./pixelogy-hpc quantify ./biopsy_he.tif --mode histology --stain he --json
+./pixelogy-hpc v2 pathology --assay ihc --input ./ki67_tile.png --params '{"mode":"ki67"}' --json
+./pixelogy-hpc v2 pathology --assay ihc --input ./ki67_tile.png --mask ./nuclei_labels.tif --params '{"mode":"ki67"}' --json
+./pixelogy-hpc v2 objects3d ./confocal.ome.tif --json
+./pixelogy-hpc scan-manuscript ./manuscript_panels/ --json
+./pixelogy-hpc scan-manuscript ./figure2_composite.png --no-splice --json
+
+# Additional V2 engines (22 native Rust subcommands) &amp; Slurm array shards
 ./pixelogy-hpc v2 deconv ./confocal.ome.tif --iterations 10 --json
-./pixelogy-hpc v2 pathology --assay ihc --input ./ihc.png --params '{"mode":"ki67"}' --json
 ./pixelogy-hpc v2 similar-tissue ./ihc.png --positive '[[300,360]]' --json
 ./pixelogy-hpc v2 smart-wand ./ihc.png --seeds '[[320,410]]' --json
 ./pixelogy-hpc batch --manifest samples.json --out ./batch_out --json
@@ -1200,10 +1235,11 @@ pixelogy recipe transpile analysis.recipe.json --target ijm --out run_analysis.i
               <details>
                 <summary><span>macOS says "Pixelogy.app is damaged" or blocks first launch</span><span>&#9662;</span></summary>
                 <p>
-                  Unsigned MIT open-source releases receive a macOS browser quarantine flag on download. After dragging
-                  <code>Pixelogy.app</code> into <code>/Applications</code>, run
-                  <code>xattr -cr /Applications/Pixelogy.app</code> in Terminal once, or open
-                  <strong>System Settings &rarr; Privacy &amp; Security &rarr; Open Anyway</strong>.
+                  Initial macOS <code>.dmg</code> / <code>Pixelogy.app</code> downloads are ad-hoc signed (not Apple
+                  Developer ID notarized; subsequent in-app Tauri updater bundles are Ed25519-cryptographically signed)
+                  and receive a browser quarantine flag. After dragging <code>Pixelogy.app</code> into
+                  <code>/Applications</code>, run <code>xattr -cr /Applications/Pixelogy.app</code> in Terminal once, or
+                  open <strong>System Settings &rarr; Privacy &amp; Security &rarr; Open Anyway</strong>.
                 </p>
               </details>
               <details>
@@ -1224,12 +1260,13 @@ pixelogy recipe transpile analysis.recipe.json --target ijm --out run_analysis.i
                 </p>
               </details>
               <details>
-                <summary><span>My mixed JPEG/GIF manuscript folder shows blot-splice warnings</span><span>&#9662;</span></summary>
+                <summary><span>My multi-panel composite or mixed JPEG/GIF folder shows blot-splice warnings</span><span>&#9662;</span></summary>
                 <p>
-                  Lossy 8-bit JPEG compression introduces 8&times;8 DCT block seams that resemble vertical membrane
-                  splices. Pass <code>--no-splice</code> when screening lossy JPEG/GIF figures
-                  (<code>pixelogy scan-manuscript ./figures/ --no-splice --json</code>), and keep full blot-splice
-                  detection enabled on lossless 16-bit TIFF or PNG source blots.
+                  Abutting multi-panel microscopy/histology composites have sharp panel borders, and lossy 8-bit JPEG
+                  compression introduces 8&times;8 DCT block seams that resemble vertical membrane splices. Pass
+                  <code>--no-splice</code> when screening single multi-panel non-blot composites or lossy JPEG/GIF
+                  figures (<code>pixelogy-hpc scan-manuscript ./figure2_composite.png --no-splice --json</code>), and
+                  keep full blot-splice detection enabled on lossless 16-bit TIFF or PNG source blots.
                 </p>
               </details>
               <details>
@@ -1256,8 +1293,9 @@ pixelogy recipe transpile analysis.recipe.json --target ijm --out run_analysis.i
 
         <footer class="guide-footer">
           <div>
-            <strong>Pixelogy v0.2.4</strong> · MIT License · 0% GPL/LGPL/AGPL/CC-BY-NC · Works Offline · Part of
-            the <strong>Open Science Infra</strong> suite.
+            <strong>Pixelogy v0.2.5</strong> · MIT-Licensed Clean-Room Core · 0% GPL/LGPL/AGPL/CC-BY-NC (permissive
+            transitive crates &amp; Linux system GTK/WebKitGTK per <code>NOTICE</code>) · Works Offline · Part of the
+            <strong>Open Science Infra</strong> suite.
           </div>
           <div class="guide-footer-links">
             <a href="../">Web Studio</a> ·

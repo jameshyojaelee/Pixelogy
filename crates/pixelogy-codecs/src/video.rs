@@ -45,17 +45,20 @@ struct AviHeaderInfo {
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, CodecError> {
-    let s = bytes.get(off..off + 2).ok_or(CodecError::OutOfBounds)?;
+    let end = off.checked_add(2).ok_or(CodecError::OutOfBounds)?;
+    let s = bytes.get(off..end).ok_or(CodecError::OutOfBounds)?;
     Ok(u16::from_le_bytes([s[0], s[1]]))
 }
 
 fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, CodecError> {
-    let s = bytes.get(off..off + 4).ok_or(CodecError::OutOfBounds)?;
+    let end = off.checked_add(4).ok_or(CodecError::OutOfBounds)?;
+    let s = bytes.get(off..end).ok_or(CodecError::OutOfBounds)?;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 fn read_i32_le(bytes: &[u8], off: usize) -> Result<i32, CodecError> {
-    let s = bytes.get(off..off + 4).ok_or(CodecError::OutOfBounds)?;
+    let end = off.checked_add(4).ok_or(CodecError::OutOfBounds)?;
+    let s = bytes.get(off..end).ok_or(CodecError::OutOfBounds)?;
     Ok(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
@@ -70,10 +73,14 @@ fn parse_strl_list(
     let mut local_scale = 0u32;
     let mut local_rate = 0u32;
 
-    while pos + 8 <= data.len() {
+    while let Some(hdr_end) = pos.checked_add(8) {
+        if hdr_end > data.len() {
+            break;
+        }
         let id = &data[pos..pos + 4];
-        let size = read_u32_le(data, pos + 4)? as usize;
-        pos += 8;
+        let size =
+            usize::try_from(read_u32_le(data, pos + 4)?).map_err(|_| CodecError::OutOfBounds)?;
+        pos = hdr_end;
         let end = pos.checked_add(size).ok_or(CodecError::OutOfBounds)?;
         if end > data.len() {
             return Err(CodecError::MalformedHeader(
@@ -81,7 +88,7 @@ fn parse_strl_list(
             ));
         }
         let payload = &data[pos..end];
-        pos = end.saturating_add(size & 1);
+        pos = end.checked_add(size & 1).ok_or(CodecError::OutOfBounds)?;
 
         if id == b"strh" && payload.len() >= 36 {
             if &payload[0..4] == b"vids" {
@@ -95,7 +102,8 @@ fn parse_strl_list(
             && info.video_stream_index.is_none()
             && payload.len() >= 40
         {
-            let bi_size = read_u32_le(payload, 0)? as usize;
+            let bi_size =
+                usize::try_from(read_u32_le(payload, 0)?).map_err(|_| CodecError::OutOfBounds)?;
             info.video_stream_index = Some(stream_idx);
             info.strh_handler = local_handler;
             info.strh_scale = local_scale;
@@ -129,7 +137,10 @@ fn parse_hdrl_list(data: &[u8], info: &mut AviHeaderInfo) -> Result<(), CodecErr
     let mut stream_idx = 0usize;
     let mut guard = 0usize;
 
-    while pos + 8 <= data.len() {
+    while let Some(hdr_end) = pos.checked_add(8) {
+        if hdr_end > data.len() {
+            break;
+        }
         guard += 1;
         if guard > AVI_MAX_CHUNKS {
             return Err(CodecError::MalformedHeader(
@@ -137,8 +148,9 @@ fn parse_hdrl_list(data: &[u8], info: &mut AviHeaderInfo) -> Result<(), CodecErr
             ));
         }
         let id = &data[pos..pos + 4];
-        let size = read_u32_le(data, pos + 4)? as usize;
-        pos += 8;
+        let size =
+            usize::try_from(read_u32_le(data, pos + 4)?).map_err(|_| CodecError::OutOfBounds)?;
+        pos = hdr_end;
         let end = pos.checked_add(size).ok_or(CodecError::OutOfBounds)?;
         if end > data.len() {
             return Err(CodecError::MalformedHeader(
@@ -146,7 +158,7 @@ fn parse_hdrl_list(data: &[u8], info: &mut AviHeaderInfo) -> Result<(), CodecErr
             ));
         }
         let payload = &data[pos..end];
-        pos = end.saturating_add(size & 1);
+        pos = end.checked_add(size & 1).ok_or(CodecError::OutOfBounds)?;
 
         if id == b"avih" && payload.len() >= 40 {
             info.avih_microsec_per_frame = read_u32_le(payload, 0)?;
@@ -154,7 +166,7 @@ fn parse_hdrl_list(data: &[u8], info: &mut AviHeaderInfo) -> Result<(), CodecErr
             info.avih_height = read_u32_le(payload, 36)?;
         } else if id == b"LIST" && payload.len() >= 4 && &payload[0..4] == b"strl" {
             parse_strl_list(&payload[4..], stream_idx, info)?;
-            stream_idx += 1;
+            stream_idx = stream_idx.checked_add(1).ok_or(CodecError::OutOfBounds)?;
         }
     }
     Ok(())
@@ -185,7 +197,10 @@ fn collect_movi_frames<'a>(
     }
     let mut pos = 0usize;
     let mut guard = 0usize;
-    while pos + 8 <= data.len() {
+    while let Some(hdr_end) = pos.checked_add(8) {
+        if hdr_end > data.len() {
+            break;
+        }
         guard += 1;
         if guard > AVI_MAX_CHUNKS {
             return Err(CodecError::MalformedHeader(
@@ -193,8 +208,9 @@ fn collect_movi_frames<'a>(
             ));
         }
         let id = &data[pos..pos + 4];
-        let size = read_u32_le(data, pos + 4)? as usize;
-        pos += 8;
+        let size =
+            usize::try_from(read_u32_le(data, pos + 4)?).map_err(|_| CodecError::OutOfBounds)?;
+        pos = hdr_end;
         let end = pos.checked_add(size).ok_or(CodecError::OutOfBounds)?;
         if end > data.len() {
             return Err(CodecError::MalformedHeader(
@@ -202,7 +218,7 @@ fn collect_movi_frames<'a>(
             ));
         }
         let payload = &data[pos..end];
-        pos = end.saturating_add(size & 1);
+        pos = end.checked_add(size & 1).ok_or(CodecError::OutOfBounds)?;
 
         if id == b"LIST" && payload.len() >= 4 && &payload[0..4] == b"rec " {
             collect_movi_frames(&payload[4..], target_stream, frames, depth + 1)?;
@@ -431,7 +447,10 @@ fn decode_avi_mjpeg_frame(
     frame: &[u8],
     force_luma: bool,
 ) -> Result<(u32, u32, u16, Vec<u8>), CodecError> {
-    let mut probe = zune_jpeg::JpegDecoder::new(Cursor::new(frame));
+    let probe_options = zune_jpeg::zune_core::options::DecoderOptions::default()
+        .set_max_width(65_536)
+        .set_max_height(65_536);
+    let mut probe = zune_jpeg::JpegDecoder::new_with_options(Cursor::new(frame), probe_options);
     probe
         .decode_headers()
         .map_err(|e| CodecError::MalformedHeader(format!("AVI MJPEG header error: {e}")))?;
@@ -512,7 +531,7 @@ pub fn decode_avi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         return Err(CodecError::InvalidMagic);
     }
 
-    let riff_size = read_u32_le(bytes, 4)? as usize;
+    let riff_size = usize::try_from(read_u32_le(bytes, 4)?).map_err(|_| CodecError::OutOfBounds)?;
     let container_end = riff_size
         .checked_add(8)
         .map(|end| end.min(bytes.len()))
@@ -528,7 +547,10 @@ pub fn decode_avi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
 
     let mut pos = 12usize;
     let mut guard = 0usize;
-    while pos + 8 <= container_end {
+    while let Some(hdr_end) = pos.checked_add(8) {
+        if hdr_end > container_end {
+            break;
+        }
         guard += 1;
         if guard > AVI_MAX_CHUNKS {
             return Err(CodecError::MalformedHeader(
@@ -536,8 +558,9 @@ pub fn decode_avi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
             ));
         }
         let id = &bytes[pos..pos + 4];
-        let size = read_u32_le(bytes, pos + 4)? as usize;
-        pos += 8;
+        let size =
+            usize::try_from(read_u32_le(bytes, pos + 4)?).map_err(|_| CodecError::OutOfBounds)?;
+        pos = hdr_end;
         let end = pos.checked_add(size).ok_or(CodecError::OutOfBounds)?;
         if end > container_end {
             return Err(CodecError::MalformedHeader(
@@ -545,7 +568,7 @@ pub fn decode_avi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
             ));
         }
         let payload = &bytes[pos..end];
-        pos = end.saturating_add(size & 1);
+        pos = end.checked_add(size & 1).ok_or(CodecError::OutOfBounds)?;
 
         if id == b"LIST" && payload.len() >= 4 {
             match &payload[0..4] {
@@ -572,7 +595,7 @@ pub fn decode_avi(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
     }
 
     let header_width = if header.bi_width > 0 {
-        header.bi_width as u32
+        u32::try_from(header.bi_width).map_err(|_| CodecError::OutOfBounds)?
     } else {
         header.avih_width
     };

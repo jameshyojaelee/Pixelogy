@@ -150,30 +150,60 @@ impl PixelBuffer {
         }
     }
 
+    /// Zero-copy canonical little-endian raw byte view on little-endian targets
+    /// (falls back to owned little-endian conversion on big-endian targets).
+    pub fn as_le_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        #[cfg(target_endian = "little")]
+        {
+            match self {
+                Self::U8(v) => std::borrow::Cow::Borrowed(v.as_slice()),
+                Self::U16(v) => std::borrow::Cow::Borrowed(bytemuck::cast_slice(v)),
+                Self::I16(v) => std::borrow::Cow::Borrowed(bytemuck::cast_slice(v)),
+                Self::F32(v) => std::borrow::Cow::Borrowed(bytemuck::cast_slice(v)),
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            std::borrow::Cow::Owned(self.to_le_bytes())
+        }
+    }
+
     /// Canonical little-endian raw byte representation (identical across native & WASM).
     pub fn to_le_bytes(&self) -> Vec<u8> {
-        match self {
-            Self::U8(v) => v.clone(),
-            Self::U16(v) => {
-                let mut out = Vec::with_capacity(v.len() * 2);
-                for &x in v {
-                    out.extend_from_slice(&x.to_le_bytes());
-                }
-                out
+        #[cfg(target_endian = "little")]
+        {
+            match self {
+                Self::U8(v) => v.clone(),
+                Self::U16(v) => bytemuck::cast_slice(v).to_vec(),
+                Self::I16(v) => bytemuck::cast_slice(v).to_vec(),
+                Self::F32(v) => bytemuck::cast_slice(v).to_vec(),
             }
-            Self::I16(v) => {
-                let mut out = Vec::with_capacity(v.len() * 2);
-                for &x in v {
-                    out.extend_from_slice(&x.to_le_bytes());
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            match self {
+                Self::U8(v) => v.clone(),
+                Self::U16(v) => {
+                    let mut out = Vec::with_capacity(v.len() * 2);
+                    for &x in v {
+                        out.extend_from_slice(&x.to_le_bytes());
+                    }
+                    out
                 }
-                out
-            }
-            Self::F32(v) => {
-                let mut out = Vec::with_capacity(v.len() * 4);
-                for &x in v {
-                    out.extend_from_slice(&x.to_le_bytes());
+                Self::I16(v) => {
+                    let mut out = Vec::with_capacity(v.len() * 2);
+                    for &x in v {
+                        out.extend_from_slice(&x.to_le_bytes());
+                    }
+                    out
                 }
-                out
+                Self::F32(v) => {
+                    let mut out = Vec::with_capacity(v.len() * 4);
+                    for &x in v {
+                        out.extend_from_slice(&x.to_le_bytes());
+                    }
+                    out
+                }
             }
         }
     }

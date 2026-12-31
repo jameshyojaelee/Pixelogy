@@ -14,14 +14,14 @@
 //! - Full `serde` serialization/deserialization (`TrainedPixelClassifier`) for `.pixelogy.json`
 //!   recipe persistence with bit-identical cross-platform inference.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, EngineResult};
 use crate::math::{
     det_ceil, det_exp, det_floor, det_hypot, det_sqrt, deterministic_rng, next_u64_below,
-    NeumaierSum,
+    percentile_f64, NeumaierSum,
 };
 
 const SCHEMA_VERSION: u32 = 1;
@@ -31,6 +31,8 @@ const MAX_DEPTH_LIMIT: usize = 32;
 const HIST_MAX_BINS: usize = 256;
 const EXACT_SPLIT_THRESHOLD: usize = 128;
 const FEATURE_CLAMP_LIMIT: f64 = 1.0e18;
+const STREAM_TILE_DIM: usize = 256;
+const SINGLE_PASS_STACK_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Default peak-memory budget for multi-scale feature extraction (`extract_features*`).
 #[cfg(target_arch = "wasm32")]
@@ -120,6 +122,10 @@ pub struct ChannelNormalization {
     pub mean: f64,
     pub std_dev: f64,
     pub inv_scale: f64,
+    /// Optional robust 99th-percentile white-point recorded on 3-channel brightfield tiles
+    /// to enable exposure- and bit-depth-invariant inference across brightfield tiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub white_point_p99: Option<f64>,
 }
 
 /// Explicit labeled pixel sample `(x, y, class_id)` for sparse brush training.
@@ -297,12 +303,21 @@ impl TrainedPixelClassifier {
         for norm in &self.channel_norms {
             if !norm.mean.is_finite()
                 || !norm.std_dev.is_finite()
+                || norm.std_dev < 0.0
                 || !norm.inv_scale.is_finite()
                 || norm.inv_scale <= 0.0
             {
                 return Err(EngineError::InvalidInput(
                     "model contains non-finite or invalid channel normalization".into(),
                 ));
+            }
+            if let Some(wp) = norm.white_point_p99 {
+                if !wp.is_finite() || wp <= 0.0 {
+                    return Err(EngineError::InvalidInput(
+                        "model contains non-finite or non-positive brightfield white_point_p99"
+                            .into(),
+                    ));
+                }
             }
         }
         let expected_descs = describe_features(self.num_channels, &self.feature_config)?;
@@ -311,6 +326,22 @@ impl TrainedPixelClassifier {
                 expected: expected_descs.len().to_string(),
                 actual: self.feature_descriptors.len().to_string(),
             });
+        }
+        for (idx, (actual, expected)) in self
+            .feature_descriptors
+            .iter()
+            .zip(expected_descs.iter())
+            .enumerate()
+        {
+            if actual.channel != expected.channel
+                || actual.kind != expected.kind
+                || actual.sigma != expected.sigma
+            {
+                return Err(EngineError::InvalidInput(format!(
+                    "feature_descriptors[{idx}] does not match feature_config (expected {:?}, got {:?})",
+                    expected.name, actual.name
+                )));
+            }
         }
         let num_features = self.feature_descriptors.len();
         if self.class_ids.len() < 2 {
@@ -332,10 +363,35 @@ impl TrainedPixelClassifier {
             }
             seen[usize::from(cid)] = true;
         }
-        if self.trees.is_empty() {
+        if self.trees.is_empty() || self.trees.len() > MAX_TREES {
+            return Err(EngineError::InvalidInput(format!(
+                "model tree count must be in 1..={MAX_TREES}, got {}",
+                self.trees.len()
+            )));
+        }
+        if self.num_trees != self.trees.len() {
+            return Err(EngineError::InvalidInput(format!(
+                "model num_trees ({}) does not match trees.len() ({})",
+                self.num_trees,
+                self.trees.len()
+            )));
+        }
+        if self.max_depth > MAX_DEPTH_LIMIT {
+            return Err(EngineError::InvalidInput(format!(
+                "model max_depth ({}) exceeds limit {MAX_DEPTH_LIMIT}",
+                self.max_depth
+            )));
+        }
+        if self.min_samples_leaf == 0 {
             return Err(EngineError::InvalidInput(
-                "model must contain at least one decision tree".into(),
+                "model min_samples_leaf must be >= 1".into(),
             ));
+        }
+        if self.max_features_used == 0 || self.max_features_used > num_features {
+            return Err(EngineError::InvalidInput(format!(
+                "model max_features_used ({}) must be in 1..={num_features}",
+                self.max_features_used
+            )));
         }
         let num_classes = self.class_ids.len();
         for (t_idx, tree) in self.trees.iter().enumerate() {
@@ -345,7 +401,14 @@ impl TrainedPixelClassifier {
                 )));
             }
             let n_nodes = tree.nodes.len();
+            let mut max_node_depth = vec![0usize; n_nodes];
             for (n_idx, node) in tree.nodes.iter().enumerate() {
+                let d_cur = max_node_depth[n_idx];
+                if d_cur > MAX_DEPTH_LIMIT {
+                    return Err(EngineError::InvalidInput(format!(
+                        "tree {t_idx} node {n_idx}: depth {d_cur} exceeds MAX_DEPTH_LIMIT ({MAX_DEPTH_LIMIT})"
+                    )));
+                }
                 match node {
                     TreeNode::Split {
                         feature_index,
@@ -367,11 +430,14 @@ impl TrainedPixelClassifier {
                             || *left >= n_nodes
                             || *right <= n_idx
                             || *right >= n_nodes
+                            || *left == *right
                         {
                             return Err(EngineError::InvalidInput(format!(
                                 "tree {t_idx} node {n_idx}: invalid child index (left={left}, right={right}, len={n_nodes})"
                             )));
                         }
+                        max_node_depth[*left] = max_node_depth[*left].max(d_cur + 1);
+                        max_node_depth[*right] = max_node_depth[*right].max(d_cur + 1);
                     }
                     TreeNode::Leaf { probabilities } => {
                         if probabilities.len() != num_classes {
@@ -389,9 +455,9 @@ impl TrainedPixelClassifier {
                             }
                             psum += f64::from(p);
                         }
-                        if psum <= 0.0 {
+                        if psum <= 0.0 || (psum - 1.0).abs() > 1e-3 {
                             return Err(EngineError::InvalidInput(format!(
-                                "tree {t_idx} node {n_idx}: leaf probabilities sum to zero"
+                                "tree {t_idx} node {n_idx}: leaf probabilities sum to {psum} (expected ~1.0)"
                             )));
                         }
                     }
@@ -695,6 +761,86 @@ fn clamp_to_f32(v: f64) -> f32 {
     v.clamp(-FEATURE_CLAMP_LIMIT, FEATURE_CLAMP_LIMIT) as f32
 }
 
+fn sample_channel_quantiles(channel: &[f64]) -> (f64, f64, f64) {
+    let mut min_v = f64::INFINITY;
+    let stride = (channel.len() / 65_536).max(1);
+    let mut sample = Vec::with_capacity((channel.len() / stride).min(65_536) + 1);
+    for (idx, &v) in channel.iter().enumerate() {
+        if v.is_finite() {
+            if v < min_v {
+                min_v = v;
+            }
+            if idx % stride == 0 {
+                sample.push(v);
+            }
+        }
+    }
+    if sample.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let p50 = percentile_f64(&sample, 50.0).unwrap_or(0.0);
+    let p99 = percentile_f64(&sample, 99.0).unwrap_or(0.0);
+    (min_v, p50, p99)
+}
+
+fn nominal_bit_depth_ceiling(scale_ref: f64) -> Option<f64> {
+    if !scale_ref.is_finite() || scale_ref <= 0.0 {
+        return None;
+    }
+    if scale_ref <= 1.001 {
+        Some(1.0)
+    } else if scale_ref <= 255.1 {
+        Some(255.0)
+    } else if scale_ref <= 4095.1 {
+        Some(4095.0)
+    } else if scale_ref <= 65535.1 {
+        Some(65535.0)
+    } else {
+        None
+    }
+}
+
+/// Normalize brightfield RGB tile channels by their per-channel 99th-percentile white-point
+/// into `[0.0, 1.0]`, canceling multiplicative exposure shifts and 8-bit/12-bit/16-bit scaling.
+pub fn normalize_brightfield_tile_channels(channels: &[&[f64]]) -> EngineResult<Vec<Vec<f64>>> {
+    if channels.is_empty() {
+        return Err(EngineError::EmptyData(
+            "normalize_brightfield_tile_channels: at least one channel is required".into(),
+        ));
+    }
+    let len = channels[0].len();
+    for ch in channels {
+        if ch.len() != len {
+            return Err(EngineError::DimensionMismatch {
+                expected: len.to_string(),
+                actual: ch.len().to_string(),
+            });
+        }
+    }
+    let mut out = Vec::with_capacity(channels.len());
+    for ch in channels {
+        let (_min_v, _p50, p99) = sample_channel_quantiles(ch);
+        let wp = if p99.is_finite() && p99 > 1e-9 {
+            p99
+        } else {
+            1.0
+        };
+        let inv_wp = 1.0 / wp;
+        out.push(
+            ch.iter()
+                .map(|&v| {
+                    if v.is_finite() {
+                        (v * inv_wp).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect(),
+        );
+    }
+    Ok(out)
+}
+
 fn compute_channel_norm(channel: &[f64]) -> ChannelNormalization {
     let mut sum = NeumaierSum::new();
     let mut finite_count: usize = 0;
@@ -709,6 +855,7 @@ fn compute_channel_norm(channel: &[f64]) -> ChannelNormalization {
             mean: 0.0,
             std_dev: 0.0,
             inv_scale: 1.0,
+            white_point_p99: None,
         };
     }
     let mean = sum.total() / (finite_count as f64);
@@ -730,49 +877,153 @@ fn compute_channel_norm(channel: &[f64]) -> ChannelNormalization {
         mean,
         std_dev,
         inv_scale,
+        white_point_p99: None,
     }
 }
 
-fn normalize_channel_sanitized(channel: &[f64], norm: ChannelNormalization, out: &mut [f64]) {
-    for (dst, &v) in out.iter_mut().zip(channel.iter()) {
-        if v.is_finite() {
-            let z = (v - norm.mean) * norm.inv_scale;
-            *dst = if z.is_finite() {
-                z.clamp(-FEATURE_CLAMP_LIMIT, FEATURE_CLAMP_LIMIT)
+fn compute_channel_norms(channels: &[&[f64]]) -> Vec<ChannelNormalization> {
+    let mut norms: Vec<ChannelNormalization> =
+        channels.iter().map(|ch| compute_channel_norm(ch)).collect();
+    // Record per-channel p99 white points on 3-channel brightfield tiles so cross-tile
+    // exposure shifts and 8/12/16-bit rescaling normalize automatically during prediction
+    // (1-channel and dark-background fluorescence models keep `white_point_p99: None`).
+    if channels.len() == 3 {
+        let stats: Vec<(f64, f64, f64)> = channels
+            .iter()
+            .map(|ch| sample_channel_quantiles(ch))
+            .collect();
+        let all_nonneg = stats.iter().all(|&(mn, _, p99)| mn >= 0.0 && p99 > 1e-9);
+        if all_nonneg {
+            let min_p99 = stats[0].2.min(stats[1].2).min(stats[2].2);
+            let max_p99 = stats[0].2.max(stats[1].2).max(stats[2].2);
+            let min_p50 = stats[0].1.min(stats[1].1).min(stats[2].1);
+            let looks_brightfield =
+                max_p99 > 0.0 && (min_p99 / max_p99) >= 0.4 && min_p50 >= 0.15 * max_p99;
+            if looks_brightfield {
+                for (norm, &(_, _, p99)) in norms.iter_mut().zip(stats.iter()) {
+                    norm.white_point_p99 = Some(p99);
+                }
+            }
+        }
+    }
+    norms
+}
+
+/// Align stored training channel normalizations to an incoming test image when brightfield
+/// tile exposure or bit-depth scaling (8-bit <-> 12-bit <-> 16-bit <-> [0,1]) differs.
+fn resolve_effective_channel_norms(
+    channels: &[&[f64]],
+    stored_norms: &[ChannelNormalization],
+) -> Vec<ChannelNormalization> {
+    if channels.len() != stored_norms.len() || channels.is_empty() {
+        return stored_norms.to_vec();
+    }
+    let stats: Vec<(f64, f64, f64)> = channels
+        .iter()
+        .map(|ch| sample_channel_quantiles(ch))
+        .collect();
+    let all_nonneg = stats.iter().all(|&(mn, _, p99)| mn >= 0.0 && p99 > 1e-9);
+    if !all_nonneg {
+        return stored_norms.to_vec();
+    }
+
+    // 1. Brightfield per-channel white-point exposure + bit-depth alignment
+    if stored_norms
+        .iter()
+        .all(|n| n.white_point_p99.is_some_and(|w| w.is_finite() && w > 1e-9))
+    {
+        let mut out = Vec::with_capacity(stored_norms.len());
+        for (norm, &(_, _, test_p99)) in stored_norms.iter().zip(stats.iter()) {
+            let train_p99 = norm.white_point_p99.unwrap();
+            let ratio = test_p99 / train_p99;
+            if ratio.is_finite() && ratio > 1e-6 && (ratio - 1.0).abs() > 1e-4 {
+                out.push(ChannelNormalization {
+                    mean: norm.mean * ratio,
+                    std_dev: norm.std_dev * ratio,
+                    inv_scale: norm.inv_scale / ratio,
+                    white_point_p99: Some(test_p99),
+                });
             } else {
-                0.0
-            };
-        } else {
-            *dst = 0.0;
+                out.push(*norm);
+            }
+        }
+        return out;
+    }
+
+    // 2. General bit-depth rescaling (e.g. trained on 8-bit [0..255], predicting on 16-bit [0..65535] or [0..1])
+    if stored_norms.iter().all(|n| n.mean > 0.0) {
+        let train_ref = stored_norms
+            .iter()
+            .map(|n| n.mean + 2.0 * n.std_dev)
+            .fold(0.0_f64, f64::max);
+        let test_ref = stats.iter().map(|&(_, _, p99)| p99).fold(0.0_f64, f64::max);
+        if let (Some(train_ceil), Some(test_ceil)) = (
+            nominal_bit_depth_ceiling(train_ref),
+            nominal_bit_depth_ceiling(test_ref),
+        ) {
+            let rel = test_ref / train_ref.max(1e-12);
+            if (train_ceil - test_ceil).abs() > 1e-6 && !(0.25..=4.0).contains(&rel) {
+                let ratio = test_ceil / train_ceil;
+                return stored_norms
+                    .iter()
+                    .map(|norm| ChannelNormalization {
+                        mean: norm.mean * ratio,
+                        std_dev: norm.std_dev * ratio,
+                        inv_scale: norm.inv_scale / ratio,
+                        white_point_p99: norm.white_point_p99.map(|w| w * ratio),
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    stored_norms.to_vec()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn normalize_channel_tile_sanitized(
+    channel: &[f64],
+    img_w: usize,
+    px0: usize,
+    py0: usize,
+    tile_w: usize,
+    tile_h: usize,
+    norm: ChannelNormalization,
+    out: &mut [f64],
+) {
+    for ly in 0..tile_h {
+        let src_row = &channel[(py0 + ly) * img_w + px0..(py0 + ly) * img_w + px0 + tile_w];
+        let dst_row = &mut out[ly * tile_w..(ly + 1) * tile_w];
+        for (dst, &v) in dst_row.iter_mut().zip(src_row.iter()) {
+            if v.is_finite() {
+                let z = (v - norm.mean) * norm.inv_scale;
+                *dst = if z.is_finite() {
+                    z.clamp(-FEATURE_CLAMP_LIMIT, FEATURE_CLAMP_LIMIT)
+                } else {
+                    0.0
+                };
+            } else {
+                *dst = 0.0;
+            }
         }
     }
 }
 
 /// 1D discrete Gaussian smoothing (`d0`), 1st-derivative (`d1`), and 2nd-derivative (`d2`)
 /// kernels normalized so constant, linear, and quadratic polynomials differentiate exactly.
+/// When `sigma < 0.35`, `d0_std` holds a non-degenerate local smoothing kernel so `LocalStdDev`
+/// does not collapse identically to zero.
 struct GaussianKernels1D {
     /// Half-kernels indexed by `0..=radius` (`d0` and `d2` are even, `d1` is odd with `d1[0] == 0`).
     d0: Vec<f64>,
     d1: Vec<f64>,
     d2: Vec<f64>,
+    d0_std: Option<Vec<f64>>,
 }
 
-fn build_gaussian_kernels(sigma: f64) -> GaussianKernels1D {
-    if sigma < 0.35 {
-        // Exact discrete central finite-difference fallback when sigma << 1 px
-        // (avoids Gaussian underflow / inv_s4 overflow to NaN while preserving polynomial exactness).
-        return GaussianKernels1D {
-            d0: vec![1.0, 0.0],
-            d1: vec![0.0, 0.5],
-            d2: vec![-2.0, 1.0],
-        };
-    }
-
+fn build_gaussian_d0_kernel(sigma: f64) -> Vec<f64> {
     let radius = (det_ceil(3.0 * sigma) as usize).max(1);
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
-    let inv_s2 = 1.0 / (sigma * sigma);
-    let inv_s4 = inv_s2 * inv_s2;
-
     let mut d0 = vec![0.0_f64; radius + 1];
     d0[0] = 1.0;
     let mut sum0 = 1.0_f64;
@@ -786,6 +1037,27 @@ fn build_gaussian_kernels(sigma: f64) -> GaussianKernels1D {
     for v in &mut d0 {
         *v *= inv_sum0;
     }
+    d0
+}
+
+fn build_gaussian_kernels(sigma: f64) -> GaussianKernels1D {
+    if sigma < 0.35 {
+        // Exact discrete central finite-difference fallback when sigma << 1 px
+        // (avoids Gaussian underflow / inv_s4 overflow to NaN while preserving polynomial exactness).
+        // `d0_std` supplies a non-degenerate local Gaussian window (sigma=0.35) so `LocalStdDev`
+        // remains informative instead of collapsing identically to zero.
+        return GaussianKernels1D {
+            d0: vec![1.0, 0.0],
+            d1: vec![0.0, 0.5],
+            d2: vec![-2.0, 1.0],
+            d0_std: Some(build_gaussian_d0_kernel(0.35)),
+        };
+    }
+
+    let d0 = build_gaussian_d0_kernel(sigma);
+    let radius = d0.len() - 1;
+    let inv_s2 = 1.0 / (sigma * sigma);
+    let inv_s4 = inv_s2 * inv_s2;
 
     // Odd 1st-derivative correlation kernel: sum_{k=-r..r} k * d1[k] == 1.0
     // (correlating with f[x + k] yields +f'(x)).
@@ -833,7 +1105,12 @@ fn build_gaussian_kernels(sigma: f64) -> GaussianKernels1D {
         }
     }
 
-    GaussianKernels1D { d0, d1, d2 }
+    GaussianKernels1D {
+        d0,
+        d1,
+        d2,
+        d0_std: None,
+    }
 }
 
 /// Horizontal 1D convolution with an even symmetric kernel `half_ker[0..=r]`.
@@ -988,17 +1265,28 @@ fn convolve_cols_odd(src: &[f64], dst: &mut [f64], width: usize, height: usize, 
     }
 }
 
-/// 3×3 Sobel gradient magnitude on a normalized channel with clamp-to-edge boundaries.
-fn compute_sobel_magnitude(norm: &[f64], width: usize, height: usize) -> Vec<f32> {
-    let n = width * height;
-    let mut out = vec![0.0_f32; n];
-    for y in 0..height {
-        let ym = y.saturating_sub(1) * width;
-        let y0 = y * width;
-        let yp = (y + 1).min(height - 1) * width;
-        for x in 0..width {
+/// 3×3 Sobel gradient magnitude computed on a padded tile and written into a core window.
+#[allow(clippy::too_many_arguments)]
+fn compute_sobel_magnitude_core(
+    norm: &[f64],
+    tile_w: usize,
+    tile_h: usize,
+    off_x: usize,
+    off_y: usize,
+    core_w: usize,
+    core_h: usize,
+    out: &mut [f32],
+) {
+    for cy in 0..core_h {
+        let y = off_y + cy;
+        let ym = y.saturating_sub(1) * tile_w;
+        let y0 = y * tile_w;
+        let yp = (y + 1).min(tile_h - 1) * tile_w;
+        let out_row = &mut out[cy * core_w..(cy + 1) * core_w];
+        for (cx, out_px) in out_row.iter_mut().enumerate() {
+            let x = off_x + cx;
             let xm = x.saturating_sub(1);
-            let xp = (x + 1).min(width - 1);
+            let xp = (x + 1).min(tile_w - 1);
 
             let tl = norm[ym + xm];
             let tc = norm[ym + x];
@@ -1011,10 +1299,367 @@ fn compute_sobel_magnitude(norm: &[f64], width: usize, height: usize) -> Vec<f32
 
             let gx = 0.125 * ((-tl + tr) + 2.0 * (-ml + mr) + (-bl + br));
             let gy = 0.125 * ((-tl - 2.0 * tc - tr) + (bl + 2.0 * bc + br));
-            out[y0 + x] = clamp_to_f32(det_hypot(gx, gy));
+            *out_px = clamp_to_f32(det_hypot(gx, gy));
         }
     }
-    out
+}
+
+fn max_filter_halo(kernels: &[(f64, GaussianKernels1D)], config: &FeatureConfig) -> usize {
+    let mut halo = usize::from(config.include_sobel);
+    for (_, ker) in kernels {
+        halo = halo.max(ker.d0.len().saturating_sub(1));
+        if let Some(ref k_std) = ker.d0_std {
+            if config.include_local_std {
+                halo = halo.max(k_std.len().saturating_sub(1));
+            }
+        }
+    }
+    halo
+}
+
+struct TileFeatureScratch {
+    norm: Vec<f64>,
+    tx0: Vec<f64>,
+    tx1: Vec<f64>,
+    blur: Vec<f64>,
+    tmp_a: Vec<f64>,
+    tmp_b: Vec<f64>,
+}
+
+impl TileFeatureScratch {
+    fn new() -> Self {
+        Self {
+            norm: Vec::new(),
+            tx0: Vec::new(),
+            tx1: Vec::new(),
+            blur: Vec::new(),
+            tmp_a: Vec::new(),
+            tmp_b: Vec::new(),
+        }
+    }
+
+    fn ensure_len(&mut self, pn: usize, has_sigmas: bool) {
+        if self.norm.len() < pn {
+            self.norm.resize(pn, 0.0);
+        }
+        if has_sigmas {
+            for buf in [
+                &mut self.tx0,
+                &mut self.tx1,
+                &mut self.blur,
+                &mut self.tmp_a,
+                &mut self.tmp_b,
+            ] {
+                if buf.len() < pn {
+                    buf.resize(pn, 0.0);
+                }
+            }
+        }
+    }
+}
+
+/// Extract exact multi-scale features for a single spatial tile core `[y0..y1, x0..x1)`
+/// using halo-padded convolution (0-bit identical to full-image convolution) with only
+/// 6 tile-sized `f64` scratch planes instead of 13 full-image `f64` scratch planes.
+#[allow(clippy::too_many_arguments)]
+fn extract_tile_features(
+    channels: &[&[f64]],
+    img_w: usize,
+    img_h: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    halo: usize,
+    config: &FeatureConfig,
+    norms: &[ChannelNormalization],
+    kernels: &[(f64, GaussianKernels1D)],
+    scratch: &mut TileFeatureScratch,
+    tile_planes: &mut [Vec<f32>],
+) {
+    let core_w = x1 - x0;
+    let core_h = y1 - y0;
+    let core_n = core_w * core_h;
+    let px0 = x0.saturating_sub(halo);
+    let py0 = y0.saturating_sub(halo);
+    let px1 = (x1 + halo).min(img_w);
+    let py1 = (y1 + halo).min(img_h);
+    let tile_w = px1 - px0;
+    let tile_h = py1 - py0;
+    let pn = tile_w * tile_h;
+    let off_x = x0 - px0;
+    let off_y = y0 - py0;
+
+    scratch.ensure_len(pn, !kernels.is_empty());
+    for p in tile_planes.iter_mut() {
+        p.resize(core_n, 0.0);
+    }
+
+    let need_blur = config.include_gaussian || config.include_local_std;
+    let need_tx0 =
+        need_blur || config.include_gradient || config.include_log || config.include_hessian;
+
+    let mut f_idx = 0usize;
+    for (c, &ch) in channels.iter().enumerate() {
+        normalize_channel_tile_sanitized(
+            ch,
+            img_w,
+            px0,
+            py0,
+            tile_w,
+            tile_h,
+            norms[c],
+            &mut scratch.norm[..pn],
+        );
+
+        if config.include_raw {
+            let dst = &mut tile_planes[f_idx];
+            for cy in 0..core_h {
+                let src_row = &scratch.norm
+                    [(off_y + cy) * tile_w + off_x..(off_y + cy) * tile_w + off_x + core_w];
+                let dst_row = &mut dst[cy * core_w..(cy + 1) * core_w];
+                for (d, &v) in dst_row.iter_mut().zip(src_row.iter()) {
+                    *d = clamp_to_f32(v);
+                }
+            }
+            f_idx += 1;
+        }
+        if config.include_sobel {
+            compute_sobel_magnitude_core(
+                &scratch.norm[..pn],
+                tile_w,
+                tile_h,
+                off_x,
+                off_y,
+                core_w,
+                core_h,
+                &mut tile_planes[f_idx],
+            );
+            f_idx += 1;
+        }
+
+        for (sigma, ker) in kernels {
+            let s = *sigma;
+            let s2 = s * s;
+
+            if need_tx0 {
+                convolve_rows_even(
+                    &scratch.norm[..pn],
+                    &mut scratch.tx0[..pn],
+                    tile_w,
+                    tile_h,
+                    &ker.d0,
+                );
+            }
+            if need_blur {
+                convolve_cols_even(
+                    &scratch.tx0[..pn],
+                    &mut scratch.blur[..pn],
+                    tile_w,
+                    tile_h,
+                    &ker.d0,
+                );
+            }
+            if config.include_gaussian {
+                let dst = &mut tile_planes[f_idx];
+                for cy in 0..core_h {
+                    let src_row = &scratch.blur
+                        [(off_y + cy) * tile_w + off_x..(off_y + cy) * tile_w + off_x + core_w];
+                    let dst_row = &mut dst[cy * core_w..(cy + 1) * core_w];
+                    for (d, &v) in dst_row.iter_mut().zip(src_row.iter()) {
+                        *d = clamp_to_f32(v);
+                    }
+                }
+                f_idx += 1;
+            }
+
+            let mut tx1_ready = false;
+            if config.include_gradient {
+                convolve_rows_odd(
+                    &scratch.norm[..pn],
+                    &mut scratch.tx1[..pn],
+                    tile_w,
+                    tile_h,
+                    &ker.d1,
+                );
+                tx1_ready = true;
+                convolve_cols_even(
+                    &scratch.tx1[..pn],
+                    &mut scratch.tmp_a[..pn],
+                    tile_w,
+                    tile_h,
+                    &ker.d0,
+                );
+                convolve_cols_odd(
+                    &scratch.tx0[..pn],
+                    &mut scratch.tmp_b[..pn],
+                    tile_w,
+                    tile_h,
+                    &ker.d1,
+                );
+                let dst = &mut tile_planes[f_idx];
+                for cy in 0..core_h {
+                    let base = (off_y + cy) * tile_w + off_x;
+                    let dst_row = &mut dst[cy * core_w..(cy + 1) * core_w];
+                    for (cx, dst_px) in dst_row.iter_mut().enumerate() {
+                        let i = base + cx;
+                        *dst_px = clamp_to_f32(s * det_hypot(scratch.tmp_a[i], scratch.tmp_b[i]));
+                    }
+                }
+                f_idx += 1;
+            }
+
+            if config.include_log || config.include_hessian {
+                // tx2 -> tmp_a, ixx -> tmp_b, iyy -> tmp_a (overwriting tx2 safely)
+                convolve_rows_even(
+                    &scratch.norm[..pn],
+                    &mut scratch.tmp_a[..pn],
+                    tile_w,
+                    tile_h,
+                    &ker.d2,
+                );
+                convolve_cols_even(
+                    &scratch.tmp_a[..pn],
+                    &mut scratch.tmp_b[..pn],
+                    tile_w,
+                    tile_h,
+                    &ker.d0,
+                );
+                convolve_cols_even(
+                    &scratch.tx0[..pn],
+                    &mut scratch.tmp_a[..pn],
+                    tile_w,
+                    tile_h,
+                    &ker.d2,
+                );
+            }
+
+            if config.include_log {
+                let dst = &mut tile_planes[f_idx];
+                for cy in 0..core_h {
+                    let base = (off_y + cy) * tile_w + off_x;
+                    let dst_row = &mut dst[cy * core_w..(cy + 1) * core_w];
+                    for (cx, dst_px) in dst_row.iter_mut().enumerate() {
+                        let i = base + cx;
+                        *dst_px = clamp_to_f32(s2 * (scratch.tmp_b[i] + scratch.tmp_a[i]));
+                    }
+                }
+                f_idx += 1;
+            }
+
+            if config.include_hessian {
+                if !tx1_ready {
+                    convolve_rows_odd(
+                        &scratch.norm[..pn],
+                        &mut scratch.tx1[..pn],
+                        tile_w,
+                        tile_h,
+                        &ker.d1,
+                    );
+                }
+                // `tx0` is no longer needed once `iyy` is computed; reuse it for `ixy`.
+                convolve_cols_odd(
+                    &scratch.tx1[..pn],
+                    &mut scratch.tx0[..pn],
+                    tile_w,
+                    tile_h,
+                    &ker.d1,
+                );
+                let (head, tail) = tile_planes.split_at_mut(f_idx);
+                let _ = head;
+                let (l1_plane, rest) = tail.split_first_mut().expect("l1");
+                let (l2_plane, rest) = rest.split_first_mut().expect("l2");
+                let (tr_plane, rest) = rest.split_first_mut().expect("trace");
+                let (det_plane, _) = rest.split_first_mut().expect("det");
+                for cy in 0..core_h {
+                    let base = (off_y + cy) * tile_w + off_x;
+                    let out_off = cy * core_w;
+                    for cx in 0..core_w {
+                        let i = base + cx;
+                        let hxx = s2 * scratch.tmp_b[i];
+                        let hyy = s2 * scratch.tmp_a[i];
+                        let hxy = s2 * scratch.tx0[i];
+                        let tr = hxx + hyy;
+                        let det = hxx * hyy - hxy * hxy;
+                        let disc = det_hypot(hxx - hyy, 2.0 * hxy);
+                        l1_plane[out_off + cx] = clamp_to_f32(0.5 * (tr + disc));
+                        l2_plane[out_off + cx] = clamp_to_f32(0.5 * (tr - disc));
+                        tr_plane[out_off + cx] = clamp_to_f32(tr);
+                        det_plane[out_off + cx] = clamp_to_f32(det);
+                    }
+                }
+                f_idx += 4;
+            }
+
+            if config.include_local_std {
+                // Reuse tmp_a for norm_sq, tx1 for row conv, tmp_b for sq_blur.
+                for i in 0..pn {
+                    let v = scratch.norm[i];
+                    scratch.tmp_a[i] = v * v;
+                }
+                if let Some(ref k_std) = ker.d0_std {
+                    // sigma < 0.35: compute both mean and E[X^2] with the same non-degenerate
+                    // local Gaussian window so variance is strictly >= 0 and informative.
+                    convolve_rows_even(
+                        &scratch.norm[..pn],
+                        &mut scratch.tx1[..pn],
+                        tile_w,
+                        tile_h,
+                        k_std,
+                    );
+                    convolve_cols_even(
+                        &scratch.tx1[..pn],
+                        &mut scratch.blur[..pn],
+                        tile_w,
+                        tile_h,
+                        k_std,
+                    );
+                    convolve_rows_even(
+                        &scratch.tmp_a[..pn],
+                        &mut scratch.tx1[..pn],
+                        tile_w,
+                        tile_h,
+                        k_std,
+                    );
+                    convolve_cols_even(
+                        &scratch.tx1[..pn],
+                        &mut scratch.tmp_b[..pn],
+                        tile_w,
+                        tile_h,
+                        k_std,
+                    );
+                } else {
+                    convolve_rows_even(
+                        &scratch.tmp_a[..pn],
+                        &mut scratch.tx1[..pn],
+                        tile_w,
+                        tile_h,
+                        &ker.d0,
+                    );
+                    convolve_cols_even(
+                        &scratch.tx1[..pn],
+                        &mut scratch.tmp_b[..pn],
+                        tile_w,
+                        tile_h,
+                        &ker.d0,
+                    );
+                }
+                let dst = &mut tile_planes[f_idx];
+                for cy in 0..core_h {
+                    let base = (off_y + cy) * tile_w + off_x;
+                    let dst_row = &mut dst[cy * core_w..(cy + 1) * core_w];
+                    for (cx, dst_px) in dst_row.iter_mut().enumerate() {
+                        let i = base + cx;
+                        let mu = scratch.blur[i];
+                        let var = (scratch.tmp_b[i] - mu * mu).max(0.0);
+                        *dst_px = clamp_to_f32(det_sqrt(var));
+                    }
+                }
+                f_idx += 1;
+            }
+        }
+    }
+    debug_assert_eq!(f_idx, tile_planes.len());
 }
 
 /// Extract multi-scale features for 1..C channels, computing channel Z-score norms from the image.
@@ -1026,13 +1671,12 @@ pub fn extract_features(
 ) -> EngineResult<FeatureStack> {
     validate_channels(channels, width, height)?;
     validate_feature_config(config)?;
-    let norms: Vec<ChannelNormalization> =
-        channels.iter().map(|ch| compute_channel_norm(ch)).collect();
+    let norms = compute_channel_norms(channels);
     extract_features_with_norms(channels, width, height, config, &norms)
 }
 
 /// Compute checked peak byte allocation required by `extract_features_with_norms` for
-/// output `f32` feature planes plus `f64` scratch planes.
+/// output `f32` feature planes plus tiled `f64` scratch planes.
 pub fn estimate_feature_stack_peak_bytes(
     num_channels: usize,
     width: usize,
@@ -1049,25 +1693,31 @@ pub fn estimate_feature_stack_peak_bytes(
         .ok_or_else(|| EngineError::InvalidInput(format!("dimension overflow {width}x{height}")))?;
     let descriptors = describe_features(num_channels, config)?;
     let has_sigmas = !config.sigmas.is_empty();
-    let need_blur = config.include_gaussian || config.include_local_std;
-    let need_tx0 =
-        need_blur || config.include_gradient || config.include_log || config.include_hessian;
-    let need_tx1 = config.include_gradient || config.include_hessian;
-    let need_tx2 = config.include_log || config.include_hessian;
-    let need_sq = config.include_local_std;
+    let max_sigma_rad = config
+        .sigmas
+        .iter()
+        .map(|&s| {
+            if s < 0.35 {
+                if config.include_local_std {
+                    (det_ceil(3.0 * 0.35) as usize).max(1)
+                } else {
+                    1
+                }
+            } else {
+                (det_ceil(3.0 * s) as usize).max(1)
+            }
+        })
+        .max()
+        .unwrap_or(0)
+        .max(usize::from(config.include_sobel));
+    let tile_w = width.min(STREAM_TILE_DIM);
+    let tile_h = height.min(STREAM_TILE_DIM);
+    let pad_w = (tile_w + 2 * max_sigma_rad).min(width);
+    let pad_h = (tile_h + 2 * max_sigma_rad).min(height);
+    let tile_padded_px = pad_w.saturating_mul(pad_h);
+    let tile_core_px = tile_w.saturating_mul(tile_h);
 
-    let mut scratch_planes = 1usize; // norm
-    if has_sigmas {
-        scratch_planes += usize::from(need_sq)
-            + usize::from(need_tx0)
-            + usize::from(need_tx1)
-            + usize::from(need_tx2)
-            + usize::from(need_blur)
-            + 2 * usize::from(config.include_gradient)
-            + 2 * usize::from(config.include_log || config.include_hessian)
-            + usize::from(config.include_hessian)
-            + 2 * usize::from(need_sq);
-    }
+    let scratch_planes = if has_sigmas { 6usize } else { 1usize };
 
     let plane_bytes = descriptors
         .len()
@@ -1080,8 +1730,15 @@ pub fn estimate_feature_stack_peak_bytes(
             ))
         })?;
     let scratch_bytes = scratch_planes
-        .checked_mul(n)
+        .checked_mul(tile_padded_px)
         .and_then(|v| v.checked_mul(std::mem::size_of::<f64>()))
+        .and_then(|s| {
+            descriptors
+                .len()
+                .checked_mul(tile_core_px)
+                .and_then(|v| v.checked_mul(std::mem::size_of::<f32>()))
+                .and_then(|t| s.checked_add(t))
+        })
         .ok_or_else(|| {
             EngineError::InvalidInput(format!(
                 "feature scratch allocation overflows address space for {width}x{height}"
@@ -1116,6 +1773,8 @@ pub fn check_feature_stack_budget(
 }
 
 /// Extract multi-scale features using caller-supplied (e.g. model-stored) channel normalizations.
+/// Uses halo-padded tile streaming so `f64` convolution scratch stays bounded to ~4 MiB
+/// regardless of image size, while producing 0-bit identical output to full-image convolution.
 pub fn extract_features_with_norms(
     channels: &[&[f64]],
     width: usize,
@@ -1140,183 +1799,55 @@ pub fn extract_features_with_norms(
     )?;
 
     let descriptors = describe_features(channels.len(), config)?;
-    let mut planes: Vec<Vec<f32>> = Vec::with_capacity(descriptors.len());
+    let num_features = descriptors.len();
+    let mut planes: Vec<Vec<f32>> = (0..num_features).map(|_| vec![0.0_f32; n]).collect();
 
-    let need_blur = config.include_gaussian || config.include_local_std;
-    let need_tx0 =
-        need_blur || config.include_gradient || config.include_log || config.include_hessian;
-    let need_tx1 = config.include_gradient || config.include_hessian;
-    let need_tx2 = config.include_log || config.include_hessian;
-    let need_sq = config.include_local_std;
-
-    // Reusable scratch buffers to keep allocations minimal.
-    let mut norm = vec![0.0_f64; n];
-    let mut norm_sq = if need_sq && !config.sigmas.is_empty() {
-        vec![0.0_f64; n]
-    } else {
-        Vec::new()
-    };
-    let mut tx0 = if need_tx0 && !config.sigmas.is_empty() {
-        vec![0.0_f64; n]
-    } else {
-        Vec::new()
-    };
-    let mut tx1 = if need_tx1 && !config.sigmas.is_empty() {
-        vec![0.0_f64; n]
-    } else {
-        Vec::new()
-    };
-    let mut tx2 = if need_tx2 && !config.sigmas.is_empty() {
-        vec![0.0_f64; n]
-    } else {
-        Vec::new()
-    };
-    let mut blur = if need_blur && !config.sigmas.is_empty() {
-        vec![0.0_f64; n]
-    } else {
-        Vec::new()
-    };
-    let mut ix = if config.include_gradient && !config.sigmas.is_empty() {
-        vec![0.0_f64; n]
-    } else {
-        Vec::new()
-    };
-    let mut iy = if config.include_gradient && !config.sigmas.is_empty() {
-        vec![0.0_f64; n]
-    } else {
-        Vec::new()
-    };
-    let mut ixx = if (config.include_log || config.include_hessian) && !config.sigmas.is_empty() {
-        vec![0.0_f64; n]
-    } else {
-        Vec::new()
-    };
-    let mut iyy = if (config.include_log || config.include_hessian) && !config.sigmas.is_empty() {
-        vec![0.0_f64; n]
-    } else {
-        Vec::new()
-    };
-    let mut ixy = if config.include_hessian && !config.sigmas.is_empty() {
-        vec![0.0_f64; n]
-    } else {
-        Vec::new()
-    };
-    let mut sq_tmp = if need_sq && !config.sigmas.is_empty() {
-        vec![0.0_f64; n]
-    } else {
-        Vec::new()
-    };
-    let mut sq_blur = if need_sq && !config.sigmas.is_empty() {
-        vec![0.0_f64; n]
-    } else {
-        Vec::new()
-    };
-
-    // Precompute 1D kernels once for all channels.
     let kernels: Vec<(f64, GaussianKernels1D)> = config
         .sigmas
         .iter()
         .map(|&s| (s, build_gaussian_kernels(s)))
         .collect();
+    let halo = max_filter_halo(&kernels, config);
+    let mut scratch = TileFeatureScratch::new();
+    let mut tile_planes: Vec<Vec<f32>> = vec![Vec::new(); num_features];
 
-    for (c, &ch) in channels.iter().enumerate() {
-        normalize_channel_sanitized(ch, norms[c], &mut norm);
-
-        if config.include_raw {
-            planes.push(norm.iter().map(|&v| clamp_to_f32(v)).collect());
-        }
-        if config.include_sobel {
-            planes.push(compute_sobel_magnitude(&norm, width, height));
-        }
-
-        if need_sq && !kernels.is_empty() {
-            for i in 0..n {
-                norm_sq[i] = norm[i] * norm[i];
-            }
-        }
-
-        for (sigma, ker) in &kernels {
-            let s = *sigma;
-            let s2 = s * s;
-
-            if need_tx0 {
-                convolve_rows_even(&norm, &mut tx0, width, height, &ker.d0);
-            }
-            if need_tx1 {
-                convolve_rows_odd(&norm, &mut tx1, width, height, &ker.d1);
-            }
-            if need_tx2 {
-                convolve_rows_even(&norm, &mut tx2, width, height, &ker.d2);
-            }
-
-            if need_blur {
-                convolve_cols_even(&tx0, &mut blur, width, height, &ker.d0);
-            }
-            if config.include_gaussian {
-                planes.push(blur.iter().map(|&v| clamp_to_f32(v)).collect());
-            }
-
-            if config.include_gradient {
-                convolve_cols_even(&tx1, &mut ix, width, height, &ker.d0);
-                convolve_cols_odd(&tx0, &mut iy, width, height, &ker.d1);
-                let mut grad = vec![0.0_f32; n];
-                for i in 0..n {
-                    grad[i] = clamp_to_f32(s * det_hypot(ix[i], iy[i]));
+    let mut y0 = 0usize;
+    while y0 < height {
+        let y1 = (y0 + STREAM_TILE_DIM).min(height);
+        let core_h = y1 - y0;
+        let mut x0 = 0usize;
+        while x0 < width {
+            let x1 = (x0 + STREAM_TILE_DIM).min(width);
+            let core_w = x1 - x0;
+            extract_tile_features(
+                channels,
+                width,
+                height,
+                x0,
+                y0,
+                x1,
+                y1,
+                halo,
+                config,
+                norms,
+                &kernels,
+                &mut scratch,
+                &mut tile_planes,
+            );
+            for f in 0..num_features {
+                let src = &tile_planes[f];
+                let dst = &mut planes[f];
+                for cy in 0..core_h {
+                    let dst_off = (y0 + cy) * width + x0;
+                    let src_off = cy * core_w;
+                    dst[dst_off..dst_off + core_w].copy_from_slice(&src[src_off..src_off + core_w]);
                 }
-                planes.push(grad);
             }
-
-            if config.include_log || config.include_hessian {
-                convolve_cols_even(&tx2, &mut ixx, width, height, &ker.d0);
-                convolve_cols_even(&tx0, &mut iyy, width, height, &ker.d2);
-            }
-
-            if config.include_log {
-                let mut log_plane = vec![0.0_f32; n];
-                for i in 0..n {
-                    log_plane[i] = clamp_to_f32(s2 * (ixx[i] + iyy[i]));
-                }
-                planes.push(log_plane);
-            }
-
-            if config.include_hessian {
-                convolve_cols_odd(&tx1, &mut ixy, width, height, &ker.d1);
-                let mut l1_plane = vec![0.0_f32; n];
-                let mut l2_plane = vec![0.0_f32; n];
-                let mut tr_plane = vec![0.0_f32; n];
-                let mut det_plane = vec![0.0_f32; n];
-                for i in 0..n {
-                    let hxx = s2 * ixx[i];
-                    let hyy = s2 * iyy[i];
-                    let hxy = s2 * ixy[i];
-                    let tr = hxx + hyy;
-                    let det = hxx * hyy - hxy * hxy;
-                    let disc = det_hypot(hxx - hyy, 2.0 * hxy);
-                    l1_plane[i] = clamp_to_f32(0.5 * (tr + disc));
-                    l2_plane[i] = clamp_to_f32(0.5 * (tr - disc));
-                    tr_plane[i] = clamp_to_f32(tr);
-                    det_plane[i] = clamp_to_f32(det);
-                }
-                planes.push(l1_plane);
-                planes.push(l2_plane);
-                planes.push(tr_plane);
-                planes.push(det_plane);
-            }
-
-            if config.include_local_std {
-                convolve_rows_even(&norm_sq, &mut sq_tmp, width, height, &ker.d0);
-                convolve_cols_even(&sq_tmp, &mut sq_blur, width, height, &ker.d0);
-                let mut std_plane = vec![0.0_f32; n];
-                for i in 0..n {
-                    let var = (sq_blur[i] - blur[i] * blur[i]).max(0.0);
-                    std_plane[i] = clamp_to_f32(det_sqrt(var));
-                }
-                planes.push(std_plane);
-            }
+            x0 = x1;
         }
+        y0 = y1;
     }
 
-    debug_assert_eq!(planes.len(), descriptors.len());
     Ok(FeatureStack {
         width,
         height,
@@ -1869,7 +2400,10 @@ fn collect_samples_from_list(
     width: usize,
     height: usize,
 ) -> EngineResult<Vec<(usize, u8)>> {
-    let mut out = Vec::with_capacity(samples.len());
+    // Deduplicate identical (x, y) pixel coordinates (last-write-wins, matching mask painting)
+    // before OOB bootstrap splits so overlapping brush strokes never leak the same pixel across
+    // in-bag training and out-of-bag validation folds.
+    let mut by_pix: BTreeMap<usize, (usize, u8)> = BTreeMap::new();
     for (i, s) in samples.iter().enumerate() {
         if s.class_id == 0 {
             return Err(EngineError::InvalidInput(format!(
@@ -1882,13 +2416,96 @@ fn collect_samples_from_list(
                 s.x, s.y
             )));
         }
-        out.push((s.y * width + s.x, s.class_id));
+        let pix = s.y * width + s.x;
+        by_pix
+            .entry(pix)
+            .and_modify(|entry| entry.1 = s.class_id)
+            .or_insert((i, s.class_id));
     }
-    Ok(out)
+    let mut ordered: Vec<(usize, usize, u8)> = by_pix
+        .into_iter()
+        .map(|(pix, (first_pos, cid))| (first_pos, pix, cid))
+        .collect();
+    ordered.sort_by_key(|&(first_pos, _, _)| first_pos);
+    Ok(ordered
+        .into_iter()
+        .map(|(_, pix, cid)| (pix, cid))
+        .collect())
 }
 
-fn train_on_feature_stack(
-    stack: &FeatureStack,
+fn extract_sparse_training_features(
+    channels: &[&[f64]],
+    width: usize,
+    height: usize,
+    labeled_pixels: &[(usize, u8)],
+    config: &FeatureConfig,
+    norms: &[ChannelNormalization],
+    descriptors: &[FeatureDescriptor],
+) -> Vec<Vec<f32>> {
+    let num_features = descriptors.len();
+    let num_samples = labeled_pixels.len();
+    let mut train_x: Vec<Vec<f32>> = (0..num_features)
+        .map(|_| vec![0.0_f32; num_samples])
+        .collect();
+
+    // Group labeled samples by tile so untouched tiles incur zero compute and peak memory
+    // stays O(num_samples * F) + ~6 MiB tile scratch regardless of image size.
+    type TileSampleEntries = Vec<(usize, usize, usize)>;
+    let mut by_tile: BTreeMap<(usize, usize), TileSampleEntries> = BTreeMap::new();
+    for (s_idx, &(pix_idx, _)) in labeled_pixels.iter().enumerate() {
+        let y = pix_idx / width;
+        let x = pix_idx % width;
+        let ty = y / STREAM_TILE_DIM;
+        let tx = x / STREAM_TILE_DIM;
+        by_tile.entry((ty, tx)).or_default().push((s_idx, y, x));
+    }
+
+    let kernels: Vec<(f64, GaussianKernels1D)> = config
+        .sigmas
+        .iter()
+        .map(|&s| (s, build_gaussian_kernels(s)))
+        .collect();
+    let halo = max_filter_halo(&kernels, config);
+    let mut scratch = TileFeatureScratch::new();
+    let mut tile_planes: Vec<Vec<f32>> = vec![Vec::new(); num_features];
+
+    for ((ty, tx), entries) in by_tile {
+        let y0 = ty * STREAM_TILE_DIM;
+        let y1 = (y0 + STREAM_TILE_DIM).min(height);
+        let x0 = tx * STREAM_TILE_DIM;
+        let x1 = (x0 + STREAM_TILE_DIM).min(width);
+        let core_w = x1 - x0;
+        extract_tile_features(
+            channels,
+            width,
+            height,
+            x0,
+            y0,
+            x1,
+            y1,
+            halo,
+            config,
+            norms,
+            &kernels,
+            &mut scratch,
+            &mut tile_planes,
+        );
+        for &(s_idx, gy, gx) in &entries {
+            let local_idx = (gy - y0) * core_w + (gx - x0);
+            for f in 0..num_features {
+                train_x[f][s_idx] = tile_planes[f][local_idx];
+            }
+        }
+    }
+
+    train_x
+}
+
+fn train_on_feature_matrix(
+    num_channels: usize,
+    descriptors: &[FeatureDescriptor],
+    channel_norms: &[ChannelNormalization],
+    train_x: Vec<Vec<f32>>,
     labeled_pixels: &[(usize, u8)],
     params: &PixelClassifierParams,
 ) -> EngineResult<TrainingResult> {
@@ -1938,16 +2555,7 @@ fn train_on_feature_stack(
             .collect(),
     };
 
-    let num_features = stack.num_features();
-    let mut train_x: Vec<Vec<f32>> = Vec::with_capacity(num_features);
-    for plane in &stack.planes {
-        let mut col = Vec::with_capacity(num_samples);
-        for &(pix_idx, _) in labeled_pixels {
-            col.push(plane[pix_idx]);
-        }
-        train_x.push(col);
-    }
-
+    let num_features = descriptors.len();
     let bins: Vec<QuantileFeatureBins> = train_x.iter().map(|v| build_quantile_bins(v)).collect();
 
     let default_m_try = (det_floor(det_sqrt(num_features as f64)) as usize).clamp(1, num_features);
@@ -2107,11 +2715,11 @@ fn train_on_feature_stack(
 
     let model = TrainedPixelClassifier {
         schema_version: SCHEMA_VERSION,
-        num_channels: stack.num_channels,
+        num_channels,
         class_ids: class_ids.clone(),
         feature_config: params.features.clone(),
-        feature_descriptors: stack.descriptors.clone(),
-        channel_norms: stack.channel_norms.clone(),
+        feature_descriptors: descriptors.to_vec(),
+        channel_norms: channel_norms.to_vec(),
         num_trees: params.num_trees,
         max_depth: params.max_depth,
         min_samples_leaf: params.min_samples_leaf,
@@ -2129,10 +2737,35 @@ fn train_on_feature_stack(
         confusion_matrix: confusion,
         per_class,
         feature_importances,
-        feature_descriptors: stack.descriptors.clone(),
+        feature_descriptors: descriptors.to_vec(),
     };
 
     Ok(TrainingResult { model, diagnostics })
+}
+
+fn train_on_feature_stack(
+    stack: &FeatureStack,
+    labeled_pixels: &[(usize, u8)],
+    params: &PixelClassifierParams,
+) -> EngineResult<TrainingResult> {
+    let num_features = stack.num_features();
+    let num_samples = labeled_pixels.len();
+    let mut train_x: Vec<Vec<f32>> = Vec::with_capacity(num_features);
+    for plane in &stack.planes {
+        let mut col = Vec::with_capacity(num_samples);
+        for &(pix_idx, _) in labeled_pixels {
+            col.push(plane[pix_idx]);
+        }
+        train_x.push(col);
+    }
+    train_on_feature_matrix(
+        stack.num_channels,
+        &stack.descriptors,
+        &stack.channel_norms,
+        train_x,
+        labeled_pixels,
+        params,
+    )
 }
 
 fn predict_on_feature_stack(
@@ -2194,6 +2827,181 @@ fn predict_on_feature_stack(
     }
 }
 
+/// Streaming tiled inference: never materializes a full-image `FeatureStack`, keeping peak
+/// temporary memory constant (~4–10 MiB) even on multi-megapixel multiplex slides while
+/// remaining 0-bit identical to full-stack prediction.
+fn predict_pixel_classifier_streaming(
+    model: &TrainedPixelClassifier,
+    channels: &[&[f64]],
+    width: usize,
+    height: usize,
+    effective_norms: &[ChannelNormalization],
+) -> EngineResult<PredictionResult> {
+    let n = width
+        .checked_mul(height)
+        .ok_or_else(|| EngineError::InvalidInput(format!("dimension overflow {width}x{height}")))?;
+    let num_features = model.num_features();
+    let num_classes = model.class_ids.len();
+    let prob_len = num_classes
+        .checked_mul(n)
+        .ok_or_else(|| EngineError::InvalidInput("probability buffer size overflow".into()))?;
+
+    let mut class_map = vec![0u8; n];
+    let mut probabilities = vec![0.0_f32; prob_len];
+    let mut feat_buf = vec![0.0_f32; num_features];
+    let mut prob_acc = vec![0.0_f64; num_classes];
+
+    let kernels: Vec<(f64, GaussianKernels1D)> = model
+        .feature_config
+        .sigmas
+        .iter()
+        .map(|&s| (s, build_gaussian_kernels(s)))
+        .collect();
+    let halo = max_filter_halo(&kernels, &model.feature_config);
+    let mut scratch = TileFeatureScratch::new();
+    let mut tile_planes: Vec<Vec<f32>> = vec![Vec::new(); num_features];
+
+    let mut y0 = 0usize;
+    while y0 < height {
+        let y1 = (y0 + STREAM_TILE_DIM).min(height);
+        let core_h = y1 - y0;
+        let mut x0 = 0usize;
+        while x0 < width {
+            let x1 = (x0 + STREAM_TILE_DIM).min(width);
+            let core_w = x1 - x0;
+            extract_tile_features(
+                channels,
+                width,
+                height,
+                x0,
+                y0,
+                x1,
+                y1,
+                halo,
+                &model.feature_config,
+                effective_norms,
+                &kernels,
+                &mut scratch,
+                &mut tile_planes,
+            );
+            for cy in 0..core_h {
+                let full_row = (y0 + cy) * width + x0;
+                let local_row = cy * core_w;
+                for cx in 0..core_w {
+                    let lidx = local_row + cx;
+                    for f in 0..num_features {
+                        feat_buf[f] = tile_planes[f][lidx];
+                    }
+                    prob_acc.fill(0.0);
+                    for tree in &model.trees {
+                        let leaf_probs = traverse_tree(tree, &feat_buf);
+                        for c in 0..num_classes {
+                            prob_acc[c] += f64::from(leaf_probs[c]);
+                        }
+                    }
+                    let mut sum = 0.0_f64;
+                    let mut best_c = 0usize;
+                    let mut best_p = prob_acc[0];
+                    for (c, &p) in prob_acc.iter().enumerate() {
+                        sum += p;
+                        if p > best_p {
+                            best_p = p;
+                            best_c = c;
+                        }
+                    }
+                    let pix = full_row + cx;
+                    class_map[pix] = model.class_ids[best_c];
+                    if sum > 0.0 {
+                        let inv = 1.0 / sum;
+                        for c in 0..num_classes {
+                            probabilities[c * n + pix] = (prob_acc[c] * inv) as f32;
+                        }
+                    } else {
+                        let uniform = (1.0 / (num_classes as f64)) as f32;
+                        for c in 0..num_classes {
+                            probabilities[c * n + pix] = uniform;
+                        }
+                    }
+                }
+            }
+            x0 = x1;
+        }
+        y0 = y1;
+    }
+
+    Ok(PredictionResult {
+        width,
+        height,
+        class_ids: model.class_ids.clone(),
+        class_map,
+        probabilities,
+    })
+}
+
+fn train_streaming_from_labeled(
+    channels: &[&[f64]],
+    width: usize,
+    height: usize,
+    labeled: &[(usize, u8)],
+    params: &PixelClassifierParams,
+) -> EngineResult<TrainingResult> {
+    let descriptors = describe_features(channels.len(), &params.features)?;
+    let norms = compute_channel_norms(channels);
+    let train_x = extract_sparse_training_features(
+        channels,
+        width,
+        height,
+        labeled,
+        &params.features,
+        &norms,
+        &descriptors,
+    );
+    train_on_feature_matrix(
+        channels.len(),
+        &descriptors,
+        &norms,
+        train_x,
+        labeled,
+        params,
+    )
+}
+
+fn train_and_predict_from_labeled(
+    channels: &[&[f64]],
+    width: usize,
+    height: usize,
+    labeled: &[(usize, u8)],
+    params: &PixelClassifierParams,
+) -> EngineResult<TrainAndPredictResult> {
+    let est_bytes =
+        estimate_feature_stack_peak_bytes(channels.len(), width, height, &params.features)
+            .unwrap_or(usize::MAX);
+    if est_bytes <= SINGLE_PASS_STACK_LIMIT_BYTES {
+        let stack = extract_features(channels, width, height, &params.features)?;
+        let trained = train_on_feature_stack(&stack, labeled, params)?;
+        let prediction = predict_on_feature_stack(&trained.model, &stack);
+        Ok(TrainAndPredictResult {
+            model: trained.model,
+            diagnostics: trained.diagnostics,
+            prediction,
+        })
+    } else {
+        let trained = train_streaming_from_labeled(channels, width, height, labeled, params)?;
+        let prediction = predict_pixel_classifier_streaming(
+            &trained.model,
+            channels,
+            width,
+            height,
+            &trained.model.channel_norms,
+        )?;
+        Ok(TrainAndPredictResult {
+            model: trained.model,
+            diagnostics: trained.diagnostics,
+            prediction,
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Public Training & Inference Entrypoints
 // ---------------------------------------------------------------------------
@@ -2215,8 +3023,7 @@ pub fn train_pixel_classifier_from_mask(
             "no labeled brush strokes found in mask".into(),
         ));
     }
-    let stack = extract_features(channels, width, height, &params.features)?;
-    train_on_feature_stack(&stack, &labeled, params)
+    train_streaming_from_labeled(channels, width, height, &labeled, params)
 }
 
 /// Train a deterministic Random Forest pixel classifier from explicit `(x, y, class_id)` samples.
@@ -2235,12 +3042,12 @@ pub fn train_pixel_classifier_from_samples(
             "no labeled brush samples provided".into(),
         ));
     }
-    let stack = extract_features(channels, width, height, &params.features)?;
-    train_on_feature_stack(&stack, &labeled, params)
+    train_streaming_from_labeled(channels, width, height, &labeled, params)
 }
 
 /// Single-pass feature extraction + training + full-image prediction from a brush stroke mask.
-/// Avoids computing multi-scale features twice during interactive brush-to-train sessions.
+/// Uses single-pass stacks for small interactive tiles and switches automatically to bounded-memory
+/// halo-tiled streaming for large multi-channel images.
 pub fn train_and_predict_from_mask(
     channels: &[&[f64]],
     width: usize,
@@ -2256,14 +3063,7 @@ pub fn train_and_predict_from_mask(
             "no labeled brush strokes found in mask".into(),
         ));
     }
-    let stack = extract_features(channels, width, height, &params.features)?;
-    let trained = train_on_feature_stack(&stack, &labeled, params)?;
-    let prediction = predict_on_feature_stack(&trained.model, &stack);
-    Ok(TrainAndPredictResult {
-        model: trained.model,
-        diagnostics: trained.diagnostics,
-        prediction,
-    })
+    train_and_predict_from_labeled(channels, width, height, &labeled, params)
 }
 
 /// Single-pass feature extraction + training + full-image prediction from explicit samples.
@@ -2282,17 +3082,12 @@ pub fn train_and_predict_from_samples(
             "no labeled brush samples provided".into(),
         ));
     }
-    let stack = extract_features(channels, width, height, &params.features)?;
-    let trained = train_on_feature_stack(&stack, &labeled, params)?;
-    let prediction = predict_on_feature_stack(&trained.model, &stack);
-    Ok(TrainAndPredictResult {
-        model: trained.model,
-        diagnostics: trained.diagnostics,
-        prediction,
-    })
+    train_and_predict_from_labeled(channels, width, height, &labeled, params)
 }
 
-/// Predict full-image class labels and per-class probability maps using a trained classifier.
+/// Predict full-image class labels and per-class probability maps using a trained classifier
+/// with bounded-memory tiled feature streaming and automatic brightfield exposure / bit-depth
+/// normalization alignment.
 pub fn predict_pixel_classifier(
     model: &TrainedPixelClassifier,
     channels: &[&[f64]],
@@ -2307,14 +3102,8 @@ pub fn predict_pixel_classifier(
             actual: format!("{} channel(s)", channels.len()),
         });
     }
-    let stack = extract_features_with_norms(
-        channels,
-        width,
-        height,
-        &model.feature_config,
-        &model.channel_norms,
-    )?;
-    Ok(predict_on_feature_stack(model, &stack))
+    let effective_norms = resolve_effective_channel_norms(channels, &model.channel_norms);
+    predict_pixel_classifier_streaming(model, channels, width, height, &effective_norms)
 }
 
 #[cfg(test)]

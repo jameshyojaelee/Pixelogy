@@ -276,13 +276,21 @@ pub const FORBIDDEN_RETOUCH_PATTERNS: &[&str] = &[
     "healing_brush",
     "spot_healing",
     "clone_stamp",
+    "rubber_stamp",
+    "pattern_stamp",
+    "stamp_tool",
+    "stamp_brush",
     "patch_tool",
     "content_aware_fill",
     "content_aware_move",
     "remove_tool",
     "eraser",
-    "dodge",
-    "burn",
+    "dodge_tool",
+    "burn_tool",
+    "dodge_burn",
+    "burn_dodge",
+    "dodge_brush",
+    "burn_brush",
     "local_contrast_brush",
     "inpaint",
     "genai_fill",
@@ -292,34 +300,163 @@ pub const FORBIDDEN_RETOUCH_PATTERNS: &[&str] = &[
     "smudge",
     "blur_brush",
     "band_erase",
-    "stamp",
 ];
 
+/// Split an operation identifier into lowercase alphanumeric tokens across punctuation/whitespace
+/// separators AND camelCase / PascalCase boundaries so token-bounded rules catch `CloneStamp`
+/// and `dodgeBurn` without falsely flagging `acquire.timestamp` or `mcmc.burnin`.
+fn tokenize_op_name(op_name: &str) -> Vec<String> {
+    let chars: Vec<char> = op_name.chars().collect();
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if !ch.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if !cur.is_empty() && ch.is_ascii_uppercase() {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+            if prev.is_ascii_lowercase() || prev.is_ascii_digit() || next_lower {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        }
+        cur.push(ch.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
 /// Returns `true` if `op_name` matches any prohibited pixel-retouching / GenAI synthesis op.
-/// Normalizes by stripping all non-alphanumeric ASCII characters so camelCase, dot-separated,
-/// slash-separated, or punctuation-obfuscated variants are caught.
+/// Multi-word retouching identifiers are matched after stripping non-alphanumeric separators so
+/// obfuscated variants (`healing.brush`, `genai/fill`, `Photoshop::CloneStamp`) are caught, while
+/// short ambiguous words (`stamp`, `burn`, `dodge`) are matched strictly at token boundaries so
+/// legitimate scientific names like `acquire.timestamp` or `mcmc.burnin` are never falsely flagged.
 pub fn is_forbidden_retouch_op(op_name: &str) -> bool {
     let stripped: String = op_name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    FORBIDDEN_RETOUCH_PATTERNS.iter().any(|pat| {
+    if FORBIDDEN_RETOUCH_PATTERNS.iter().any(|pat| {
         let pat_stripped: String = pat
             .chars()
             .filter(|c| c.is_ascii_alphanumeric())
             .map(|c| c.to_ascii_lowercase())
             .collect();
         stripped.contains(&pat_stripped)
-    })
+    }) {
+        return true;
+    }
+
+    let tokens = tokenize_op_name(op_name);
+    for (idx, tok) in tokens.iter().enumerate() {
+        let prev = idx
+            .checked_sub(1)
+            .and_then(|p| tokens.get(p))
+            .map(String::as_str);
+        let next = tokens.get(idx + 1).map(String::as_str);
+        match tok.as_str() {
+            "stamp" if prev != Some("time") => return true,
+            "burn" if next != Some("in") => return true,
+            "dodge" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn validate_non_empty_id(kind: &str, id: &str) -> EngineResult<()> {
+    if id.trim().is_empty() {
+        return Err(EngineError::DagFirewallViolation(format!(
+            "{kind} must not be empty or whitespace"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_display_channel_setting(
+    group_id: &str,
+    channel: usize,
+    setting: &DisplayChannelSetting,
+) -> EngineResult<()> {
+    if !setting.min.is_finite() || !setting.max.is_finite() || setting.min >= setting.max {
+        return Err(EngineError::DagFirewallViolation(format!(
+            "display group '{group_id}' channel {channel} has invalid contrast window [min={}, max={}] (require finite min < max)",
+            setting.min, setting.max
+        )));
+    }
+    if !setting.gamma.is_finite() || setting.gamma <= 0.0 {
+        return Err(EngineError::DagFirewallViolation(format!(
+            "display group '{group_id}' channel {channel} has invalid gamma {} (require finite gamma > 0)",
+            setting.gamma
+        )));
+    }
+    Ok(())
+}
+
+fn validate_display_node_params(node: &DisplayNode) -> EngineResult<()> {
+    let Some(obj) = node.params.as_object() else {
+        return Ok(());
+    };
+    let min_opt = obj.get("min");
+    let max_opt = obj.get("max");
+    if min_opt.is_some() || max_opt.is_some() {
+        let min_v = min_opt.and_then(|v| v.as_f64());
+        let max_v = max_opt.and_then(|v| v.as_f64());
+        if let Some(min_val) = min_opt {
+            if min_v.is_none_or(|x| !x.is_finite()) {
+                return Err(EngineError::DagFirewallViolation(format!(
+                    "display node '{}' has non-finite or non-numeric min parameter {min_val}",
+                    node.id.0
+                )));
+            }
+        }
+        if let Some(max_val) = max_opt {
+            if max_v.is_none_or(|x| !x.is_finite()) {
+                return Err(EngineError::DagFirewallViolation(format!(
+                    "display node '{}' has non-finite or non-numeric max parameter {max_val}",
+                    node.id.0
+                )));
+            }
+        }
+        if let (Some(lo), Some(hi)) = (min_v, max_v) {
+            if lo >= hi {
+                return Err(EngineError::DagFirewallViolation(format!(
+                    "display node '{}' has invalid contrast range [min={lo}, max={hi}] (require min < max)",
+                    node.id.0
+                )));
+            }
+        }
+    }
+    if let Some(gamma_val) = obj.get("gamma") {
+        let Some(g) = gamma_val.as_f64() else {
+            return Err(EngineError::DagFirewallViolation(format!(
+                "display node '{}' has non-numeric gamma parameter {gamma_val}",
+                node.id.0
+            )));
+        };
+        if !g.is_finite() || g <= 0.0 {
+            return Err(EngineError::DagFirewallViolation(format!(
+                "display node '{}' has invalid gamma {g} (require finite gamma > 0)",
+                node.id.0
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Validate both `QuantDag` and `DisplayDag` (plus any external untyped edges from deserialized
 /// workspaces) against the scientific integrity firewall:
 /// - Rejects any `DisplayNode -> QuantNode` edge
 /// - Rejects any forbidden pixel-retouch / GenAI op
-/// - Rejects duplicate or colliding IDs across raw/quant/display namespaces
-/// - Rejects duplicate `DisplayGroup` ids (ambiguous contrast locks)
+/// - Rejects empty/whitespace IDs and duplicate or colliding IDs across raw/quant/display namespaces
+/// - Rejects duplicate `DisplayGroup` ids and invalid contrast (`min >= max`) or `gamma <= 0`
 /// - Rejects missing references and cycles
 ///
 /// Execution orders are canonical: they depend only on node ids and edges, never on the order
@@ -332,6 +469,7 @@ pub fn validate_pipeline(
 ) -> EngineResult<PipelineValidationReport> {
     let mut raw_set: BTreeSet<&str> = BTreeSet::new();
     for r in raw_asset_ids {
+        validate_non_empty_id("raw asset id", &r.0)?;
         if !raw_set.insert(r.0.as_str()) {
             return Err(EngineError::DagFirewallViolation(format!(
                 "duplicate raw asset id '{}'",
@@ -342,6 +480,10 @@ pub fn validate_pipeline(
 
     let mut quant_set: BTreeSet<&str> = BTreeSet::new();
     for q in &quant_dag.nodes {
+        validate_non_empty_id("quant node id", &q.id.0)?;
+        if let QuantOp::Custom(ref name) = q.op {
+            validate_non_empty_id("quant custom op name", name)?;
+        }
         if is_forbidden_retouch_op(q.op.op_name()) {
             return Err(EngineError::ForbiddenOperation(format!(
                 "quant node '{}' uses prohibited operation '{}'",
@@ -388,15 +530,23 @@ pub fn validate_pipeline(
     let mut display_set: BTreeSet<&str> = BTreeSet::new();
     let mut group_set: BTreeSet<&str> = BTreeSet::new();
     for g in &display_dag.display_groups {
+        validate_non_empty_id("display group id", &g.group_id)?;
         if !group_set.insert(g.group_id.as_str()) {
             return Err(EngineError::DagFirewallViolation(format!(
                 "duplicate display group id '{}'",
                 g.group_id
             )));
         }
+        for (&ch, setting) in &g.channel_settings {
+            validate_display_channel_setting(&g.group_id, ch, setting)?;
+        }
     }
 
     for d in &display_dag.nodes {
+        validate_non_empty_id("display node id", &d.id.0)?;
+        if let DisplayOp::Custom(ref name) = d.op {
+            validate_non_empty_id("display custom op name", name)?;
+        }
         if is_forbidden_retouch_op(d.op.op_name()) {
             return Err(EngineError::ForbiddenOperation(format!(
                 "display node '{}' uses prohibited operation '{}'",
@@ -417,6 +567,7 @@ pub fn validate_pipeline(
             )));
         }
         if let Some(ref gid) = d.display_group {
+            validate_non_empty_id("display_group reference", gid)?;
             if !group_set.contains(gid.as_str()) {
                 return Err(EngineError::DagFirewallViolation(format!(
                     "display node '{}' references unknown display_group '{}'",
@@ -424,10 +575,13 @@ pub fn validate_pipeline(
                 )));
             }
         }
+        validate_display_node_params(d)?;
     }
 
     // Check untyped extra edges for Display -> Quant firewall breaches
     for edge in extra_edges {
+        validate_non_empty_id("edge source", &edge.from)?;
+        validate_non_empty_id("edge target", &edge.to)?;
         if display_set.contains(edge.from.as_str()) && quant_set.contains(edge.to.as_str()) {
             return Err(EngineError::DagFirewallViolation(format!(
                 "Display->Quant firewall violation: display node '{}' cannot feed quant node '{}'",

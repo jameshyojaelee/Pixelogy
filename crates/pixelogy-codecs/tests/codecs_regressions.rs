@@ -1,12 +1,12 @@
-//! Wave 3A codec regression tests covering D2-02 through D2-09, D2-12, and D2-13:
-//! - D2-02: Leica LIF exact unique MemoryBlockID matching & duplicate block rejection
-//! - D2-03: MIRAX MRXS failed-vs-absent tile accounting, 0-decoded error, non-U8 blit failure
-//! - D2-04 & D2-08: OME-XML bounds, duplicate (C,Z,T) rejection, out-of-range czt_to_index propagation
-//! - D2-05: Bounded regular-file reads in decode_path / MRXS companion limits / seek-based large TIFF
-//! - D2-06: TIFF chunk table field-type validation and bounded count cap before expansion
-//! - D2-07: Zeiss CZI mosaic, multi-scene, and mixed-resolution ExternalBridgeRequired
-//! - D2-09: Nikon ND2 sequence index validation and matching-Z temporal interval fallback
-//! - D2-12 & D2-13: NIfTI unknown xyzt_units unset calibration + NDPI/SVS unitless resolution guard
+//! Codec regression tests covering real-instrument parsing, bounds checking, and calibration guards:
+//! - Leica LIF exact unique MemoryBlockID matching & duplicate block rejection
+//! - MIRAX MRXS failed-vs-absent tile accounting, 0-decoded error, non-U8 blit failure
+//! - OME-XML bounds, duplicate (C,Z,T) rejection, out-of-range czt_to_index propagation
+//! - Bounded regular-file reads in decode_path / MRXS companion limits / seek-based large TIFF
+//! - TIFF chunk table field-type validation and bounded count cap before expansion
+//! - Zeiss CZI mosaic, multi-scene, and mixed-resolution ExternalBridgeRequired
+//! - Nikon ND2 sequence index validation and matching-Z temporal interval fallback
+//! - NIfTI unknown xyzt_units unset calibration + NDPI/SVS unitless resolution guard
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -89,7 +89,7 @@ fn lif_image_element(name: &str, mem_block_id: Option<&str>) -> String {
 }
 
 #[test]
-fn d2_02_lif_requires_exact_unique_memory_block_id() {
+fn lif_requires_exact_unique_memory_block_id() {
     // 1. Declared MemoryBlockID that does not exist must fail instead of falling through to another block.
     let missing_xml = format!(
         r#"<LMSDataContainerHeader Version="2"><Element Name="Root"><Children>{}{}</Children></Element></LMSDataContainerHeader>"#,
@@ -218,7 +218,7 @@ fn base_mrxs_slidedat(grid_x: u32, grid_y: u32) -> String {
 }
 
 #[test]
-fn d2_03_mrxs_tracks_failed_vs_absent_and_rejects_zero_decoded_tiles() {
+fn mrxs_tracks_failed_vs_absent_and_rejects_zero_decoded_tiles() {
     let slidedat = base_mrxs_slidedat(2, 2); // 4 grid cells total
 
     // 1. Corrupt indexed tile only -> 0 decoded tiles must return Err, never an all-white Ok image.
@@ -280,7 +280,7 @@ fn d2_03_mrxs_tracks_failed_vs_absent_and_rejects_zero_decoded_tiles() {
 }
 
 #[test]
-fn d2_04_d2_08_ome_xml_bounds_duplicate_czt_and_out_of_range_rejected() {
+fn ome_xml_bounds_duplicate_czt_and_out_of_range_rejected() {
     // 1. Oversized XML attribute (> 64 KiB) rejected.
     let huge_attr = "A".repeat(70 * 1024);
     let xml_huge_attr = format!(
@@ -349,7 +349,7 @@ fn d2_04_d2_08_ome_xml_bounds_duplicate_czt_and_out_of_range_rejected() {
 }
 
 #[test]
-fn d2_05_decode_path_bounded_reads_and_mrxs_companion_limits() {
+fn decode_path_bounded_reads_and_mrxs_companion_limits() {
     let dir = std::env::temp_dir().join(format!("pixelogy_d2_05_io_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -450,7 +450,7 @@ fn d2_05_decode_path_bounded_reads_and_mrxs_companion_limits() {
 }
 
 #[test]
-fn d2_06_tiff_chunk_table_validates_field_type_and_caps_count() {
+fn tiff_chunk_table_validates_field_type_and_caps_count() {
     // 1. StripOffsets using forbidden field type (TYPE_BYTE) must fail with MalformedHeader.
     let build_bad_strip_type =
         |strip_type: u16, strip_count: u32, height: u32, rps: u32| -> Vec<u8> {
@@ -604,7 +604,7 @@ fn build_czi_with_custom_dims(subblocks: &[(&[CziDimSpec<'_>], Vec<u8>)]) -> Vec
 }
 
 #[test]
-fn d2_07_czi_rejects_mosaic_multiscene_and_mixed_resolution() {
+fn czi_rejects_mosaic_multiscene_and_mixed_resolution() {
     // 1. Mosaic tiles (two subblocks at C=0, Z=0, T=0 with different X.start / M).
     let tile0 = [
         CziDimSpec {
@@ -836,7 +836,7 @@ fn build_nd2(chunks: &[(&str, Vec<u8>)]) -> Vec<u8> {
 }
 
 #[test]
-fn d2_09_nd2_validates_sequence_indices_and_same_z_temporal_fallback() {
+fn nd2_validates_sequence_indices_and_same_z_temporal_fallback() {
     let make_attrs = |seq_count: u32| {
         let mut a = Vec::new();
         push_clx_u32(&mut a, "uiWidth", 2);
@@ -904,7 +904,7 @@ fn d2_09_nd2_validates_sequence_indices_and_same_z_temporal_fallback() {
 }
 
 #[test]
-fn d2_12_nifti_unknown_units_leaves_calibration_unset_and_stores_raw_spacing() {
+fn nifti_unknown_units_leaves_calibration_unset_and_stores_raw_spacing() {
     // Minimal 4D NIfTI-1 (2x2x2x2 uint8) with xyzt_units = 0 (undeclared spatial & temporal units).
     let mut hdr = vec![0u8; 352];
     hdr[0..4].copy_from_slice(&348i32.to_le_bytes());
@@ -957,7 +957,7 @@ fn d2_12_nifti_unknown_units_leaves_calibration_unset_and_stores_raw_spacing() {
 }
 
 #[test]
-fn d2_13_ndpi_and_svs_omit_um_per_px_metadata_for_unitless_resolution() {
+fn ndpi_and_svs_omit_um_per_px_metadata_for_unitless_resolution() {
     let build_slide_tiff = |res_unit: u32, desc: Option<&str>, is_ndpi: bool| -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"II");

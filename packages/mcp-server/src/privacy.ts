@@ -84,7 +84,9 @@ export const IMAGE_METADATA_ALLOWLIST = new Set<string>([
   'effective_bit_depth',
   'detector_ceiling',
   'um_per_px',
+  'um_per_px_z',
   'pixel_size_um',
+  'pixel_size_z_um',
   'physical_size_x',
   'physical_size_y',
   'physical_size_z',
@@ -112,6 +114,22 @@ export const IMAGE_METADATA_ALLOWLIST = new Set<string>([
   'svs.full_res_height',
   'svs.full_res_um_per_px',
   'svs.effective_um_per_px',
+  'ndpi.compression',
+  'ndpi.ifd_count',
+  'ndpi.decoded_pyramid_level',
+  'ndpi.downsample_factor',
+  'ndpi.downsampled_fallback',
+  'ndpi.full_res_width',
+  'ndpi.full_res_height',
+  'ndpi.full_res_um_per_px',
+  'ndpi.effective_um_per_px',
+  'mrxs.decoded_pyramid_level',
+  'mrxs.downsample_factor',
+  'mrxs.downsampled_fallback',
+  'mrxs.full_res_width',
+  'mrxs.full_res_height',
+  'mrxs.full_res_um_per_px',
+  'mrxs.effective_um_per_px',
 ]);
 
 const NUMERIC_ALLOWLIST_KEYS = new Set<string>([
@@ -123,7 +141,9 @@ const NUMERIC_ALLOWLIST_KEYS = new Set<string>([
   'effective_bit_depth',
   'detector_ceiling',
   'um_per_px',
+  'um_per_px_z',
   'pixel_size_um',
+  'pixel_size_z_um',
   'physical_size_x',
   'physical_size_y',
   'physical_size_z',
@@ -138,6 +158,15 @@ const NUMERIC_ALLOWLIST_KEYS = new Set<string>([
   'svs.downsample_factor',
   'svs.full_res_width',
   'svs.full_res_height',
+  'ndpi.ifd_count',
+  'ndpi.decoded_pyramid_level',
+  'ndpi.downsample_factor',
+  'ndpi.full_res_width',
+  'ndpi.full_res_height',
+  'mrxs.decoded_pyramid_level',
+  'mrxs.downsample_factor',
+  'mrxs.full_res_width',
+  'mrxs.full_res_height',
   'svs.full_res_um_per_px',
   'svs.effective_um_per_px',
 ]);
@@ -438,7 +467,7 @@ function readDesktopRuntimePrivacyFloor(homeDir: string): PrivacyTier | undefine
     return 'airgapped_local_only';
   }
   if (lstat.isSymbolicLink() || !lstat.isFile()) {
-    // Fail CLOSED on symlinked or special desktop-runtime.json (P0-PX-2)
+    // Fail CLOSED on symlinked or special desktop-runtime.json
     return 'airgapped_local_only';
   }
   try {
@@ -482,7 +511,7 @@ export function loadEffectivePrivacyPolicy(options?: {
   if (policyLstat) {
     hasPersistedPolicy = true;
     if (policyLstat.isSymbolicLink() || !policyLstat.isFile()) {
-      // Fail CLOSED to strictest airgapped tier when privacy-policy.json is a symlink or FIFO (P0-PX-1).
+      // Fail CLOSED to strictest airgapped tier when privacy-policy.json is a symlink or FIFO.
       throw new Error(
         `SYMLINK_REFUSED: Refusing symlink or non-regular privacy-policy.json at "${policyPath}".`,
       );
@@ -750,7 +779,7 @@ export function scrubJsonValue(value: unknown, scrub: boolean): unknown {
 
 function normalizeAllowlistKey(rawKey: string): string {
   const lower = rawKey.trim().toLowerCase();
-  if (lower.startsWith('svs.')) {
+  if (lower.startsWith('svs.') || lower.startsWith('ndpi.') || lower.startsWith('mrxs.')) {
     return lower;
   }
   return rawKey
@@ -760,7 +789,7 @@ function normalizeAllowlistKey(rawKey: string): string {
 }
 
 /**
- * Strictly typed metadata allowlist scrubber for image/asset metadata (P0-PX-2).
+ * Strictly typed metadata allowlist scrubber for image/asset metadata.
  * Drops ALL keys outside `IMAGE_METADATA_ALLOWLIST` (including `aperio.*`, `image_description`,
  * `PatientName`, `Operator`, `Filename`, `User`, barcodes, and free-text tags) and validates
  * allowed technical values against strict numeric/wavelength/token types.
@@ -805,7 +834,11 @@ export function scrubImageMetadataAllowlist<T extends Record<string, unknown>>(
       }
       continue;
     }
-    if (normKey === 'svs.downsampled_fallback') {
+    if (
+      normKey === 'svs.downsampled_fallback' ||
+      normKey === 'ndpi.downsampled_fallback' ||
+      normKey === 'mrxs.downsampled_fallback'
+    ) {
       if (typeof value === 'boolean') {
         out[normKey] = value;
       } else if (value === 'true' || value === 'false') {

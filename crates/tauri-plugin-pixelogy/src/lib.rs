@@ -18,8 +18,8 @@ use crate::error::PluginError;
 use crate::privacy::{PrivacyState, PrivacyTier};
 use crate::protocol::{
     build_service_unavailable_response, fallback_internal_error_response, handle_bioimg_request,
-    is_full_plane_request, BioimgConcurrencyLimiter, BIOIMG_SCHEME,
-    MAX_CONCURRENT_BIOIMG_PLANES, MAX_CONCURRENT_BIOIMG_WORKERS,
+    is_full_plane_request, BioimgConcurrencyLimiter, BIOIMG_SCHEME, MAX_CONCURRENT_BIOIMG_PLANES,
+    MAX_CONCURRENT_BIOIMG_WORKERS,
 };
 use crate::state::{bioimg_base_url, AssetStore, FlushCachesReport, LoadedAssetResponse};
 use pixelogy_codecs::pyramid::PyramidLevelInfo;
@@ -77,10 +77,15 @@ async fn get_pyramid_levels(
 }
 
 #[tauri::command]
-async fn sniff_image_path(path: String) -> Result<SniffResult, PluginError> {
+async fn sniff_image_path(
+    store: State<'_, AssetStore>,
+    path: String,
+) -> Result<SniffResult, PluginError> {
+    let store_handle = store.inner().clone();
     let path_buf = PathBuf::from(path);
     tauri::async_runtime::spawn_blocking(move || {
-        pixelogy_codecs::sniff_path(&path_buf).map_err(PluginError::from)
+        let canon = store_handle.validate_input_path(&path_buf)?;
+        pixelogy_codecs::sniff_path(&canon).map_err(PluginError::from)
     })
     .await
     .map_err(|e| PluginError::ToolError(format!("Worker join error: {e}")))?
@@ -153,14 +158,31 @@ fn get_runtime_info(
 pub fn init<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new(PLUGIN_NAME)
         .setup(|app, _api| {
-            let store = AssetStore::new();
+            let resolver = app.path();
+            let mut app_roots = Vec::new();
+            for candidate in [
+                resolver.app_data_dir(),
+                resolver.app_cache_dir(),
+                resolver.app_local_data_dir(),
+                resolver.app_config_dir(),
+                resolver.temp_dir(),
+                resolver.document_dir(),
+                resolver.download_dir(),
+                resolver.desktop_dir(),
+                resolver.picture_dir(),
+                resolver.home_dir(),
+            ] {
+                if let Ok(dir) = candidate {
+                    app_roots.push(dir);
+                }
+            }
+            let store = AssetStore::new().with_allowed_roots(app_roots);
             let limiter = BioimgConcurrencyLimiter::new(
                 MAX_CONCURRENT_BIOIMG_WORKERS,
                 MAX_CONCURRENT_BIOIMG_PLANES,
                 protocol::MAX_QUEUED_BIOIMG_REQUESTS,
             );
-            let data_dir = app
-                .path()
+            let data_dir = resolver
                 .app_data_dir()
                 .ok()
                 .map(|dir| dir.join(PLUGIN_NAME));
@@ -365,6 +387,71 @@ mod tests {
         let reloaded = PrivacyState::new(PrivacyTier::OpenLocalDefault)
             .with_optional_dir(Some(dir.path().to_path_buf()));
         assert_eq!(reloaded.get().unwrap(), PrivacyTier::AirgappedLocalOnly);
+        // WebView IPC MUST NOT be able to downgrade a persisted AirgappedLocalOnly policy!
+        assert!(matches!(
+            reloaded.set(PrivacyTier::OpenLocalDefault),
+            Err(PluginError::PrivacyBlocked(_))
+        ));
+        assert!(matches!(
+            reloaded.set(PrivacyTier::MetricsOnlyRedaction),
+            Err(PluginError::PrivacyBlocked(_))
+        ));
+        assert_eq!(reloaded.get().unwrap(), PrivacyTier::AirgappedLocalOnly);
+        assert!(matches!(
+            state.set(PrivacyTier::OpenLocalDefault),
+            Err(PluginError::PrivacyBlocked(_))
+        ));
+    }
+
+    #[test]
+    fn path_validation_blocks_symlinks_traversal_and_outside_sandbox_paths() {
+        let sandbox = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let store = AssetStore::new();
+        store
+            .set_allowed_roots(vec![sandbox.path().to_path_buf()])
+            .unwrap();
+
+        let pixels = vec![100u16; 16 * 16];
+        let tiff_bytes =
+            pixelogy_codecs::encode_tiff_u16(16, 16, 1, &pixels, Some("sandbox test")).unwrap();
+        let ok_file = sandbox.path().join("valid.tif");
+        std::fs::write(&ok_file, &tiff_bytes).unwrap();
+        assert!(store.load_path(&ok_file).is_ok());
+
+        // Traversal '..' rejected
+        let trav = sandbox.path().join("sub").join("..").join("valid.tif");
+        assert!(matches!(
+            store.validate_input_path(&trav),
+            Err(PluginError::BadRequest(_))
+        ));
+
+        // Outside-sandbox regular file rejected
+        let out_file = outside.path().join("outside.tif");
+        std::fs::write(&out_file, &tiff_bytes).unwrap();
+        assert!(matches!(
+            store.validate_input_path(&out_file),
+            Err(PluginError::PrivacyBlocked(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            // Symlink inside sandbox pointing outside rejected
+            let sym_leaf = sandbox.path().join("escape_link.tif");
+            std::os::unix::fs::symlink(&out_file, &sym_leaf).unwrap();
+            assert!(matches!(
+                store.validate_input_path(&sym_leaf),
+                Err(PluginError::BadRequest(_))
+            ));
+
+            // Symlinked directory inside sandbox rejected
+            let sym_dir = sandbox.path().join("escape_dir");
+            std::os::unix::fs::symlink(outside.path(), &sym_dir).unwrap();
+            assert!(matches!(
+                store.validate_input_path(&sym_dir.join("outside.tif")),
+                Err(PluginError::BadRequest(_))
+            ));
+        }
     }
 
     #[tokio::test]

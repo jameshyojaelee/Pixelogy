@@ -43,7 +43,9 @@ describe('Wave V2-4 Track 4C — Preclinical 3D (RUO) & Biophysics (FLIM/SMLM) W
     const fStop = 2.0;
     const efficiency = 0.4;
     const darkOffset = 50.0;
-    const omegaLens = Math.PI / (4 * fStop * fStop);
+    const sensorWidthCm = 12.8;
+    const mag = sensorWidthCm / fovCm;
+    const omegaLens = mag * mag * (Math.PI / (4 * fStop * fStop));
 
     const rawCounts = new Float64Array(w * h);
     let circlePx = 0;

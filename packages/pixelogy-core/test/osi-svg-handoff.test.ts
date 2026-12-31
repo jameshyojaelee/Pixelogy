@@ -19,9 +19,9 @@ import {
 } from '../src/index.js';
 import { FigureSceneIRSchema } from '@pixelogy/data';
 
-describe('Loop 9 spec-locked osi.panel.svg/1 & osi-handoff-v2 exporter', () => {
+describe('spec-locked osi.panel.svg/1 & osi-handoff-v2 exporter', () => {
   it('matches exact osi-core::sanitize_svg golden cleanSha256 byte-for-byte and preserves interleaved text/tspan & apostrophes', () => {
-    // Exact golden test vector from osi-core::sanitize_svg (loop_05_rev-studios.md [Repro 12])
+    // Exact golden test vector from osi-core::sanitize_svg
     const rawSvg =
       '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">\n  <rect x="0" y="0" width="50" height="50" fill="#0072B2"/>\n</svg>';
     const res = sanitizeOsiSvg(rawSvg);
@@ -197,8 +197,8 @@ describe('Loop 9 spec-locked osi.panel.svg/1 & osi-handoff-v2 exporter', () => {
     expect(svg).toContain('LOW_BAND_SNR');
     expect(svg).toContain('BG_CLIP');
 
-    const handoffId = generateOsiUuidV4('seed-loop9');
-    const artifactId = generateOsiUuidV7(1_766_675_000_000, 'seed-loop9');
+    const handoffId = generateOsiUuidV4('seed-osi-svg');
+    const artifactId = generateOsiUuidV7(1_766_675_000_000, 'seed-osi-svg');
     const bundle = buildOsiPanelSvgHandoffBundle({
       svg,
       label: 'pAKT / GAPDH /Users/alice/secret_blot.tif',
@@ -449,7 +449,7 @@ describe('Loop 9 spec-locked osi.panel.svg/1 & osi-handoff-v2 exporter', () => {
     ).toThrow(OsiHandoffError);
   });
 
-  it('Loop 11 P0-PX-11-5: matches Rust osi-core::svg_firewall::sanitize_svg across all 5 divergent cases (cleanSha256 parity)', () => {
+  it('matches Rust osi-core::svg_firewall::sanitize_svg across all 5 divergent cases (cleanSha256 parity)', () => {
     // 1. spoofed_svg_prefix: xmlns:svg bound to foreign URI must strip <svg:rect> (matches osi-core cleanSha256)
     const spoofed =
       '<svg xmlns="http://www.w3.org/2000/svg" xmlns:svg="http://example.com/not-svg"><svg:rect x="0" y="0" width="10" height="10"/></svg>';
@@ -534,7 +534,7 @@ describe('Loop 9 spec-locked osi.panel.svg/1 & osi-handoff-v2 exporter', () => {
     );
   });
 
-  it('Loop 11 P0-PX-11-2 & P1-PX-11-6 & P2-PX-11-7: refuses effectiveDpi fallback, honors external_below, and preserves float32 OD scaling', () => {
+  it('refuses effectiveDpi fallback, honors external_below, and preserves float32 OD scaling', () => {
     // 1. renderFigureSceneVectorSvg must NEVER infer FOV pixels from effectiveDpi=300
     const sceneNoCrop = FigureSceneIRSchema.parse({
       schemaVersion: 'figure-scene-ir-v1',

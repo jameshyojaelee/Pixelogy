@@ -21,9 +21,138 @@ import {
 } from 'lucide-react'
 import type { Session } from '../studio'
 import { openSource } from '../lib/data'
-import { clamp, download } from '../lib/model'
+import { clamp, download, modes, type Dataset } from '../lib/model'
 import { activePlaneF64, seededRng } from '../lib/v2-assays'
 import { DemoInputBadge, MetricGrid } from './V2AssayChrome'
+
+/** Minimum downsampling ceiling (>= 1024 px on long axis) for manuscript duplication tile scans. */
+export const MANUSCRIPT_DUPLICATION_MAX_DIM = 1024
+const MAX_FULL_RES_SPLICE_PIXELS = 25_000_000
+
+/**
+ * Extract full-resolution Rec.709 luminance (`0.2126 R + 0.7152 G + 0.0722 B`) for RGB / brightfield
+ * panels, or full-resolution active channel intensities for single-channel / fluorescence panels.
+ */
+export function extractPanelLuminanceF64(d: Dataset, z: number, ch: number): Float64Array {
+  const slice = d.planes[clamp(z, 0, Math.max(0, d.planes.length - 1))] ?? d.planes[0]!
+  if ((d.rgb || d.mode === modes[3]) && slice.length >= 3) {
+    const r = slice[0]!
+    const g = slice[1]!
+    const b = slice[2]!
+    const n = d.width * d.height
+    const out = new Float64Array(n)
+    for (let i = 0; i < n; i++) {
+      out[i] = 0.2126 * r[i]! + 0.7152 * g[i]! + 0.0722 * b[i]!
+    }
+    return out
+  }
+  return activePlaneF64(d, z, ch)
+}
+
+/**
+ * Downsample a 2D `Float64Array` image with an exact fractional area-averaging box filter
+ * whenever `max(srcW, srcH) > maxDim`. Never decimates panels already `<= maxDim`.
+ */
+export function downsampleBoxFilter2dF64(
+  src: Float64Array,
+  srcW: number,
+  srcH: number,
+  maxDim = MANUSCRIPT_DUPLICATION_MAX_DIM,
+): {
+  pixels: Float64Array
+  width: number
+  height: number
+  scaleX: number
+  scaleY: number
+  downsampled: boolean
+} {
+  const longAxis = Math.max(srcW, srcH)
+  if (longAxis <= maxDim || maxDim <= 0) {
+    return {
+      pixels: src,
+      width: srcW,
+      height: srcH,
+      scaleX: 1,
+      scaleY: 1,
+      downsampled: false,
+    }
+  }
+  const scale = maxDim / longAxis
+  const dstW = Math.max(32, Math.round(srcW * scale))
+  const dstH = Math.max(32, Math.round(srcH * scale))
+  if (dstW >= srcW && dstH >= srcH) {
+    return {
+      pixels: src,
+      width: srcW,
+      height: srcH,
+      scaleX: 1,
+      scaleY: 1,
+      downsampled: false,
+    }
+  }
+  const scaleX = srcW / dstW
+  const scaleY = srcH / dstH
+  const dst = new Float64Array(dstW * dstH)
+
+  for (let dy = 0; dy < dstH; dy++) {
+    const y0 = dy * scaleY
+    const y1 = Math.min(srcH, (dy + 1) * scaleY)
+    const syStart = Math.floor(y0)
+    const syEnd = Math.min(srcH - 1, Math.max(syStart, Math.ceil(y1) - 1))
+    for (let dx = 0; dx < dstW; dx++) {
+      const x0 = dx * scaleX
+      const x1 = Math.min(srcW, (dx + 1) * scaleX)
+      const sxStart = Math.floor(x0)
+      const sxEnd = Math.min(srcW - 1, Math.max(sxStart, Math.ceil(x1) - 1))
+
+      let sum = 0
+      let weightSum = 0
+      for (let sy = syStart; sy <= syEnd; sy++) {
+        const wy = Math.min(y1, sy + 1) - Math.max(y0, sy)
+        if (wy <= 0) continue
+        const rowOff = sy * srcW
+        for (let sx = sxStart; sx <= sxEnd; sx++) {
+          const wx = Math.min(x1, sx + 1) - Math.max(x0, sx)
+          if (wx <= 0) continue
+          const w = wx * wy
+          sum += src[rowOff + sx]! * w
+          weightSum += w
+        }
+      }
+      dst[dy * dstW + dx] = weightSum > 0 ? sum / weightSum : 0
+    }
+  }
+
+  return {
+    pixels: dst,
+    width: dstW,
+    height: dstH,
+    scaleX,
+    scaleY,
+    downsampled: true,
+  }
+}
+
+/** Scale a bounding box from box-filtered scan coordinates back to native full-resolution coordinates. */
+export function scaleBBoxToNative(
+  bbox: BBox2D,
+  scaleX: number,
+  scaleY: number,
+  nativeW: number,
+  nativeH: number,
+): BBox2D {
+  if (scaleX === 1 && scaleY === 1) return bbox
+  const x = clamp(Math.round(bbox.x * scaleX), 0, Math.max(0, nativeW - 1))
+  const y = clamp(Math.round(bbox.y * scaleY), 0, Math.max(0, nativeH - 1))
+  const x2 = clamp(Math.round((bbox.x + bbox.width) * scaleX), x + 1, Math.max(x + 1, nativeW))
+  const y2 = clamp(Math.round((bbox.y + bbox.height) * scaleY), y + 1, Math.max(y + 1, nativeH))
+  return {
+    x,
+    y,
+    width: Math.max(1, x2 - x),
+    height: Math.max(1, y2 - y),
+  }
+}
 
 interface QueuedPanel {
   panel_id: string
@@ -202,22 +331,9 @@ export function ManuscriptScannerPanel({ v }: { v: Session }) {
   const [error, setError] = useState('')
 
   function addActiveCanvasPanel() {
-    const raw = activePlaneF64(d, s.z, ch)
-    // Downsample very large images cleanly to <= 256px for snappy browser WASM tile scanning
-    const scale = Math.min(1, 256 / Math.max(d.width, d.height))
-    const w = Math.max(32, Math.round(d.width * scale))
-    const h = Math.max(32, Math.round(d.height * scale))
-    let pixels = raw
-    if (w !== d.width || h !== d.height) {
-      pixels = new Float64Array(w * h)
-      for (let y = 0; y < h; y++) {
-        const sy = Math.min(d.height - 1, Math.floor((y * d.height) / h))
-        for (let x = 0; x < w; x++) {
-          const sx = Math.min(d.width - 1, Math.floor((x * d.width) / w))
-          pixels[y * w + x] = raw[sy * d.width + sx]!
-        }
-      }
-    }
+    const pixels = extractPanelLuminanceF64(d, s.z, ch)
+    const w = d.width
+    const h = d.height
     const baseName = d.name.replace(/\.[^.]+$/, '')
     const id = `${baseName}_P${panels.length + 1}`
     setPanels((prev) => [
@@ -235,26 +351,12 @@ export function ManuscriptScannerPanel({ v }: { v: Session }) {
       const added: QueuedPanel[] = []
       for (const file of files) {
         const ds = await openSource(file)
-        const raw = activePlaneF64(ds, 0, 0)
-        const scale = Math.min(1, 256 / Math.max(ds.width, ds.height))
-        const w = Math.max(32, Math.round(ds.width * scale))
-        const h = Math.max(32, Math.round(ds.height * scale))
-        let pixels = raw
-        if (w !== ds.width || h !== ds.height) {
-          pixels = new Float64Array(w * h)
-          for (let y = 0; y < h; y++) {
-            const sy = Math.min(ds.height - 1, Math.floor((y * ds.height) / h))
-            for (let x = 0; x < w; x++) {
-              const sx = Math.min(ds.width - 1, Math.floor((x * ds.width) / w))
-              pixels[y * w + x] = raw[sy * ds.width + sx]!
-            }
-          }
-        }
+        const pixels = extractPanelLuminanceF64(ds, 0, 0)
         added.push({
           panel_id: file.name,
           folder_group: 'Uploaded',
-          width: w,
-          height: h,
+          width: ds.width,
+          height: ds.height,
           pixels,
         })
       }
@@ -275,42 +377,118 @@ export function ManuscriptScannerPanel({ v }: { v: Session }) {
     setError('')
     setBusy(true)
     try {
-      const rep = await scanManuscriptPanelsWasm(
-        targetPanels.map((p) => ({
+      const scaleByPanel = new Map<
+        string,
+        { scaleX: number; scaleY: number; nativeW: number; nativeH: number }
+      >()
+      const scanInputs = targetPanels.map((p) => {
+        const ds = downsampleBoxFilter2dF64(
+          p.pixels,
+          p.width,
+          p.height,
+          MANUSCRIPT_DUPLICATION_MAX_DIM,
+        )
+        scaleByPanel.set(p.panel_id, {
+          scaleX: ds.scaleX,
+          scaleY: ds.scaleY,
+          nativeW: p.width,
+          nativeH: p.height,
+        })
+        return {
           panel_id: p.panel_id,
           folder_group: p.folder_group,
-          width: p.width,
-          height: p.height,
-          pixels: p.pixels,
-          check_splice_seams: true,
-        })),
-        {
-          tile_sizes: [32, 48],
-          min_ncc: 0.9,
-          detect_intra_panel: true,
-          detect_splice_seams: true,
-        },
-      )
-      // Also run dedicated single-panel blot-splice seam audit on any panel not already flagged
-      const directSeams: SpliceSeamFinding[] = []
+          width: ds.width,
+          height: ds.height,
+          pixels: ds.pixels,
+          // Blot splice seams are audited separately on full-resolution Rec.709 luminance below.
+          check_splice_seams: false,
+        }
+      })
+
+      // Pass NO JS overrides so hardened Rust `ManuscriptScanParams::default()`
+      // (`tile_sizes: [24, 32, 48]`, `min_ncc: 0.92`) governs duplication matching.
+      const rawRep = await scanManuscriptPanelsWasm(scanInputs)
+
+      const scaledMatches: ManuscriptMatch[] = rawRep.matches.map((m) => {
+        const srcScale = scaleByPanel.get(m.source_panel_id)
+        const dstScale = scaleByPanel.get(m.target_panel_id)
+        return {
+          ...m,
+          source_bbox: srcScale
+            ? scaleBBoxToNative(
+                m.source_bbox,
+                srcScale.scaleX,
+                srcScale.scaleY,
+                srcScale.nativeW,
+                srcScale.nativeH,
+              )
+            : m.source_bbox,
+          target_bbox: dstScale
+            ? scaleBBoxToNative(
+                m.target_bbox,
+                dstScale.scaleX,
+                dstScale.scaleY,
+                dstScale.nativeW,
+                dstScale.nativeH,
+              )
+            : m.target_bbox,
+        }
+      })
+
+      // Run blot-splice seam detection on full-resolution Rec.709 luminance for every panel.
+      const fullResSeams: SpliceSeamFinding[] = []
       for (const p of targetPanels) {
-        const seams = await detectBlotSpliceSeamsWasm(p.pixels, p.width, p.height, p.panel_id)
+        let seamInput = p.pixels
+        let seamW = p.width
+        let seamH = p.height
+        let seamScaleX = 1
+        let seamScaleY = 1
+        if (p.width * p.height > MAX_FULL_RES_SPLICE_PIXELS) {
+          const capDim = Math.floor(
+            Math.max(p.width, p.height) *
+              Math.sqrt(MAX_FULL_RES_SPLICE_PIXELS / (p.width * p.height)),
+          )
+          const capped = downsampleBoxFilter2dF64(p.pixels, p.width, p.height, capDim)
+          seamInput = capped.pixels
+          seamW = capped.width
+          seamH = capped.height
+          seamScaleX = capped.scaleX
+          seamScaleY = capped.scaleY
+        }
+        const seams = await detectBlotSpliceSeamsWasm(seamInput, seamW, seamH, p.panel_id)
         for (const sm of seams) {
-          const exists = rep.splice_seams.some(
+          const scaledCoord =
+            sm.orientation === 'vertical'
+              ? clamp(Math.round(sm.coordinate * seamScaleX), 0, Math.max(0, p.width - 1))
+              : clamp(Math.round(sm.coordinate * seamScaleY), 0, Math.max(0, p.height - 1))
+          const exists = fullResSeams.some(
             (e) =>
               e.panel_id === sm.panel_id &&
               e.orientation === sm.orientation &&
-              Math.abs(e.coordinate - sm.coordinate) <= 3,
+              Math.abs(e.coordinate - scaledCoord) <= 3,
           )
-          if (!exists) directSeams.push(sm)
+          if (!exists) {
+            fullResSeams.push({ ...sm, coordinate: scaledCoord })
+          }
         }
       }
+
+      const rep: ManuscriptScanReport = {
+        ...rawRep,
+        matches: scaledMatches,
+        splice_seams: fullResSeams,
+        summary: {
+          ...rawRep.summary,
+          total_splice_seams: fullResSeams.length,
+          clean: scaledMatches.length === 0 && fullResSeams.length === 0,
+        },
+      }
       setReport(rep)
-      setExtraSeams(directSeams)
-      const totalFlags = rep.matches.length + rep.splice_seams.length + directSeams.length
+      setExtraSeams([])
+      const totalFlags = rep.matches.length + fullResSeams.length
       u.notify(
         totalFlags > 0
-          ? `Integrity scan flagged ${rep.matches.length} duplication(s) & ${rep.splice_seams.length + directSeams.length} splice seam(s)`
+          ? `Integrity scan flagged ${rep.matches.length} duplication(s) & ${fullResSeams.length} splice seam(s)`
           : 'Integrity scan clean · 0 duplications or splice seams detected',
       )
     } catch (err) {

@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{EngineError, EngineResult};
 use crate::math::{
     det_atan2, det_floor, det_hypot, det_sqrt, deterministic_rng, deterministic_shuffle, fft_2d,
-    mean_std_f64, median_f64, percentile_f64, trimmed_mean_f64, NeumaierSum, PI,
+    mean_std_f64, median_f64, next_f64_unit, percentile_f64, trimmed_mean_f64, NeumaierSum, PI,
+    SQRT_2,
 };
 
 // ---------------------------------------------------------------------------
@@ -112,14 +113,19 @@ pub(crate) fn convex_hull_area_px(points: &[(usize, usize)]) -> f64 {
     if points.is_empty() {
         return 0.0;
     }
-    if points.len() <= 2 {
-        return points.len() as f64;
+    if points.len() == 1 {
+        return 1.0;
     }
     let mut pts: Vec<(i64, i64)> = points.iter().map(|&(x, y)| (x as i64, y as i64)).collect();
     pts.sort_unstable();
     pts.dedup();
-    if pts.len() < 3 {
+    if pts.len() == 1 {
         return points.len() as f64;
+    }
+    if pts.len() == 2 {
+        let dx = (pts[1].0 - pts[0].0).unsigned_abs();
+        let dy = (pts[1].1 - pts[0].1).unsigned_abs();
+        return ((gcd_u64(dx, dy) + 1) as f64).max(points.len() as f64);
     }
 
     let cross = |o: (i64, i64), a: (i64, i64), b: (i64, i64)| -> i64 {
@@ -212,13 +218,34 @@ pub fn extract_cell_table(
         }
     }
 
+    // 8-direction 2D Cauchy–Crofton boundary crossing directions:
+    // 2 axial (step 1), 2 diagonal (step sqrt(2)), and 4 knight moves (step sqrt(5)),
+    // weighted by exact angular Voronoi sectors d_theta_k / (2 * |v_k|) summing to pi.
+    const CROFTON_DIRS_2D: [(isize, isize, usize); 8] = [
+        (1, 0, 0),
+        (0, 1, 0),
+        (1, 1, 1),
+        (1, -1, 1),
+        (2, 1, 2),
+        (1, 2, 2),
+        (-1, 2, 2),
+        (-2, 1, 2),
+    ];
+    let atan_half = det_atan2(1.0, 2.0); // arctan(1/2)
+    let w_axial = 0.5 * atan_half; // d_theta = atan(1/2), |v| = 1
+    let w_diag = 0.5 * (0.25 * PI - atan_half) / SQRT_2; // d_theta = pi/4 - atan(1/2), |v| = sqrt(2)
+    let w_knight = 0.5 * (0.125 * PI) / det_sqrt(5.0); // d_theta = pi/8, |v| = sqrt(5)
+    let crofton_weights = [w_axial, w_diag, w_knight];
+
     // Collect pixels per cell_id for whole_cell, nucleus, cytoplasm, and membrane rim (1 px boundary)
     let mut cell_pixels: BTreeMap<u32, Vec<(usize, usize)>> = BTreeMap::new();
     let mut nuc_pixels: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     let mut cyto_pixels: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     let mut mem_pixels: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    let mut perimeter_edges: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut crofton_crossings: BTreeMap<u32, [u64; 3]> = BTreeMap::new();
 
+    let wi = width as isize;
+    let hi = height as isize;
     for y in 0..height {
         for x in 0..width {
             let idx = y * width + x;
@@ -239,8 +266,30 @@ pub fn extract_cell_table(
                     exposed_sides += 1;
                 }
                 if exposed_sides > 0 {
-                    *perimeter_edges.entry(cid).or_insert(0) += exposed_sides;
                     mem_pixels.entry(cid).or_default().push(idx);
+                }
+                let counts = crofton_crossings.entry(cid).or_insert([0u64; 3]);
+                for &(dx, dy, kind) in &CROFTON_DIRS_2D {
+                    let nx1 = (x as isize) + dx;
+                    let ny1 = (y as isize) + dy;
+                    if nx1 < 0
+                        || ny1 < 0
+                        || nx1 >= wi
+                        || ny1 >= hi
+                        || cell_labels[(ny1 as usize) * width + (nx1 as usize)] != cid
+                    {
+                        counts[kind] += 1;
+                    }
+                    let nx2 = (x as isize) - dx;
+                    let ny2 = (y as isize) - dy;
+                    if nx2 < 0
+                        || ny2 < 0
+                        || nx2 >= wi
+                        || ny2 >= hi
+                        || cell_labels[(ny2 as usize) * width + (nx2 as usize)] != cid
+                    {
+                        counts[kind] += 1;
+                    }
                 }
                 if nuc_labels[idx] == cid {
                     nuc_pixels.entry(cid).or_default().push(idx);
@@ -296,9 +345,13 @@ pub fn extract_cell_table(
         };
         let orientation_rad = 0.5 * det_atan2(2.0 * m11, m20 - m02);
 
-        // Crofton-adjusted perimeter approximation (matches grid-bias correction pi/4 vs 1.0)
-        let raw_grid_perim = *perimeter_edges.get(&cid).unwrap_or(&4) as f64;
-        let perimeter_px = (raw_grid_perim * (PI / 4.0)).max(det_sqrt(4.0 * PI * area_f));
+        // Unbiased 8-direction 2D Cauchy–Crofton perimeter without clamping up to circle perimeter
+        // (squares yield circularity ~ pi/4 = 0.785..0.815, 2:1 rectangles ~ 0.71, circles ~ 1.0).
+        let cc = crofton_crossings.get(&cid).copied().unwrap_or([4, 4, 8]);
+        let perimeter_px = ((cc[0] as f64) * crofton_weights[0]
+            + (cc[1] as f64) * crofton_weights[1]
+            + (cc[2] as f64) * crofton_weights[2])
+            .max(1e-9);
         let perimeter_um = perimeter_px * pixel_size_um;
         let equiv_diameter_um = 2.0 * det_sqrt(area_um2 / PI);
 
@@ -436,6 +489,152 @@ pub struct ProximityEdge {
     pub distance_um: f64,
 }
 
+/// Deterministic 2D CSR uniform grid spatial index for `O(N)` proximity queries with exact
+/// tie-breaking parity against brute-force pairwise evaluation.
+struct UniformGrid2d {
+    min_x: f64,
+    min_y: f64,
+    inv_cell: f64,
+    cell_size: f64,
+    gw: usize,
+    gh: usize,
+    offsets: Vec<usize>,
+    entries: Vec<usize>,
+}
+
+impl UniformGrid2d {
+    fn build(points: &[SpatialPoint], target_cell_size: Option<f64>) -> Option<Self> {
+        if points.is_empty() {
+            return None;
+        }
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for p in points {
+            if !p.x_um.is_finite() || !p.y_um.is_finite() {
+                return None;
+            }
+            if p.x_um < min_x {
+                min_x = p.x_um;
+            }
+            if p.x_um > max_x {
+                max_x = p.x_um;
+            }
+            if p.y_um < min_y {
+                min_y = p.y_um;
+            }
+            if p.y_um > max_y {
+                max_y = p.y_um;
+            }
+        }
+        let span_x = (max_x - min_x).max(0.0);
+        let span_y = (max_y - min_y).max(0.0);
+        let max_span = span_x.max(span_y);
+        if max_span <= 1e-12 {
+            return Some(Self {
+                min_x,
+                min_y,
+                inv_cell: 0.0,
+                cell_size: 1.0,
+                gw: 1,
+                gh: 1,
+                offsets: vec![0, points.len()],
+                entries: (0..points.len()).collect(),
+            });
+        }
+
+        let target_dim = det_sqrt(points.len() as f64).clamp(4.0, 256.0);
+        let default_cs = (max_span / target_dim).max(1e-9);
+        let mut cell_size = match target_cell_size {
+            Some(cs) if cs.is_finite() && cs > 0.0 => cs.max(max_span / 256.0),
+            _ => default_cs,
+        };
+        if !cell_size.is_finite() || cell_size <= 1e-12 {
+            cell_size = default_cs;
+        }
+        let inv_cell = 1.0 / cell_size;
+        let gw = ((det_floor(span_x * inv_cell) as usize) + 1).clamp(1, 257);
+        let gh = ((det_floor(span_y * inv_cell) as usize) + 1).clamp(1, 257);
+        let num_cells = gw * gh;
+
+        let mut counts = vec![0usize; num_cells];
+        for p in points {
+            let cx = ((det_floor((p.x_um - min_x) * inv_cell) as isize).clamp(0, (gw - 1) as isize))
+                as usize;
+            let cy = ((det_floor((p.y_um - min_y) * inv_cell) as isize).clamp(0, (gh - 1) as isize))
+                as usize;
+            counts[cy * gw + cx] += 1;
+        }
+        let mut offsets = vec![0usize; num_cells + 1];
+        for c in 0..num_cells {
+            offsets[c + 1] = offsets[c] + counts[c];
+        }
+        let mut write_pos = offsets[..num_cells].to_vec();
+        let mut entries = vec![0usize; points.len()];
+        for (idx, p) in points.iter().enumerate() {
+            let cx = ((det_floor((p.x_um - min_x) * inv_cell) as isize).clamp(0, (gw - 1) as isize))
+                as usize;
+            let cy = ((det_floor((p.y_um - min_y) * inv_cell) as isize).clamp(0, (gh - 1) as isize))
+                as usize;
+            let cid = cy * gw + cx;
+            entries[write_pos[cid]] = idx;
+            write_pos[cid] += 1;
+        }
+
+        Some(Self {
+            min_x,
+            min_y,
+            inv_cell,
+            cell_size,
+            gw,
+            gh,
+            offsets,
+            entries,
+        })
+    }
+
+    #[inline]
+    fn cell_coords(&self, x: f64, y: f64) -> (isize, isize) {
+        if self.gw == 1 && self.gh == 1 {
+            return (0, 0);
+        }
+        let cx =
+            (det_floor((x - self.min_x) * self.inv_cell) as isize).clamp(0, (self.gw - 1) as isize);
+        let cy =
+            (det_floor((y - self.min_y) * self.inv_cell) as isize).clamp(0, (self.gh - 1) as isize);
+        (cx, cy)
+    }
+
+    #[inline]
+    fn cell_slice(&self, cx: usize, cy: usize) -> &[usize] {
+        let cid = cy * self.gw + cx;
+        &self.entries[self.offsets[cid]..self.offsets[cid + 1]]
+    }
+
+    /// Exact lower bound on Euclidean distance from `(x, y)` inside cell `(gx, gy)` (or clamped)
+    /// to any point residing inside Chebyshev shell `shell >= 1`.
+    #[inline]
+    fn shell_lower_bound(&self, x: f64, y: f64, gx: isize, gy: isize, shell: isize) -> f64 {
+        if shell <= 0 {
+            return 0.0;
+        }
+        let x_lo = self.min_x + ((gx - shell + 1) as f64) * self.cell_size;
+        let x_hi = self.min_x + ((gx + shell) as f64) * self.cell_size;
+        let y_lo = self.min_y + ((gy - shell + 1) as f64) * self.cell_size;
+        let y_hi = self.min_y + ((gy + shell) as f64) * self.cell_size;
+        let dx = (x - x_lo).max(0.0).min((x_hi - x).max(0.0));
+        let dy = (y - y_lo).max(0.0).min((y_hi - y).max(0.0));
+        // If `(x, y)` is outside `[x_lo, x_hi] x [y_lo, y_hi]`, distance to shell is 0; otherwise
+        // any point outside the inner box `[gx-shell+1 .. gx+shell-1]` is at least `min(dx, dy)` away.
+        if x >= x_lo && x <= x_hi && y >= y_lo && y <= y_hi {
+            dx.min(dy)
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Build a deterministic directed k-Nearest-Neighbor proximity graph in physical `um` units
 /// (optionally pruning edges longer than `max_distance_um`).
 pub fn build_knn_graph(
@@ -447,9 +646,76 @@ pub fn build_knn_graph(
     if n < 2 || k == 0 {
         return Vec::new();
     }
-    let mut edges = Vec::with_capacity(n * k.min(n - 1));
-    let mut dists: Vec<(f64, u32)> = Vec::with_capacity(n);
+    if let Some(max_d) = max_distance_um {
+        if max_d < 0.0 {
+            return Vec::new();
+        }
+    }
 
+    let k_eff = k.min(n - 1);
+    let mut edges = Vec::with_capacity(n * k_eff);
+
+    if n > 64 {
+        if let Some(grid) = UniformGrid2d::build(points, max_distance_um) {
+            let max_shell = (grid.gw.max(grid.gh) as isize).max(1);
+            let mut cands: Vec<(f64, u32)> = Vec::with_capacity((k_eff + 8) * 4);
+
+            for (i, pi) in points.iter().enumerate() {
+                cands.clear();
+                let (gx, gy) = grid.cell_coords(pi.x_um, pi.y_um);
+                let mut cutoff = max_distance_um.unwrap_or(f64::INFINITY);
+
+                for shell in 0..=max_shell {
+                    if shell >= 1
+                        && grid.shell_lower_bound(pi.x_um, pi.y_um, gx, gy, shell) > cutoff
+                    {
+                        break;
+                    }
+                    let y0 = (gy - shell).max(0);
+                    let y1 = (gy + shell).min((grid.gh - 1) as isize);
+                    let x0 = (gx - shell).max(0);
+                    let x1 = (gx + shell).min((grid.gw - 1) as isize);
+                    for cy in y0..=y1 {
+                        let on_y_ring = cy == gy - shell || cy == gy + shell;
+                        for cx in x0..=x1 {
+                            if shell > 0 && !on_y_ring && cx != gx - shell && cx != gx + shell {
+                                continue;
+                            }
+                            for &j in grid.cell_slice(cx as usize, cy as usize) {
+                                if i == j {
+                                    continue;
+                                }
+                                let pj = &points[j];
+                                let d = det_hypot(pi.x_um - pj.x_um, pi.y_um - pj.y_um);
+                                if d <= cutoff {
+                                    cands.push((d, pj.id));
+                                }
+                            }
+                        }
+                    }
+                    if cands.len() >= k_eff {
+                        cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                        let kth_d = cands[k_eff - 1].0;
+                        if kth_d < cutoff {
+                            cutoff = kth_d;
+                        }
+                    }
+                }
+
+                cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                for &(d, tid) in cands.iter().take(k_eff) {
+                    edges.push(ProximityEdge {
+                        source_id: pi.id,
+                        target_id: tid,
+                        distance_um: d,
+                    });
+                }
+            }
+            return edges;
+        }
+    }
+
+    let mut dists: Vec<(f64, u32)> = Vec::with_capacity(n);
     for (i, pi) in points.iter().enumerate() {
         dists.clear();
         for (j, pj) in points.iter().enumerate() {
@@ -465,7 +731,7 @@ pub fn build_knn_graph(
             dists.push((d, pj.id));
         }
         dists.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        for &(d, tid) in dists.iter().take(k) {
+        for &(d, tid) in dists.iter().take(k_eff) {
             edges.push(ProximityEdge {
                 source_id: pi.id,
                 target_id: tid,
@@ -479,11 +745,56 @@ pub fn build_knn_graph(
 /// Build an undirected fixed-radius spatial proximity graph (`source_id < target_id`).
 pub fn build_radius_graph(points: &[SpatialPoint], radius_um: f64) -> Vec<ProximityEdge> {
     let n = points.len();
-    if n < 2 || radius_um <= 0.0 {
+    if n < 2 || !radius_um.is_finite() || radius_um <= 0.0 {
         return Vec::new();
     }
     let r2 = radius_um * radius_um;
     let mut edges = Vec::new();
+
+    if n > 64 {
+        if let Some(grid) = UniformGrid2d::build(points, Some(radius_um)) {
+            let reach = (det_floor(radius_um / grid.cell_size) as isize + 1).max(1);
+            let mut row_hits: Vec<(usize, ProximityEdge)> = Vec::new();
+            for (i, pi) in points.iter().enumerate() {
+                row_hits.clear();
+                let (gx, gy) = grid.cell_coords(pi.x_um, pi.y_um);
+                let y0 = (gy - reach).max(0) as usize;
+                let y1 = (gy + reach).min((grid.gh - 1) as isize) as usize;
+                let x0 = (gx - reach).max(0) as usize;
+                let x1 = (gx + reach).min((grid.gw - 1) as isize) as usize;
+                for cy in y0..=y1 {
+                    for cx in x0..=x1 {
+                        for &j in grid.cell_slice(cx, cy) {
+                            if j <= i {
+                                continue;
+                            }
+                            let dx = pi.x_um - points[j].x_um;
+                            let dy = pi.y_um - points[j].y_um;
+                            let d2 = dx * dx + dy * dy;
+                            if d2 <= r2 {
+                                let id_a = pi.id;
+                                let id_b = points[j].id;
+                                row_hits.push((
+                                    j,
+                                    ProximityEdge {
+                                        source_id: id_a.min(id_b),
+                                        target_id: id_a.max(id_b),
+                                        distance_um: det_sqrt(d2),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+                row_hits.sort_unstable_by_key(|&(j, _)| j);
+                for (_, edge) in row_hits.drain(..) {
+                    edges.push(edge);
+                }
+            }
+            return edges;
+        }
+    }
+
     for i in 0..n {
         for j in (i + 1)..n {
             let dx = points[i].x_um - points[j].x_um;
@@ -526,6 +837,65 @@ pub fn compute_cross_nnd(
         ));
     }
     let mut dists = Vec::with_capacity(sources.len());
+
+    if sources.len().saturating_mul(targets.len()) > 4096 {
+        if let Some(grid) = UniformGrid2d::build(targets, None) {
+            let max_shell = (grid.gw.max(grid.gh) as isize).max(1);
+            for s in sources {
+                if !s.x_um.is_finite() || !s.y_um.is_finite() {
+                    continue;
+                }
+                let (gx, gy) = grid.cell_coords(s.x_um, s.y_um);
+                let mut best = f64::INFINITY;
+                for shell in 0..=max_shell {
+                    if shell >= 1 && grid.shell_lower_bound(s.x_um, s.y_um, gx, gy, shell) >= best {
+                        break;
+                    }
+                    let y0 = (gy - shell).max(0);
+                    let y1 = (gy + shell).min((grid.gh - 1) as isize);
+                    let x0 = (gx - shell).max(0);
+                    let x1 = (gx + shell).min((grid.gw - 1) as isize);
+                    for cy in y0..=y1 {
+                        let on_y_ring = cy == gy - shell || cy == gy + shell;
+                        for cx in x0..=x1 {
+                            if shell > 0 && !on_y_ring && cx != gx - shell && cx != gx + shell {
+                                continue;
+                            }
+                            for &ti in grid.cell_slice(cx as usize, cy as usize) {
+                                let t = &targets[ti];
+                                if s.id == t.id {
+                                    continue;
+                                }
+                                let d = det_hypot(s.x_um - t.x_um, s.y_um - t.y_um);
+                                if d < best {
+                                    best = d;
+                                }
+                            }
+                        }
+                    }
+                }
+                if best.is_finite() {
+                    dists.push(best);
+                }
+            }
+            if dists.is_empty() {
+                return Err(EngineError::EmptyData(
+                    "no distinct target neighbors found".into(),
+                ));
+            }
+            let (mean, _) = mean_std_f64(&dists).unwrap_or((0.0, 0.0));
+            return Ok(NndSummary {
+                source_count: sources.len(),
+                target_count: targets.len(),
+                mean_nnd_um: mean,
+                median_nnd_um: median_f64(&dists).unwrap_or(0.0),
+                p25_nnd_um: percentile_f64(&dists, 25.0).unwrap_or(0.0),
+                p75_nnd_um: percentile_f64(&dists, 75.0).unwrap_or(0.0),
+                distances_um: dists,
+            });
+        }
+    }
+
     for s in sources {
         let mut best = f64::INFINITY;
         for t in targets {
@@ -782,17 +1152,36 @@ pub fn compute_ripley_k_l(
     }
     let tissue_area_um2 = (mask_pixels as f64) * pixel_size_um * pixel_size_um;
 
+    let point_in_mask = |&(x_um, y_um): &(f64, f64)| -> bool {
+        if !x_um.is_finite() || !y_um.is_finite() {
+            return false;
+        }
+        let ix = det_floor(x_um / pixel_size_um) as isize;
+        let iy = det_floor(y_um / pixel_size_um) as isize;
+        ix >= 0
+            && iy >= 0
+            && (ix as usize) < mask_width
+            && (iy as usize) < mask_height
+            && tissue_mask[(iy as usize) * mask_width + (ix as usize)]
+    };
+
+    let filtered_a: Vec<(f64, f64)> = points_a.iter().copied().filter(point_in_mask).collect();
     let is_cross = points_b.is_some();
-    let pts_b = points_b.unwrap_or(points_a);
-    if points_a.len() < 2 || (is_cross && pts_b.is_empty()) {
+    let filtered_b: Vec<(f64, f64)> = match points_b {
+        Some(pb) => pb.iter().copied().filter(point_in_mask).collect(),
+        None => filtered_a.clone(),
+    };
+    let pts_a = filtered_a.as_slice();
+    let pts_b = filtered_b.as_slice();
+    if pts_a.len() < 2 || (is_cross && pts_b.is_empty()) {
         return Err(EngineError::EmptyData(
-            "insufficient points for Ripley's K/L".into(),
+            "insufficient in-mask points for Ripley's K/L".into(),
         ));
     }
 
     let table = TissueTranslationTable::from_mask(tissue_mask, mask_width, mask_height);
     let ks = eval_ripley_k_with_table(
-        points_a,
+        pts_a,
         pts_b,
         is_cross,
         radii_um,
@@ -806,44 +1195,45 @@ pub fn compute_ripley_k_l(
         .map(|(&k, &r)| det_sqrt((k / PI).max(0.0)) - r)
         .collect();
 
-    // Optional seeded random-labeling permutation envelope conditioned on cell locations
+    // Optional seeded null envelope:
+    // - Cross-type (`is_cross == true`) or superset pool (`all_pts.len() > pts_a.len()`):
+    //   random-labeling permutation conditioned on `all_pts` inside `tissue_mask`.
+    // - Univariate self-pool (`!is_cross && all_pts.len() <= pts_a.len()`):
+    //   shuffling `pts_a` onto itself is a mathematical no-op (`K_perm == K_obs`, zero envelope width!),
+    //   so generate an exact Complete Spatial Randomness (CSR) null envelope by sampling `pts_a.len()`
+    //   uniform random points inside foreground pixels of `tissue_mask`.
     let mut env_lo: Vec<Option<f64>> = vec![None; radii_um.len()];
     let mut env_hi: Vec<Option<f64>> = vec![None; radii_um.len()];
-    if let Some(all_pts) = all_points_for_permutation {
-        let needed = if is_cross {
-            points_a.len() + pts_b.len()
-        } else {
-            points_a.len()
-        };
-        if n_permutations > 0 && all_pts.len() >= needed {
+    if let Some(raw_all_pts) = all_points_for_permutation {
+        let all_pts: Vec<(f64, f64)> = raw_all_pts.iter().copied().filter(point_in_mask).collect();
+        if n_permutations > 0 {
             let mut rng = deterministic_rng(seed);
-            let mut idxs: Vec<usize> = (0..all_pts.len()).collect();
-            let mut null_ls = vec![Vec::with_capacity(n_permutations); radii_um.len()];
-            let mut sub_a = Vec::with_capacity(points_a.len());
-            let mut sub_b = Vec::with_capacity(pts_b.len());
-
-            for _ in 0..n_permutations {
-                deterministic_shuffle(&mut rng, &mut idxs);
-                sub_a.clear();
-                for &id in &idxs[..points_a.len()] {
-                    sub_a.push(all_pts[id]);
-                }
-                let perm_ks = if is_cross {
-                    sub_b.clear();
-                    for &id in &idxs[points_a.len()..needed] {
-                        sub_b.push(all_pts[id]);
+            if !is_cross && all_pts.len() <= pts_a.len() {
+                let fg_pixels: Vec<(usize, usize)> = (0..mask_height)
+                    .flat_map(|y| {
+                        (0..mask_width).filter_map(move |x| {
+                            if tissue_mask[y * mask_width + x] {
+                                Some((x, y))
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .collect();
+                let n_fg = fg_pixels.len();
+                let mut null_ls = vec![Vec::with_capacity(n_permutations); radii_um.len()];
+                let mut sub_a = Vec::with_capacity(pts_a.len());
+                for _ in 0..n_permutations {
+                    sub_a.clear();
+                    for _ in 0..pts_a.len() {
+                        let pick =
+                            ((next_f64_unit(&mut rng) * (n_fg as f64)) as usize).min(n_fg - 1);
+                        let (px, py) = fg_pixels[pick];
+                        let x_um = ((px as f64) + next_f64_unit(&mut rng)) * pixel_size_um;
+                        let y_um = ((py as f64) + next_f64_unit(&mut rng)) * pixel_size_um;
+                        sub_a.push((x_um, y_um));
                     }
-                    eval_ripley_k_with_table(
-                        &sub_a,
-                        &sub_b,
-                        true,
-                        radii_um,
-                        pixel_size_um,
-                        tissue_area_um2,
-                        &table,
-                    )
-                } else {
-                    eval_ripley_k_with_table(
+                    let perm_ks = eval_ripley_k_with_table(
                         &sub_a,
                         &sub_a,
                         false,
@@ -851,15 +1241,67 @@ pub fn compute_ripley_k_l(
                         pixel_size_um,
                         tissue_area_um2,
                         &table,
-                    )
-                };
-                for (ri, (&k, &r)) in perm_ks.iter().zip(radii_um.iter()).enumerate() {
-                    null_ls[ri].push(det_sqrt((k / PI).max(0.0)) - r);
+                    );
+                    for (ri, (&k, &r)) in perm_ks.iter().zip(radii_um.iter()).enumerate() {
+                        null_ls[ri].push(det_sqrt((k / PI).max(0.0)) - r);
+                    }
                 }
-            }
-            for ri in 0..radii_um.len() {
-                env_lo[ri] = percentile_f64(&null_ls[ri], 2.5);
-                env_hi[ri] = percentile_f64(&null_ls[ri], 97.5);
+                for ri in 0..radii_um.len() {
+                    env_lo[ri] = percentile_f64(&null_ls[ri], 2.5);
+                    env_hi[ri] = percentile_f64(&null_ls[ri], 97.5);
+                }
+            } else {
+                let needed = if is_cross {
+                    pts_a.len() + pts_b.len()
+                } else {
+                    pts_a.len()
+                };
+                if all_pts.len() >= needed {
+                    let mut idxs: Vec<usize> = (0..all_pts.len()).collect();
+                    let mut null_ls = vec![Vec::with_capacity(n_permutations); radii_um.len()];
+                    let mut sub_a = Vec::with_capacity(pts_a.len());
+                    let mut sub_b = Vec::with_capacity(pts_b.len());
+
+                    for _ in 0..n_permutations {
+                        deterministic_shuffle(&mut rng, &mut idxs);
+                        sub_a.clear();
+                        for &id in &idxs[..pts_a.len()] {
+                            sub_a.push(all_pts[id]);
+                        }
+                        let perm_ks = if is_cross {
+                            sub_b.clear();
+                            for &id in &idxs[pts_a.len()..needed] {
+                                sub_b.push(all_pts[id]);
+                            }
+                            eval_ripley_k_with_table(
+                                &sub_a,
+                                &sub_b,
+                                true,
+                                radii_um,
+                                pixel_size_um,
+                                tissue_area_um2,
+                                &table,
+                            )
+                        } else {
+                            eval_ripley_k_with_table(
+                                &sub_a,
+                                &sub_a,
+                                false,
+                                radii_um,
+                                pixel_size_um,
+                                tissue_area_um2,
+                                &table,
+                            )
+                        };
+                        for (ri, (&k, &r)) in perm_ks.iter().zip(radii_um.iter()).enumerate() {
+                            null_ls[ri].push(det_sqrt((k / PI).max(0.0)) - r);
+                        }
+                    }
+                    for ri in 0..radii_um.len() {
+                        env_lo[ri] = percentile_f64(&null_ls[ri], 2.5);
+                        env_hi[ri] = percentile_f64(&null_ls[ri], 97.5);
+                    }
+                }
             }
         }
     }
@@ -883,7 +1325,7 @@ pub fn compute_ripley_k_l(
 
     Ok(RipleyResult {
         tissue_area_um2,
-        count_a: points_a.len(),
+        count_a: pts_a.len(),
         count_b: pts_b.len(),
         is_cross_type: is_cross,
         curve,
@@ -1026,12 +1468,15 @@ pub fn signed_distance_transform_px(
     let inverted: Vec<bool> = region_mask.iter().map(|&b| !b).collect();
     let d_out_sq = edt_2d_sq(&inverted, width, height)?;
 
+    // Measure signed Euclidean distance from the continuous pixel-edge interface (0.5 px offset
+    // from adjacent interior/exterior pixel centers), eliminating the [-1, +1] px dead zone so
+    // boundary pixels lie at `-0.5 px` (interior) and `+0.5 px` (exterior).
     let mut signed = vec![0.0_f64; region_mask.len()];
     for i in 0..region_mask.len() {
         signed[i] = if region_mask[i] {
-            -det_sqrt(d_in_sq[i].max(0.0))
+            -(det_sqrt(d_in_sq[i].max(0.0)) - 0.5).max(0.0)
         } else {
-            det_sqrt(d_out_sq[i].max(0.0))
+            (det_sqrt(d_out_sq[i].max(0.0)) - 0.5).max(0.0)
         };
     }
     Ok(signed)

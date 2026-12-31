@@ -18,7 +18,7 @@ import {
   runTrackObjectsWasm,
 } from '../src/wasm-bridge.js';
 
-describe('Wave 1 Track A — Pure-Rust WASM Engine Bridges', () => {
+describe('Pure-Rust WASM Engine Bridges', () => {
   it('runs 2D subpixel phase cross-correlation drift correction', async () => {
     const w = 64;
     const h = 64;

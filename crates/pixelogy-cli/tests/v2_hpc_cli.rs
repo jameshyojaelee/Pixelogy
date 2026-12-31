@@ -907,7 +907,8 @@ fn test_v2_hpc_adversarial_fixes_symlinks_missing_params_multipage_deconv_and_he
         "Missing path --params must exit 3 (FILE_NOT_FOUND)"
     );
 
-    // 3. Symlink loop inside scanned directory must be skipped safely (no stack overflow / escape)
+    // 3. Directory symlink loop inside scanned directory must be skipped safely (no infinite loop),
+    // while Nextflow/Snakemake staged file symlinks are followed cleanly.
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -917,22 +918,25 @@ fn test_v2_hpc_adversarial_fixes_symlinks_missing_params_multipage_deconv_and_he
         std::fs::create_dir_all(&sub_dir).unwrap();
         std::fs::create_dir_all(&outside_dir).unwrap();
 
+        let pixels_b: Vec<u8> = (0..(32 * 32))
+            .map(|i| (((i * 19 + 41) ^ (i >> 2)) % 250) as u8)
+            .collect();
         std::fs::write(
             scan_dir.join("panel_a.tif"),
             encode_tiff_u8(32, 32, 1, &pixels, None).unwrap(),
         )
         .unwrap();
         std::fs::write(
-            outside_dir.join("secret_escape.tif"),
-            encode_tiff_u8(32, 32, 1, &pixels, None).unwrap(),
+            outside_dir.join("staged_target_b.tif"),
+            encode_tiff_u8(32, 32, 1, &pixels_b, None).unwrap(),
         )
         .unwrap();
-        // Directory symlink loop: sub/loop -> ..
+        // Directory symlink loop: sub/loop -> scan_dir (must be broken via canonical visited set)
         symlink(&scan_dir, sub_dir.join("loop")).unwrap();
-        // File symlink escaping directory
+        // Nextflow/Snakemake-style staged file symlink pointing outside workdir
         symlink(
-            outside_dir.join("secret_escape.tif"),
-            scan_dir.join("linked_escape.tif"),
+            outside_dir.join("staged_target_b.tif"),
+            scan_dir.join("staged_panel_b.tif"),
         )
         .unwrap();
 
@@ -954,8 +958,8 @@ fn test_v2_hpc_adversarial_fixes_symlinks_missing_params_multipage_deconv_and_he
         let scan_json: serde_json::Value = serde_json::from_slice(&scan_out.stdout).unwrap();
         assert_eq!(
             scan_json["panel_count"].as_u64(),
-            Some(1),
-            "Must scan only real image inside directory and skip both directory and file symlinks"
+            Some(2),
+            "Must break directory symlink loops while scanning staged file symlinks (Nextflow/Snakemake)"
         );
     }
 

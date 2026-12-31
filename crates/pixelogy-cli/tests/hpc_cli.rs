@@ -926,11 +926,11 @@ fn test_phase_b_cli_histology_interleaved_rgb_coloc_auto_contrast_wound_5d_and_r
 }
 
 #[test]
-fn test_p0_px_calibration_honesty_stain_default_recipe_and_batch_overlays() {
-    let tmp = unique_temp_dir("p0_px_regressions");
+fn test_calibration_honesty_stain_default_recipe_and_batch_overlays() {
+    let tmp = unique_temp_dir("calibration_regressions");
     std::fs::create_dir_all(&tmp).unwrap();
 
-    // 1. Uncalibrated TIFF must keep um_per_px = null and refuse physical area units (P0-PX-1)
+    // 1. Uncalibrated TIFF must keep um_per_px = null and refuse physical area units
     let w = 48u32;
     let h = 48u32;
     let mut rgb = vec![245u8; (w * h * 3) as usize];
@@ -946,7 +946,7 @@ fn test_p0_px_calibration_honesty_stain_default_recipe_and_batch_overlays() {
     let tif_bytes = pixelogy_codecs::encode_tiff_u8(w, h, 3, &rgb, None).unwrap();
     std::fs::write(&uncal_tif, &tif_bytes).unwrap();
 
-    // Default histology preset aligns with GUI (`he`, NOT `hdab`!) when no `--stain` or filename hint is set (P0-PX-5)
+    // Default histology preset aligns with GUI (`he`, NOT `hdab`!) when no `--stain` or filename hint is set
     let hist_default = Command::new(hpc_bin())
         .args([
             "quantify",
@@ -991,13 +991,27 @@ fn test_p0_px_calibration_honesty_stain_default_recipe_and_batch_overlays() {
         Some("hdab")
     );
 
-    // Uncalibrated segment mode refuses physical units cleanly
+    // Brightfield RGB slide passed to `--mode segment` refuses with exit 2 unless explicitly allowed;
+    // with `--allow-brightfield-segment`, uncalibrated segment mode refuses physical units cleanly.
+    let seg_bf_refused = Command::new(hpc_bin())
+        .args([
+            "quantify",
+            uncal_tif.to_str().unwrap(),
+            "--mode",
+            "segment",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(seg_bf_refused.status.code(), Some(EXIT_USAGE_OR_SCHEMA));
+
     let seg_uncal = Command::new(hpc_bin())
         .args([
             "quantify",
             uncal_tif.to_str().unwrap(),
             "--mode",
             "segment",
+            "--allow-brightfield-segment",
             "--json",
         ])
         .output()
@@ -1010,7 +1024,7 @@ fn test_p0_px_calibration_honesty_stain_default_recipe_and_batch_overlays() {
         Some("refused")
     );
 
-    // 2. Header-driven `estimate_item_bytes` reflects decoded dimensions (P0-PX-4)
+    // 2. Header-driven `estimate_item_bytes` reflects decoded dimensions
     let large_w = 1024u32;
     let large_h = 1024u32;
     let zeros = vec![0u8; (large_w * large_h * 3) as usize];
@@ -1026,7 +1040,7 @@ fn test_p0_px_calibration_honesty_stain_default_recipe_and_batch_overlays() {
         "header estimate ({est}) must cover width*height*spp*bps*4"
     );
 
-    // 3. Recipe support & unsupported op rejection (P0-PX-5)
+    // 3. Recipe support & unsupported op rejection
     let bad_recipe = tmp.join("bad_recipe.json");
     std::fs::write(
         &bad_recipe,

@@ -97,18 +97,22 @@ def _record(
     latency_ms: float | None = None,
     dataset: str | None = None,
     note: str = "",
+    skipped: bool = False,
+    status: str | None = None,
 ) -> dict[str, Any]:
     item = make_check(
         check_id=check_id,
         domain="pillar6_performance",
         assay=section,
         tier="T1",
-        passed=bool(passed),
+        passed=bool(passed) and not bool(skipped),
         metrics=metrics,
         tolerance=tolerance,
         latency_ms=latency_ms,
         dataset=dataset,
         note=note or section,
+        skipped=bool(skipped),
+        status=status,
     )
     item["id"] = check_id
     item["section"] = section
@@ -131,7 +135,10 @@ def _find_cached_files(cache: Path, exts: tuple[str, ...], hints: list[str] | No
             if p.suffix.lower() not in ext_set:
                 continue
             if hints:
-                low = str(p).lower()
+                try:
+                    low = str(p.relative_to(cache)).lower()
+                except ValueError:
+                    low = str(p).lower()
                 if not any(h.lower() in low for h in hints):
                     continue
             if p.is_file() and p.stat().st_size > 0:
@@ -193,13 +200,44 @@ def _run_with_peak_rss(cli: Path, args: list[str], timeout_s: int = 240) -> dict
 # Section 1: Rayon Multi-Core Scaling (`pixelogy-hpc batch`)
 # ---------------------------------------------------------------------------
 
+def _is_fluorescence_image(path: Path) -> bool:
+    """Return True if an image is dark-background fluorescence (not brightfield H&E RGB)."""
+    try:
+        from PIL import Image
+
+        with Image.open(path) as im:
+            arr = np.asarray(im)
+    except Exception:
+        return True
+    if arr.ndim < 3 or arr.shape[2] < 3:
+        return True
+    rgb = arr[..., :3].astype(np.float64)
+    ceiling = 65535.0 if arr.dtype == np.uint16 else 255.0
+    gray = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+    min_rgb = np.min(rgb, axis=-1)
+    p01, p50, p85 = np.percentile(gray, [1.0, 50.0, 85.0])
+    min_rgb_p85 = float(np.percentile(min_rgb, 85.0))
+    has_bright_neutral_bg = (
+        p50 >= 0.48 * ceiling and p85 >= 0.65 * ceiling and min_rgb_p85 >= 0.50 * ceiling
+    )
+    has_dark_structures = p01 <= 0.80 * ceiling and (p85 - p01) >= 0.10 * ceiling
+    return not (has_bright_neutral_bg and has_dark_structures)
+
+
 def _run_multicore_scaling(cli: Path, cache: Path, work_dir: Path, quick: bool = False) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     target_n = 24 if quick else 100
     b39 = _find_cached_files(cache, (".tif", ".tiff"), hints=["bbbc039/images", "bbbc039"], limit=target_n // 2)
-    b38 = [
-        p for p in _find_cached_files(cache, (".png",), hints=["bbbc038"], limit=target_n * 2)
+    b38_candidates = [
+        p for p in _find_cached_files(cache, (".png",), hints=["bbbc038"], limit=target_n * 4)
         if "mask" not in str(p).lower()
-    ][: target_n - len(b39)]
+    ]
+    b38: list[Path] = []
+    need_b38 = target_n - len(b39)
+    for p in b38_candidates:
+        if len(b38) >= need_b38:
+            break
+        if _is_fluorescence_image(p):
+            b38.append(p)
 
     cohort_files: list[Path] = list(b39) + list(b38)
     real_count = len(cohort_files)
@@ -338,6 +376,20 @@ def _run_memory_and_wsi_profiler(cli: Path, cache: Path, work_dir: Path) -> tupl
 
     r4k_uncap = _run_with_peak_rss(cli, ["quantify", str(p4k), "--mode", "segment", "--json"], timeout_s=120)
     r4k_cap = _run_with_peak_rss(cli, ["--max-memory-mb", "512", "quantify", str(p4k), "--mode", "segment", "--json"], timeout_s=120)
+    cap_rss = r4k_cap["peak_rss_mb"]
+    cap_exit = r4k_cap["exit"]
+    cap_stderr_low = (r4k_cap.get("stderr") or "").lower()
+    cap_succeeded_within_budget = (
+        cap_exit == 0
+        and cap_rss is not None
+        and cap_rss <= 512.0
+        and not r4k_cap["nan_or_inf"]
+    )
+    cap_refused_cleanly = (
+        cap_exit == 3
+        and (cap_rss is None or cap_rss <= 512.0)
+        and any(tok in cap_stderr_low for tok in ("memory", "budget", "limit", "exceed"))
+    )
     profiles.append(
         {
             "workload": "4096x4096_u16_tiff",
@@ -346,16 +398,20 @@ def _run_memory_and_wsi_profiler(cli: Path, cache: Path, work_dir: Path) -> tupl
             "unconstrained_ms": r4k_uncap["ms"],
             "unconstrained_peak_rss_mb": r4k_uncap["peak_rss_mb"],
             "capped_512mb_ms": r4k_cap["ms"],
-            "capped_512mb_peak_rss_mb": r4k_cap["peak_rss_mb"],
-            "exit_code": r4k_cap["exit"],
+            "capped_512mb_peak_rss_mb": cap_rss,
+            "cap_budget_mb": 512.0,
+            "cap_succeeded_within_budget": cap_succeeded_within_budget,
+            "cap_refused_cleanly": cap_refused_cleanly,
+            "rss_exceeded_cap": (cap_rss is not None and cap_rss > 512.0),
+            "exit_code": cap_exit,
         }
     )
     ok_4k = (
         r4k_uncap["exit"] == 0
-        and r4k_cap["exit"] == 0
         and not r4k_uncap["panic"]
+        and not r4k_uncap["nan_or_inf"]
         and not r4k_cap["panic"]
-        and not r4k_cap["nan_or_inf"]
+        and (cap_succeeded_within_budget or cap_refused_cleanly)
     )
     checks.append(
         _record(
@@ -363,6 +419,7 @@ def _run_memory_and_wsi_profiler(cli: Path, cache: Path, work_dir: Path) -> tupl
             "memory_ceiling",
             ok_4k,
             profiles[-1],
+            tolerance="--max-memory-mb 512 must hold capped_512mb_peak_rss_mb <= 512.0 MB (exit 0) or cleanly refuse budget (exit 3, <= 512.0 MB)",
             latency_ms=r4k_cap["ms"],
         )
     )
@@ -479,18 +536,28 @@ def _run_memory_and_wsi_profiler(cli: Path, cache: Path, work_dir: Path) -> tupl
                 "exit_code": r_wsi["exit"],
             }
         )
-        ok_wsi = (
+        wsi_rss = r_wsi["peak_rss_mb"]
+        wsi_within_cap = (
             r_wsi["exit"] == 0
-            and not r_wsi["panic"]
             and not r_wsi["nan_or_inf"]
-            and (r_wsi["peak_rss_mb"] is None or r_wsi["peak_rss_mb"] < 1500.0)
+            and wsi_rss is not None
+            and wsi_rss <= 1024.0
         )
+        wsi_refused_cleanly = (
+            r_wsi["exit"] == 3
+            and (wsi_rss is None or wsi_rss <= 1024.0)
+            and any(tok in (r_wsi.get("stderr") or "").lower() for tok in ("memory", "budget", "limit", "exceed"))
+        )
+        ok_wsi = (not r_wsi["panic"]) and (wsi_within_cap or wsi_refused_cleanly)
+        profiles[-1]["cap_budget_mb"] = 1024.0
+        profiles[-1]["rss_exceeded_cap"] = (wsi_rss is not None and wsi_rss > 1024.0)
         checks.append(
             _record(
                 "perf_wsi_streaming_peak_rss",
                 "memory_ceiling",
                 ok_wsi,
                 profiles[-1],
+                tolerance="--max-memory-mb 1024 must hold peak_rss_mb <= 1024.0 MB (exit 0) or cleanly refuse budget (exit 3)",
                 latency_ms=r_wsi["ms"],
                 dataset=wsi_p.name,
             )
@@ -500,9 +567,11 @@ def _run_memory_and_wsi_profiler(cli: Path, cache: Path, work_dir: Path) -> tupl
             _record(
                 "perf_wsi_streaming_peak_rss",
                 "memory_ceiling",
-                True,
+                False,
                 {"skipped": True, "reason": "no cached .svs WSI in cache"},
-                note="Skipped: no cached .svs WSI found yet",
+                note="Skipped: no cached .svs WSI found in cache",
+                skipped=True,
+                status="SKIPPED_NOT_CACHED",
             )
         )
 
@@ -672,15 +741,19 @@ def run_pillar6(cli: Path, cache: Path, out_path: Path, quick: bool = False) -> 
         checks.extend(latency_checks)
 
     wall_s = round(time.perf_counter() - t0, 2)
-    passed = [c for c in checks if c["passed"]]
-    failed = [c for c in checks if not c["passed"]]
+    skipped = [c for c in checks if c.get("skipped")]
+    executed = [c for c in checks if not c.get("skipped")]
+    passed = [c for c in executed if c["passed"]]
+    failed = [c for c in executed if not c["passed"]]
+    pillar_status = "PASS" if (len(failed) == 0 and len(executed) > 0) else "FAIL"
 
     for c in checks:
-        tag = "PASS" if c["passed"] else "FAIL"
+        tag = "SKIP" if c.get("skipped") else ("PASS" if c["passed"] else "FAIL")
         print(f"  [{tag}] {c['id']:44s} ({c['section']})", flush=True)
 
     verdict: dict[str, Any] = {
         "pillar": "pillar6_performance",
+        "status": pillar_status,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "cli_binary": str(cli),
         "cache_dir": str(cache),
@@ -689,9 +762,12 @@ def run_pillar6(cli: Path, cache: Path, out_path: Path, quick: bool = False) -> 
         "host_cpus": os.cpu_count(),
         "summary": {
             "total_checks": len(checks),
+            "executed": len(executed),
             "passed": len(passed),
             "failed": len(failed),
-            "pass_rate_pct": round(len(passed) / max(len(checks), 1) * 100.0, 2),
+            "skipped": len(skipped),
+            "pass_rate_executed_pct": round(len(passed) / max(len(executed), 1) * 100.0, 2),
+            "pass_rate_pct": round(len(passed) / max(len(executed), 1) * 100.0, 2),
             "max_batch_speedup": max((r["speedup_vs_1t"] for r in scaling_data["rows"]), default=1.0),
             "max_batch_files_per_sec": max((r["files_per_sec"] for r in scaling_data["rows"]), default=0.0),
             "deterministic_batch_sha256": scaling_data["deterministic_manifest_sha256"],
@@ -707,8 +783,9 @@ def run_pillar6(cli: Path, cache: Path, out_path: Path, quick: bool = False) -> 
     }
     write_verdict(out_path, verdict)
     print(
-        f"[Pillar 6] Done in {wall_s}s: {len(passed)}/{len(checks)} passed "
-        f"(max speedup={verdict['summary']['max_batch_speedup']}x, "
+        f"[Pillar 6] Done in {wall_s}s: {len(passed)}/{len(executed)} executed passed "
+        f"(failed={len(failed)}, skipped={len(skipped)}, "
+        f"max speedup={verdict['summary']['max_batch_speedup']}x, "
         f"p50={verdict['summary']['overall_latency_p50_ms']}ms, "
         f"p95={verdict['summary']['overall_latency_p95_ms']}ms) -> {out_path}",
         flush=True,
@@ -733,7 +810,7 @@ def main() -> int:
 
     cli = resolve_cli(args.cli)
     verdict = run_pillar6(cli, args.cache, args.out, quick=args.quick)
-    return 0 if verdict["summary"]["failed"] == 0 else 1
+    return 0 if verdict["status"] == "PASS" else 1
 
 
 if __name__ == "__main__":

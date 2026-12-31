@@ -113,14 +113,68 @@ fn is_ascii_word_char(b: u8) -> bool {
     b.is_ascii_alphanumeric()
 }
 
+fn map_confusable_homoglyph(ch: char) -> Option<char> {
+    match ch {
+        // Cyrillic uppercase & lowercase Latin lookalikes (UTS #39)
+        'А' | 'а' | 'Ӑ' | 'ӑ' | 'Ӓ' | 'ӓ' => Some('a'),
+        'В' | 'в' => Some('b'),
+        'С' | 'с' | 'Ҫ' | 'ҫ' => Some('c'),
+        'Ԁ' | 'ԁ' => Some('d'),
+        'Е' | 'е' | 'Ё' | 'ё' | 'Є' | 'є' | 'Ӗ' | 'ӗ' => Some('e'),
+        'Ғ' | 'ғ' => Some('f'),
+        'Ԍ' | 'ԍ' => Some('g'),
+        'Н' | 'н' | 'Һ' | 'һ' => Some('h'),
+        'І' | 'і' | 'Ї' | 'ї' => Some('i'),
+        'Ј' | 'ј' => Some('j'),
+        'К' | 'к' | 'Қ' | 'қ' => Some('k'),
+        'Ӏ' | 'ӏ' => Some('l'),
+        'М' | 'м' => Some('m'),
+        'О' | 'о' | 'Ӧ' | 'ӧ' => Some('o'),
+        'Р' | 'р' => Some('p'),
+        'Ԛ' | 'ԛ' => Some('q'),
+        'Ѕ' | 'ѕ' => Some('s'),
+        'Т' | 'т' => Some('t'),
+        'Ѵ' | 'ѵ' => Some('v'),
+        'Ԝ' | 'ԝ' => Some('w'),
+        'Х' | 'х' => Some('x'),
+        'У' | 'у' | 'Ү' | 'ү' => Some('y'),
+        // Greek uppercase & lowercase Latin lookalikes
+        'Α' | 'α' => Some('a'),
+        'Β' | 'β' => Some('b'),
+        'Ε' | 'ε' => Some('e'),
+        'Ζ' => Some('z'),
+        'Η' => Some('h'),
+        'Ι' | 'ι' => Some('i'),
+        'Κ' | 'κ' => Some('k'),
+        'Μ' => Some('m'),
+        'Ν' => Some('n'),
+        'Ο' | 'ο' => Some('o'),
+        'Ρ' | 'ρ' => Some('p'),
+        'Τ' | 'τ' => Some('t'),
+        'Υ' | 'υ' => Some('y'),
+        'Χ' | 'χ' => Some('x'),
+        'ν' => Some('v'),
+        // Common Latin diacritics
+        'À'..='Å' | 'à'..='å' => Some('a'),
+        'Ç' | 'ç' => Some('c'),
+        'È'..='Ë' | 'è'..='ë' => Some('e'),
+        'Ì'..='Ï' | 'ì'..='ï' => Some('i'),
+        'Ñ' | 'ñ' => Some('n'),
+        'Ò'..='Ö' | 'ò'..='ö' => Some('o'),
+        'Ù'..='Ü' | 'ù'..='ü' => Some('u'),
+        'Ý' | 'ý' | 'ÿ' => Some('y'),
+        _ => None,
+    }
+}
+
 fn normalize_audit_unicode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
-        // Strip zero-width & invisible Unicode formatting characters.
+        // Strip zero-width, invisible formatting, and combining diacritical marks (includes U+034F).
         if matches!(
             ch,
             '\u{00AD}'
-                | '\u{034F}'
+                | '\u{0300}'..='\u{036F}'
                 | '\u{061C}'
                 | '\u{180E}'
                 | '\u{200B}'..='\u{200F}'
@@ -157,6 +211,10 @@ fn normalize_audit_unicode(s: &str) -> String {
             )
         {
             out.push(' ');
+            continue;
+        }
+        if let Some(mapped) = map_confusable_homoglyph(ch) {
+            out.push(mapped);
             continue;
         }
         out.push(ch.to_ascii_lowercase());
@@ -328,6 +386,39 @@ pub fn validate_model_manifest(manifest: &OnnxModelManifest) -> ManifestValidati
             .all(|ds| ds.trim().is_empty())
     {
         reasons.push("training_datasets must not be empty".to_string());
+    } else {
+        const PLACEHOLDER_DATASET_EXACT: &[&str] = &[
+            "todo", "tbd", "unknown", "none", "na", "n/a", "dummy", "changeme", "fixme",
+        ];
+        const PLACEHOLDER_DATASET_SUBSTRS: &[&str] = &[
+            "verifyupstreamprovenance",
+            "placeholder",
+            "replaceme",
+            "replacewithverified",
+            "unverified",
+            "changeme",
+        ];
+        for ds in &manifest.training_datasets {
+            let trimmed = ds.trim();
+            if trimmed.is_empty() {
+                reasons.push("training_datasets contains an empty entry".to_string());
+                continue;
+            }
+            let norm = normalize_audit_unicode(trimmed);
+            let compact = strip_all_non_alnum(&norm);
+            let is_template_angle = trimmed.contains('<') && trimmed.contains('>');
+            let is_exact_ph = PLACEHOLDER_DATASET_EXACT
+                .iter()
+                .any(|&p| norm.trim() == p || compact == p);
+            let is_substr_ph = PLACEHOLDER_DATASET_SUBSTRS
+                .iter()
+                .any(|&p| compact.contains(p));
+            if is_template_angle || is_exact_ph || is_substr_ph {
+                reasons.push(format!(
+                    "training_datasets contains unverified placeholder entry '{trimmed}'"
+                ));
+            }
+        }
     }
 
     if let Some(ref raw_sha) = manifest.expected_sha256 {
@@ -338,9 +429,13 @@ pub fn validate_model_manifest(manifest: &OnnxModelManifest) -> ManifestValidati
             );
         } else {
             let expected_lower = expected_hex.to_ascii_lowercase();
-            if SYNTHETIC_PLACEHOLDER_MODEL_SHA256S
-                .iter()
-                .any(|p| constant_time_eq(expected_lower.as_bytes(), p.as_bytes()))
+            let all_zero = expected_lower.bytes().all(|b| b == b'0');
+            let all_ff = expected_lower.bytes().all(|b| b == b'f');
+            if all_zero
+                || all_ff
+                || SYNTHETIC_PLACEHOLDER_MODEL_SHA256S
+                    .iter()
+                    .any(|p| constant_time_eq(expected_lower.as_bytes(), p.as_bytes()))
             {
                 reasons.push(
                     "expected_sha256 matches a rejected synthetic placeholder digest".to_string(),
@@ -938,6 +1033,58 @@ pub fn decode_stardist_2d(
             }
 
             let poly_area = polygon_signed_area(&polygon).abs();
+            // Pre-filter degenerate and sub-min_area_px polygons BEFORE sorting/NMS so tiny noise
+            // spikes never suppress valid neighbors, consume max_instances slots, or steal pixels.
+            if params.min_area_px > 0 {
+                if poly_area <= 1e-12 {
+                    continue;
+                }
+                let x_lo = libm::floor(min_x) as isize;
+                let x_hi = libm::ceil(max_x) as isize;
+                let y_lo = libm::floor(min_y) as isize;
+                let y_hi = libm::ceil(max_y) as isize;
+                let max_x_i = (out_width as isize) - 1;
+                let max_y_i = (out_height as isize) - 1;
+                if x_hi < 0 || y_hi < 0 || x_lo > max_x_i || y_lo > max_y_i {
+                    continue;
+                }
+                let xs = x_lo.clamp(0, max_x_i) as usize;
+                let xe = x_hi.clamp(0, max_x_i) as usize;
+                let ys = y_lo.clamp(0, max_y_i) as usize;
+                let ye = y_hi.clamp(0, max_y_i) as usize;
+                let aabb_px = (xe - xs + 1).saturating_mul(ye - ys + 1);
+                if aabb_px < params.min_area_px {
+                    continue;
+                }
+                if poly_area < (params.min_area_px as f64) {
+                    let mut perim = 0.0;
+                    for k in 0..n_rays {
+                        let a = polygon[k];
+                        let b = polygon[(k + 1) % n_rays];
+                        perim += libm::hypot(b[0] - a[0], b[1] - a[1]);
+                    }
+                    if poly_area + 0.5 * perim + 1.0 < (params.min_area_px as f64) {
+                        continue;
+                    }
+                    // Borderline small candidate: verify exact standalone rasterized pixel count.
+                    let mut exact_px = 0usize;
+                    for py in ys..=ye {
+                        let fy = py as f64;
+                        for px in xs..=xe {
+                            if point_in_polygon(px as f64, fy, &polygon) {
+                                exact_px += 1;
+                            }
+                        }
+                    }
+                    if exact_px == 0 {
+                        exact_px = 1; // center fallback pixel
+                    }
+                    if exact_px < params.min_area_px {
+                        continue;
+                    }
+                }
+            }
+
             let mut tri_aabbs = Vec::with_capacity(n_rays);
             let center = [cx, cy];
             for k in 0..n_rays {
@@ -1252,6 +1399,27 @@ pub fn decode_microsam_mask(
         return Err(EngineError::InvalidInput(
             "mask_threshold must be finite".to_string(),
         ));
+    }
+    if !params.positive_prompt_radius_px.is_finite() || params.positive_prompt_radius_px < 0.0 {
+        return Err(EngineError::InvalidInput(format!(
+            "positive_prompt_radius_px must be finite and >= 0, got {}",
+            params.positive_prompt_radius_px
+        )));
+    }
+    if !params.negative_suppression_radius_px.is_finite()
+        || params.negative_suppression_radius_px < 0.0
+    {
+        return Err(EngineError::InvalidInput(format!(
+            "negative_suppression_radius_px must be finite and >= 0, got {}",
+            params.negative_suppression_radius_px
+        )));
+    }
+    if let Some(ref b) = params.box_prompt {
+        if !b.x0.is_finite() || !b.y0.is_finite() || !b.x1.is_finite() || !b.y1.is_finite() {
+            return Err(EngineError::InvalidInput(
+                "micro-SAM box_prompt coordinates must all be finite".to_string(),
+            ));
+        }
     }
     let expected_logits = logit_height.checked_mul(logit_width).ok_or_else(|| {
         EngineError::InvalidInput("micro-SAM logit dimension overflow".to_string())
@@ -1724,11 +1892,18 @@ pub fn stitch_tile_instances(
         )));
     }
 
-    // Validate all tile bounds & assign provisional global IDs to each (tile_idx, local_label).
+    // Validate all tile bounds, assign provisional global IDs to each (tile_idx, local_label),
+    // and collect per-instance border-clipping and core-membership statistics so cells crossing
+    // tile seams merge cleanly and complete across unclaimed seam pixels without guillotining.
     let mut local_to_global: Vec<BTreeMap<u32, usize>> = Vec::with_capacity(tiles.len());
     let mut next_gid = 1usize; // 0 reserved for background
+    let mut gid_tile_local: Vec<(usize, u32)> = vec![(0, 0)];
+    let mut gid_full_area: Vec<usize> = vec![0];
+    let mut gid_core_area: Vec<usize> = vec![0];
+    let mut gid_touches_interior_border: Vec<bool> = vec![false];
+    let mut gid_min_interior_margin: Vec<usize> = vec![usize::MAX];
 
-    for t in tiles {
+    for (tile_idx, t) in tiles.iter().enumerate() {
         let spec = &t.tile;
         let expected_len = spec
             .height
@@ -1767,11 +1942,57 @@ pub fn stitch_tile_instances(
             )));
         }
 
+        let has_top_int = spec.y0 > 0;
+        let has_bot_int = y1 < image_height;
+        let has_left_int = spec.x0 > 0;
+        let has_right_int = x1 < image_width;
+
         let mut map = BTreeMap::new();
-        for &lbl in &t.labels {
-            if lbl != 0 && !map.contains_key(&lbl) {
-                map.insert(lbl, next_gid);
-                next_gid += 1;
+        for ly in 0..spec.height {
+            let gy = spec.y0 + ly;
+            let row = ly * spec.width;
+            let in_core_y = gy >= spec.core_y0 && gy < spec.core_y1;
+            for lx in 0..spec.width {
+                let lbl = t.labels[row + lx];
+                if lbl == 0 {
+                    continue;
+                }
+                let gid = *map.entry(lbl).or_insert_with(|| {
+                    let g = next_gid;
+                    next_gid += 1;
+                    gid_tile_local.push((tile_idx, lbl));
+                    gid_full_area.push(0);
+                    gid_core_area.push(0);
+                    gid_touches_interior_border.push(false);
+                    gid_min_interior_margin.push(usize::MAX);
+                    g
+                });
+                let gx = spec.x0 + lx;
+                gid_full_area[gid] += 1;
+                if in_core_y && gx >= spec.core_x0 && gx < spec.core_x1 {
+                    gid_core_area[gid] += 1;
+                }
+                if (has_top_int && ly == 0)
+                    || (has_bot_int && ly + 1 == spec.height)
+                    || (has_left_int && lx == 0)
+                    || (has_right_int && lx + 1 == spec.width)
+                {
+                    gid_touches_interior_border[gid] = true;
+                }
+                let mut m = gid_min_interior_margin[gid];
+                if has_top_int {
+                    m = m.min(ly);
+                }
+                if has_bot_int {
+                    m = m.min(spec.height - 1 - ly);
+                }
+                if has_left_int {
+                    m = m.min(lx);
+                }
+                if has_right_int {
+                    m = m.min(spec.width - 1 - lx);
+                }
+                gid_min_interior_margin[gid] = m;
             }
         }
         local_to_global.push(map);
@@ -1780,7 +2001,7 @@ pub fn stitch_tile_instances(
     let mut dsu = DisjointSet::new(next_gid);
     let mut merged_pair_count = 0usize;
 
-    // Pairwise overlap matching across all overlapping tiles.
+    // Pairwise overlap matching across all overlapping tiles (IoU + border-clipped containment).
     for i in 0..tiles.len() {
         let ti = &tiles[i];
         let si = &ti.tile;
@@ -1825,27 +2046,38 @@ pub fn stitch_tile_instances(
                 }
             }
 
-            let mut candidates: Vec<(f64, usize, usize)> = Vec::new();
+            let mut candidates: Vec<(f64, f64, usize, usize)> = Vec::new();
             for ((gi, gj), ov) in inter {
                 let aa = area_a[&gi];
                 let ab = area_b[&gj];
                 let union = aa + ab - ov;
-                if union > 0 {
+                let min_ab = aa.min(ab);
+                if union > 0 && min_ab > 0 {
                     let iou = (ov as f64) / (union as f64);
-                    if iou >= iou_match_thresh {
-                        candidates.push((iou, gi, gj));
+                    let containment = (ov as f64) / (min_ab as f64);
+                    let border_clipped =
+                        gid_touches_interior_border[gi] || gid_touches_interior_border[gj];
+                    let matched = iou >= iou_match_thresh
+                        || (border_clipped
+                            && containment >= 0.60
+                            && ov >= 2
+                            && iou >= iou_match_thresh * 0.4)
+                        || (containment >= 0.75 && ov >= 4 && iou >= iou_match_thresh * 0.5);
+                    if matched {
+                        candidates.push((iou, containment, gi, gj));
                     }
                 }
             }
             candidates.sort_by(|a, b| {
                 b.0.total_cmp(&a.0)
-                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| b.1.total_cmp(&a.1))
                     .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
             });
 
             let mut matched_a = BTreeMap::new();
             let mut matched_b = BTreeMap::new();
-            for (_iou, gi, gj) in candidates {
+            for (_iou, _cont, gi, gj) in candidates {
                 if matched_a.contains_key(&gi) || matched_b.contains_key(&gj) {
                     continue;
                 }
@@ -1858,7 +2090,7 @@ pub fn stitch_tile_instances(
         }
     }
 
-    // Write tile core regions into the full-resolution canvas using unified DSU roots.
+    // Pass 1: Write tile core regions into the full-resolution canvas using unified DSU roots.
     let mut raw_canvas = vec![0usize; full_hw];
     for (idx, t) in tiles.iter().enumerate() {
         let spec = &t.tile;
@@ -1870,6 +2102,74 @@ pub fn stitch_tile_instances(
                 if local_lbl != 0 {
                     let gid = local_to_global[idx][&local_lbl];
                     raw_canvas[full_row + x] = dsu.find(gid);
+                }
+            }
+        }
+    }
+
+    // Pass 2: Seam-completion for instances that cross a tile core seam into unclaimed background
+    // (prevents guillotining a cell when the neighboring tile missed its edge-clipped half).
+    let mut seam_crossers: Vec<usize> = (1..next_gid)
+        .filter(|&gid| gid_core_area[gid] > 0 && gid_full_area[gid] > gid_core_area[gid])
+        .collect();
+    seam_crossers.sort_by(|&a, &b| {
+        gid_touches_interior_border[a]
+            .cmp(&gid_touches_interior_border[b])
+            .then_with(|| gid_min_interior_margin[b].cmp(&gid_min_interior_margin[a]))
+            .then_with(|| gid_full_area[b].cmp(&gid_full_area[a]))
+            .then_with(|| gid_tile_local[a].cmp(&gid_tile_local[b]))
+    });
+
+    if !seam_crossers.is_empty() {
+        let mut queue = VecDeque::new();
+        for gid in seam_crossers {
+            let (tile_idx, local_lbl) = gid_tile_local[gid];
+            let t = &tiles[tile_idx];
+            let spec = &t.tile;
+            let root = dsu.find(gid);
+            let tile_hw = spec.height * spec.width;
+            let mut visited = vec![false; tile_hw];
+            queue.clear();
+
+            // Seed BFS from all pixels of this instance already painted inside this tile's core.
+            for gy in spec.core_y0..spec.core_y1 {
+                let ly = gy - spec.y0;
+                let lrow = ly * spec.width;
+                for gx in spec.core_x0..spec.core_x1 {
+                    let lx = gx - spec.x0;
+                    if t.labels[lrow + lx] == local_lbl {
+                        let lidx = lrow + lx;
+                        visited[lidx] = true;
+                        queue.push_back((ly, lx));
+                    }
+                }
+            }
+
+            while let Some((ly, lx)) = queue.pop_front() {
+                let nbrs = [
+                    (ly.wrapping_sub(1), lx, ly > 0),
+                    (ly + 1, lx, ly + 1 < spec.height),
+                    (ly, lx.wrapping_sub(1), lx > 0),
+                    (ly, lx + 1, lx + 1 < spec.width),
+                ];
+                for (ny, nx, ok) in nbrs {
+                    if !ok {
+                        continue;
+                    }
+                    let nidx = ny * spec.width + nx;
+                    if visited[nidx] || t.labels[nidx] != local_lbl {
+                        continue;
+                    }
+                    visited[nidx] = true;
+                    let gy = spec.y0 + ny;
+                    let gx = spec.x0 + nx;
+                    let canvas_idx = gy * image_width + gx;
+                    if raw_canvas[canvas_idx] == 0 {
+                        raw_canvas[canvas_idx] = root;
+                        queue.push_back((ny, nx));
+                    } else if raw_canvas[canvas_idx] == root {
+                        queue.push_back((ny, nx));
+                    }
                 }
             }
         }
@@ -1933,14 +2233,181 @@ pub struct MicroSamOnnxOutput {
     pub segmentation: MicroSamMaskResult,
 }
 
+/// Maximum batch * channel product (`N * C`) allowed for a single `run_onnx_f32_nchw` call.
+pub const MAX_ONNX_BATCH_CHANNELS: usize = 64;
+
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
 mod native_runtime {
     use super::*;
+    use std::borrow::Cow;
     use std::io::Cursor;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use tract_onnx::prelude::*;
+    use tract_onnx::tract_hir::infer::Factoid;
+
+    fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown internal panic".to_string()
+        }
+    }
+
+    /// Execute a verified ONNX graph on a single 4D `f32` tensor (`raw_shape` may be NCHW or NHWC)
+    /// with strict pre-execution OOM bounds, single-input / non-empty-output validation, and
+    /// `catch_unwind` panic trapping.
+    fn execute_onnx_f32_4d_guarded(
+        model_bytes: &[u8],
+        verified: VerifiedModelDigest,
+        input_data: &[f32],
+        raw_shape: [usize; 4],
+        nc: usize,
+        spatial_hw: usize,
+    ) -> EngineResult<OnnxExecutionReport> {
+        let [d0, d1, d2, d3] = raw_shape;
+        if d0 == 0 || d1 == 0 || d2 == 0 || d3 == 0 {
+            return Err(EngineError::InvalidInput(format!(
+                "ONNX input shape must have all dimensions > 0, got {:?}",
+                raw_shape
+            )));
+        }
+        if nc > MAX_ONNX_BATCH_CHANNELS {
+            return Err(EngineError::InvalidInput(format!(
+                "ONNX batch*channels n*c={nc} exceeds maximum {MAX_ONNX_BATCH_CHANNELS}"
+            )));
+        }
+        if spatial_hw > MAX_ONNX_TARGET_PIXELS {
+            return Err(EngineError::InvalidInput(format!(
+                "ONNX spatial pixel count {spatial_hw} exceeds maximum {MAX_ONNX_TARGET_PIXELS}"
+            )));
+        }
+        let expected_len = d0
+            .checked_mul(d1)
+            .and_then(|v| v.checked_mul(d2))
+            .and_then(|v| v.checked_mul(d3))
+            .ok_or_else(|| EngineError::InvalidInput("ONNX input shape overflow".to_string()))?;
+        if input_data.len() != expected_len {
+            return Err(EngineError::DimensionMismatch {
+                expected: format!("{d0}x{d1}x{d2}x{d3} ({expected_len})"),
+                actual: input_data.len().to_string(),
+            });
+        }
+
+        let exec_res = catch_unwind(AssertUnwindSafe(
+            || -> EngineResult<Vec<OnnxTensorOutput>> {
+                let mut cursor = Cursor::new(model_bytes);
+                let parsed = tract_onnx::onnx()
+                    .model_for_read(&mut cursor)
+                    .map_err(|e| {
+                        EngineError::InvalidInput(format!("Failed to parse ONNX graph: {e}"))
+                    })?;
+
+                if parsed.inputs.len() != 1 {
+                    return Err(EngineError::InvalidInput(format!(
+                        "ONNX graph must declare exactly 1 input tensor, found {}",
+                        parsed.inputs.len()
+                    )));
+                }
+                if parsed.outputs.is_empty() {
+                    return Err(EngineError::InvalidInput(
+                        "ONNX graph declares 0 output tensors".to_string(),
+                    ));
+                }
+
+                let output_names: Vec<String> = parsed
+                    .outputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, outlet)| {
+                        let name = parsed.node(outlet.node).name.clone();
+                        if name.is_empty() {
+                            format!("output_{i}")
+                        } else {
+                            name
+                        }
+                    })
+                    .collect();
+
+                let runnable = parsed
+                    .with_input_fact(
+                        0,
+                        InferenceFact::dt_shape(f32::datum_type(), tvec!(d0, d1, d2, d3)),
+                    )
+                    .map_err(|e| EngineError::InvalidInput(format!("ONNX input fact error: {e}")))?
+                    .into_optimized()
+                    .map_err(|e| {
+                        EngineError::NumericalError(format!("ONNX graph optimization failed: {e}"))
+                    })?
+                    .into_runnable()
+                    .map_err(|e| {
+                        EngineError::NumericalError(format!("ONNX runnable creation failed: {e}"))
+                    })?;
+
+                let input_tensor = Tensor::from_shape(&raw_shape, input_data).map_err(|e| {
+                    EngineError::InvalidInput(format!("Failed to construct input tensor: {e}"))
+                })?;
+                let raw_outputs = runnable.run(tvec!(input_tensor.into())).map_err(|e| {
+                    EngineError::NumericalError(format!("ONNX inference failed: {e}"))
+                })?;
+
+                let mut outputs = Vec::with_capacity(raw_outputs.len());
+                for (idx, tv) in raw_outputs.into_iter().enumerate() {
+                    let f32_tensor = tv.cast_to::<f32>().map_err(|e| {
+                        EngineError::NumericalError(format!(
+                            "Failed to cast ONNX output tensor {idx} to f32: {e}"
+                        ))
+                    })?;
+                    let out_shape = f32_tensor.shape().to_vec();
+                    let plain = f32_tensor.try_as_plain_ram().map_err(|e| {
+                        EngineError::NumericalError(format!(
+                            "Failed to materialize ONNX output tensor {idx} in RAM: {e}"
+                        ))
+                    })?;
+                    let data = plain
+                        .as_slice::<f32>()
+                        .map_err(|e| {
+                            EngineError::NumericalError(format!(
+                                "Failed to read ONNX output tensor {idx} slice: {e}"
+                            ))
+                        })?
+                        .to_vec();
+                    let name = output_names
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| format!("output_{idx}"));
+                    outputs.push(OnnxTensorOutput {
+                        name,
+                        shape: out_shape,
+                        data,
+                    });
+                }
+                Ok(outputs)
+            },
+        ));
+
+        let outputs = match exec_res {
+            Ok(inner) => inner?,
+            Err(payload) => {
+                return Err(EngineError::NumericalError(format!(
+                    "ONNX runtime trapped internal panic: {}",
+                    panic_payload_message(payload)
+                )));
+            }
+        };
+
+        Ok(OnnxExecutionReport {
+            verified,
+            input_shape: raw_shape.to_vec(),
+            outputs,
+        })
+    }
 
     /// Execute a verified ONNX model on a single `f32` NCHW input tensor via pure-Rust `tract-onnx`.
-    /// Enforces mandatory SPDX allowlist + constant-time SHA-256 verification BEFORE model loading.
+    /// Enforces mandatory SPDX allowlist + constant-time SHA-256 verification, OOM caps
+    /// (`h * w <= MAX_ONNX_TARGET_PIXELS`, `n * c <= 64`), single-input / non-empty-output
+    /// graph checks, and `catch_unwind` panic safety BEFORE executing `tract_onnx`.
     pub fn run_onnx_f32_nchw(
         model_bytes: &[u8],
         manifest: &OnnxModelManifest,
@@ -1948,13 +2415,79 @@ mod native_runtime {
         shape: [usize; 4],
     ) -> EngineResult<OnnxExecutionReport> {
         let verified = verify_model_manifest_and_bytes(manifest, model_bytes)?;
-
         let [n, c, h, w] = shape;
-        if n == 0 || c == 0 || h == 0 || w == 0 {
-            return Err(EngineError::InvalidInput(format!(
-                "ONNX input NCHW shape must have all dimensions > 0, got {:?}",
-                shape
-            )));
+        let nc = n.checked_mul(c).ok_or_else(|| {
+            EngineError::InvalidInput("ONNX batch*channels shape overflow".to_string())
+        })?;
+        let spatial_hw = h
+            .checked_mul(w)
+            .ok_or_else(|| EngineError::InvalidInput("ONNX spatial shape overflow".to_string()))?;
+        execute_onnx_f32_4d_guarded(model_bytes, verified, input_nchw, shape, nc, spatial_hw)
+    }
+
+    /// Inspect whether a parsed ONNX graph declares a 4D NHWC input `[N, H, W, C]` where the
+    /// channel dimension `C` is fixed on axis 3 while axis 1 is dynamic or != `C`.
+    fn graph_input_prefers_nhwc(model_bytes: &[u8], channels: usize) -> bool {
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let mut cursor = Cursor::new(model_bytes);
+            let Ok(parsed) = tract_onnx::onnx().model_for_read(&mut cursor) else {
+                return false;
+            };
+            if parsed.inputs.len() != 1 {
+                return false;
+            }
+            let Ok(fact) = parsed.input_fact(0) else {
+                return false;
+            };
+            if fact.shape.rank().concretize() != Some(4) {
+                return false;
+            }
+            let d1 = fact
+                .shape
+                .dim(1)
+                .and_then(|d| d.concretize())
+                .and_then(|v| v.to_i64().ok());
+            let d3 = fact
+                .shape
+                .dim(3)
+                .and_then(|d| d.concretize())
+                .and_then(|v| v.to_i64().ok());
+            let ch_i = channels as i64;
+            d3 == Some(ch_i) && d1 != Some(ch_i)
+        }));
+        res.unwrap_or(false)
+    }
+
+    fn transpose_nchw_to_nhwc(input_nchw: &[f32], shape: [usize; 4]) -> Vec<f32> {
+        let [n, c, h, w] = shape;
+        let hw = h * w;
+        let mut out = vec![0.0_f32; n * h * w * c];
+        for b in 0..n {
+            for ch in 0..c {
+                let src_base = (b * c + ch) * hw;
+                let dst_batch = b * hw * c;
+                for spatial in 0..hw {
+                    out[dst_batch + spatial * c + ch] = input_nchw[src_base + spatial];
+                }
+            }
+        }
+        out
+    }
+
+    /// Auto-apply per-channel percentile normalization (`normalize_percentile_channel`) when raw
+    /// non-negative 8-bit/16-bit image intensities (`min >= 0 && max > 1.0`) are passed directly
+    /// into a segmentation model, while leaving already-normalized `[0, 1]` images, negative
+    /// logits/z-scores, and synthetic multi-channel passthrough tensors untouched.
+    fn maybe_normalize_nchw_input<'a>(
+        input_nchw: &'a [f32],
+        shape: [usize; 4],
+        p_low: f32,
+        p_high: f32,
+        max_auto_channels: usize,
+    ) -> EngineResult<Cow<'a, [f32]>> {
+        let [n, c, h, w] = shape;
+        if n == 0 || c == 0 || h == 0 || w == 0 || c > max_auto_channels {
+            return Ok(Cow::Borrowed(input_nchw));
         }
         let expected_len = n
             .checked_mul(c)
@@ -1962,90 +2495,26 @@ mod native_runtime {
             .and_then(|v| v.checked_mul(w))
             .ok_or_else(|| EngineError::InvalidInput("ONNX input shape overflow".to_string()))?;
         if input_nchw.len() != expected_len {
-            return Err(EngineError::DimensionMismatch {
-                expected: format!("{n}x{c}x{h}x{w} ({expected_len})"),
-                actual: input_nchw.len().to_string(),
-            });
+            return Ok(Cow::Borrowed(input_nchw));
         }
-
-        let mut cursor = Cursor::new(model_bytes);
-        let parsed = tract_onnx::onnx()
-            .model_for_read(&mut cursor)
-            .map_err(|e| EngineError::InvalidInput(format!("Failed to parse ONNX graph: {e}")))?;
-
-        let output_names: Vec<String> = parsed
-            .outputs
-            .iter()
-            .enumerate()
-            .map(|(i, outlet)| {
-                let name = parsed.node(outlet.node).name.clone();
-                if name.is_empty() {
-                    format!("output_{i}")
-                } else {
-                    name
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for &v in input_nchw {
+            if v.is_finite() {
+                if v < min_v {
+                    min_v = v;
                 }
-            })
-            .collect();
-
-        let runnable = parsed
-            .with_input_fact(
-                0,
-                InferenceFact::dt_shape(f32::datum_type(), tvec!(n, c, h, w)),
-            )
-            .map_err(|e| EngineError::InvalidInput(format!("ONNX input fact error: {e}")))?
-            .into_optimized()
-            .map_err(|e| {
-                EngineError::NumericalError(format!("ONNX graph optimization failed: {e}"))
-            })?
-            .into_runnable()
-            .map_err(|e| {
-                EngineError::NumericalError(format!("ONNX runnable creation failed: {e}"))
-            })?;
-
-        let input_tensor = Tensor::from_shape(&shape, input_nchw).map_err(|e| {
-            EngineError::InvalidInput(format!("Failed to construct input tensor: {e}"))
-        })?;
-        let raw_outputs = runnable
-            .run(tvec!(input_tensor.into()))
-            .map_err(|e| EngineError::NumericalError(format!("ONNX inference failed: {e}")))?;
-
-        let mut outputs = Vec::with_capacity(raw_outputs.len());
-        for (idx, tv) in raw_outputs.into_iter().enumerate() {
-            let f32_tensor = tv.cast_to::<f32>().map_err(|e| {
-                EngineError::NumericalError(format!(
-                    "Failed to cast ONNX output tensor {idx} to f32: {e}"
-                ))
-            })?;
-            let out_shape = f32_tensor.shape().to_vec();
-            let plain = f32_tensor.try_as_plain_ram().map_err(|e| {
-                EngineError::NumericalError(format!(
-                    "Failed to materialize ONNX output tensor {idx} in RAM: {e}"
-                ))
-            })?;
-            let data = plain
-                .as_slice::<f32>()
-                .map_err(|e| {
-                    EngineError::NumericalError(format!(
-                        "Failed to read ONNX output tensor {idx} slice: {e}"
-                    ))
-                })?
-                .to_vec();
-            let name = output_names
-                .get(idx)
-                .cloned()
-                .unwrap_or_else(|| format!("output_{idx}"));
-            outputs.push(OnnxTensorOutput {
-                name,
-                shape: out_shape,
-                data,
-            });
+                if v > max_v {
+                    max_v = v;
+                }
+            }
         }
-
-        Ok(OnnxExecutionReport {
-            verified,
-            input_shape: shape.to_vec(),
-            outputs,
-        })
+        if min_v.is_finite() && max_v.is_finite() && min_v >= 0.0 && max_v > 1.0 {
+            let norm = normalize_nchw_percentile(input_nchw, shape, p_low, p_high)?;
+            Ok(Cow::Owned(norm))
+        } else {
+            Ok(Cow::Borrowed(input_nchw))
+        }
     }
 
     /// Mirror/edge index helper for symmetric reflect padding along one spatial axis.
@@ -2074,9 +2543,24 @@ mod native_runtime {
         pad_w: usize,
     ) -> EngineResult<Vec<f32>> {
         let [n, c, h, w] = shape;
-        let expected_len = n
-            .checked_mul(c)
-            .and_then(|v| v.checked_mul(h))
+        let nc = n.checked_mul(c).ok_or_else(|| {
+            EngineError::InvalidInput("ONNX batch*channels shape overflow".to_string())
+        })?;
+        if nc > MAX_ONNX_BATCH_CHANNELS {
+            return Err(EngineError::InvalidInput(format!(
+                "ONNX batch*channels n*c={nc} exceeds maximum {MAX_ONNX_BATCH_CHANNELS}"
+            )));
+        }
+        let pad_hw = pad_h.checked_mul(pad_w).ok_or_else(|| {
+            EngineError::InvalidInput("ONNX padded spatial shape overflow".to_string())
+        })?;
+        if pad_hw > MAX_ONNX_TARGET_PIXELS {
+            return Err(EngineError::InvalidInput(format!(
+                "ONNX padded spatial pixel count {pad_h}x{pad_w} ({pad_hw}) exceeds maximum {MAX_ONNX_TARGET_PIXELS}"
+            )));
+        }
+        let expected_len = nc
+            .checked_mul(h)
             .and_then(|v| v.checked_mul(w))
             .ok_or_else(|| EngineError::InvalidInput("ONNX input shape overflow".to_string()))?;
         if input_nchw.len() != expected_len {
@@ -2085,16 +2569,12 @@ mod native_runtime {
                 actual: input_nchw.len().to_string(),
             });
         }
-        let out_len = n
-            .checked_mul(c)
-            .and_then(|v| v.checked_mul(pad_h))
-            .and_then(|v| v.checked_mul(pad_w))
-            .ok_or_else(|| {
-                EngineError::InvalidInput("ONNX padded input shape overflow".to_string())
-            })?;
+        let out_len = nc.checked_mul(pad_hw).ok_or_else(|| {
+            EngineError::InvalidInput("ONNX padded input shape overflow".to_string())
+        })?;
         let mut padded = vec![0.0f32; out_len];
         let src_hw = h * w;
-        let dst_hw = pad_h * pad_w;
+        let dst_hw = pad_hw;
         for b in 0..n {
             for ch in 0..c {
                 let src_base = (b * c + ch) * src_hw;
@@ -2114,81 +2594,194 @@ mod native_runtime {
         Ok(padded)
     }
 
-    /// Crop any spatial 2D output tensors matching `(pad_h, pad_w)` back to `(orig_h, orig_w)`.
-    fn crop_onnx_outputs_2d(
+    #[inline]
+    fn spatial_stride_match(pad_dim: usize, out_dim: usize) -> Option<usize> {
+        if out_dim == 0 || pad_dim % out_dim != 0 {
+            return None;
+        }
+        let stride = pad_dim / out_dim;
+        if (1..=8).contains(&stride) && (stride == 1 || out_dim >= 2) {
+            Some(stride)
+        } else {
+            None
+        }
+    }
+
+    /// Crop spatial 2D output tensors matching `(pad_h / sy, pad_w / sx)` (including strided
+    /// `grid=(2,2)` models and ambiguous `32x32` NHWC vs NCHW tensors) back to
+    /// `(ceil(orig_h / sy), ceil(orig_w / sx))`.
+    pub(super) fn crop_onnx_outputs_2d(
         outputs: Vec<OnnxTensorOutput>,
         orig_h: usize,
         orig_w: usize,
         pad_h: usize,
         pad_w: usize,
+        hint_nhwc: bool,
     ) -> Vec<OnnxTensorOutput> {
+        // Infer layout across sibling outputs so ambiguous `[1, 32, 32, 32]` tensors follow
+        // unambiguous companion tensors such as NHWC prob `[1, 32, 32, 1]` vs NCHW `[1, 1, 32, 32]`.
+        let mut any_unambig_nhwc = false;
+        let mut any_unambig_nchw = false;
+        for o in &outputs {
+            if let [_, d1, d2, d3] = o.shape.as_slice() {
+                let nchw_ok = matches!(
+                    (
+                        spatial_stride_match(pad_h, *d2),
+                        spatial_stride_match(pad_w, *d3)
+                    ),
+                    (Some(sy), Some(sx)) if sy == sx
+                );
+                let nhwc_ok = matches!(
+                    (
+                        spatial_stride_match(pad_h, *d1),
+                        spatial_stride_match(pad_w, *d2)
+                    ),
+                    (Some(sy), Some(sx)) if sy == sx
+                );
+                if nhwc_ok && !nchw_ok {
+                    any_unambig_nhwc = true;
+                } else if nchw_ok && !nhwc_ok {
+                    any_unambig_nchw = true;
+                }
+            }
+        }
+        let prefer_nhwc = if any_unambig_nhwc && !any_unambig_nchw {
+            true
+        } else if any_unambig_nchw && !any_unambig_nhwc {
+            false
+        } else {
+            hint_nhwc
+        };
+
         outputs
             .into_iter()
             .map(|o| match o.shape.as_slice() {
-                // NCHW: [n, c, pad_h, pad_w]
-                [n, c, oh, ow] if *oh == pad_h && *ow == pad_w => {
-                    let nc = n.saturating_mul(*c);
-                    let src_hw = pad_h * pad_w;
-                    let mut cropped = Vec::with_capacity(nc * orig_h * orig_w);
-                    for p in 0..nc {
-                        let base = p * src_hw;
-                        for y in 0..orig_h {
-                            let row = base + y * pad_w;
-                            cropped.extend_from_slice(&o.data[row..row + orig_w]);
+                [n, d1, d2, d3] => {
+                    let nchw_stride = match (
+                        spatial_stride_match(pad_h, *d2),
+                        spatial_stride_match(pad_w, *d3),
+                    ) {
+                        (Some(sy), Some(sx)) if sy == sx => Some((sy, sx)),
+                        _ => None,
+                    };
+                    let nhwc_stride = match (
+                        spatial_stride_match(pad_h, *d1),
+                        spatial_stride_match(pad_w, *d2),
+                    ) {
+                        (Some(sy), Some(sx)) if sy == sx => Some((sy, sx)),
+                        _ => None,
+                    };
+                    let use_nhwc = match (nchw_stride.is_some(), nhwc_stride.is_some()) {
+                        (false, true) => true,
+                        (true, false) => false,
+                        (true, true) => prefer_nhwc,
+                        (false, false) => return o,
+                    };
+
+                    if use_nhwc {
+                        let (sy, sx) = nhwc_stride.unwrap();
+                        let (oh, ow, c) = (*d1, *d2, *d3);
+                        let crop_h = orig_h.div_ceil(sy).min(oh);
+                        let crop_w = orig_w.div_ceil(sx).min(ow);
+                        if crop_h == oh && crop_w == ow {
+                            return o;
+                        }
+                        let mut cropped = Vec::with_capacity(n * crop_h * crop_w * c);
+                        let plane_stride = oh * ow * c;
+                        let row_stride = ow * c;
+                        let keep_row = crop_w * c;
+                        for b in 0..*n {
+                            let base = b * plane_stride;
+                            for y in 0..crop_h {
+                                let row = base + y * row_stride;
+                                cropped.extend_from_slice(&o.data[row..row + keep_row]);
+                            }
+                        }
+                        OnnxTensorOutput {
+                            name: o.name,
+                            shape: vec![*n, crop_h, crop_w, c],
+                            data: cropped,
+                        }
+                    } else {
+                        let (sy, sx) = nchw_stride.unwrap();
+                        let (c, oh, ow) = (*d1, *d2, *d3);
+                        let crop_h = orig_h.div_ceil(sy).min(oh);
+                        let crop_w = orig_w.div_ceil(sx).min(ow);
+                        if crop_h == oh && crop_w == ow {
+                            return o;
+                        }
+                        let nc = n.saturating_mul(c);
+                        let src_hw = oh * ow;
+                        let mut cropped = Vec::with_capacity(nc * crop_h * crop_w);
+                        for p in 0..nc {
+                            let base = p * src_hw;
+                            for y in 0..crop_h {
+                                let row = base + y * ow;
+                                cropped.extend_from_slice(&o.data[row..row + crop_w]);
+                            }
+                        }
+                        OnnxTensorOutput {
+                            name: o.name,
+                            shape: vec![*n, c, crop_h, crop_w],
+                            data: cropped,
                         }
                     }
-                    OnnxTensorOutput {
-                        name: o.name,
-                        shape: vec![*n, *c, orig_h, orig_w],
-                        data: cropped,
-                    }
                 }
-                // NHWC: [n, pad_h, pad_w, c]
-                [n, oh, ow, c] if *oh == pad_h && *ow == pad_w => {
-                    let mut cropped = Vec::with_capacity(n * orig_h * orig_w * c);
-                    let plane_stride = pad_h * pad_w * c;
-                    let row_stride = pad_w * c;
-                    let keep_row = orig_w * c;
-                    for b in 0..*n {
-                        let base = b * plane_stride;
-                        for y in 0..orig_h {
-                            let row = base + y * row_stride;
-                            cropped.extend_from_slice(&o.data[row..row + keep_row]);
-                        }
+                // NHW: [n, oh, ow]
+                [n, oh, ow] => {
+                    let Some(sy) = spatial_stride_match(pad_h, *oh) else {
+                        return o;
+                    };
+                    let Some(sx) = spatial_stride_match(pad_w, *ow) else {
+                        return o;
+                    };
+                    if sy != sx {
+                        return o;
                     }
-                    OnnxTensorOutput {
-                        name: o.name,
-                        shape: vec![*n, orig_h, orig_w, *c],
-                        data: cropped,
+                    let crop_h = orig_h.div_ceil(sy).min(*oh);
+                    let crop_w = orig_w.div_ceil(sx).min(*ow);
+                    if crop_h == *oh && crop_w == *ow {
+                        return o;
                     }
-                }
-                // NHW: [n, pad_h, pad_w]
-                [n, oh, ow] if *oh == pad_h && *ow == pad_w => {
-                    let src_hw = pad_h * pad_w;
-                    let mut cropped = Vec::with_capacity(n * orig_h * orig_w);
+                    let src_hw = (*oh) * (*ow);
+                    let mut cropped = Vec::with_capacity(n * crop_h * crop_w);
                     for b in 0..*n {
                         let base = b * src_hw;
-                        for y in 0..orig_h {
-                            let row = base + y * pad_w;
-                            cropped.extend_from_slice(&o.data[row..row + orig_w]);
+                        for y in 0..crop_h {
+                            let row = base + y * (*ow);
+                            cropped.extend_from_slice(&o.data[row..row + crop_w]);
                         }
                     }
                     OnnxTensorOutput {
                         name: o.name,
-                        shape: vec![*n, orig_h, orig_w],
+                        shape: vec![*n, crop_h, crop_w],
                         data: cropped,
                     }
                 }
-                // HW: [pad_h, pad_w]
-                [oh, ow] if *oh == pad_h && *ow == pad_w => {
-                    let mut cropped = Vec::with_capacity(orig_h * orig_w);
-                    for y in 0..orig_h {
-                        let row = y * pad_w;
-                        cropped.extend_from_slice(&o.data[row..row + orig_w]);
+                // HW: [oh, ow]
+                [oh, ow] => {
+                    let Some(sy) = spatial_stride_match(pad_h, *oh) else {
+                        return o;
+                    };
+                    let Some(sx) = spatial_stride_match(pad_w, *ow) else {
+                        return o;
+                    };
+                    if sy != sx {
+                        return o;
+                    }
+                    let crop_h = orig_h.div_ceil(sy).min(*oh);
+                    let crop_w = orig_w.div_ceil(sx).min(*ow);
+                    if crop_h == *oh && crop_w == *ow {
+                        return o;
+                    }
+                    let mut cropped = Vec::with_capacity(crop_h * crop_w);
+                    for y in 0..crop_h {
+                        let row = y * (*ow);
+                        cropped.extend_from_slice(&o.data[row..row + crop_w]);
                     }
                     OnnxTensorOutput {
                         name: o.name,
-                        shape: vec![orig_h, orig_w],
+                        shape: vec![crop_h, crop_w],
                         data: cropped,
                     }
                 }
@@ -2199,8 +2792,7 @@ mod native_runtime {
 
     /// Execute a spatial 2D UNet/CNN ONNX model with automatic reflect/edge padding to
     /// multiples of 16 when `(H, W)` is not 16-aligned, cropping every spatial output tensor
-    /// back to `(H, W)`. Falls back to exact unpadded execution if the graph has fixed static
-    /// spatial dimensions matching `(H, W)`.
+    /// (including strided `grid=(2,2)` and NHWC tensors) back to `(H, W)`.
     fn run_onnx_f32_nchw_auto_pad16(
         model_bytes: &[u8],
         manifest: &OnnxModelManifest,
@@ -2216,7 +2808,7 @@ mod native_runtime {
         let padded = reflect_pad_nchw_2d(input_nchw, shape, pad_h, pad_w)?;
         match run_onnx_f32_nchw(model_bytes, manifest, &padded, [n, c, pad_h, pad_w]) {
             Ok(exec) => {
-                let cropped = crop_onnx_outputs_2d(exec.outputs, h, w, pad_h, pad_w);
+                let cropped = crop_onnx_outputs_2d(exec.outputs, h, w, pad_h, pad_w, false);
                 Ok(OnnxExecutionReport {
                     verified: exec.verified,
                     input_shape: shape.to_vec(),
@@ -2227,16 +2819,86 @@ mod native_runtime {
         }
     }
 
-    struct ExtractedStarDistTensors {
-        prob: Vec<f32>,
-        dist: Vec<f32>,
-        height: usize,
-        width: usize,
-        n_rays: usize,
+    /// Execute a 2D ONNX model that expects NHWC `[N, H, W, C]` input (e.g. legacy tf2onnx StarDist
+    /// exports), transposing caller NCHW input -> NHWC and handling reflect padding to multiples of 16.
+    fn run_onnx_f32_nhwc_auto_pad16(
+        model_bytes: &[u8],
+        manifest: &OnnxModelManifest,
+        input_nchw: &[f32],
+        shape: [usize; 4],
+    ) -> EngineResult<OnnxExecutionReport> {
+        let verified = verify_model_manifest_and_bytes(manifest, model_bytes)?;
+        let [n, c, h, w] = shape;
+        let nc = n.checked_mul(c).ok_or_else(|| {
+            EngineError::InvalidInput("ONNX batch*channels shape overflow".to_string())
+        })?;
+        if h == 0 || w == 0 || (h % 16 == 0 && w % 16 == 0) {
+            let hw = h.checked_mul(w).ok_or_else(|| {
+                EngineError::InvalidInput("ONNX spatial shape overflow".to_string())
+            })?;
+            let nhwc = transpose_nchw_to_nhwc(input_nchw, shape);
+            return execute_onnx_f32_4d_guarded(model_bytes, verified, &nhwc, [n, h, w, c], nc, hw);
+        }
+        let pad_h = h.div_ceil(16) * 16;
+        let pad_w = w.div_ceil(16) * 16;
+        let padded_nchw = reflect_pad_nchw_2d(input_nchw, shape, pad_h, pad_w)?;
+        let padded_nhwc = transpose_nchw_to_nhwc(&padded_nchw, [n, c, pad_h, pad_w]);
+        match execute_onnx_f32_4d_guarded(
+            model_bytes,
+            verified.clone(),
+            &padded_nhwc,
+            [n, pad_h, pad_w, c],
+            nc,
+            pad_h * pad_w,
+        ) {
+            Ok(exec) => {
+                let cropped = crop_onnx_outputs_2d(exec.outputs, h, w, pad_h, pad_w, true);
+                Ok(OnnxExecutionReport {
+                    verified: exec.verified,
+                    input_shape: shape.to_vec(),
+                    outputs: cropped,
+                })
+            }
+            Err(_) => {
+                let hw = h.checked_mul(w).ok_or_else(|| {
+                    EngineError::InvalidInput("ONNX spatial shape overflow".to_string())
+                })?;
+                let nhwc = transpose_nchw_to_nhwc(input_nchw, shape);
+                execute_onnx_f32_4d_guarded(model_bytes, verified, &nhwc, [n, h, w, c], nc, hw)
+            }
+        }
     }
 
-    fn extract_stardist_tensors(
+    pub(super) struct ExtractedStarDistTensors {
+        pub(super) prob: Vec<f32>,
+        pub(super) dist: Vec<f32>,
+        pub(super) height: usize,
+        pub(super) width: usize,
+        pub(super) n_rays: usize,
+    }
+
+    fn transpose_nhwc_to_nchw_1(data: &[f32], h: usize, w: usize, c: usize) -> Vec<f32> {
+        let hw = h * w;
+        let mut transposed = vec![0.0f32; c * hw];
+        for y in 0..h {
+            for x in 0..w {
+                let spatial = y * w + x;
+                let src_base = spatial * c;
+                for r in 0..c {
+                    transposed[r * hw + spatial] = data[src_base + r];
+                }
+            }
+        }
+        transposed
+    }
+
+    fn is_single_channel_prob_shape(shape: &[usize]) -> bool {
+        matches!(shape, [1, 1, _, _] | [1, _, _, 1] | [1, _, _] | [_, _])
+    }
+
+    pub(super) fn extract_stardist_tensors(
         outputs: &[OnnxTensorOutput],
+        hint_nhwc: bool,
     ) -> EngineResult<ExtractedStarDistTensors> {
         if outputs.is_empty() {
             return Err(EngineError::InvalidInput(
@@ -2244,36 +2906,69 @@ mod native_runtime {
             ));
         }
 
-        // Case A: Single concatenated output `[1, 1 + N_rays, H, W]`
+        // Case A: Single concatenated output `[1, 1 + N_rays, H, W]` or NHWC `[1, H, W, 1 + N_rays]`
         if outputs.len() == 1 {
             let out = &outputs[0];
-            if out.shape.len() == 4 && out.shape[0] == 1 && out.shape[1] >= 4 {
-                let n_rays = out.shape[1] - 1;
-                let h = out.shape[2];
-                let w = out.shape[3];
-                let hw = h * w;
-                let prob = out.data[0..hw].to_vec();
-                let dist = out.data[hw..hw * (1 + n_rays)].to_vec();
-                return Ok(ExtractedStarDistTensors {
-                    prob,
-                    dist,
-                    height: h,
-                    width: w,
-                    n_rays,
-                });
+            if let [1, d1, d2, d3] = out.shape.as_slice() {
+                let nchw_ok = *d1 >= 4 && *d2 >= 1 && *d3 >= 1;
+                let nhwc_ok = *d3 >= 4 && *d1 >= 1 && *d2 >= 1;
+                let use_nhwc = match (nchw_ok, nhwc_ok) {
+                    (false, true) => true,
+                    (true, false) => false,
+                    (true, true) => hint_nhwc,
+                    (false, false) => false,
+                };
+                if use_nhwc {
+                    let h = *d1;
+                    let w = *d2;
+                    let c = *d3;
+                    let n_rays = c - 1;
+                    let hw = h * w;
+                    let nchw = transpose_nhwc_to_nchw_1(&out.data, h, w, c);
+                    return Ok(ExtractedStarDistTensors {
+                        prob: nchw[0..hw].to_vec(),
+                        dist: nchw[hw..hw * c].to_vec(),
+                        height: h,
+                        width: w,
+                        n_rays,
+                    });
+                }
+                if nchw_ok {
+                    let n_rays = *d1 - 1;
+                    let h = *d2;
+                    let w = *d3;
+                    let hw = h * w;
+                    let prob = out.data[0..hw].to_vec();
+                    let dist = out.data[hw..hw * (1 + n_rays)].to_vec();
+                    return Ok(ExtractedStarDistTensors {
+                        prob,
+                        dist,
+                        height: h,
+                        width: w,
+                        n_rays,
+                    });
+                }
             }
             return Err(EngineError::InvalidInput(format!(
-                "Single-output StarDist ONNX tensor must have shape [1, 1+N_rays, H, W], got {:?}",
+                "Single-output StarDist ONNX tensor must have shape [1, 1+N_rays, H, W] or [1, H, W, 1+N_rays], got {:?}",
                 out.shape
             )));
         }
 
-        // Case B: Two outputs: `prob` and `dist`.
-        let prob_out = &outputs[0];
-        let dist_out = &outputs[1];
+        // Case B: Two outputs: `(prob, dist)` in either order.
+        let (prob_out, dist_out) = if !is_single_channel_prob_shape(&outputs[0].shape)
+            && is_single_channel_prob_shape(&outputs[1].shape)
+        {
+            (&outputs[1], &outputs[0])
+        } else {
+            (&outputs[0], &outputs[1])
+        };
 
-        let (prob_h, prob_w) = match prob_out.shape.as_slice() {
-            [1, 1, h, w] | [1, h, w, 1] | [1, h, w] | [h, w] => (*h, *w),
+        let (prob_h, prob_w, prob_is_nhwc) = match prob_out.shape.as_slice() {
+            [1, 1, h, w] if *h > 1 || *w > 1 => (*h, *w, false),
+            [1, h, w, 1] if *h > 1 || *w > 1 => (*h, *w, true),
+            [1, 1, 1, 1] => (1, 1, hint_nhwc),
+            [1, h, w] | [h, w] => (*h, *w, hint_nhwc),
             other => {
                 return Err(EngineError::InvalidInput(format!(
                     "Unsupported StarDist prob output shape {:?}",
@@ -2282,30 +2977,39 @@ mod native_runtime {
             }
         };
 
-        let (dist_nchw, n_rays) = match dist_out.shape.as_slice() {
-            [1, nr, h, w] if *h == prob_h && *w == prob_w && *nr >= 3 => {
-                (dist_out.data.clone(), *nr)
-            }
-            [1, h, w, nr] if *h == prob_h && *w == prob_w && *nr >= 3 => {
-                // Transpose NHWC -> NCHW
-                let hw = prob_h * prob_w;
-                let mut transposed = vec![0.0f32; *nr * hw];
-                for y in 0..prob_h {
-                    for x in 0..prob_w {
-                        let spatial = y * prob_w + x;
-                        let src_base = spatial * *nr;
-                        for r in 0..*nr {
-                            transposed[r * hw + spatial] = dist_out.data[src_base + r];
-                        }
-                    }
+        // Respect `prob_is_nhwc` BEFORE matching ambiguous `[1, 32, 32, 32]` (e.g. 32x32 grid with
+        // 32 rays), so NHWC outputs are always transposed to NCHW instead of silently scrambled!
+        let (dist_nchw, n_rays) = if prob_is_nhwc {
+            match dist_out.shape.as_slice() {
+                [1, h, w, nr] if *h == prob_h && *w == prob_w && *nr >= 3 => (
+                    transpose_nhwc_to_nchw_1(&dist_out.data, prob_h, prob_w, *nr),
+                    *nr,
+                ),
+                [1, nr, h, w] if *h == prob_h && *w == prob_w && *nr >= 3 => {
+                    (dist_out.data.clone(), *nr)
                 }
-                (transposed, *nr)
+                other => {
+                    return Err(EngineError::InvalidInput(format!(
+                        "Unsupported StarDist dist output shape {:?} (prob is {}x{} NHWC)",
+                        other, prob_h, prob_w
+                    )));
+                }
             }
-            other => {
-                return Err(EngineError::InvalidInput(format!(
-                    "Unsupported StarDist dist output shape {:?} (prob is {}x{})",
-                    other, prob_h, prob_w
-                )));
+        } else {
+            match dist_out.shape.as_slice() {
+                [1, nr, h, w] if *h == prob_h && *w == prob_w && *nr >= 3 => {
+                    (dist_out.data.clone(), *nr)
+                }
+                [1, h, w, nr] if *h == prob_h && *w == prob_w && *nr >= 3 => (
+                    transpose_nhwc_to_nchw_1(&dist_out.data, prob_h, prob_w, *nr),
+                    *nr,
+                ),
+                other => {
+                    return Err(EngineError::InvalidInput(format!(
+                        "Unsupported StarDist dist output shape {:?} (prob is {}x{} NCHW)",
+                        other, prob_h, prob_w
+                    )));
+                }
             }
         };
 
@@ -2318,7 +3022,32 @@ mod native_runtime {
         })
     }
 
+    fn crop_stardist_result(
+        mut seg: StarDist2DResult,
+        target_h: usize,
+        target_w: usize,
+    ) -> StarDist2DResult {
+        if seg.height <= target_h && seg.width <= target_w {
+            return seg;
+        }
+        let crop_h = target_h.min(seg.height);
+        let crop_w = target_w.min(seg.width);
+        let mut new_labels = vec![0u32; crop_h * crop_w];
+        for y in 0..crop_h {
+            let src = y * seg.width;
+            let dst = y * crop_w;
+            new_labels[dst..dst + crop_w].copy_from_slice(&seg.labels[src..src + crop_w]);
+        }
+        seg.labels = new_labels;
+        seg.height = crop_h;
+        seg.width = crop_w;
+        seg
+    }
+
     /// Execute a verified StarDist 2D ONNX model via `tract-onnx` and decode star-convex instances.
+    /// Automatically applies per-channel `(1.0, 99.8)` percentile normalization on raw non-negative
+    /// 8-bit/16-bit images, supports both NCHW and legacy NHWC StarDist graphs, and handles
+    /// strided `grid=(2, 2)` outputs cleanly.
     pub fn run_stardist_2d_onnx(
         model_bytes: &[u8],
         manifest: &OnnxModelManifest,
@@ -2326,16 +3055,44 @@ mod native_runtime {
         shape: [usize; 4],
         params: &StarDist2DParams,
     ) -> EngineResult<StarDist2DOnnxOutput> {
-        let exec = run_onnx_f32_nchw_auto_pad16(model_bytes, manifest, input_nchw, shape)?;
-        let extracted = extract_stardist_tensors(&exec.outputs)?;
-        let segmentation = decode_stardist_2d(
+        let prepared = maybe_normalize_nchw_input(input_nchw, shape, 1.0, 99.8, 3)?;
+        let use_nhwc_input = graph_input_prefers_nhwc(model_bytes, shape[1]);
+        let exec = if use_nhwc_input {
+            run_onnx_f32_nhwc_auto_pad16(model_bytes, manifest, &prepared, shape)?
+        } else {
+            run_onnx_f32_nchw_auto_pad16(model_bytes, manifest, &prepared, shape)?
+        };
+        let extracted = extract_stardist_tensors(&exec.outputs, use_nhwc_input)?;
+
+        let mut eff_params = params.clone();
+        if eff_params.grid_y == 1
+            && eff_params.grid_x == 1
+            && extracted.height > 0
+            && extracted.width > 0
+            && extracted.height < shape[2]
+            && extracted.width < shape[3]
+        {
+            let sy = shape[2].div_ceil(extracted.height);
+            let sx = shape[3].div_ceil(extracted.width);
+            if sy == sx && (2..=8).contains(&sy) {
+                eff_params.grid_y = sy;
+                eff_params.grid_x = sx;
+            }
+        }
+
+        let seg = decode_stardist_2d(
             &extracted.prob,
             &extracted.dist,
             extracted.height,
             extracted.width,
             extracted.n_rays,
-            params,
+            &eff_params,
         )?;
+        let segmentation = if eff_params.grid_y > 1 || eff_params.grid_x > 1 {
+            crop_stardist_result(seg, shape[2], shape[3])
+        } else {
+            seg
+        };
         Ok(StarDist2DOnnxOutput {
             verified: exec.verified,
             segmentation,
@@ -2532,6 +3289,8 @@ mod native_runtime {
     }
 
     /// Execute a verified InstanSeg 2D ONNX model via `tract-onnx` and decode 1-head or 2-head instances.
+    /// Automatically applies per-channel `(0.1, 99.9)` percentile normalization on raw non-negative
+    /// 8-bit/16-bit images (1-ch fluorescence, 3-ch brightfield, or multiplex IF).
     pub fn run_instanseg_2d_onnx(
         model_bytes: &[u8],
         manifest: &OnnxModelManifest,
@@ -2539,7 +3298,9 @@ mod native_runtime {
         shape: [usize; 4],
         params: &InstanSeg2DParams,
     ) -> EngineResult<InstanSeg2DOnnxOutput> {
-        let exec = run_onnx_f32_nchw_auto_pad16(model_bytes, manifest, input_nchw, shape)?;
+        let prepared =
+            maybe_normalize_nchw_input(input_nchw, shape, 0.1, 99.9, MAX_ONNX_BATCH_CHANNELS)?;
+        let exec = run_onnx_f32_nchw_auto_pad16(model_bytes, manifest, &prepared, shape)?;
         let ext = extract_instanseg_tensors(&exec.outputs)?;
         let segmentation = if let Some(cell) = ext.cell_head {
             decode_instanseg_2d_dual_head(
@@ -2665,6 +3426,8 @@ mod native_runtime {
     }
 
     /// Execute a verified Spotiflow 2D ONNX model via `tract-onnx` and decode subpixel spots.
+    /// Automatically applies per-channel `(1.0, 99.8)` percentile normalization on raw non-negative
+    /// 8-bit/16-bit images.
     pub fn run_spotiflow_2d_onnx(
         model_bytes: &[u8],
         manifest: &OnnxModelManifest,
@@ -2672,7 +3435,8 @@ mod native_runtime {
         shape: [usize; 4],
         params: &Spotiflow2DParams,
     ) -> EngineResult<Spotiflow2DOnnxOutput> {
-        let exec = run_onnx_f32_nchw_auto_pad16(model_bytes, manifest, input_nchw, shape)?;
+        let prepared = maybe_normalize_nchw_input(input_nchw, shape, 1.0, 99.8, 3)?;
+        let exec = run_onnx_f32_nchw_auto_pad16(model_bytes, manifest, &prepared, shape)?;
         let ext = extract_spotiflow_tensors(&exec.outputs)?;
         let detection = decode_spotiflow_2d_with_params(
             ext.prob, ext.s0, ext.s1, ext.s2, ext.height, ext.width, params,
@@ -2829,6 +3593,8 @@ mod native_runtime {
     }
 
     /// Execute a verified Boundary-Watershed 2D ONNX model (e.g. PanSeg 2D) via `tract-onnx`.
+    /// Automatically applies per-channel `(0.1, 99.9)` percentile normalization on raw non-negative
+    /// 8-bit/16-bit images.
     pub fn run_boundary_watershed_2d_onnx(
         model_bytes: &[u8],
         manifest: &OnnxModelManifest,
@@ -2836,7 +3602,8 @@ mod native_runtime {
         shape: [usize; 4],
         params: &BoundaryWatershed2DParams,
     ) -> EngineResult<BoundaryWatershed2DOnnxOutput> {
-        let exec = run_onnx_f32_nchw_auto_pad16(model_bytes, manifest, input_nchw, shape)?;
+        let prepared = maybe_normalize_nchw_input(input_nchw, shape, 0.1, 99.9, 3)?;
+        let exec = run_onnx_f32_nchw_auto_pad16(model_bytes, manifest, &prepared, shape)?;
         let ext = extract_boundary_watershed_tensors(&exec.outputs)?;
         let segmentation = decode_boundary_watershed_2d_with_interior(
             &ext.fg,
@@ -3045,11 +3812,20 @@ pub fn normalize_percentile_channel(
         a + frac * (b - a)
     };
 
-    let lo = quantile(p_low);
-    let hi = quantile(p_high);
-    let span = hi - lo;
+    let mut lo = quantile(p_low);
+    let mut hi = quantile(p_high);
+    let mut span = hi - lo;
     if span <= 1e-12 {
-        return Ok(vec![0.0f32; plane.len()]);
+        // Fallback for ultra-sparse fields (e.g. diffraction-limited spots occupying < 0.1% of
+        // pixels where p_high == p_low) while keeping truly constant planes at 0.0.
+        let raw_lo = f64::from(finite_vals[0]);
+        let raw_hi = f64::from(finite_vals[finite_vals.len() - 1]);
+        if raw_hi - raw_lo <= 1e-12 {
+            return Ok(vec![0.0f32; plane.len()]);
+        }
+        lo = raw_lo;
+        hi = raw_hi;
+        span = hi - lo;
     }
 
     Ok(plane
@@ -3062,6 +3838,46 @@ pub fn normalize_percentile_channel(
             }
         })
         .collect())
+}
+
+/// Apply `normalize_percentile_channel` independently to every `(n, c)` 2D plane of an NCHW tensor.
+pub fn normalize_nchw_percentile(
+    input_nchw: &[f32],
+    shape: [usize; 4],
+    p_low: f32,
+    p_high: f32,
+) -> EngineResult<Vec<f32>> {
+    let [n, c, h, w] = shape;
+    if n == 0 || c == 0 || h == 0 || w == 0 {
+        return Err(EngineError::InvalidInput(format!(
+            "normalize_nchw_percentile: shape dimensions must be > 0, got {:?}",
+            shape
+        )));
+    }
+    let hw = h.checked_mul(w).ok_or_else(|| {
+        EngineError::InvalidInput("normalize_nchw_percentile: spatial size overflow".to_string())
+    })?;
+    let nc = n.checked_mul(c).ok_or_else(|| {
+        EngineError::InvalidInput(
+            "normalize_nchw_percentile: batch*channel size overflow".to_string(),
+        )
+    })?;
+    let total = nc.checked_mul(hw).ok_or_else(|| {
+        EngineError::InvalidInput("normalize_nchw_percentile: tensor size overflow".to_string())
+    })?;
+    if input_nchw.len() != total {
+        return Err(EngineError::DimensionMismatch {
+            expected: format!("{n}x{c}x{h}x{w} ({total})"),
+            actual: input_nchw.len().to_string(),
+        });
+    }
+    let mut out = Vec::with_capacity(total);
+    for p in 0..nc {
+        let slice = &input_nchw[p * hw..(p + 1) * hw];
+        let norm_plane = normalize_percentile_channel(slice, p_low, p_high)?;
+        out.extend_from_slice(&norm_plane);
+    }
+    Ok(out)
 }
 
 /// Configuration parameters for `decode_instanseg_2d`.
@@ -3251,15 +4067,12 @@ pub fn decode_instanseg_2d(
         )));
     }
 
-    let mut seeds = find_3x3_local_maxima(seed_map, height, width, params.seed_threshold);
-    seeds.sort_by(|a, b| {
+    let mut raw_seeds = find_3x3_local_maxima(seed_map, height, width, params.seed_threshold);
+    raw_seeds.sort_by(|a, b| {
         b.2.total_cmp(&a.2)
             .then_with(|| a.0.cmp(&b.0))
             .then_with(|| a.1.cmp(&b.1))
     });
-    if seeds.len() > params.max_instances {
-        seeds.truncate(params.max_instances);
-    }
 
     let radius = params.max_cluster_radius_px.max(1);
     let min_sigma = f64::from(params.min_sigma);
@@ -3270,13 +4083,24 @@ pub fn decode_instanseg_2d(
     }
     let max_sigma = (radius as f64).max(min_sigma);
     let cluster_thresh = f64::from(params.cluster_threshold);
+    let gauss_mult = libm::sqrt((-2.0 * libm::log(cluster_thresh.min(0.999_999))).max(0.0));
 
-    let mut best_seed = vec![0usize; hw];
-    let mut best_affinity = vec![0.0f64; hw];
-    let mut seed_sigmas = Vec::with_capacity(seeds.len());
-
-    for (s_idx, &(sy, sx, _score)) in seeds.iter().enumerate() {
-        let sid = s_idx + 1;
+    // Peak NMS: suppress duplicate local maxima that sit within spatial NMS distance
+    // (`max(2.0, 0.5 * sigma)`) OR converge to the same shifted seed embedding basin.
+    struct KeptSeed {
+        sy: usize,
+        sx: usize,
+        score: f32,
+        sigma: f64,
+        ey: f64,
+        ex: f64,
+        scale_radius: usize,
+    }
+    let mut seeds: Vec<KeptSeed> = Vec::new();
+    for (sy, sx, score) in raw_seeds {
+        if seeds.len() >= params.max_instances {
+            break;
+        }
         let seed_flat = sy * width + sx;
         let raw_s = sigma_map[seed_flat];
         let sigma = if raw_s.is_finite() {
@@ -3289,27 +4113,66 @@ pub fn decode_instanseg_2d(
         } else {
             min_sigma
         };
-        seed_sigmas.push(sigma as f32);
-
-        let inv_2sigma2 = 1.0 / (2.0 * sigma * sigma);
-        let y_min = sy.saturating_sub(radius);
-        let y_max = (sy + radius).min(height - 1);
-        let x_min = sx.saturating_sub(radius);
-        let x_max = (sx + radius).min(width - 1);
         let seed_oy = offset_y[seed_flat];
         let seed_ox = offset_x[seed_flat];
-        let seed_ey = (sy as f64)
-            + if seed_oy.is_finite() {
-                f64::from(seed_oy)
-            } else {
-                0.0
-            };
-        let seed_ex = (sx as f64)
-            + if seed_ox.is_finite() {
-                f64::from(seed_ox)
-            } else {
-                0.0
-            };
+        let clean_oy = if seed_oy.is_finite() {
+            f64::from(seed_oy)
+        } else {
+            0.0
+        };
+        let clean_ox = if seed_ox.is_finite() {
+            f64::from(seed_ox)
+        } else {
+            0.0
+        };
+        let ey = (sy as f64) + clean_oy;
+        let ex = (sx as f64) + clean_ox;
+
+        let suppressed = seeds.iter().any(|kept| {
+            let dsy = (sy as f64) - (kept.sy as f64);
+            let dsx = (sx as f64) - (kept.sx as f64);
+            let spatial_r = (2.0_f64).max(0.5 * kept.sigma);
+            if dsy * dsy + dsx * dsx <= spatial_r * spatial_r {
+                return true;
+            }
+            let dey = ey - kept.ey;
+            let dex = ex - kept.ex;
+            let d_emb2 = dey * dey + dex * dex;
+            let aff = libm::exp(-d_emb2 / (2.0 * kept.sigma * kept.sigma));
+            aff >= cluster_thresh
+        });
+        if suppressed {
+            continue;
+        }
+
+        // Scale-aware cluster radius: scales with predicted sigma, cluster threshold, and
+        // seed offset magnitude while remaining strictly bounded by `max_cluster_radius_px`.
+        let shift_pad = libm::ceil(clean_oy.abs().max(clean_ox.abs()));
+        let dynamic_r = libm::ceil((4.0 * sigma).max(2.0 * sigma * gauss_mult) + shift_pad);
+        let scale_radius = (dynamic_r as usize).clamp(4.min(radius), radius);
+
+        seeds.push(KeptSeed {
+            sy,
+            sx,
+            score,
+            sigma,
+            ey,
+            ex,
+            scale_radius,
+        });
+    }
+
+    let mut best_seed = vec![0usize; hw];
+    let mut best_affinity = vec![0.0f64; hw];
+
+    for (s_idx, kept) in seeds.iter().enumerate() {
+        let sid = s_idx + 1;
+        let inv_2sigma2 = 1.0 / (2.0 * kept.sigma * kept.sigma);
+        let sr = kept.scale_radius;
+        let y_min = kept.sy.saturating_sub(sr);
+        let y_max = (kept.sy + sr).min(height - 1);
+        let x_min = kept.sx.saturating_sub(sr);
+        let x_max = (kept.sx + sr).min(width - 1);
 
         for py in y_min..=y_max {
             let row = py * width;
@@ -3323,7 +4186,7 @@ pub fn decode_instanseg_2d(
                 }
                 let ey = py_f + f64::from(dy);
                 let ex = (px as f64) + f64::from(dx);
-                let d2 = (ey - seed_ey) * (ey - seed_ey) + (ex - seed_ex) * (ex - seed_ex);
+                let d2 = (ey - kept.ey) * (ey - kept.ey) + (ex - kept.ex) * (ex - kept.ex);
                 let affinity = libm::exp(-d2 * inv_2sigma2);
                 if affinity >= cluster_thresh && affinity > best_affinity[idx] {
                     best_affinity[idx] = affinity;
@@ -3341,18 +4204,22 @@ pub fn decode_instanseg_2d(
     let mut queue = VecDeque::new();
     let mut member_pixels = Vec::new();
 
-    for (s_idx, &(sy, sx, score)) in seeds.iter().enumerate() {
+    for (s_idx, kept) in seeds.iter().enumerate() {
         let sid = s_idx + 1;
+        let sy = kept.sy;
+        let sx = kept.sx;
+        let score = kept.score;
+        let sr = kept.scale_radius;
         member_pixels.clear();
 
         let seed_flat = sy * width + sx;
         let start_pixel = if best_seed[seed_flat] == sid && !visited[seed_flat] {
             Some((sy, sx, seed_flat))
         } else {
-            let y_min = sy.saturating_sub(radius);
-            let y_max = (sy + radius).min(height - 1);
-            let x_min = sx.saturating_sub(radius);
-            let x_max = (sx + radius).min(width - 1);
+            let y_min = sy.saturating_sub(sr);
+            let y_max = (sy + sr).min(height - 1);
+            let x_min = sx.saturating_sub(sr);
+            let x_max = (sx + sr).min(width - 1);
             let mut best_fallback: Option<(usize, usize, usize, f64)> = None;
             for py in y_min..=y_max {
                 let row = py * width;
@@ -3416,7 +4283,7 @@ pub fn decode_instanseg_2d(
             seed_y: sy,
             seed_x: sx,
             seed_score: score,
-            sigma: seed_sigmas[s_idx],
+            sigma: kept.sigma as f32,
             centroid_x: sum_x / (area as f64),
             centroid_y: sum_y / (area as f64),
             area_px: area,
@@ -3436,6 +4303,9 @@ pub fn decode_instanseg_2d(
 }
 
 /// Decode a 2-head (nuclei + whole-cell) InstanSeg 2D output deterministically.
+/// Guarantees BOTH paired IDs (`1..=P` refer to the same biological cell across `labels` and
+/// `cell_labels`) AND strictly contiguous IDs (`1..=object_count` in `labels`,
+/// `1..=cell_object_count` in `cell_labels`) even when some nuclei or cells are unpaired.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_instanseg_2d_dual_head(
     nuc_seed: &[f32],
@@ -3469,8 +4339,7 @@ pub fn decode_instanseg_2d_dual_head(
         params,
     )?;
 
-    // Pair decoded whole-cell instances to nuclei by maximum spatial overlap so that
-    // paired nucleus ID `k` and whole-cell ID `k` refer to the SAME biological cell.
+    // Pair decoded whole-cell instances to nuclei by maximum spatial overlap.
     let mut overlap: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     for (&nid, &cid) in nuclei.labels.iter().zip(cells.labels.iter()) {
         if nid != 0 && cid != 0 {
@@ -3490,24 +4359,63 @@ pub fn decode_instanseg_2d_dual_head(
     let num_cells = cells.object_count as usize;
     let num_nuclei = nuclei.object_count as usize;
     let mut nuc_matched = vec![false; num_nuclei + 1];
-    let mut cell_remap = vec![0u32; num_cells + 1];
+    let mut cell_matched = vec![false; num_cells + 1];
+    let mut matched_pairs: Vec<(u32, u32)> = Vec::new();
 
     for (_ov, nid, cid) in pairs {
         let ni = nid as usize;
         let ci = cid as usize;
-        if ni <= num_nuclei && ci <= num_cells && !nuc_matched[ni] && cell_remap[ci] == 0 {
+        if ni <= num_nuclei && ci <= num_cells && !nuc_matched[ni] && !cell_matched[ci] {
             nuc_matched[ni] = true;
-            cell_remap[ci] = nid;
+            cell_matched[ci] = true;
+            matched_pairs.push((nid, cid));
+        }
+    }
+    // Preserve original nucleus ordering among paired objects so fully-paired scenes keep exact IDs.
+    matched_pairs.sort_by_key(|&(nid, _)| nid);
+
+    // Assign paired IDs 1..=P to BOTH nuclei and cells, then unpaired nuclei P+1..=N and
+    // unpaired cells P+1..=M so both masks are strictly contiguous without ID gaps.
+    let mut nuc_remap = vec![0u32; num_nuclei + 1];
+    let mut cell_remap = vec![0u32; num_cells + 1];
+    let mut next_paired = 1u32;
+    for (old_nid, old_cid) in matched_pairs {
+        nuc_remap[old_nid as usize] = next_paired;
+        cell_remap[old_cid as usize] = next_paired;
+        next_paired = next_paired.saturating_add(1);
+    }
+
+    let mut next_unpaired_nuc = next_paired;
+    for slot in nuc_remap.iter_mut().skip(1) {
+        if *slot == 0 {
+            *slot = next_unpaired_nuc;
+            next_unpaired_nuc = next_unpaired_nuc.saturating_add(1);
         }
     }
 
-    let mut next_unpaired = nuclei.object_count.saturating_add(1);
+    let mut next_unpaired_cell = next_paired;
     for slot in cell_remap.iter_mut().skip(1) {
         if *slot == 0 {
-            *slot = next_unpaired;
-            next_unpaired = next_unpaired.saturating_add(1);
+            *slot = next_unpaired_cell;
+            next_unpaired_cell = next_unpaired_cell.saturating_add(1);
         }
     }
+
+    for nid in &mut nuclei.labels {
+        let ni = *nid as usize;
+        *nid = if ni < nuc_remap.len() {
+            nuc_remap[ni]
+        } else {
+            0
+        };
+    }
+    for inst in &mut nuclei.instances {
+        let ni = inst.id as usize;
+        if ni < nuc_remap.len() {
+            inst.id = nuc_remap[ni];
+        }
+    }
+    nuclei.instances.sort_by_key(|inst| inst.id);
 
     let paired_cell_labels: Vec<u32> = cells
         .labels

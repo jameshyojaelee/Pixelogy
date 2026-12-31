@@ -1060,7 +1060,7 @@ export function sanitizeCliOutputValue(value: unknown, scrubPaths: boolean): unk
 
 /**
  * Redacts echoed API keys, Bearer tokens, and secret assignments from captured local AI CLI
- * subprocess stdout/stderr (P0-PX-3).
+ * subprocess stdout/stderr.
  */
 export function redactCliOutputSecrets(text: string): string {
   if (!text) return text;

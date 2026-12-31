@@ -7,8 +7,8 @@ including 3-point SNR/perturbation sweeps (clean, moderate_noise, stress),
 RUO notice enforcement checks, and exact Hungarian instance-segmentation metrics.
 
 Usage:
-  python scripts/vv/pillar1_phantoms.py --cli ./target/release/pixelogy-hpc --out /scratch/jameslee/vv-pixelogy/verdicts/pillar1_phantoms.json
-  python scripts/vv/pillar1_phantoms.py --quick --cli ./target/release/pixelogy-hpc --out /scratch/jameslee/vv-pixelogy/verdicts/pillar1_smoke.json
+  python scripts/vv/pillar1_phantoms.py --cli ./target/release/pixelogy-hpc --out ./verdicts/pillar1_phantoms.json
+  python scripts/vv/pillar1_phantoms.py --quick --cli ./target/release/pixelogy-hpc --out ./verdicts/pillar1_smoke.json
 """
 
 from __future__ import annotations
@@ -884,7 +884,7 @@ def run_domain_d(cli: Path, work: Path, quick: bool) -> list[dict[str, Any]]:
         )
     )
 
-    # D2: IHC Ki-67 / HER2 (0, 1+, 2+, 3+) / Allred / PD-L1 + RUO notice
+    # D2a: Masked IHC API Contract Test (Ki-67 / HER2 0,1+,2+,3+ / Allred / PD-L1 + RUO notice)
     ih, iw = 160, 160
     iy, ix = np.mgrid[:ih, :iw].astype(np.float64)
     cell_centers = [(30 + 32 * c, 30 + 32 * r) for r in range(4) for c in range(4)]  # 16 cells
@@ -913,7 +913,7 @@ def run_domain_d(cli: Path, work: Path, quick: bool) -> list[dict[str, Any]]:
     ihc_ok = ihc_ok and ok_ki
     ihc_results["ki67"] = {"gt_pct": 50.0, "est_pct": ki_pct, "ruo_ok": ruo_ki, "passed": ok_ki}
 
-    # (b) HER2 membrane rings across 0, 1+, 2+, 3+
+    # (b) HER2 membrane rings across 0, 1+, 2+, 3+ (masked API contract)
     her2_specs = [
         ("0", 0.0, 0.0, "0"),
         ("1plus", 0.14, 0.50, "1+"),
@@ -967,15 +967,321 @@ def run_domain_d(cli: Path, work: Path, quick: bool) -> list[dict[str, Any]]:
 
     checks.append(
         make_check(
-            "D2_ihc_ki67_her2_allred_pdl1_ruo",
+            "D2a_ihc_masked_contract_ruo",
             "D",
-            "v2:pathology:ihc",
+            "v2:pathology:ihc:masked_contract",
             "T0",
             ihc_ok,
             ihc_results,
-            "Ki-67 within 5 pp of 50%, exact HER2 0/1+/2+/3+ labels, Allred >= 6, PD-L1 TPS >= 85%, all RUO verified",
+            "Explicit --mask API contract: Ki-67 within 5 pp of 50%, exact HER2 0/1+/2+/3+ labels, Allred >= 6, PD-L1 TPS >= 85%, all RUO verified",
             latency_ms=ihc_ms,
-            dataset="phantom_beer_lambert_ihc_panel",
+            dataset="phantom_beer_lambert_ihc_panel_masked",
+        )
+    )
+
+    # D2b: UNMASKED DEFAULT Ki-67 Multi-Ratio Sweep (0%..90%) with realistic 4x DAB:H contrast + black-clipped cores
+    # NO --mask shortcut! Tests real end-to-end dual-channel nuclear segmentation + DAB classification.
+    uh, uw = 256, 256
+    uy, ux = np.mgrid[:uh, :uw].astype(np.float64)
+    # 20 well-separated nuclei on a 5x4 grid (spacing 46 px, radius ~7.5 px)
+    u_centers = [(36.0 + 46.0 * c, 44.0 + 56.0 * r) for r in range(4) for c in range(5)]
+    u_ratios = [0, 25, 50, 90] if quick else [0, 10, 25, 50, 75, 90]
+    ki_unm_sweep: dict[str, Any] = {}
+    ki_unm_gts: list[float] = []
+    ki_unm_prs: list[float] = []
+    ki_unm_ok = True
+    ki_unm_ms = 0.0
+    false_100_count = 0
+
+    for pct_gt in u_ratios:
+        rng_k = np.random.default_rng(4200 + pct_gt)
+        n_pos_gt = int(round(len(u_centers) * pct_gt / 100.0))
+        # Interleave positive nuclei across the grid so spatial distribution is realistic
+        pos_indices = set(rng_k.choice(len(u_centers), size=n_pos_gt, replace=False).tolist()) if n_pos_gt > 0 else set()
+        c_h_u = np.full((uh, uw), 0.04, dtype=np.float64) + rng_k.normal(0.0, 0.008, (uh, uw))
+        c_dab_u = np.zeros((uh, uw), dtype=np.float64)
+        c_h_u = np.clip(c_h_u, 0.0, 4.0)
+        clip_core_mask = np.zeros((uh, uw), dtype=bool)
+        for idx_c, (cx_c, cy_c) in enumerate(u_centers):
+            rad = float(rng_k.uniform(7.0, 8.2))
+            dist = np.sqrt((ux - cx_c) ** 2 + (uy - cy_c) ** 2)
+            nuc = dist <= rad
+            # Soft radial dome profile inside nucleus
+            prof = np.clip(1.0 - 0.25 * (dist / max(rad, 1.0)) ** 2, 0.65, 1.0)
+            if idx_c in pos_indices:
+                # Realistic 4x DAB:H contrast (c_dab=1.40 vs c_h=0.35)
+                c_h_u[nuc] = 0.35 * prof[nuc]
+                c_dab_u[nuc] = 1.40 * prof[nuc]
+                # Black-clipped dark core (central r <= 3.0 px saturated to near-black RGB) on half of DAB+ nuclei
+                if idx_c % 2 == 0:
+                    clip_core_mask |= (dist <= 3.0)
+            else:
+                # Realistic moderate Hematoxylin-only nucleus (4x lower OD than DAB+)
+                c_h_u[nuc] = 0.35 * prof[nuc]
+        rgb_u = beer_lambert_rgb(c_h_u, c_dab_u, v_h, v_dab, white_point=242.0)
+        # Inject realistic black-clipped cores (RGB = [3, 2, 1]) inside strong DAB+ nuclei
+        rgb_u[clip_core_mask] = [3, 2, 1]
+        p_ku = save_tiff_u8(d / f"ihc_ki67_unmasked_{pct_gt}pct.tif", rgb_u, um_per_px=0.5)
+        r_ku = run_cli(
+            cli,
+            ["v2", "--json", "pathology", "--assay", "ihc", "--input", str(p_ku), "--params", json.dumps({"mode": "ki67"})],
+        )
+        ki_unm_ms += r_ku["ms"]
+        ruo_ku = check_ruo_notice(r_ku["json"])
+        res_ku = (r_ku["json"] or {}).get("result", {}) if _check_ok_envelope(r_ku) else {}
+        est_pct = res_ku.get("ki67_positive_pct")
+        tot_cells = int(res_ku.get("total_cells") or 0)
+        pos_cells = int(res_ku.get("positive_cell_count") or 0)
+        neg_cells = max(0, tot_cells - pos_cells)
+        is_false_100 = isinstance(est_pct, (int, float)) and est_pct >= 99.5 and pct_gt < 95
+        if is_false_100:
+            false_100_count += 1
+        err_pp = abs(float(est_pct) - float(pct_gt)) if isinstance(est_pct, (int, float)) else 999.0
+        tol_pp = 5.0 if pct_gt == 0 else 10.0
+        ok_r = (
+            _check_ok_envelope(r_ku)
+            and ruo_ku
+            and not is_false_100
+            and 14 <= tot_cells <= 28
+            and (pct_gt == 100 or pct_gt == 0 or neg_cells > 0)
+            and err_pp <= tol_pp
+        )
+        ki_unm_ok = ki_unm_ok and ok_r
+        if isinstance(est_pct, (int, float)):
+            ki_unm_gts.append(float(pct_gt))
+            ki_unm_prs.append(float(est_pct))
+        ki_unm_sweep[f"ratio_{pct_gt}pct"] = {
+            "gt_pct": pct_gt,
+            "est_pct": round(float(est_pct), 2) if isinstance(est_pct, (int, float)) else None,
+            "abs_err_pp": round(err_pp, 2) if err_pp < 999.0 else None,
+            "gt_cells": len(u_centers),
+            "pred_total_cells": tot_cells,
+            "pred_pos_cells": pos_cells,
+            "pred_neg_cells": neg_cells,
+            "false_100": is_false_100,
+            "ruo_ok": ruo_ku,
+            "passed": ok_r,
+        }
+
+    ki_unm_mae = float(np.mean([abs(p - g) for g, p in zip(ki_unm_gts, ki_unm_prs)])) if ki_unm_gts else 999.0
+    ki_unm_r = pearson_r(ki_unm_gts, ki_unm_prs) if len(ki_unm_gts) >= 2 else None
+    ki_unm_ok = ki_unm_ok and ki_unm_mae <= 7.0 and false_100_count == 0 and (ki_unm_r is not None and ki_unm_r >= 0.96)
+    checks.append(
+        make_check(
+            "D2b_ihc_ki67_unmasked_multiratio_ruo",
+            "D",
+            "v2:pathology:ihc:ki67_unmasked",
+            "T0",
+            ki_unm_ok,
+            {
+                "mae_pp": round(ki_unm_mae, 2) if ki_unm_mae < 999.0 else None,
+                "pearson_r": round(ki_unm_r, 4) if ki_unm_r is not None else None,
+                "false_100_count": false_100_count,
+                "ratios": ki_unm_sweep,
+            },
+            "UNMASKED default Ki-67 (4x DAB:H + black-clipped cores): per-ratio |err| <= 10 pp (<= 5 pp at 0%), MAE <= 7 pp, r >= 0.96, 0 false-100%, 14..28 cells detected, RUO verified",
+            latency_ms=ki_unm_ms,
+            dataset="phantom_ki67_unmasked_4x_dab_black_cores",
+        )
+    )
+
+    # D2c: UNMASKED DEFAULT HER2 (0 / 1+ / 2+ / 3+), ER/PR Allred, and PD-L1 (NO --mask!)
+    hu_h, hu_w = 256, 256
+    huy, hux = np.mgrid[:hu_h, :hu_w].astype(np.float64)
+    hu_centers = [(42.0 + 56.0 * c, 42.0 + 56.0 * r) for r in range(4) for c in range(4)]  # 16 cells
+    unm_ihc_res: dict[str, Any] = {}
+    unm_ihc_ok = True
+    unm_ihc_ms = 0.0
+
+    her2_unm_specs = [
+        ("0", 0.0, 0.0, "0"),
+        ("1plus", 0.16, 0.50, "1+"),
+        ("2plus", 0.42, 1.0, "2+"),
+        ("3plus", 0.95, 1.0, "3+"),
+    ]
+    her2_unm_3plus_path: Path | None = None
+    her2_unm_0_path: Path | None = None
+    for grade_slug, ring_od, arc_frac, expected_lbl in her2_unm_specs:
+        ch_u = np.full((hu_h, hu_w), 0.05, dtype=np.float64)
+        cd_u = np.zeros((hu_h, hu_w), dtype=np.float64)
+        for cx_c, cy_c in hu_centers:
+            dist = np.sqrt((hux - cx_c) ** 2 + (huy - cy_c) ** 2)
+            ch_u[dist <= 7.5] = 0.55
+            if ring_od > 0.0 and arc_frac > 0.0:
+                ang = (np.arctan2(huy - cy_c, hux - cx_c) + math.pi) / (2.0 * math.pi)
+                ring = (dist > 7.5) & (dist <= 11.5) & (ang <= arc_frac)
+                cd_u[ring] = ring_od
+        p_h2u = save_tiff_u8(d / f"ihc_her2_unmasked_{grade_slug}.tif", beer_lambert_rgb(ch_u, cd_u, v_h, v_dab, white_point=242.0), um_per_px=0.5)
+        if grade_slug == "3plus":
+            her2_unm_3plus_path = p_h2u
+        elif grade_slug == "0":
+            her2_unm_0_path = p_h2u
+        r_h2u = run_cli(
+            cli,
+            ["v2", "--json", "pathology", "--assay", "ihc", "--input", str(p_h2u), "--params", json.dumps({"mode": "her2"})],
+        )
+        unm_ihc_ms += r_h2u["ms"]
+        ruo_h2u = check_ruo_notice(r_h2u["json"])
+        res_h2u = (r_h2u["json"] or {}).get("result", {}) if _check_ok_envelope(r_h2u) else {}
+        lbl_got = (res_h2u.get("her2") or {}).get("score_label")
+        tot_h2 = int(res_h2u.get("total_cells") or 0)
+        ok_h2u = _check_ok_envelope(r_h2u) and ruo_h2u and lbl_got == expected_lbl and 10 <= tot_h2 <= 24
+        unm_ihc_ok = unm_ihc_ok and ok_h2u
+        unm_ihc_res[f"her2_unmasked_{grade_slug}"] = {
+            "expected": expected_lbl,
+            "got": lbl_got,
+            "total_cells": tot_h2,
+            "ruo_ok": ruo_h2u,
+            "passed": ok_h2u,
+        }
+
+    # ER/PR Allred unmasked: 0% negative slide vs 50% strong positive (reuse D2b unmasked phantoms)
+    p_ki_u0 = d / "ihc_ki67_unmasked_0pct.tif"
+    p_ki_u50 = d / "ihc_ki67_unmasked_50pct.tif"
+    r_al_neg = run_cli(
+        cli,
+        ["v2", "--json", "pathology", "--assay", "ihc", "--input", str(p_ki_u0), "--params", json.dumps({"mode": "er_pr_allred"})],
+    )
+    r_al_pos = run_cli(
+        cli,
+        ["v2", "--json", "pathology", "--assay", "ihc", "--input", str(p_ki_u50), "--params", json.dumps({"mode": "er_pr_allred"})],
+    )
+    unm_ihc_ms += r_al_neg["ms"] + r_al_pos["ms"]
+    ruo_aln = check_ruo_notice(r_al_neg["json"])
+    ruo_alp = check_ruo_notice(r_al_pos["json"])
+    al_neg_tot = ((r_al_neg["json"] or {}).get("result", {}).get("allred") or {}).get("total_score") if _check_ok_envelope(r_al_neg) else None
+    al_pos_tot = ((r_al_pos["json"] or {}).get("result", {}).get("allred") or {}).get("total_score") if _check_ok_envelope(r_al_pos) else None
+    ok_al_unm = (
+        _check_ok_envelope(r_al_neg)
+        and _check_ok_envelope(r_al_pos)
+        and ruo_aln
+        and ruo_alp
+        and isinstance(al_neg_tot, int)
+        and al_neg_tot <= 2
+        and isinstance(al_pos_tot, int)
+        and al_pos_tot >= 6
+    )
+    unm_ihc_ok = unm_ihc_ok and ok_al_unm
+    unm_ihc_res["allred_unmasked"] = {
+        "neg_slide_total_score": al_neg_tot,
+        "pos_50pct_total_score": al_pos_tot,
+        "ruo_ok": ruo_aln and ruo_alp,
+        "passed": ok_al_unm,
+    }
+
+    # PD-L1 unmasked: 0% negative slide vs strong membrane DAB+ slide
+    assert her2_unm_0_path is not None and her2_unm_3plus_path is not None
+    r_pd_neg = run_cli(
+        cli,
+        ["v2", "--json", "pathology", "--assay", "ihc", "--input", str(her2_unm_0_path), "--params", json.dumps({"mode": "pdl1"})],
+    )
+    r_pd_pos = run_cli(
+        cli,
+        ["v2", "--json", "pathology", "--assay", "ihc", "--input", str(her2_unm_3plus_path), "--params", json.dumps({"mode": "pdl1"})],
+    )
+    unm_ihc_ms += r_pd_neg["ms"] + r_pd_pos["ms"]
+    ruo_pdn = check_ruo_notice(r_pd_neg["json"])
+    ruo_pdp = check_ruo_notice(r_pd_pos["json"])
+    tps_neg = ((r_pd_neg["json"] or {}).get("result", {}).get("pdl1") or {}).get("tps_pct") if _check_ok_envelope(r_pd_neg) else None
+    tps_pos = ((r_pd_pos["json"] or {}).get("result", {}).get("pdl1") or {}).get("tps_pct") if _check_ok_envelope(r_pd_pos) else None
+    ok_pd_unm = (
+        _check_ok_envelope(r_pd_neg)
+        and _check_ok_envelope(r_pd_pos)
+        and ruo_pdn
+        and ruo_pdp
+        and isinstance(tps_neg, (int, float))
+        and float(tps_neg) <= 5.0
+        and isinstance(tps_pos, (int, float))
+        and float(tps_pos) >= 75.0
+    )
+    unm_ihc_ok = unm_ihc_ok and ok_pd_unm
+    unm_ihc_res["pdl1_unmasked"] = {
+        "neg_slide_tps_pct": tps_neg,
+        "pos_slide_tps_pct": tps_pos,
+        "ruo_ok": ruo_pdn and ruo_pdp,
+        "passed": ok_pd_unm,
+    }
+
+    checks.append(
+        make_check(
+            "D2c_ihc_her2_allred_pdl1_unmasked_ruo",
+            "D",
+            "v2:pathology:ihc:unmasked",
+            "T0",
+            unm_ihc_ok,
+            unm_ihc_res,
+            "UNMASKED default: exact HER2 0/1+/2+/3+ (10..24 cells), Allred neg<=2 & pos>=6, PD-L1 neg<=5% & pos>=75%, all RUO verified",
+            latency_ms=unm_ihc_ms,
+            dataset="phantom_ihc_her2_allred_pdl1_unmasked",
+        )
+    )
+
+    # D6: UNMASKED DEFAULT H&E Vesicular Nuclei Segmentation (open-chromatin pale centers + dark rim + nucleolus)
+    vh_he, vw_he = 256, 256
+    vy_he, vx_he = np.mgrid[:vh_he, :vw_he].astype(np.float64)
+    rng_he = np.random.default_rng(4601)
+    c1_ves = np.full((vh_he, vw_he), 0.02, dtype=np.float64)
+    c2_ves = np.zeros((vh_he, vw_he), dtype=np.float64)
+    # Pink eosinophilic tissue block [16:240, 16:240], leaving white glass margins for I0 estimation
+    c2_ves[16:240, 16:240] = 0.36 + rng_he.normal(0.0, 0.02, (224, 224))
+    gt_ves_labels = np.zeros((vh_he, vw_he), dtype=np.uint32)
+    ves_centers = [(48.0 + 52.0 * c, 48.0 + 52.0 * r) for r in range(4) for c in range(4)]  # 16 nuclei
+    for idx_v, (cx_v, cy_v) in enumerate(ves_centers, start=1):
+        rad_v = float(rng_he.uniform(10.0, 11.5))
+        dist = np.sqrt((vx_he - cx_v) ** 2 + (vy_he - cy_v) ** 2)
+        inside = dist <= rad_v
+        gt_ves_labels[inside] = idx_v
+        # Vesicular chromatin: pale open interior + strong peripheral chromatin rim + prominent central nucleolus
+        rim = (dist >= 0.72 * rad_v) & (dist <= rad_v)
+        interior = dist < 0.72 * rad_v
+        nucleolus = dist <= 2.4
+        c1_ves[interior] = 0.28 + rng_he.uniform(-0.04, 0.06, int(np.count_nonzero(interior)))
+        c1_ves[rim] = 0.85
+        c1_ves[nucleolus] = 0.90
+        # Slight eosin reduction inside nucleus
+        c2_ves[inside] = 0.14
+    rgb_ves = beer_lambert_rgb(np.clip(c1_ves, 0.0, 4.0), np.clip(c2_ves, 0.0, 4.0), v_he_h, v_he_e, white_point=245.0)
+    p_ves = save_tiff_u8(d / "he_vesicular_16nuclei.tif", rgb_ves, um_per_px=0.5)
+    ves_prefix = d / "he_vesicular_out"
+    r_ves = run_cli(
+        cli,
+        ["quantify", str(p_ves), "--mode", "histology", "--stain", "he", "--mask-out-prefix", str(ves_prefix), "--json"],
+    )
+    ves_ok = False
+    ves_m: dict[str, Any] = {}
+    lbl_ves_path = Path(f"{ves_prefix}_labels.u32")
+    if _check_ok_envelope(r_ves) and lbl_ves_path.exists():
+        m_ves = r_ves["json"].get("metrics", {})
+        pred_ves = np.frombuffer(lbl_ves_path.read_bytes(), dtype=np.uint32).reshape((vh_he, vw_he))
+        im_ves = compute_instance_metrics(gt_ves_labels, pred_ves)
+        nuc_cnt = int(m_ves.get("nuclei_count") or 0)
+        rmse_ves = float(m_ves.get("reconstruction_rmse", 1.0))
+        ves_ok = (
+            im_ves["ap_50"] >= 0.75
+            and im_ves["pq"] >= 0.65
+            and 12 <= nuc_cnt <= 20
+            and rmse_ves < 0.05
+        )
+        ves_m = {
+            "gt_nuclei": len(ves_centers),
+            "pred_nuclei": nuc_cnt,
+            "ap_50": im_ves["ap_50"],
+            "pq": im_ves["pq"],
+            "f1_50": im_ves["f1_50"],
+            "binary_dice": im_ves["binary_dice"],
+            "reconstruction_rmse": round(rmse_ves, 5),
+        }
+    checks.append(
+        make_check(
+            "D6_he_vesicular_nuclei_unmasked",
+            "D",
+            "quantify:histology:he_vesicular",
+            "T0",
+            ves_ok,
+            ves_m,
+            "UNMASKED H&E vesicular nuclei (no shattering): AP@0.5 >= 0.75, PQ >= 0.65, 12..20 nuclei (gt=16), RMSE < 0.05",
+            latency_ms=r_ves["ms"],
+            dataset="phantom_he_16_vesicular_nuclei",
         )
     )
 

@@ -60,6 +60,7 @@ from scripts.vv.common import (
     bland_altman,
     check_ruo_notice,
     cli_version,
+    cohen_kappa_quadratic,
     compute_instance_metrics,
     curl_download,
     download_zenodo_record,
@@ -77,7 +78,13 @@ from scripts.vv.common import (
     write_verdict,
 )
 
-ONNX_PYTHON = Path("/scratch/jameslee/vv-pixelogy/venv-onnx/bin/python")
+ONNX_PYTHON = Path(os.environ.get("PIXELOLOGY_ONNX_PYTHON", sys.executable))
+DEEPLIIF_CANDIDATE_ROOTS = tuple(
+    Path(p) for p in os.environ.get("PIXELOLOGY_DEEPLIIF_DIR", "").split(os.pathsep) if p
+)
+BBBC024_CANDIDATE_ROOTS = tuple(
+    Path(p) for p in os.environ.get("PIXELOLOGY_BBBC024_DIR", "").split(os.pathsep) if p
+)
 V1_SUPPORTED_EXTS = {".tif", ".tiff", ".svs", ".png", ".jpg", ".jpeg", ".gif"}
 IMAGE_EXTS = {
     ".tif", ".tiff", ".ome.tif", ".png", ".jpg", ".jpeg", ".gif", ".bmp",
@@ -113,6 +120,14 @@ NIH_MODE_LOOKUP: dict[str, str] = {
 def _dataset_cache_dir(cache: Path, entry: dict[str, Any]) -> Path:
     ds_id = entry["id"]
     src_type = entry.get("source_type", "url")
+    if ds_id == "deepliif_ihc_ki67":
+        cand_cache = cache / "deepliif"
+        if cand_cache.exists():
+            return cand_cache
+        for fb in DEEPLIIF_CANDIDATE_ROOTS:
+            if fb.exists():
+                return fb
+        return cand_cache
     if ds_id == "nih_dicom":
         return cache / "v2_medical_video" / "nih_dicom"
     if ds_id == "nibabel_mit":
@@ -178,7 +193,7 @@ def stage_a_download_and_license_gate(
 
         # In quick mode, skip downloading heavy non-T1 datasets that are not already cached
         existing_cnt, existing_bytes = _count_files_and_bytes(ds_dir)
-        if skip_download or (quick and tier not in ("T1",) and existing_cnt == 0):
+        if skip_download or (quick and tier not in ("T1", "T1a_QUANTITATIVE_GT") and existing_cnt == 0):
             status = "cached" if existing_cnt > 0 else ("skipped_quick" if (quick and not skip_download) else "skipped_download")
             return {
                 "id": ds_id,
@@ -190,6 +205,47 @@ def stage_a_download_and_license_gate(
                 "status": status,
                 "files_present": existing_cnt,
                 "bytes_present": existing_bytes,
+                "cache_dir": str(ds_dir),
+            }
+
+        if src_type == "huggingface":
+            if existing_cnt > 0:
+                return {
+                    "id": ds_id,
+                    "name": entry.get("name", ds_id),
+                    "license": entry["license"],
+                    "source_type": src_type,
+                    "tier": tier,
+                    "domains": entry.get("domains", []),
+                    "status": "cached",
+                    "files_present": existing_cnt,
+                    "bytes_present": existing_bytes,
+                    "cache_dir": str(ds_dir),
+                }
+            # Try direct HF Hub parquet download for MedOtter/DeepLIIF
+            hf_repo = str(entry.get("hf_repo") or "")
+            ok_hf = 0
+            fail_hf = 0
+            if hf_repo:
+                for fname in (entry.get("files") or []):
+                    url = f"https://huggingface.co/datasets/{hf_repo}/resolve/main/data/{fname}"
+                    if curl_download(url, ds_dir / fname, timeout_s=240):
+                        ok_hf += 1
+                    else:
+                        fail_hf += 1
+            cnt, total_b = _count_files_and_bytes(ds_dir)
+            return {
+                "id": ds_id,
+                "name": entry.get("name", ds_id),
+                "license": entry["license"],
+                "source_type": src_type,
+                "tier": tier,
+                "domains": entry.get("domains", []),
+                "status": "ok" if (cnt > 0 and fail_hf == 0) else ("partial" if cnt > 0 else "skipped_network"),
+                "files_present": cnt,
+                "bytes_present": total_b,
+                "ok_targets": ok_hf,
+                "failed_targets": fail_hf,
                 "cache_dir": str(ds_dir),
             }
 
@@ -742,6 +798,24 @@ def stage_b_v1_cohort_and_pixel_segmentation(
 
     hist_rmses = [r["histology_rmse"] for r in records if isinstance(r.get("histology_rmse"), (int, float))]
 
+    b39_summary = _summarize_segmentation_cohort(b39_rows, "BBBC039v1 16-bit Hoechst")
+    b38_fluo_summary = _summarize_segmentation_cohort(b38_fluo, "BBBC038v1 Fluorescence")
+    b38_hist_summary = _summarize_segmentation_cohort(b38_hist, "BBBC038v1 Brightfield H&E")
+    b38_all_summary = _summarize_segmentation_cohort(b38_rows, "BBBC038v1 Combined")
+
+    for cohort_dict, min_ap50 in (
+        (b39_summary, 0.84),
+        (b38_fluo_summary, 0.78),
+        (b38_hist_summary, 0.42),
+    ):
+        cohort_dict["verification_tier"] = "T1a_QUANTITATIVE_GT"
+        cohort_dict["gate_ap50_min"] = min_ap50
+        ap50_val = cohort_dict.get("mean_ap_50")
+        n_pix = int(cohort_dict.get("n_pixel_fields", 0))
+        cohort_dict["gate_passed"] = bool(
+            n_pix > 0 and isinstance(ap50_val, (int, float)) and float(ap50_val) >= min_ap50
+        )
+
     summary = {
         "elapsed_s": elapsed,
         "throughput_files_per_sec": round(total_n / max(0.01, elapsed), 2),
@@ -771,10 +845,10 @@ def stage_b_v1_cohort_and_pixel_segmentation(
         },
         "collections": col_summary,
         "ground_truth_accuracy": {
-            "bbbc039_hoechst_16bit": _summarize_segmentation_cohort(b39_rows, "BBBC039v1 16-bit Hoechst"),
-            "bbbc038_train_fluorescence": _summarize_segmentation_cohort(b38_fluo, "BBBC038v1 Fluorescence"),
-            "bbbc038_train_histology": _summarize_segmentation_cohort(b38_hist, "BBBC038v1 Brightfield H&E"),
-            "bbbc038_train_all": _summarize_segmentation_cohort(b38_rows, "BBBC038v1 Combined"),
+            "bbbc039_hoechst_16bit": b39_summary,
+            "bbbc038_train_fluorescence": b38_fluo_summary,
+            "bbbc038_train_histology": b38_hist_summary,
+            "bbbc038_train_all": b38_all_summary,
         },
         "histology_od_summary": {
             "n_images": len(hist_rmses),
@@ -789,12 +863,27 @@ def stage_b_v1_cohort_and_pixel_segmentation(
 # Stage C: Expanded Real Public Bio-Imaging Benchmarks across ALL 14 Domains
 # ---------------------------------------------------------------------------
 
-def _find_files(root: Path, exts: set[str], limit: int = 4) -> list[Path]:
+def _is_mask_or_label_file(p: Path) -> bool:
+    """Return True if path looks like a ground-truth binary/label mask rather than a raw input image."""
+    stem = p.stem.lower()
+    if any(stem.endswith(sfx) for sfx in ("_mask", "-mask", "_masks", "_gt", "_label", "_labels", "_seg", "_seg_mask")):
+        return True
+    if stem.startswith("image-labels"):
+        return True
+    parent_parts = {part.lower() for part in p.parts[:-1]}
+    if parent_parts & {"masks", "mask", "labels", "label", "seg_mask", "groundtruth", "ground_truth"}:
+        return True
+    return False
+
+
+def _find_files(root: Path, exts: set[str], limit: int = 4, exclude_masks: bool = False) -> list[Path]:
     if not root.exists():
         return []
     found: list[Path] = []
     for p in sorted(root.rglob("*")):
         if not p.is_file() or p.name.startswith(".") or _is_meta_sidecar(p):
+            continue
+        if exclude_masks and _is_mask_or_label_file(p):
             continue
         low = p.name.lower()
         if any(low.endswith(e) for e in exts):
@@ -815,14 +904,20 @@ def _record_domain_result(
     latency_ms: float | None = None,
     ruo_verified: bool | None = None,
     note: str = "",
+    verification_tier: str = "T1b_SMOKE_ONLY",
+    gate: str = "",
 ) -> None:
+    is_skipped = status.upper().startswith("SKIP")
     results.append({
         "benchmark_id": benchmark_id,
         "domain": domain,
         "dataset_id": dataset_id,
         "assay": assay,
-        "status": status,  # PASS | FAIL | SKIPPED_NETWORK
-        "passed": status == "PASS",
+        "verification_tier": verification_tier,  # T1a_QUANTITATIVE_GT | T1b_SMOKE_ONLY
+        "gate": gate or ("exit-0 + non-collapse sanity (no paired GT)" if verification_tier == "T1b_SMOKE_ONLY" else ""),
+        "status": status,  # PASS | FAIL | SKIPPED_NETWORK | SKIPPED_NO_RAW_IMAGES | SKIPPED_WRONG_MODALITY
+        "passed": (status == "PASS") and not is_skipped,
+        "skipped": is_skipped,
         "metrics": metrics,
         "latency_ms": round(latency_ms, 2) if latency_ms is not None else None,
         "ruo_verified": ruo_verified,
@@ -830,8 +925,62 @@ def _record_domain_result(
     })
 
 
+def _check_anti_collapse(assay: str, payload: dict[str, Any]) -> list[str]:
+    """Detect silent zero-object or degenerate threshold=255 collapses in CLI JSON outputs."""
+    reasons: list[str] = []
+    obj = payload.get("result") or payload.get("metrics") or {}
+    if not isinstance(obj, dict):
+        return reasons
+
+    thr = obj.get("threshold_used")
+    if isinstance(thr, (int, float)) and math.isfinite(float(thr)) and float(thr) >= 254.99:
+        reasons.append(f"degenerate threshold_used={thr} (>=255)")
+
+    if assay == "v2:physio:spines" and int(obj.get("spine_count") or 0) == 0:
+        reasons.append("zero-object collapse: spine_count == 0")
+    elif assay == "v2:microbio:transwell" and int(obj.get("invading_cell_count") or 0) == 0:
+        reasons.append("zero-object collapse: invading_cell_count == 0")
+    elif assay == "v2:physio:droplets" and int(obj.get("droplet_count") or 0) == 0:
+        reasons.append("zero-object collapse: droplet_count == 0")
+    elif assay == "v2:objects3d" and int(obj.get("object_count") or 0) == 0:
+        reasons.append("zero-object collapse: object_count == 0")
+    elif assay == "v2:em:vesicles" and int(obj.get("particle_count") or 0) == 0:
+        reasons.append("zero-object collapse: particle_count == 0")
+    elif assay == "v2:comet" and int(obj.get("comet_count") or 0) == 0:
+        reasons.append("zero-object collapse: comet_count == 0")
+    elif assay == "v2:pathology:ihc" and int(obj.get("total_cells") or 0) == 0:
+        reasons.append("zero-object collapse: total_cells == 0")
+    elif assay == "v2:pathology:stain" and int(obj.get("tissue_area_px") or 0) == 0:
+        reasons.append("zero-tissue collapse: tissue_area_px == 0")
+    elif assay == "v2:preclinical:micro-ct":
+        bv = obj.get("bv_tv_pct")
+        if isinstance(bv, (int, float)) and (float(bv) <= 0.0 or float(bv) >= 99.9):
+            reasons.append(f"degenerate micro-ct bv_tv_pct={bv}")
+    return reasons
+
+
+def _load_cli_wound_mask(prefix: Path, shape_hw: tuple[int, int]) -> np.ndarray | None:
+    """Load CLI-emitted binary wound mask from --mask-out-prefix artifacts if produced."""
+    h, w = shape_hw
+    for suffix in ("_labels.u32", "_wound_labels.u32", "_mask.u32"):
+        u32_p = Path(f"{prefix}{suffix}")
+        if u32_p.exists() and u32_p.stat().st_size == h * w * 4:
+            return np.fromfile(str(u32_p), dtype="<u4").reshape((h, w)) > 0
+    for suffix in ("_wound_mask.u8", "_mask.u8", "_labels.u8"):
+        u8_p = Path(f"{prefix}{suffix}")
+        if u8_p.exists() and u8_p.stat().st_size == h * w:
+            return np.fromfile(str(u8_p), dtype=np.uint8).reshape((h, w)) > 0
+    for suffix in ("_wound_mask.png", "_mask.png", "_labels.png", "_wound_mask.tif", "_mask.tif", "_labels.tif"):
+        img_p = Path(f"{prefix}{suffix}")
+        if img_p.exists():
+            arr = np.asarray(Image.open(img_p).convert("L"))
+            if arr.shape == shape_hw:
+                return arr > 0
+    return None
+
+
 def _reconstruct_wound_mask_from_threshold(img_path: Path, threshold: float, half_win: int = 6) -> np.ndarray:
-    """Reconstruct exact binary wound mask using the CLI's calibrated local-SD texture threshold."""
+    """Diagnostic fallback binary wound mask when CLI binary predates --mask-out-prefix wound emission."""
     from scipy.ndimage import label as ndi_label, uniform_filter
 
     arr = np.asarray(Image.open(img_path).convert("L"), dtype=np.float64)
@@ -848,8 +997,8 @@ def _reconstruct_wound_mask_from_threshold(img_path: Path, threshold: float, hal
     return labeled == int(np.argmax(counts))
 
 
-def _eval_scratchseg_gt(cli: Path, ds_dir: Path, limit: int = 8) -> dict[str, Any]:
-    """Evaluate ScratchSeg wound masks against binary GT masks (.jpg/.png/.tif) across cell lines."""
+def _eval_scratchseg_gt(cli: Path, ds_dir: Path, limit: int = 12) -> dict[str, Any]:
+    """Evaluate ScratchSeg wound masks against binary GT masks using CLI --mask-out-prefix masks."""
     img_exts = {".png", ".tif", ".tiff", ".jpg", ".jpeg"}
     imgs = [
         p for p in sorted(ds_dir.rglob("*"))
@@ -877,41 +1026,552 @@ def _eval_scratchseg_gt(cli: Path, ds_dir: Path, limit: int = 8) -> dict[str, An
     wound_areas: list[float] = []
     gt_areas: list[float] = []
     ious: list[float] = []
+    cli_masks_used = 0
+    fallback_masks_used = 0
     latencies: list[float] = []
     ok_runs = 0
 
-    for img_p in imgs[:limit]:
-        res = run_cli(cli, ["quantify", str(img_p), "--mode", "wound", "--json"], timeout_s=90)
-        latencies.append(res["ms"])
-        if res["exit"] == 0 and isinstance(res["json"], dict) and not res["panic"] and not res["nan_or_inf"]:
-            ok_runs += 1
-            mt = res["json"].get("metrics", {})
-            wa = mt.get("initial_wound_area_px")
-            thr = mt.get("calibrated_texture_threshold")
-            if isinstance(wa, (int, float)):
-                wound_areas.append(float(wa))
-            mp = mask_by_key.get((img_p.parent.name.lower(), img_p.stem)) or mask_by_stem.get(img_p.stem)
-            if mp is not None:
-                gt_mask = np.asarray(Image.open(mp).convert("L")) > 127
-                gt_areas.append(float(np.count_nonzero(gt_mask)))
-                if isinstance(thr, (int, float)) and math.isfinite(float(thr)):
-                    pred_mask = _reconstruct_wound_mask_from_threshold(img_p, float(thr))
-                    if pred_mask.shape == gt_mask.shape:
+    with tempfile.TemporaryDirectory(prefix="pixelogy_vv_wound_") as tmp_s:
+        tmp_dir = Path(tmp_s)
+        for idx, img_p in enumerate(imgs[:limit]):
+            pref = tmp_dir / f"wound_{idx:03d}"
+            res = run_cli(
+                cli,
+                ["quantify", str(img_p), "--mode", "wound", "--mask-out-prefix", str(pref), "--json"],
+                timeout_s=90,
+            )
+            latencies.append(res["ms"])
+            if res["exit"] == 0 and isinstance(res["json"], dict) and not res["panic"] and not res["nan_or_inf"]:
+                ok_runs += 1
+                mt = res["json"].get("metrics", {})
+                wa = mt.get("initial_wound_area_px")
+                thr = mt.get("calibrated_texture_threshold")
+                if isinstance(wa, (int, float)):
+                    wound_areas.append(float(wa))
+                mp = mask_by_key.get((img_p.parent.name.lower(), img_p.stem)) or mask_by_stem.get(img_p.stem)
+                if mp is not None:
+                    gt_mask = np.asarray(Image.open(mp).convert("L")) > 127
+                    gt_areas.append(float(np.count_nonzero(gt_mask)))
+                    pred_mask = _load_cli_wound_mask(pref, gt_mask.shape)
+                    if pred_mask is not None:
+                        cli_masks_used += 1
+                    elif isinstance(thr, (int, float)) and math.isfinite(float(thr)):
+                        pred_mask = _reconstruct_wound_mask_from_threshold(img_p, float(thr))
+                        fallback_masks_used += 1
+                    if pred_mask is not None and pred_mask.shape == gt_mask.shape:
                         inter = int(np.count_nonzero(pred_mask & gt_mask))
                         union = int(np.count_nonzero(pred_mask | gt_mask))
                         if union > 0:
                             ious.append(inter / union)
-        evaluated += 1
+            evaluated += 1
 
     r_area = pearson_r(gt_areas, wound_areas[: len(gt_areas)]) if len(gt_areas) >= 2 and len(wound_areas) >= len(gt_areas) else None
+    mean_iou = round(float(np.mean(ious)), 4) if ious else None
     return {
         "fields_evaluated": evaluated,
         "fields_passed": ok_runs,
         "gt_masks_matched": len(gt_areas),
-        "mean_wound_iou": round(float(np.mean(ious)), 4) if ious else None,
+        "cli_masks_used": cli_masks_used,
+        "fallback_masks_used": fallback_masks_used,
+        "mean_wound_iou": mean_iou,
         "median_wound_iou": round(float(np.median(ious)), 4) if ious else None,
         "wound_area_pearson_r": round(r_area, 4) if r_area is not None else None,
         "median_ms": percentile(latencies, 50),
+    }
+
+
+def _extract_deepliif_gt_instances(seg_path: Path) -> tuple[np.ndarray, dict[int, tuple[bool, int]]]:
+    """Extract GT nuclear instances from DeepLIIF RGB seg_mask (red=Ki67+, blue=Ki67-, area>=10px)."""
+    from scipy import ndimage as ndi
+
+    seg = np.asarray(Image.open(seg_path).convert("RGB"))
+    r, g, b = seg[..., 0], seg[..., 1], seg[..., 2]
+    pos_mask = (r > 128) & (r > b + 40) & (r > g + 40)
+    neg_mask = (b > 128) & (b > r + 40) & (b > g + 40)
+
+    label_map = np.zeros(r.shape, dtype=np.int32)
+    meta: dict[int, tuple[bool, int]] = {}
+    next_id = 1
+    for mask, is_pos in ((pos_mask, True), (neg_mask, False)):
+        lbl, n_raw = ndi.label(mask)
+        if n_raw == 0:
+            continue
+        counts = np.bincount(lbl.ravel())
+        for cid in range(1, n_raw + 1):
+            area = int(counts[cid])
+            if area >= 10:
+                label_map[lbl == cid] = next_id
+                meta[next_id] = (is_pos, area)
+                next_id += 1
+    return label_map, meta
+
+
+def _discover_deepliif_manifests(cache: Path) -> dict[str, list[dict[str, Any]]]:
+    """Discover DeepLIIF breast (bc_validation 66 + bc_train 385 = 451) and bladder+lung (91) manifests."""
+    roots = [cache / "deepliif", *DEEPLIIF_CANDIDATE_ROOTS]
+    breast_rows: list[dict[str, Any]] = []
+    bl_rows: list[dict[str, Any]] = []
+    seen_breast: set[str] = set()
+    seen_bl: set[str] = set()
+
+    for root in roots:
+        if not root.exists():
+            continue
+        for split_name in ("bc_validation", "bc_train"):
+            mp = root / split_name / "manifest.json"
+            if mp.is_file():
+                for row in json.loads(mp.read_text(encoding="utf-8")):
+                    sid = str(row.get("sample_id", ""))
+                    ihc_p = Path(row["ihc"])
+                    seg_p = Path(row["seg_mask"])
+                    if sid and sid not in seen_breast and ihc_p.is_file() and seg_p.is_file():
+                        seen_breast.add(sid)
+                        breast_rows.append(row)
+        mp_val = root / "validation" / "manifest.json"
+        if mp_val.is_file():
+            for row in json.loads(mp_val.read_text(encoding="utf-8")):
+                sid = str(row.get("sample_id", ""))
+                ihc_p = Path(row["ihc"])
+                seg_p = Path(row["seg_mask"])
+                if sid and sid not in seen_bl and ihc_p.is_file() and seg_p.is_file():
+                    seen_bl.add(sid)
+                    bl_rows.append(row)
+
+    return {"breast": breast_rows, "bladder_lung": bl_rows}
+
+
+def _eval_deepliif_cohort(
+    cli: Path,
+    rows_spec: list[dict[str, Any]],
+    workers: int,
+) -> dict[str, Any]:
+    """Run UNMASKED default Ki-67 (`v2 pathology --assay ihc --params '{\"mode\":\"ki67\"}'`) vs DeepLIIF GT."""
+    def _one(row: dict[str, Any]) -> dict[str, Any]:
+        ihc_p = Path(row["ihc"])
+        seg_p = Path(row["seg_mask"])
+        gt_lbl, gt_meta = _extract_deepliif_gt_instances(seg_p)
+        h, w = gt_lbl.shape
+        gt_pos = sum(1 for is_p, _ in gt_meta.values() if is_p)
+        gt_neg = sum(1 for is_p, _ in gt_meta.values() if not is_p)
+        gt_tot = gt_pos + gt_neg
+        gt_pct = (100.0 * gt_pos / gt_tot) if gt_tot > 0 else float("nan")
+
+        r = run_cli(
+            cli,
+            ["v2", "--json", "pathology", "--assay", "ihc", "--input", str(ihc_p), "--params", json.dumps({"mode": "ki67"})],
+            timeout_s=60,
+        )
+        ruo_ok = check_ruo_notice(r["json"])
+        res = (r["json"] or {}).get("result", {}) if r["exit"] == 0 and isinstance(r["json"], dict) else {}
+        cells = res.get("cells") or []
+        tot = int(res.get("total_cells") or 0)
+        pos = int(res.get("positive_cell_count") or 0)
+        neg = max(0, tot - pos)
+        pct = res.get("ki67_positive_pct")
+
+        matched_gt_any: set[int] = set()
+        matched_gt_pos_hit: set[int] = set()
+        for c in cells:
+            cx = int(round(float(c.get("centroid_x", -1))))
+            cy = int(round(float(c.get("centroid_y", -1))))
+            is_p = bool(c.get("is_positive", False))
+            if 0 <= cy < h and 0 <= cx < w:
+                gid = int(gt_lbl[cy, cx])
+                if gid > 0:
+                    matched_gt_any.add(gid)
+                    if gt_meta[gid][0] and is_p:
+                        matched_gt_pos_hit.add(gid)
+
+        return {
+            "sample_id": row["sample_id"],
+            "ok": r["exit"] == 0 and not r["panic"] and not r["nan_or_inf"] and pct is not None,
+            "ruo_ok": ruo_ok,
+            "gt_pos": gt_pos,
+            "gt_neg": gt_neg,
+            "gt_total": gt_tot,
+            "gt_pct": gt_pct if math.isfinite(gt_pct) else None,
+            "pred_pos": pos,
+            "pred_neg": neg,
+            "pred_total": tot,
+            "pred_pct": float(pct) if isinstance(pct, (int, float)) else None,
+            "n_matched_gt": len(matched_gt_any),
+            "n_matched_gt_pos": len(matched_gt_pos_hit),
+            "nuc_recall": (len(matched_gt_any) / gt_tot) if gt_tot > 0 else None,
+            "ki67_pos_recall": (len(matched_gt_pos_hit) / gt_pos) if gt_pos > 0 else None,
+            "ms": r["ms"],
+        }
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        out_rows = list(ex.map(_one, rows_spec))
+
+    valid = [r for r in out_rows if r["ok"] and r["gt_pct"] is not None and r["pred_pct"] is not None]
+    gts = [float(r["gt_pct"]) for r in valid]
+    prs = [float(r["pred_pct"]) for r in valid]
+    abs_errs = [abs(p - g) for g, p in zip(gts, prs)]
+    false_100 = sum(1 for g, p in zip(gts, prs) if p >= 99.5 and g < 95.0)
+    tot_gt = sum(r["gt_total"] for r in valid)
+    tot_matched = sum(r["n_matched_gt"] for r in valid)
+    tot_gt_pos = sum(r["gt_pos"] for r in valid)
+    tot_matched_pos = sum(r["n_matched_gt_pos"] for r in valid)
+    nuc_recs = [r["nuc_recall"] for r in valid if r["nuc_recall"] is not None]
+    pos_recs = [r["ki67_pos_recall"] for r in valid if r["ki67_pos_recall"] is not None]
+
+    r_val = pearson_r(gts, prs) if len(gts) >= 2 else None
+    rho_val = spearman_rho(gts, prs) if len(gts) >= 2 else None
+    return {
+        "tiles_evaluated": len(out_rows),
+        "tiles_valid": len(valid),
+        "tiles_failed": len(out_rows) - len(valid),
+        "ruo_all_verified": all(r["ruo_ok"] for r in out_rows),
+        "mae_pp": round(float(np.mean(abs_errs)), 2) if abs_errs else None,
+        "median_ae_pp": round(float(np.median(abs_errs)), 2) if abs_errs else None,
+        "pearson_r": round(r_val, 4) if r_val is not None else None,
+        "spearman_rho": round(rho_val, 4) if rho_val is not None else None,
+        "false_100_count": false_100,
+        "false_100_pct": round(false_100 / max(1, len(valid)) * 100.0, 2) if valid else None,
+        "pooled_nuc_recall": round(tot_matched / max(1, tot_gt), 4) if tot_gt > 0 else None,
+        "median_nuc_recall": round(float(np.median(nuc_recs)), 4) if nuc_recs else None,
+        "pooled_ki67_pos_recall": round(tot_matched_pos / max(1, tot_gt_pos), 4) if tot_gt_pos > 0 else None,
+        "median_ki67_pos_recall": round(float(np.median(pos_recs)), 4) if pos_recs else None,
+        "median_ms": percentile([r["ms"] for r in out_rows], 50),
+    }
+
+
+def _eval_adel_her2_gt(cli: Path, ds_dir: Path, workers: int, quick: bool) -> dict[str, Any]:
+    """Evaluate ADEL HER2 (418 slides with labels.csv) with QWK, 3+ recall, and Spearman rho."""
+    csv_candidates = [
+        ds_dir / "her2_dataset" / "her2_dataset" / "labels.csv",
+        ds_dir / "her2_dataset" / "labels.csv",
+        ds_dir / "labels.csv",
+    ]
+    csv_path = next((p for p in csv_candidates if p.is_file()), None)
+    if csv_path is None:
+        return {"found": False}
+    img_root = csv_path.parent / "images"
+    if not img_root.is_dir():
+        img_root = csv_path.parent
+
+    label_rows: list[tuple[Path, int]] = []
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        for row in csv.DictReader(fh):
+            fname = (row.get("fname") or row.get("filename") or "").strip()
+            raw_sc = (row.get("HER2score") or row.get("score") or "").strip().rstrip("+")
+            if not fname or raw_sc not in ("0", "1", "2", "3"):
+                continue
+            ip = img_root / fname
+            if ip.is_file():
+                label_rows.append((ip, int(raw_sc)))
+
+    if not label_rows:
+        return {"found": False}
+
+    if quick:
+        by_cls: dict[int, list[tuple[Path, int]]] = {0: [], 1: [], 2: [], 3: []}
+        for ip, sc in label_rows:
+            if len(by_cls[sc]) < 5:
+                by_cls[sc].append((ip, sc))
+        selected = [item for sc in (0, 1, 2, 3) for item in by_cls[sc]]
+    else:
+        selected = label_rows
+
+    score_map = {"0": 0, "1+": 1, "1": 1, "2+": 2, "2": 2, "3+": 3, "3": 3}
+
+    def _one(item: tuple[Path, int]) -> dict[str, Any]:
+        ip, gt_sc = item
+        r = run_cli(
+            cli,
+            ["v2", "--json", "pathology", "--assay", "ihc", "--input", str(ip), "--params", json.dumps({"mode": "her2"})],
+            timeout_s=90,
+        )
+        ruo_ok = check_ruo_notice(r["json"])
+        res = (r["json"] or {}).get("result", {}) if r["exit"] == 0 and isinstance(r["json"], dict) else {}
+        lbl = str((res.get("her2") or {}).get("score_label") or "").strip()
+        pred_sc = score_map.get(lbl)
+        return {
+            "file": ip.name,
+            "gt": gt_sc,
+            "pred": pred_sc,
+            "ok": r["exit"] == 0 and not r["panic"] and not r["nan_or_inf"] and pred_sc is not None,
+            "ruo_ok": ruo_ok,
+            "ms": r["ms"],
+        }
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        rows = list(ex.map(_one, selected))
+
+    valid = [r for r in rows if r["ok"]]
+    gts = [int(r["gt"]) for r in valid]
+    prs = [int(r["pred"]) for r in valid]
+    qwk = cohen_kappa_quadratic(gts, prs, num_classes=4)
+    rho = spearman_rho([float(x) for x in gts], [float(x) for x in prs])
+    gt3 = [r for r in valid if r["gt"] == 3]
+    rec3 = (sum(1 for r in gt3 if r["pred"] == 3) / len(gt3)) if gt3 else None
+    conf = [[0] * 4 for _ in range(4)]
+    for g, p in zip(gts, prs):
+        conf[g][p] += 1
+    acc = (sum(1 for g, p in zip(gts, prs) if g == p) / len(valid)) if valid else None
+
+    return {
+        "found": True,
+        "slides_evaluated": len(rows),
+        "slides_valid": len(valid),
+        "slides_failed": len(rows) - len(valid),
+        "ruo_all_verified": all(r["ruo_ok"] for r in rows),
+        "qwk": round(qwk, 4) if qwk is not None else None,
+        "recall_3plus": round(rec3, 4) if rec3 is not None else None,
+        "spearman_rho": round(rho, 4) if rho is not None else None,
+        "accuracy": round(acc, 4) if acc is not None else None,
+        "confusion_matrix_4x4": conf,
+        "median_ms": percentile([r["ms"] for r in rows], 50),
+    }
+
+
+def _eval_tnbc_ki67_pdl1_gt(cli: Path, ds_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Route TNBC KI67/*.jpg -> ki67 and PDL1/*.jpg -> pdl1 and verify quantitative agreement vs filename GT."""
+    ki67_files = sorted(
+        p for p in ds_dir.rglob("*")
+        if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
+        and ("ki67" in p.parent.name.lower() or p.name.lower().startswith("ki67"))
+    )
+    pdl1_files = sorted(
+        p for p in ds_dir.rglob("*")
+        if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
+        and ("pdl1" in p.parent.name.lower() or p.name.lower().startswith("pdl1"))
+    )
+
+    def _parse_gt_pct(p: Path) -> float | None:
+        m = re.search(r"(\d+(?:\.\d+)?)", p.stem.split("_", 1)[-1])
+        return float(m.group(1)) if m else None
+
+    ki_rows: list[dict[str, Any]] = []
+    for p in ki67_files:
+        gt = _parse_gt_pct(p)
+        r = run_cli(cli, ["v2", "--json", "pathology", "--assay", "ihc", "--input", str(p), "--params", json.dumps({"mode": "ki67"})], timeout_s=90)
+        res = (r["json"] or {}).get("result", {}) if r["exit"] == 0 and isinstance(r["json"], dict) else {}
+        pred = res.get("ki67_positive_pct")
+        ki_rows.append({
+            "file": p.name,
+            "gt_pct": gt,
+            "pred_pct": round(float(pred), 2) if isinstance(pred, (int, float)) else None,
+            "total_cells": res.get("total_cells"),
+            "ruo_ok": check_ruo_notice(r["json"]),
+            "ok": r["exit"] == 0 and not r["panic"] and not r["nan_or_inf"] and isinstance(pred, (int, float)),
+            "ms": r["ms"],
+        })
+
+    pd_rows: list[dict[str, Any]] = []
+    for p in pdl1_files:
+        gt = _parse_gt_pct(p)
+        r = run_cli(cli, ["v2", "--json", "pathology", "--assay", "ihc", "--input", str(p), "--params", json.dumps({"mode": "pdl1"})], timeout_s=90)
+        res = (r["json"] or {}).get("result", {}) if r["exit"] == 0 and isinstance(r["json"], dict) else {}
+        pred = (res.get("pdl1") or {}).get("tps_pct")
+        pd_rows.append({
+            "file": p.name,
+            "gt_pct": gt,
+            "pred_pct": round(float(pred), 2) if isinstance(pred, (int, float)) else None,
+            "total_cells": res.get("total_cells"),
+            "ruo_ok": check_ruo_notice(r["json"]),
+            "ok": r["exit"] == 0 and not r["panic"] and not r["nan_or_inf"] and isinstance(pred, (int, float)),
+            "ms": r["ms"],
+        })
+
+    def _pack(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        valid = [x for x in rows if x["ok"] and x["gt_pct"] is not None and x["pred_pct"] is not None]
+        errs = [abs(x["pred_pct"] - x["gt_pct"]) for x in valid]
+        return {
+            "files_evaluated": len(rows),
+            "files_valid": len(valid),
+            "ruo_all_verified": all(x["ruo_ok"] for x in rows) if rows else False,
+            "mae_pp": round(float(np.mean(errs)), 2) if errs else None,
+            "median_ms": percentile([x["ms"] for x in rows], 50),
+            "cases": rows,
+        }
+
+    return _pack(ki_rows), _pack(pd_rows)
+
+
+def _bbox3d_iou(a: tuple[int, int, int, int, int, int], b: tuple[int, int, int, int, int, int]) -> float:
+    ix0, iy0, iz0 = max(a[0], b[0]), max(a[1], b[1]), max(a[2], b[2])
+    ix1, iy1, iz1 = min(a[3], b[3]), min(a[4], b[4]), min(a[5], b[5])
+    if ix1 <= ix0 or iy1 <= iy0 or iz1 <= iz0:
+        return 0.0
+    inter = (ix1 - ix0) * (iy1 - iy0) * (iz1 - iz0)
+    va = (a[3] - a[0]) * (a[4] - a[1]) * (a[5] - a[2])
+    vb = (b[3] - b[0]) * (b[4] - b[1]) * (b[5] - b[2])
+    return inter / max(1, va + vb - inter)
+
+
+def _eval_bbbc024_3d_lzw_gt(cli: Path, cache: Path, workers: int, quick: bool) -> dict[str, Any]:
+    """Run v2 objects3d DIRECTLY on original LZW BBBC024 3D TIFF stacks vs 3D GT masks (no resaving!)."""
+    import tifffile
+    from scipy import ndimage as ndi
+    from scipy.optimize import linear_sum_assignment
+
+    candidates = [
+        cache / "bbbc024" / "BBBC024_v1_c00_highSNR_images_TIFF",
+        *(r / "BBBC024_v1_c00_highSNR_images_TIFF" for r in BBBC024_CANDIDATE_ROOTS),
+    ]
+    base_dir = next(
+        (d for d in candidates if d.is_dir() and any(d.glob("image-final_*.tif")) and any(d.glob("image-labels_*.tif"))),
+        None,
+    )
+    if base_dir is None:
+        return {"found": False}
+
+    pairs: list[tuple[Path, Path]] = []
+    for img_p in sorted(base_dir.glob("image-final_*.tif")):
+        idx_tok = img_p.stem.replace("image-final_", "")
+        gt_p = base_dir / f"image-labels_{idx_tok}.tif"
+        if gt_p.is_file():
+            pairs.append((img_p, gt_p))
+
+    if not pairs:
+        return {"found": False}
+    if quick:
+        pairs = pairs[:4]
+
+    # Verify original input files are genuinely LZW-compressed (no resaving!)
+    lzw_verified = False
+    try:
+        with tifffile.TiffFile(str(pairs[0][0])) as tf:
+            comp = tf.pages[0].compression
+            lzw_verified = int(comp) == 5  # COMPRESSION.LZW == 5
+    except Exception:
+        lzw_verified = False
+
+    def _one(pair: tuple[Path, Path]) -> dict[str, Any]:
+        img_p, gt_p = pair
+        t0 = time.perf_counter()
+        res = run_cli(cli, ["v2", "--json", "objects3d", str(img_p)], timeout_s=240)
+        elapsed_s = time.perf_counter() - t0
+        if res["exit"] != 0 or not isinstance(res["json"], dict) or res["panic"] or res["nan_or_inf"]:
+            return {"file": img_p.name, "ok": False, "elapsed_s": elapsed_s, "error": res["stderr"][:200]}
+
+        r_obj = res["json"].get("result") or {}
+        pred_objs = r_obj.get("objects") or []
+        pred_count = int(r_obj.get("object_count") or len(pred_objs))
+        vox_um = r_obj.get("voxel_size_um") or [1.0, 1.0, 1.0]
+        dx, dy, dz = float(vox_um[0]), float(vox_um[1]), float(vox_um[2])
+
+        gt = tifffile.imread(str(gt_p))
+        D, H, W = gt.shape
+        gt_objs: list[dict[str, Any]] = []
+        for lbl, slc in enumerate(ndi.find_objects(gt), start=1):
+            if slc is None:
+                continue
+            sz, sy, sx = slc
+            sub = gt[slc] == lbl
+            if not np.any(sub):
+                continue
+            gt_objs.append({
+                "label": lbl,
+                "bbox": (sx.start, sy.start, sz.start, sx.stop, sy.stop, sz.stop),
+            })
+        gt_count = len(gt_objs)
+
+        pred_parsed: list[dict[str, Any]] = []
+        for o in pred_objs:
+            bx, by, bz, bw, bh, bd = o["bbox"]
+            c_um = o.get("centroid_um")
+            if c_um is not None and dx > 0 and dy > 0 and dz > 0:
+                cx, cy, cz = float(c_um[0]) / dx, float(c_um[1]) / dy, float(c_um[2]) / dz
+            else:
+                cx, cy, cz = bx + bw / 2.0, by + bh / 2.0, bz + bd / 2.0
+            pred_parsed.append({
+                "centroid_xyz": (cx, cy, cz),
+                "bbox": (int(bx), int(by), int(bz), int(bx + bw), int(by + bh), int(bz + bd)),
+            })
+
+        tp_centroid = 0
+        tp_iou50 = 0
+        if pred_count > 0 and gt_count > 0:
+            iou_mat = np.zeros((pred_count, gt_count), dtype=np.float64)
+            cin_mat = np.zeros((pred_count, gt_count), dtype=np.float64)
+            for i, po in enumerate(pred_parsed):
+                cx, cy, cz = po["centroid_xyz"]
+                ix = int(np.clip(round(cx), 0, W - 1))
+                iy = int(np.clip(round(cy), 0, H - 1))
+                iz = int(np.clip(round(cz), 0, D - 1))
+                hit_lbl = int(gt[iz, iy, ix])
+                for j, go in enumerate(gt_objs):
+                    iou = _bbox3d_iou(po["bbox"], go["bbox"])
+                    iou_mat[i, j] = iou
+                    if hit_lbl == go["label"]:
+                        cin_mat[i, j] = 1.0 + iou
+            r_c, c_c = linear_sum_assignment(-cin_mat)
+            tp_centroid = int(sum(1 for rr, cc in zip(r_c, c_c) if cin_mat[rr, cc] >= 1.0))
+            r_i, c_i = linear_sum_assignment(-iou_mat)
+            tp_iou50 = int(sum(1 for rr, cc in zip(r_i, c_i) if iou_mat[rr, cc] >= 0.5))
+
+        return {
+            "file": img_p.name,
+            "ok": True,
+            "elapsed_s": elapsed_s,
+            "gt_count": gt_count,
+            "pred_count": pred_count,
+            "tp_centroid": tp_centroid,
+            "tp_iou50": tp_iou50,
+        }
+
+    # Run stacks sequentially so per-stack median_runtime_s measures true uncontended
+    # Rayon-parallel wall time (no N-way process/thread oversubscription distorting <= 15s gate).
+    rows = [_one(pair) for pair in pairs]
+
+    ok_rows = [r for r in rows if r["ok"]]
+    tot_gt = sum(r["gt_count"] for r in ok_rows)
+    tot_pred = sum(r["pred_count"] for r in ok_rows)
+    tot_tp_c = sum(r["tp_centroid"] for r in ok_rows)
+    tot_tp_i = sum(r["tp_iou50"] for r in ok_rows)
+    f1_c = (2.0 * tot_tp_c / (tot_pred + tot_gt)) if (tot_pred + tot_gt) > 0 else 0.0
+    f1_i = (2.0 * tot_tp_i / (tot_pred + tot_gt)) if (tot_pred + tot_gt) > 0 else 0.0
+    times_s = [r["elapsed_s"] for r in ok_rows]
+    med_s = float(np.median(times_s)) if times_s else None
+
+    return {
+        "found": True,
+        "dataset_dir": str(base_dir),
+        "direct_lzw_verified": lzw_verified,
+        "n_stacks": len(rows),
+        "n_ok": len(ok_rows),
+        "total_gt_objects": tot_gt,
+        "total_pred_objects": tot_pred,
+        "exact_count_stacks": sum(1 for r in ok_rows if r["pred_count"] == r["gt_count"]),
+        "micro_f1_centroid": round(f1_c, 4),
+        "micro_f1_bbox_iou50": round(f1_i, 4),
+        "median_runtime_s": round(med_s, 3) if med_s is not None else None,
+        "max_runtime_s": round(max(times_s), 3) if times_s else None,
+    }
+
+
+def _eval_sterile_colony_dish_gt(cli: Path, ds_dir: Path) -> dict[str, Any]:
+    """Evaluate sterile negative-control agar dishes (*_NC_*) gating colonies <= 5."""
+    all_imgs = _find_files(ds_dir, {".tif", ".tiff", ".png", ".jpg", ".jpeg"}, limit=20, exclude_masks=True)
+    sterile_imgs = [p for p in all_imgs if "_nc_" in p.name.lower() or p.stem.lower().endswith("_nc") or "sterile" in p.name.lower()]
+    if not sterile_imgs:
+        return {"found": False, "all_images_found": len(all_imgs)}
+
+    sterile_rows: list[dict[str, Any]] = []
+    for p in sterile_imgs:
+        res = run_cli(cli, ["quantify", str(p), "--mode", "colony", "--json"], timeout_s=90)
+        mt = (res["json"] or {}).get("metrics", {}) if res["exit"] == 0 and isinstance(res["json"], dict) else {}
+        wells = mt.get("wells") or []
+        total_colonies = sum(int(w.get("colony_count") or 0) for w in wells) if wells else mt.get("total_colonies")
+        sterile_rows.append({
+            "file": p.name,
+            "ok": res["exit"] == 0 and not res["panic"] and not res["nan_or_inf"] and isinstance(total_colonies, int),
+            "colonies": int(total_colonies) if isinstance(total_colonies, int) else None,
+            "ms": res["ms"],
+        })
+
+    valid = [r for r in sterile_rows if r["ok"]]
+    max_col = max((r["colonies"] for r in valid if r["colonies"] is not None), default=None)
+    return {
+        "found": True,
+        "sterile_dishes_tested": len(sterile_rows),
+        "sterile_dishes_valid": len(valid),
+        "max_sterile_colonies": max_col,
+        "cases": sterile_rows,
+        "median_ms": percentile([r["ms"] for r in sterile_rows], 50),
     }
 
 
@@ -998,8 +1658,9 @@ def stage_c_expanded_domain_benchmarks(
     cli: Path,
     cache: Path,
     quick: bool = False,
+    workers: int = 8,
 ) -> dict[str, Any]:
-    """Run domain-matched benchmarks across all 14 bio-imaging domains on cached real datasets."""
+    """Run domain-matched benchmarks across all 14 bio-imaging domains, strictly separating T1a GT from T1b smoke."""
     results: list[dict[str, Any]] = []
     max_per_ds = 2 if quick else 4
 
@@ -1013,18 +1674,31 @@ def stage_c_expanded_domain_benchmarks(
         cmd_builder,
         requires_ruo: bool = False,
         limit: int | None = None,
+        exclude_masks: bool = True,
+        verification_tier: str = "T1b_SMOKE_ONLY",
     ) -> None:
-        files = _find_files(ds_dir, exts, limit=limit or max_per_ds)
+        all_candidates = _find_files(ds_dir, exts, limit=(limit or max_per_ds) * 4, exclude_masks=False)
+        files = _find_files(ds_dir, exts, limit=limit or max_per_ds, exclude_masks=exclude_masks)
         if not files:
-            _record_domain_result(
-                results, benchmark_id, domain, dataset_id, assay, "SKIPPED_NETWORK",
-                {"files_found": 0}, note="Dataset not cached on disk",
-            )
+            if exclude_masks and all_candidates:
+                _record_domain_result(
+                    results, benchmark_id, domain, dataset_id, assay, "SKIPPED_NO_RAW_IMAGES",
+                    {"files_found": 0, "masked_files_excluded": len(all_candidates)},
+                    note="Only binary/label mask files present; refused to feed masks into assay",
+                    verification_tier=verification_tier,
+                )
+            else:
+                _record_domain_result(
+                    results, benchmark_id, domain, dataset_id, assay, "SKIPPED_NETWORK",
+                    {"files_found": 0}, note="Dataset not cached on disk",
+                    verification_tier=verification_tier,
+                )
             return
         ok_n = 0
         ruo_ok_all = True
         lats: list[float] = []
         sample_metrics: dict[str, Any] = {}
+        collapse_failures: list[str] = []
         first_error = ""
         for fp in files:
             args = cmd_builder(fp)
@@ -1033,17 +1707,28 @@ def stage_c_expanded_domain_benchmarks(
             ruo_ok = check_ruo_notice(res["json"]) if requires_ruo else True
             if requires_ruo and not ruo_ok:
                 ruo_ok_all = False
-            if res["exit"] == 0 and isinstance(res["json"], dict) and not res["panic"] and not res["nan_or_inf"] and ruo_ok:
+            collapses = _check_anti_collapse(assay, res["json"]) if isinstance(res["json"], dict) else []
+            if collapses:
+                collapse_failures.append(f"{fp.name}: {'; '.join(collapses)}")
+            if (
+                res["exit"] == 0
+                and isinstance(res["json"], dict)
+                and not res["panic"]
+                and not res["nan_or_inf"]
+                and ruo_ok
+                and not collapses
+            ):
                 ok_n += 1
                 if not sample_metrics:
                     r_obj = res["json"].get("result") or res["json"].get("metrics") or res["json"]
                     if isinstance(r_obj, dict):
                         for k, v in r_obj.items():
-                            if isinstance(v, (int, float, str, bool)) and len(sample_metrics) < 6:
+                            if isinstance(v, (int, float, str, bool)) and len(sample_metrics) < 8:
                                 sample_metrics[k] = round(v, 4) if isinstance(v, float) else v
             elif not first_error:
-                err_msg = ""
-                if isinstance(res["json"], dict) and res["json"].get("error"):
+                if collapses:
+                    err_msg = "; ".join(collapses)
+                elif isinstance(res["json"], dict) and res["json"].get("error"):
                     err_msg = str(res["json"]["error"])
                 elif res["stderr"]:
                     err_msg = res["stderr"]
@@ -1051,6 +1736,8 @@ def stage_c_expanded_domain_benchmarks(
                     err_msg = res["stdout"]
                 elif requires_ruo and not ruo_ok:
                     err_msg = "RUO notice check failed"
+                else:
+                    err_msg = "unknown failure"
                 first_error = f"{fp.name} (exit={res['exit']}): {err_msg[:260]}"
         status = "PASS" if (ok_n == len(files) and ok_n > 0) else "FAIL"
         _record_domain_result(
@@ -1060,10 +1747,16 @@ def stage_c_expanded_domain_benchmarks(
             dataset_id,
             assay,
             status,
-            {"files_tested": len(files), "files_passed": ok_n, "sample_metrics": sample_metrics},
+            {
+                "files_tested": len(files),
+                "files_passed": ok_n,
+                "collapse_failures": collapse_failures[:5],
+                "sample_metrics": sample_metrics,
+            },
             latency_ms=percentile(lats, 50),
             ruo_verified=ruo_ok_all if requires_ruo else None,
             note=first_error,
+            verification_tier=verification_tier,
         )
 
     # 1. Broad BBBC Cell Biology & Translocation (BBBC013, BBBC014, BBBC020, BBBC021, BBBC010, BBBC030, BBBC006)
@@ -1081,7 +1774,43 @@ def stage_c_expanded_domain_benchmarks(
             exts, f"quantify:{mode}", lambda fp, m=mode: ["quantify", str(fp), "--mode", m, "--json"],
         )
 
-    # 2. 3D Confocal Z-Stacks (BBBC024, BBBC034, BBBC035 + NIH confocal + OME z-series)
+    # 2. 3D Confocal Z-Stacks: BBBC024 Direct LZW 3D GT Benchmark (T1a_QUANTITATIVE_GT) + BBBC034/035/NIH/OME
+    b24_gt = _eval_bbbc024_3d_lzw_gt(cli, cache, workers=workers, quick=quick)
+    if b24_gt.get("found"):
+        b24_ok = (
+            b24_gt["n_ok"] == b24_gt["n_stacks"]
+            and b24_gt["n_ok"] > 0
+            and b24_gt["direct_lzw_verified"]
+            and float(b24_gt["micro_f1_centroid"]) >= 0.98
+            and float(b24_gt["micro_f1_bbox_iou50"]) >= 0.98
+            and b24_gt["median_runtime_s"] is not None
+            and float(b24_gt["median_runtime_s"]) <= 15.0
+        )
+        _record_domain_result(
+            results,
+            "domain_c_bbbc024_3d_lzw_gt",
+            "C_3d_volumetric",
+            "bbbc024",
+            "v2:objects3d",
+            "PASS" if b24_ok else "FAIL",
+            b24_gt,
+            latency_ms=(b24_gt["median_runtime_s"] * 1000.0) if b24_gt.get("median_runtime_s") is not None else None,
+            verification_tier="T1a_QUANTITATIVE_GT",
+            gate="direct LZW (no resaving), 3D F1_centroid >= 0.98, F1_bbox_iou50 >= 0.98, median_runtime_s <= 15.0s",
+        )
+    else:
+        _record_domain_result(
+            results,
+            "domain_c_bbbc024_3d_lzw_gt",
+            "C_3d_volumetric",
+            "bbbc024",
+            "v2:objects3d",
+            "SKIPPED_NETWORK",
+            {"found": False},
+            note="BBBC024 LZW images + GT 3D masks not cached",
+            verification_tier="T1a_QUANTITATIVE_GT",
+        )
+
     with tempfile.TemporaryDirectory(prefix="pixelogy_vv_deconv_") as deconv_tmp:
         deconv_tmp_dir = Path(deconv_tmp)
 
@@ -1110,7 +1839,6 @@ def stage_c_expanded_domain_benchmarks(
             return fp, iters
 
         for ds_id, ds_dir in [
-            ("bbbc024", cache / "bbbc024"),
             ("bbbc034", cache / "bbbc034"),
             ("bbbc035", cache / "bbbc035"),
             ("nih_confocal_3d", cache / "nih_imagej" / "confocal-series"),
@@ -1131,6 +1859,13 @@ def stage_c_expanded_domain_benchmarks(
                 _deconv_cmd,
                 limit=1,
             )
+        # Deconv smoke check on BBBC024 as well
+        run_simple_cli_batch(
+            "domain_c_deconv_bbbc024", "C_3d_volumetric", "bbbc024", cache / "bbbc024",
+            {".tif", ".tiff"}, "v2:deconv",
+            lambda fp: ["v2", "--json", "deconv", str(_prepare_deconv_input(fp, "bbbc024")[0]), "--psf-sigma", "1.3", "--iterations", "2"],
+            limit=1,
+        )
 
     # 3. Proprietary & Multi-Vendor Codecs (.czi/.nd2/.lsm/.oir/.vsi/Vectra/OME-Zarr/OpenSlide/DICOM/NIfTI)
     codec_targets = [
@@ -1218,14 +1953,37 @@ def stage_c_expanded_domain_benchmarks(
                 "SKIPPED_NETWORK", {"gels_found": len(gels)}, note="Need >=2 gel images",
             )
 
-    # 5. Domain G: Cell Bio, Wound Healing, Spheroids, Tracking, FISH (RUO), FRAP, Comet
+    # 5. Domain G: Cell Bio, Wound Healing (GT IoU >= 0.55), Spheroids, Tracking, FISH (RUO), FRAP, Comet
     scratch_dir = cache / "zenodo" / "zenodo_scratchseg_24416065"
     if scratch_dir.exists() and _count_files_and_bytes(scratch_dir)[0] > 0:
         ss = _eval_scratchseg_gt(cli, scratch_dir, limit=4 if quick else 12)
-        st = "PASS" if ss["fields_passed"] > 0 and ss["fields_passed"] == ss["fields_evaluated"] else "FAIL"
-        _record_domain_result(results, "domain_g_scratchseg_24416065", "G_cell_assays", "zenodo_scratchseg_24416065", "quantify:wound", st, ss, latency_ms=ss["median_ms"])
+        ss_ok = (
+            ss["fields_passed"] > 0
+            and ss["fields_passed"] == ss["fields_evaluated"]
+            and ss["gt_masks_matched"] > 0
+            and ss["cli_masks_used"] == ss["gt_masks_matched"]
+            and ss["mean_wound_iou"] is not None
+            and float(ss["mean_wound_iou"]) >= 0.55
+        )
+        _record_domain_result(
+            results,
+            "domain_g_scratchseg_24416065",
+            "G_cell_assays",
+            "zenodo_scratchseg_24416065",
+            "quantify:wound",
+            "PASS" if ss_ok else "FAIL",
+            ss,
+            latency_ms=ss["median_ms"],
+            verification_tier="T1a_QUANTITATIVE_GT",
+            gate="CLI-emitted wound masks required (cli_masks_used == gt_masks_matched) and mean_wound_iou >= 0.55",
+            note="" if ss["cli_masks_used"] == ss["gt_masks_matched"] else "CLI did not emit wound mask artifacts via --mask-out-prefix (fell back to diagnostic threshold reconstruction)",
+        )
     else:
-        _record_domain_result(results, "domain_g_scratchseg_24416065", "G_cell_assays", "zenodo_scratchseg_24416065", "quantify:wound", "SKIPPED_NETWORK", {"files_found": 0})
+        _record_domain_result(
+            results, "domain_g_scratchseg_24416065", "G_cell_assays", "zenodo_scratchseg_24416065",
+            "quantify:wound", "SKIPPED_NETWORK", {"files_found": 0},
+            verification_tier="T1a_QUANTITATIVE_GT",
+        )
 
     run_simple_cli_batch("domain_g_hacat_19061337", "G_cell_assays", "zenodo_hacat_scratch_19061337", cache / "zenodo" / "zenodo_hacat_scratch_19061337", {".tif", ".tiff", ".png", ".jpg"}, "quantify:wound", lambda fp: ["quantify", str(fp), "--mode", "wound", "--json"])
     run_simple_cli_batch("domain_g_spherohq_22092772", "G_cell_assays", "zenodo_spherohq_22092772", cache / "zenodo" / "zenodo_spherohq_22092772", {".tif", ".tiff", ".png", ".jpg"}, "quantify:spheroid", lambda fp: ["quantify", str(fp), "--mode", "spheroid", "--json"])
@@ -1284,10 +2042,42 @@ def stage_c_expanded_domain_benchmarks(
     for ds_id in ("zenodo_comet_14788313", "zenodo_comet_10958321"):
         run_simple_cli_batch(f"domain_g_comet_{ds_id}", "G_cell_assays", ds_id, cache / "zenodo" / ds_id, {".tif", ".tiff", ".png", ".jpg"}, "v2:comet", lambda fp: ["v2", "--json", "comet", str(fp)])
 
-    # 6. Domain H: Microbiology & Plates
+    # 6. Domain H: Microbiology & Plates (Sterile Colony Dish GT gate <= 5 colonies + other assays)
+    agar_dir = cache / "zenodo" / "zenodo_agar_colonies_23376472"
+    sterile_gt = _eval_sterile_colony_dish_gt(cli, agar_dir) if agar_dir.exists() else {"found": False}
+    if sterile_gt.get("found"):
+        st_ok = (
+            sterile_gt["sterile_dishes_valid"] == sterile_gt["sterile_dishes_tested"]
+            and sterile_gt["sterile_dishes_valid"] > 0
+            and sterile_gt["max_sterile_colonies"] is not None
+            and int(sterile_gt["max_sterile_colonies"]) <= 5
+        )
+        _record_domain_result(
+            results,
+            "domain_h_sterile_colony_dish_23376472_gt",
+            "H_microbio",
+            "zenodo_agar_colonies_23376472",
+            "quantify:colony",
+            "PASS" if st_ok else "FAIL",
+            sterile_gt,
+            latency_ms=sterile_gt["median_ms"],
+            verification_tier="T1a_QUANTITATIVE_GT",
+            gate="sterile negative-control dishes (*_NC_*) must yield colonies <= 5",
+        )
+    else:
+        _record_domain_result(
+            results,
+            "domain_h_sterile_colony_dish_23376472_gt",
+            "H_microbio",
+            "zenodo_agar_colonies_23376472",
+            "quantify:colony",
+            "SKIPPED_NETWORK",
+            {"files_found": 0},
+            verification_tier="T1a_QUANTITATIVE_GT",
+        )
+
     micro_specs = [
         ("zenodo_kirby_bauer_21336397", "v2:microbio:kirby-bauer", lambda fp: ["v2", "--json", "microbio", "--assay", "kirby-bauer", str(fp)]),
-        ("zenodo_agar_colonies_23376472", "quantify:colony", lambda fp: ["quantify", str(fp), "--mode", "colony", "--json"]),
         ("zenodo_plaquej_10803707", "v2:microbio:viral-plaque", lambda fp: ["v2", "--json", "microbio", "--assay", "viral-plaque", str(fp)]),
         ("zenodo_viral_plaque_16543947", "v2:microbio:viral-plaque", lambda fp: ["v2", "--json", "microbio", "--assay", "viral-plaque", str(fp)]),
         ("zenodo_neubauer_18362853", "v2:microbio:hemocytometer", lambda fp: ["v2", "--json", "microbio", "--assay", "hemocytometer", str(fp)]),
@@ -1300,9 +2090,187 @@ def stage_c_expanded_domain_benchmarks(
     for ds_id, assay_lbl, cmd_fn in micro_specs:
         run_simple_cli_batch(f"domain_h_{ds_id}", "H_microbio", ds_id, cache / "zenodo" / ds_id, {".tif", ".tiff", ".png", ".jpg", ".jpeg"}, assay_lbl, cmd_fn)
 
-    # 7. Domain D & E: Histology, Quantitative IHC & Pathology AI (RUO enforced!)
+    # 7. Domain D & E: Histology, Quantitative IHC GT Gates (DeepLIIF, ADEL HER2, TNBC Ki-67/PD-L1) & Pathology AI (RUO enforced!)
+    # 7A. DeepLIIF Breast Ki-67 (451 tiles) & Bladder+Lung Ki-67 (91 tiles) [T1a_QUANTITATIVE_GT]
+    dl_manifests = _discover_deepliif_manifests(cache)
+    breast_man = dl_manifests["breast"]
+    bl_man = dl_manifests["bladder_lung"]
+    if breast_man:
+        b_sel = breast_man[:: max(1, len(breast_man) // 24)][:24] if quick else breast_man
+        dl_b = _eval_deepliif_cohort(cli, b_sel, workers=workers)
+        dl_b_ok = (
+            dl_b["tiles_failed"] == 0
+            and dl_b["tiles_valid"] > 0
+            and dl_b["ruo_all_verified"]
+            and dl_b["mae_pp"] is not None and float(dl_b["mae_pp"]) <= 10.0
+            and dl_b["false_100_count"] == 0
+            and dl_b["pooled_nuc_recall"] is not None and float(dl_b["pooled_nuc_recall"]) >= 0.70
+            and dl_b["pooled_ki67_pos_recall"] is not None and float(dl_b["pooled_ki67_pos_recall"]) >= 0.75
+        )
+        _record_domain_result(
+            results,
+            "domain_d_deepliif_breast_ki67_gt",
+            "D_pathology",
+            "deepliif_ihc_ki67",
+            "v2:pathology:ihc:ki67",
+            "PASS" if dl_b_ok else "FAIL",
+            dl_b,
+            latency_ms=dl_b["median_ms"],
+            ruo_verified=dl_b["ruo_all_verified"],
+            verification_tier="T1a_QUANTITATIVE_GT",
+            gate="DeepLIIF Breast Ki-67 (unmasked): MAE <= 10.0 pp, 0% false-100%, nuclear recall >= 0.70, Ki-67+ recall >= 0.75, RUO verified",
+        )
+    else:
+        _record_domain_result(
+            results,
+            "domain_d_deepliif_breast_ki67_gt",
+            "D_pathology",
+            "deepliif_ihc_ki67",
+            "v2:pathology:ihc:ki67",
+            "SKIPPED_NETWORK",
+            {"tiles_found": 0},
+            note="DeepLIIF breast cohort not found in cache or PIXELOLOGY_DEEPLIIF_DIR",
+            verification_tier="T1a_QUANTITATIVE_GT",
+        )
+
+    if bl_man:
+        bl_sel = bl_man[:: max(1, len(bl_man) // 12)][:12] if quick else bl_man
+        dl_bl = _eval_deepliif_cohort(cli, bl_sel, workers=workers)
+        dl_bl_ok = (
+            dl_bl["tiles_failed"] == 0
+            and dl_bl["tiles_valid"] > 0
+            and dl_bl["ruo_all_verified"]
+            and dl_bl["mae_pp"] is not None and float(dl_bl["mae_pp"]) <= 10.0
+            and dl_bl["false_100_count"] == 0
+            and dl_bl["pooled_nuc_recall"] is not None and float(dl_bl["pooled_nuc_recall"]) >= 0.70
+        )
+        _record_domain_result(
+            results,
+            "domain_d_deepliif_bladder_lung_ki67_gt",
+            "D_pathology",
+            "deepliif_ihc_ki67",
+            "v2:pathology:ihc:ki67",
+            "PASS" if dl_bl_ok else "FAIL",
+            dl_bl,
+            latency_ms=dl_bl["median_ms"],
+            ruo_verified=dl_bl["ruo_all_verified"],
+            verification_tier="T1a_QUANTITATIVE_GT",
+            gate="DeepLIIF Bladder+Lung Ki-67 (unmasked): MAE <= 10.0 pp, 0% false-100%, nuclear recall >= 0.70, RUO verified",
+        )
+    else:
+        _record_domain_result(
+            results,
+            "domain_d_deepliif_bladder_lung_ki67_gt",
+            "D_pathology",
+            "deepliif_ihc_ki67",
+            "v2:pathology:ihc:ki67",
+            "SKIPPED_NETWORK",
+            {"tiles_found": 0},
+            verification_tier="T1a_QUANTITATIVE_GT",
+        )
+
+    # 7B. ADEL HER2 (418 slides with labels.csv) [T1a_QUANTITATIVE_GT]
+    adel_dir = cache / "zenodo" / "zenodo_adel_her2_15872690"
+    adel_gt = _eval_adel_her2_gt(cli, adel_dir, workers=workers, quick=quick) if adel_dir.exists() else {"found": False}
+    if adel_gt.get("found"):
+        adel_ok = (
+            adel_gt["slides_failed"] == 0
+            and adel_gt["slides_valid"] > 0
+            and adel_gt["ruo_all_verified"]
+            and adel_gt["qwk"] is not None and float(adel_gt["qwk"]) >= 0.50
+            and adel_gt["recall_3plus"] is not None and float(adel_gt["recall_3plus"]) >= 0.70
+            and adel_gt["spearman_rho"] is not None and float(adel_gt["spearman_rho"]) >= 0.55
+        )
+        _record_domain_result(
+            results,
+            "domain_d_zenodo_adel_her2_15872690",
+            "D_pathology",
+            "zenodo_adel_her2_15872690",
+            "v2:pathology:ihc:her2",
+            "PASS" if adel_ok else "FAIL",
+            adel_gt,
+            latency_ms=adel_gt["median_ms"],
+            ruo_verified=adel_gt["ruo_all_verified"],
+            verification_tier="T1a_QUANTITATIVE_GT",
+            gate="ADEL HER2 (418 slides, labels.csv): QWK >= 0.50, 3+ recall >= 0.70, Spearman rho >= 0.55, RUO verified",
+        )
+    else:
+        _record_domain_result(
+            results,
+            "domain_d_zenodo_adel_her2_15872690",
+            "D_pathology",
+            "zenodo_adel_her2_15872690",
+            "v2:pathology:ihc:her2",
+            "SKIPPED_NETWORK",
+            {"files_found": 0},
+            verification_tier="T1a_QUANTITATIVE_GT",
+        )
+
+    # 7C. TNBC Ki-67 & PD-L1 (proper folder routing: KI67/*.jpg -> ki67, PDL1/*.jpg -> pdl1) [T1a_QUANTITATIVE_GT]
+    tnbc_dir = cache / "zenodo" / "zenodo_tnbc_pdl1_ki67_21493409"
+    if tnbc_dir.exists() and _count_files_and_bytes(tnbc_dir)[0] > 0:
+        tnbc_ki, tnbc_pd = _eval_tnbc_ki67_pdl1_gt(cli, tnbc_dir)
+        if tnbc_ki["files_evaluated"] > 0:
+            ki_by_gt = {c["gt_pct"]: c["pred_pct"] for c in tnbc_ki["cases"] if c["ok"] and c["gt_pct"] is not None}
+            low_p = ki_by_gt.get(5.0)
+            high_p = ki_by_gt.get(95.0)
+            sep_ok = (low_p is not None and high_p is not None and low_p < 30.0 and high_p > 70.0 and (high_p - low_p) >= 40.0)
+            ki_ok = (
+                tnbc_ki["files_valid"] == tnbc_ki["files_evaluated"]
+                and tnbc_ki["ruo_all_verified"]
+                and tnbc_ki["mae_pp"] is not None and float(tnbc_ki["mae_pp"]) <= 15.0
+                and sep_ok
+            )
+            _record_domain_result(
+                results,
+                "domain_d_tnbc_ki67_21493409_gt",
+                "D_pathology",
+                "zenodo_tnbc_pdl1_ki67_21493409",
+                "v2:pathology:ihc:ki67",
+                "PASS" if ki_ok else "FAIL",
+                tnbc_ki,
+                latency_ms=tnbc_ki["median_ms"],
+                ruo_verified=tnbc_ki["ruo_all_verified"],
+                verification_tier="T1a_QUANTITATIVE_GT",
+                gate="KI67/*.jpg routed to ki67: MAE <= 15 pp, Ki67_5 < 30%, Ki67_95 > 70%, separation >= 40 pp, RUO verified",
+            )
+        if tnbc_pd["files_evaluated"] > 0:
+            pd_by_gt = {c["gt_pct"]: c["pred_pct"] for c in tnbc_pd["cases"] if c["ok"] and c["gt_pct"] is not None}
+            p0 = pd_by_gt.get(0.0)
+            p33 = pd_by_gt.get(33.0)
+            ord_ok = (p0 is not None and p33 is not None and p0 <= 10.0 and p33 > p0)
+            pd_ok = (
+                tnbc_pd["files_valid"] == tnbc_pd["files_evaluated"]
+                and tnbc_pd["ruo_all_verified"]
+                and tnbc_pd["mae_pp"] is not None and float(tnbc_pd["mae_pp"]) <= 20.0
+                and ord_ok
+            )
+            _record_domain_result(
+                results,
+                "domain_d_tnbc_pdl1_21493409_gt",
+                "D_pathology",
+                "zenodo_tnbc_pdl1_ki67_21493409",
+                "v2:pathology:ihc:pdl1",
+                "PASS" if pd_ok else "FAIL",
+                tnbc_pd,
+                latency_ms=tnbc_pd["median_ms"],
+                ruo_verified=tnbc_pd["ruo_all_verified"],
+                verification_tier="T1a_QUANTITATIVE_GT",
+                gate="PDL1/*.jpg routed to pdl1: MAE <= 20 pp, PDL1_0 <= 10%, PDL1_33 > PDL1_0, RUO verified",
+            )
+    else:
+        _record_domain_result(
+            results, "domain_d_tnbc_ki67_21493409_gt", "D_pathology", "zenodo_tnbc_pdl1_ki67_21493409",
+            "v2:pathology:ihc:ki67", "SKIPPED_NETWORK", {"files_found": 0}, verification_tier="T1a_QUANTITATIVE_GT",
+        )
+        _record_domain_result(
+            results, "domain_d_tnbc_pdl1_21493409_gt", "D_pathology", "zenodo_tnbc_pdl1_ki67_21493409",
+            "v2:pathology:ihc:pdl1", "SKIPPED_NETWORK", {"files_found": 0}, verification_tier="T1a_QUANTITATIVE_GT",
+        )
+
+    # 7D. Serial Slide Registration + Properly Routed TumorQuantAI IHC + Raw Masson/Kidney Stains (NEVER feed *_mask.png!)
     serial_dir = cache / "zenodo" / "zenodo_serial_he_ki67_11218961"
-    serial_imgs = _find_files(serial_dir, {".tif", ".tiff", ".png", ".jpg"}, limit=2)
+    serial_imgs = _find_files(serial_dir, {".tif", ".tiff", ".png", ".jpg"}, limit=2, exclude_masks=True)
     if len(serial_imgs) >= 2:
         res = run_cli(cli, ["v2", "--json", "register-slides", "--fixed", str(serial_imgs[0]), "--moving", str(serial_imgs[1])], timeout_s=180)
         ok = res["exit"] == 0 and isinstance(res["json"], dict) and not res["panic"] and not res["nan_or_inf"]
@@ -1310,27 +2278,60 @@ def stage_c_expanded_domain_benchmarks(
     else:
         _record_domain_result(results, "domain_e_register_11218961", "E_pathology_ai", "zenodo_serial_he_ki67_11218961", "v2:register-slides", "SKIPPED_NETWORK", {"files_found": len(serial_imgs)})
 
-    patho_specs = [
-        ("zenodo_adel_her2_15872690", "ihc", {"mode": "her2"}),
-        ("zenodo_tnbc_pdl1_ki67_21493409", "ihc", {"mode": "pdl1"}),
-        ("zenodo_tumorquant_ihc_21797920", "ihc", {"mode": "ki67"}),
-        ("zenodo_kidney_stains_4299694", "stain", {"preset": "massons_trichrome"}),
-        ("zenodo_masson_13189392", "stain", {"preset": "massons_trichrome"}),
-        ("zenodo_masson_12719218", "stain", {"preset": "massons_trichrome"}),
-    ]
-    for ds_id, sub, params in patho_specs:
-        run_simple_cli_batch(
-            f"domain_d_{ds_id}", "D_pathology", ds_id, cache / "zenodo" / ds_id,
-            {".tif", ".tiff", ".png", ".jpg", ".svs"}, f"v2:pathology:{sub}",
-            lambda fp, s=sub, p=params: ["v2", "--json", "pathology", "--assay", s, "--input", str(fp), "--params", json.dumps(p)],
-            requires_ruo=True,
+    # TumorQuantAI: route each patch by filename marker (_KI67, _HER2, _ER, _PR) instead of sending all to ki67
+    tqa_dir = cache / "zenodo" / "zenodo_tumorquant_ihc_21797920"
+    tqa_files = [
+        p for p in _find_files(tqa_dir, {".tif", ".tiff", ".png", ".jpg"}, limit=20, exclude_masks=True)
+        if any(tok in p.stem.upper() for tok in ("_KI67", "_HER2", "_ER", "_PR"))
+    ][: (2 if quick else 6)]
+    if tqa_files:
+        tqa_ok_n = 0
+        tqa_ruo_all = True
+        tqa_lats: list[float] = []
+        tqa_cases: list[dict[str, Any]] = []
+        for fp in tqa_files:
+            up = fp.stem.upper()
+            mode = "ki67" if "_KI67" in up else ("her2" if "_HER2" in up else "er_pr_allred")
+            r = run_cli(cli, ["v2", "--json", "pathology", "--assay", "ihc", "--input", str(fp), "--params", json.dumps({"mode": mode})], timeout_s=120)
+            tqa_lats.append(r["ms"])
+            ruo_ok = check_ruo_notice(r["json"])
+            tqa_ruo_all = tqa_ruo_all and ruo_ok
+            collapses = _check_anti_collapse("v2:pathology:ihc", r["json"]) if isinstance(r["json"], dict) else []
+            ok_i = r["exit"] == 0 and isinstance(r["json"], dict) and not r["panic"] and not r["nan_or_inf"] and ruo_ok and not collapses
+            if ok_i:
+                tqa_ok_n += 1
+            tqa_cases.append({"file": fp.name, "mode": mode, "ok": ok_i, "total_cells": ((r["json"] or {}).get("result") or {}).get("total_cells"), "collapses": collapses})
+        _record_domain_result(
+            results, "domain_d_zenodo_tumorquant_ihc_21797920", "D_pathology", "zenodo_tumorquant_ihc_21797920",
+            "v2:pathology:ihc", "PASS" if (tqa_ok_n == len(tqa_files)) else "FAIL",
+            {"files_tested": len(tqa_files), "files_passed": tqa_ok_n, "cases": tqa_cases},
+            latency_ms=percentile(tqa_lats, 50), ruo_verified=tqa_ruo_all,
+            verification_tier="T1b_SMOKE_ONLY",
+        )
+    else:
+        _record_domain_result(
+            results, "domain_d_zenodo_tumorquant_ihc_21797920", "D_pathology", "zenodo_tumorquant_ihc_21797920",
+            "v2:pathology:ihc", "SKIPPED_NETWORK", {"files_found": 0}, verification_tier="T1b_SMOKE_ONLY",
         )
 
-    # Pathology AI tools (similar-tissue, tumor-margin-bands, smart-wand) on multi-scanner or skimage_ihc fallback
+    for ds_id in ("zenodo_kidney_stains_4299694", "zenodo_masson_13189392", "zenodo_masson_12719218"):
+        run_simple_cli_batch(
+            f"domain_d_{ds_id}", "D_pathology", ds_id, cache / "zenodo" / ds_id,
+            {".tif", ".tiff", ".png", ".jpg", ".svs"}, "v2:pathology:stain",
+            lambda fp: ["v2", "--json", "pathology", "--assay", "stain", "--input", str(fp), "--params", json.dumps({"preset": "massons_trichrome"})],
+            requires_ruo=True,
+            exclude_masks=True,
+            verification_tier="T1b_SMOKE_ONLY",
+        )
+
+    # Pathology AI tools (similar-tissue, tumor-margin-bands, smart-wand — REJECT >= 90% full-image flood-fill!)
     ms_dir = cache / "zenodo" / "zenodo_multiscanner_7418555"
-    ms_imgs = _find_files(ms_dir, {".tif", ".tiff", ".png", ".jpg", ".svs"}, limit=1)
+    ms_imgs = _find_files(ms_dir, {".tif", ".tiff", ".png", ".jpg", ".svs"}, limit=1, exclude_masks=True)
     ai_img = ms_imgs[0] if ms_imgs else (cache / "skimage_ihc" / "ihc_hdab.png")
     if ai_img.exists():
+        with Image.open(ai_img) as _aim:
+            ai_w, ai_h = _aim.size
+        ai_total_px = max(1, ai_w * ai_h)
         r_sim = run_cli(cli, ["v2", "--json", "similar-tissue", str(ai_img), "--positive", "[[64,64]]", "--brightfield"], timeout_s=120)
         r_wand = run_cli(cli, ["v2", "--json", "smart-wand", str(ai_img), "--seeds", "[[64,64]]"], timeout_s=120)
         r_mb = run_cli(
@@ -1343,9 +2344,12 @@ def stage_c_expanded_domain_benchmarks(
             ],
             timeout_s=120,
         )
+        wand_area = (r_wand["json"] or {}).get("result", {}).get("area_px")
+        wand_frac = (float(wand_area) / float(ai_total_px)) if isinstance(wand_area, (int, float)) else 1.0
+        wand_not_flood = isinstance(wand_area, (int, float)) and 0 < float(wand_area) and wand_frac < 0.90
         ok_ai = (
             r_sim["exit"] == 0 and check_ruo_notice(r_sim["json"])
-            and r_wand["exit"] == 0 and not r_wand["nan_or_inf"]
+            and r_wand["exit"] == 0 and not r_wand["nan_or_inf"] and wand_not_flood
             and r_mb["exit"] == 0 and check_ruo_notice(r_mb["json"])
         )
         _record_domain_result(
@@ -1354,12 +2358,19 @@ def stage_c_expanded_domain_benchmarks(
             "v2:similar-tissue+smart-wand+margin-bands",
             "PASS" if ok_ai else "FAIL",
             {
+                "image": ai_img.name,
+                "image_area_px": ai_total_px,
                 "similar_tissue_ok": r_sim["exit"] == 0,
-                "smart_wand_area_px": (r_wand["json"] or {}).get("result", {}).get("area_px"),
+                "smart_wand_area_px": wand_area,
+                "smart_wand_area_fraction": round(wand_frac, 4),
+                "smart_wand_flood_rejected_ok": wand_not_flood,
                 "margin_bands_count": len((r_mb["json"] or {}).get("result", {}).get("bands", [])),
             },
             latency_ms=r_sim["ms"] + r_wand["ms"] + r_mb["ms"],
             ruo_verified=check_ruo_notice(r_sim["json"]) and check_ruo_notice(r_mb["json"]),
+            verification_tier="T1a_QUANTITATIVE_GT",
+            gate="Smart Wand must yield 0 < area_px and area_fraction < 0.90 (reject >=90% full-image flood-fill); RUO verified",
+            note="" if wand_not_flood else f"Smart Wand flood-filled {wand_frac*100:.1f}% of image (>= 90% rejected)",
         )
 
     # 8. Domain I: Electron Microscopy (AxonPath myelin, FIB-SEM, TEM nanoparticles)
@@ -1369,6 +2380,7 @@ def stage_c_expanded_domain_benchmarks(
     run_simple_cli_batch("domain_i_tem_np_14995364", "I_em", "zenodo_tem_np_14995364", cache / "zenodo" / "zenodo_tem_np_14995364", {".tif", ".tiff", ".png", ".jpg"}, "v2:em:vesicles", lambda fp: ["v2", "--json", "em", "--assay", "vesicles", str(fp)])
 
     # 9. Domain J: Physiology, Behavior, Neuro, Miniscope, Plant, Microfluidics, Contact Angle
+    # NOTE: zenodo_droplets_6077125 contains Pixel_annotation_yeast (yeast brightfield cells), NOT microfluidic droplets!
     physio_specs = [
         ("zenodo_hipsc_cm_beat_7002802", "beat", {".avi", ".tif", ".tiff"}),
         ("zenodo_hipsc_cm_beat_6917163", "beat", {".avi", ".tif", ".tiff"}),
@@ -1378,7 +2390,6 @@ def stage_c_expanded_domain_benchmarks(
         ("zenodo_golgi_spines_25388100", "spines", {".tif", ".tiff", ".png", ".jpg"}),
         ("zenodo_miniscope_15479961", "miniscope", {".tif", ".tiff", ".avi"}),
         ("zenodo_root_seg_5841376", "plant", {".tif", ".tiff", ".png", ".jpg"}),
-        ("zenodo_droplets_6077125", "droplets", {".tif", ".tiff", ".png", ".jpg"}),
         ("zenodo_droplets_7357839", "droplets", {".tif", ".tiff", ".png", ".jpg"}),
         ("zenodo_contact_angle_exp_25761195", "contact-angle", {".tif", ".tiff", ".png", ".jpg", ".bmp"}),
     ]
@@ -1388,13 +2399,43 @@ def stage_c_expanded_domain_benchmarks(
             f"v2:physio:{sub}", lambda fp, s=sub: ["v2", "--json", "physio", "--assay", s, "--input", str(fp)],
         )
 
+    # Explicitly refuse mis-routing Zenodo 6077125 (Pixel_annotation_yeast) to microfluidic droplets
+    yeast_6077_dir = cache / "zenodo" / "zenodo_droplets_6077125"
+    if yeast_6077_dir.exists() and (yeast_6077_dir / "Pixel_annotation_yeast").exists():
+        _record_domain_result(
+            results,
+            "domain_j_droplets_zenodo_droplets_6077125",
+            "J_physio_bioeng",
+            "zenodo_droplets_6077125",
+            "v2:physio:droplets",
+            "SKIPPED_WRONG_MODALITY",
+            {"detected_payload": "Pixel_annotation_yeast"},
+            note="Zenodo 6077125 contains yeast brightfield cells (Pixel_annotation_yeast), not microfluidic droplets; refused mis-routing",
+            verification_tier="T1b_SMOKE_ONLY",
+        )
+
     ca_gt_dir = cache / "zenodo" / "zenodo_contact_angle_gt_25303637"
     if ca_gt_dir.exists() and _count_files_and_bytes(ca_gt_dir)[0] > 0:
         ca_res = _eval_contact_angle_gt(cli, ca_gt_dir, limit=4 if quick else 20)
-        st = "PASS" if ca_res["images_passed"] > 0 and ca_res["images_passed"] == ca_res["images_evaluated"] else "FAIL"
-        _record_domain_result(results, "domain_j_contact_angle_gt_25303637", "J_physio_bioeng", "zenodo_contact_angle_gt_25303637", "v2:physio:contact-angle", st, ca_res, latency_ms=ca_res["median_ms"])
+        ca_ok = (
+            ca_res["images_passed"] > 0
+            and ca_res["images_passed"] == ca_res["images_evaluated"]
+            and ca_res["gt_angles_matched"] >= 4
+            and ca_res["mae_degrees"] is not None and float(ca_res["mae_degrees"]) <= 5.0
+            and ca_res["pearson_r"] is not None and float(ca_res["pearson_r"]) >= 0.95
+        )
+        _record_domain_result(
+            results, "domain_j_contact_angle_gt_25303637", "J_physio_bioeng", "zenodo_contact_angle_gt_25303637",
+            "v2:physio:contact-angle", "PASS" if ca_ok else "FAIL", ca_res, latency_ms=ca_res["median_ms"],
+            verification_tier="T1a_QUANTITATIVE_GT",
+            gate="Contact Angle GT (labels_sample.csv): MAE <= 5.0 deg and Pearson r >= 0.95",
+        )
     else:
-        _record_domain_result(results, "domain_j_contact_angle_gt_25303637", "J_physio_bioeng", "zenodo_contact_angle_gt_25303637", "v2:physio:contact-angle", "SKIPPED_NETWORK", {"images_evaluated": 0})
+        _record_domain_result(
+            results, "domain_j_contact_angle_gt_25303637", "J_physio_bioeng", "zenodo_contact_angle_gt_25303637",
+            "v2:physio:contact-angle", "SKIPPED_NETWORK", {"images_evaluated": 0},
+            verification_tier="T1a_QUANTITATIVE_GT",
+        )
 
     # 10. Domain K: Preclinical (40 Micro-CT trabecular bone NIfTI volumes + Bioluminescence, RUO enforced!)
     run_simple_cli_batch(
@@ -1435,29 +2476,47 @@ def stage_c_expanded_domain_benchmarks(
         requires_ruo=True,
     )
 
-    # 11. Domain L: Biophysics (FLUTE Fluorescein 4.0 ns FLIM, NEST FLIM, AO-SMLM, 3D PALM)
+    # 11. Domain L: Biophysics (FLUTE Fluorescein 4.0 ns FLIM GT gate |tau_phi - 4.0| <= 0.5 ns, NEST FLIM, AO-SMLM, 3D PALM)
     flute_dir = cache / "zenodo" / "zenodo_flute_flim_7846221"
-    flute_tifs = _find_files(flute_dir, {".tif", ".tiff"}, limit=3)
+    flute_tifs = _find_files(flute_dir, {".tif", ".tiff"}, limit=3, exclude_masks=True)
     if flute_tifs:
         target_f = next((p for p in flute_tifs if "fluorescein" in p.name.lower()), flute_tifs[0])
         res = run_cli(cli, ["v2", "--json", "biophysics", "--assay", "flim-phasor", "--input", str(target_f)], timeout_s=120)
         r_obj = (res["json"] or {}).get("result", {})
         tau_phi = r_obj.get("mean_tau_phi_ns")
-        ok = res["exit"] == 0 and not res["panic"] and not res["nan_or_inf"] and isinstance(tau_phi, (int, float))
+        tau_err_ns = abs(float(tau_phi) - 4.0) if isinstance(tau_phi, (int, float)) and math.isfinite(float(tau_phi)) else None
+        ok = (
+            res["exit"] == 0
+            and not res["panic"]
+            and not res["nan_or_inf"]
+            and tau_err_ns is not None
+            and tau_err_ns <= 0.5
+        )
         _record_domain_result(
             results, "domain_l_flute_flim_7846221", "L_biophysics", "zenodo_flute_flim_7846221",
             "v2:biophysics:flim-phasor", "PASS" if ok else "FAIL",
-            {"file": target_f.name, "mean_tau_phi_ns": round(float(tau_phi), 3) if isinstance(tau_phi, (int, float)) else None, "expected_fluorescein_ns": 4.0},
+            {
+                "file": target_f.name,
+                "mean_tau_phi_ns": round(float(tau_phi), 3) if isinstance(tau_phi, (int, float)) else None,
+                "expected_fluorescein_ns": 4.0,
+                "abs_err_ns": round(tau_err_ns, 3) if tau_err_ns is not None else None,
+            },
             latency_ms=res["ms"],
+            verification_tier="T1a_QUANTITATIVE_GT",
+            gate="FLUTE Fluorescein reference: |mean_tau_phi_ns - 4.0| <= 0.5 ns",
         )
     else:
-        _record_domain_result(results, "domain_l_flute_flim_7846221", "L_biophysics", "zenodo_flute_flim_7846221", "v2:biophysics:flim-phasor", "SKIPPED_NETWORK", {"files_found": 0})
+        _record_domain_result(
+            results, "domain_l_flute_flim_7846221", "L_biophysics", "zenodo_flute_flim_7846221",
+            "v2:biophysics:flim-phasor", "SKIPPED_NETWORK", {"files_found": 0},
+            verification_tier="T1a_QUANTITATIVE_GT",
+        )
 
     run_simple_cli_batch("domain_l_nest_flim_10057786", "L_biophysics", "zenodo_nest_flim_10057786", cache / "zenodo" / "zenodo_nest_flim_10057786", {".tif", ".tiff"}, "v2:biophysics:flim-phasor", lambda fp: ["v2", "--json", "biophysics", "--assay", "flim-phasor", "--input", str(fp)])
     for ds_id in ("zenodo_aosmlm_8031276", "zenodo_palm3d_11623648"):
         d_dir = cache / "zenodo" / ds_id
         csvs = _find_files(d_dir, {".csv", ".txt", ".tsv", ".json"}, limit=1)
-        tifs = _find_files(d_dir, {".tif", ".tiff"}, limit=1)
+        tifs = _find_files(d_dir, {".tif", ".tiff"}, limit=1, exclude_masks=True)
         if tifs:
             res = run_cli(cli, ["quantify", str(tifs[0]), "--mode", "segment", "--json"], timeout_s=90)
             ok = res["exit"] == 0 and not res["panic"] and not res["nan_or_inf"]
@@ -1467,9 +2526,27 @@ def stage_c_expanded_domain_benchmarks(
         else:
             _record_domain_result(results, f"domain_l_smlm_{ds_id}", "L_biophysics", ds_id, "v2:biophysics:smlm", "SKIPPED_NETWORK", {"files_found": 0})
 
-    executed = [r for r in results if r["status"] != "SKIPPED_NETWORK"]
+    def _tier_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
+        ex_i = [r for r in items if not r["skipped"]]
+        pa_i = [r for r in ex_i if r["status"] == "PASS"]
+        sk_i = [r for r in items if r["skipped"]]
+        return {
+            "total": len(items),
+            "executed": len(ex_i),
+            "passed": len(pa_i),
+            "failed": len(ex_i) - len(pa_i),
+            "skipped": len(sk_i),
+            "pass_rate_executed_pct": round(len(pa_i) / max(1, len(ex_i)) * 100.0, 2) if ex_i else None,
+        }
+
+    t1a_items = [r for r in results if r.get("verification_tier") == "T1a_QUANTITATIVE_GT"]
+    t1b_items = [r for r in results if r.get("verification_tier") != "T1a_QUANTITATIVE_GT"]
+    t1a_sum = _tier_summary(t1a_items)
+    t1b_sum = _tier_summary(t1b_items)
+
+    executed = [r for r in results if not r["skipped"]]
     passed = [r for r in executed if r["status"] == "PASS"]
-    skipped = [r for r in results if r["status"] == "SKIPPED_NETWORK"]
+    skipped = [r for r in results if r["skipped"]]
     ruo_checks = [r for r in executed if r["ruo_verified"] is not None]
 
     return {
@@ -1477,10 +2554,13 @@ def stage_c_expanded_domain_benchmarks(
         "executed": len(executed),
         "passed": len(passed),
         "failed": len(executed) - len(passed),
-        "skipped_network": len(skipped),
-        "pass_rate_executed_pct": round(len(passed) / max(1, len(executed)) * 100.0, 2) if executed else 100.0,
+        "skipped_network": sum(1 for r in skipped if r["status"] == "SKIPPED_NETWORK"),
+        "skipped_total": len(skipped),
+        "pass_rate_executed_pct": round(len(passed) / max(1, len(executed)) * 100.0, 2) if executed else None,
         "ruo_checks_total": len(ruo_checks),
         "ruo_checks_all_verified": all(r["ruo_verified"] for r in ruo_checks),
+        "T1a_QUANTITATIVE_GT": t1a_sum,
+        "T1b_SMOKE_ONLY": t1b_sum,
         "benchmarks": results,
     }
 
@@ -1684,12 +2764,16 @@ def run_pillar3(
         jsonl_path.parent.mkdir(parents=True, exist_ok=True)
         jsonl_path.write_text("\n".join(json.dumps(r) for r in v1_records) + "\n", encoding="utf-8")
 
-    print("  [Stage C] Expanded Real Public Bio-Imaging Benchmarks across ALL 14 Domains ...", flush=True)
-    stage_c = stage_c_expanded_domain_benchmarks(cli=cli, cache=cache, quick=quick)
+    print("  [Stage C] Expanded Real Public Bio-Imaging Benchmarks (T1a Quantitative GT vs T1b Smoke) ...", flush=True)
+    stage_c = stage_c_expanded_domain_benchmarks(cli=cli, cache=cache, quick=quick, workers=workers)
+    t1a_c = stage_c["T1a_QUANTITATIVE_GT"]
+    t1b_c = stage_c["T1b_SMOKE_ONLY"]
     print(
-        f"            executed={stage_c['executed']}/{stage_c['total_benchmarks']} "
-        f"passed={stage_c['passed']} failed={stage_c['failed']} "
-        f"skipped_network={stage_c['skipped_network']} ruo_ok={stage_c['ruo_checks_all_verified']}",
+        f"            T1a_QUANTITATIVE_GT: {t1a_c['passed']}/{t1a_c['executed']} passed "
+        f"(failed={t1a_c['failed']}, skipped={t1a_c['skipped']}) | "
+        f"T1b_SMOKE_ONLY: {t1b_c['passed']}/{t1b_c['executed']} passed "
+        f"(failed={t1b_c['failed']}, skipped={t1b_c['skipped']}) | "
+        f"ruo_ok={stage_c['ruo_checks_all_verified']}",
         flush=True,
     )
 
@@ -1699,19 +2783,30 @@ def run_pillar3(
     else:
         stage_d = {"enabled": False, "passed": True, "note": "Pass --with-onnx to enable Stage D BYO-ONNX benchmarks"}
 
-    # Build standardized checks
-    v1_pass = True if stage_b.get("skipped") else (
+    # Build standardized checks separating T1a Quantitative GT from T1b Smoke-Only
+    b_gt = stage_b.get("ground_truth_accuracy", {}) if not stage_b.get("skipped") else {}
+    b39_d = b_gt.get("bbbc039_hoechst_16bit", {})
+    b38_he_d = b_gt.get("bbbc038_train_histology", {})
+    b38_fl_d = b_gt.get("bbbc038_train_fluorescence", {})
+
+    v1_smoke_ok = True if stage_b.get("skipped") else (
         stage_b["totals"]["panics_or_crashes"] == 0
         and stage_b["totals"]["nan_or_inf_outputs"] == 0
         and stage_b["totals"]["quant_pass_rate_pct"] >= 99.0
     )
-    c_pass = (stage_c["failed"] == 0) and stage_c["ruo_checks_all_verified"]
+    b39_skip = stage_b.get("skipped") or int(b39_d.get("n_pixel_fields", 0)) == 0
+    b38_he_skip = stage_b.get("skipped") or int(b38_he_d.get("n_pixel_fields", 0)) == 0
+    b38_fl_skip = stage_b.get("skipped") or int(b38_fl_d.get("n_pixel_fields", 0)) == 0
+
+    c_t1a_pass = (t1a_c["failed"] == 0) and (t1a_c["executed"] > 0) and stage_c["ruo_checks_all_verified"]
+    c_t1b_pass = (t1b_c["failed"] == 0) and stage_c["ruo_checks_all_verified"]
+
     checks = [
         make_check(
             check_id="p3_stage_a_license_gate",
             domain="governance",
             assay="permissive_license_gate",
-            tier="T1",
+            tier="T1a_QUANTITATIVE_GT",
             passed=bool(stage_a["license_gate_passed"]),
             metrics={
                 "manifest_datasets": stage_a["total_manifest_datasets"],
@@ -1721,43 +2816,101 @@ def run_pillar3(
             tolerance="100% strictly permissive licenses (CC0/PD/CC-BY/MIT/BSD/Apache)",
         ),
         make_check(
-            check_id="p3_stage_b_v1_cohort_and_pixel_metrics",
+            check_id="p3_gt_bbbc039_fluo_200",
             domain="B_fluorescence_cell",
-            assay="v1_cohort_and_instance_segmentation",
-            tier="T1",
-            passed=bool(v1_pass),
+            assay="instance_segmentation_bbbc039",
+            tier="T1a_QUANTITATIVE_GT",
+            passed=bool(b39_d.get("gate_passed", False)),
+            skipped=bool(b39_skip),
+            status="SKIPPED_NOT_CACHED" if b39_skip else None,
+            metrics={
+                "n_pixel_fields": b39_d.get("n_pixel_fields", 0),
+                "mean_ap_50": b39_d.get("mean_ap_50"),
+                "mean_pq": b39_d.get("mean_pq"),
+                "pearson_r": b39_d.get("pearson_r"),
+            },
+            tolerance="BBBC039 (200 images): mean AP@0.5 >= 0.84",
+        ),
+        make_check(
+            check_id="p3_gt_bbbc038_he_121",
+            domain="D_pathology",
+            assay="instance_segmentation_bbbc038_he",
+            tier="T1a_QUANTITATIVE_GT",
+            passed=bool(b38_he_d.get("gate_passed", False)),
+            skipped=bool(b38_he_skip),
+            status="SKIPPED_NOT_CACHED" if b38_he_skip else None,
+            metrics={
+                "n_pixel_fields": b38_he_d.get("n_pixel_fields", 0),
+                "mean_ap_50": b38_he_d.get("mean_ap_50"),
+                "mean_pq": b38_he_d.get("mean_pq"),
+                "pearson_r": b38_he_d.get("pearson_r"),
+            },
+            tolerance="BBBC038 Brightfield H&E (121 images): mean AP@0.5 >= 0.42",
+        ),
+        make_check(
+            check_id="p3_gt_bbbc038_fluo_549",
+            domain="B_fluorescence_cell",
+            assay="instance_segmentation_bbbc038_fluo",
+            tier="T1a_QUANTITATIVE_GT",
+            passed=bool(b38_fl_d.get("gate_passed", False)),
+            skipped=bool(b38_fl_skip),
+            status="SKIPPED_NOT_CACHED" if b38_fl_skip else None,
+            metrics={
+                "n_pixel_fields": b38_fl_d.get("n_pixel_fields", 0),
+                "mean_ap_50": b38_fl_d.get("mean_ap_50"),
+                "mean_pq": b38_fl_d.get("mean_pq"),
+                "pearson_r": b38_fl_d.get("pearson_r"),
+            },
+            tolerance="BBBC038 Fluorescence (549 images): mean AP@0.5 >= 0.78",
+        ),
+        make_check(
+            check_id="p3_stage_b_v1_cohort_smoke",
+            domain="B_fluorescence_cell",
+            assay="v1_cohort_execution_integrity",
+            tier="T1b_SMOKE_ONLY",
+            passed=bool(v1_smoke_ok),
+            skipped=bool(stage_b.get("skipped")),
+            status="SKIPPED_NOT_CACHED" if stage_b.get("skipped") else None,
             metrics={
                 "files": stage_b.get("totals", {}).get("unique_files", 0),
                 "quant_pass_rate_pct": stage_b.get("totals", {}).get("quant_pass_rate_pct", 0.0),
                 "panics": stage_b.get("totals", {}).get("panics_or_crashes", 0),
                 "nans": stage_b.get("totals", {}).get("nan_or_inf_outputs", 0),
-                "bbbc039_pearson_r": stage_b.get("ground_truth_accuracy", {}).get("bbbc039_hoechst_16bit", {}).get("pearson_r"),
-                "bbbc039_mean_ap50": stage_b.get("ground_truth_accuracy", {}).get("bbbc039_hoechst_16bit", {}).get("mean_ap_50"),
-                "bbbc039_mean_pq": stage_b.get("ground_truth_accuracy", {}).get("bbbc039_hoechst_16bit", {}).get("mean_pq"),
             },
-            tolerance="quant_pass >= 99%, 0 panics, 0 NaNs, exact pixel-level AP@0.5/PQ/AJI/Dice recorded",
+            tolerance="quant_pass >= 99%, 0 panics, 0 NaNs (T1b execution integrity; GT gated separately)",
         ),
         make_check(
-            check_id="p3_stage_c_14_domain_real_benchmarks",
+            check_id="p3_stage_c_t1a_quantitative_gt",
             domain="multi_domain",
-            assay="real_public_14_domains",
-            tier="T1",
-            passed=bool(c_pass),
+            assay="real_public_t1a_quantitative_gt",
+            tier="T1a_QUANTITATIVE_GT",
+            passed=bool(c_t1a_pass),
             metrics={
-                "executed": stage_c["executed"],
-                "passed": stage_c["passed"],
-                "failed": stage_c["failed"],
-                "skipped_network": stage_c["skipped_network"],
+                **t1a_c,
                 "ruo_checks_all_verified": stage_c["ruo_checks_all_verified"],
             },
-            tolerance="0 failures on executed benchmarks, 100% RUO notice compliance",
+            tolerance="0 failures on all T1a Quantitative GT accuracy gates (DeepLIIF, ADEL HER2, TNBC, BBBC024 3D, ScratchSeg, Sterile Colony, FLUTE FLIM, Smart Wand, Contact Angle) and 100% RUO compliance",
+        ),
+        make_check(
+            check_id="p3_stage_c_t1b_smoke_sanity",
+            domain="multi_domain",
+            assay="real_public_t1b_smoke_sanity",
+            tier="T1b_SMOKE_ONLY",
+            passed=bool(c_t1b_pass),
+            metrics={
+                **t1b_c,
+                "ruo_checks_all_verified": stage_c["ruo_checks_all_verified"],
+            },
+            tolerance="0 failures & 0 zero-object/threshold=255 collapses on T1b datasets without paired GT",
         ),
         make_check(
             check_id="p3_stage_d_byo_onnx",
             domain="onnx_inference",
             assay="byo_onnx_and_ort_parity",
             tier="T2",
-            passed=bool(stage_d.get("passed", True)),
+            passed=bool(stage_d.get("passed", False)),
+            skipped=not bool(stage_d.get("enabled", False)),
+            status="SKIPPED_DISABLED" if not stage_d.get("enabled", False) else None,
             metrics={
                 "enabled": stage_d.get("enabled", False),
                 "models_executed": stage_d.get("models_executed", 0),
@@ -1767,7 +2920,8 @@ def run_pillar3(
         ),
     ]
 
-    all_passed = all(c["passed"] for c in checks)
+    exec_checks = [c for c in checks if not c.get("skipped")]
+    all_passed = bool(exec_checks) and all(c["passed"] for c in exec_checks)
     verdict = {
         "pillar": "pillar3_real_datasets",
         "version": "v0.2.4",
@@ -1782,9 +2936,25 @@ def run_pillar3(
             "datasets_on_disk": stage_a["datasets_available_on_disk"],
             "v1_files_verified": stage_b.get("totals", {}).get("unique_files", 0),
             "v1_quant_pass_rate_pct": stage_b.get("totals", {}).get("quant_pass_rate_pct", 0.0),
+            "T1a_QUANTITATIVE_GT": {
+                "stage_b_cohorts_passed": sum(
+                    1 for c in checks
+                    if c["check_id"].startswith("p3_gt_") and not c.get("skipped") and c["passed"]
+                ),
+                "stage_b_cohorts_executed": sum(
+                    1 for c in checks
+                    if c["check_id"].startswith("p3_gt_") and not c.get("skipped")
+                ),
+                "stage_c": t1a_c,
+            },
+            "T1b_SMOKE_ONLY": {
+                "stage_c": t1b_c,
+            },
             "domain_benchmarks_executed": stage_c["executed"],
             "domain_benchmarks_passed": stage_c["passed"],
+            "domain_benchmarks_failed": stage_c["failed"],
             "domain_benchmarks_skipped_network": stage_c["skipped_network"],
+            "domain_benchmarks_skipped_total": stage_c["skipped_total"],
             "onnx_enabled": with_onnx,
         },
         "stage_a_download_license_gate": stage_a,

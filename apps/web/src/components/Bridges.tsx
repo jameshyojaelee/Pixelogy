@@ -3,6 +3,7 @@ import { useMemo, useState } from 'react'
 import { Download, FileCode2, Image as ImageIcon, Send, Table } from 'lucide-react'
 import { BIOSUITE_PORTS, FlowCytoHandoffV1Schema, encodeZ1Handoff, type CellRecord } from '@pixelogy/data'
 import {
+  PIXELOGY_VERSION,
   buildSigCurveHandoff,
   fitPchipLadderCalibration,
   matchPStashGelLanes,
@@ -234,7 +235,7 @@ export function Bridges({ u, v, status }: { u: Studio; v?: Session; status: stri
         const payload = FlowCytoHandoffV1Schema.parse({
           protocol: 'flowcyto-handoff-v1',
           sourceApp: 'Pixelogy',
-          sourceVersion: '0.2.0',
+          sourceVersion: PIXELOGY_VERSION,
           sentAt: new Date().toISOString(),
           handoffId: crypto.randomUUID(),
           studyTitle: d.fixture != null ? `${d.name} Spatial Cytometry` : d.name,

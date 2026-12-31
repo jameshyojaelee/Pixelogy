@@ -5,9 +5,11 @@ use pixelogy_engine::deconv::{
     PsfSpec,
 };
 use pixelogy_engine::math::{det_cos, det_exp, det_fabs, det_log10, det_sin, det_sqrt, PI};
+use pixelogy_engine::microscopy::{auto_threshold, ThresholdMethod};
 use pixelogy_engine::objects3d::{
-    connected_components_3d, crofton_13_weights, euclidean_distance_transform_3d,
-    measure_objects_3d, segment_and_measure_3d, Connectivity3d, Objects3dParams,
+    connected_components_3d, crofton_13_weights, euclidean_distance_transform_3d, h_maxima_3d,
+    hash_u32_labels_sha256, measure_objects_3d, morphological_reconstruction_dilation_3d,
+    segment_and_measure_3d, watershed_3d, Connectivity3d, Objects3dParams,
 };
 use pixelogy_engine::provenance::hash_bytes_sha256;
 use pixelogy_engine::vesselness::{
@@ -1121,5 +1123,415 @@ fn bit_exact_native_wasm_parity_golden_digests() {
     assert_eq!(
         fr_sha,
         "e30eada47ce3cdf649dcb3c8505a3ae9c4414f5060435d026495d08870381c83"
+    );
+}
+
+#[test]
+fn objects3d_fast_threshold_matches_microscopy_auto_threshold_bit_exact() {
+    let (w, h, d) = (12usize, 12usize, 8usize);
+    let n = w * h * d;
+
+    // 1. u16 integer intensities with extreme hot pixel & NaNs
+    let mut u16_vol = vec![20.0_f64; n];
+    for (i, slot) in u16_vol.iter_mut().enumerate() {
+        if i % 7 == 0 {
+            *slot = 420.0 + ((i % 13) as f64) * 15.0;
+        } else if i % 11 == 0 {
+            *slot = 35.0;
+        }
+    }
+    u16_vol[3] = 65_535.0;
+    u16_vol[19] = f64::NAN;
+
+    // 2. General negative/fractional f64 volume with extreme outlier & NaNs
+    let mut f64_vol = vec![-12.5_f64; n];
+    for (i, slot) in f64_vol.iter_mut().enumerate() {
+        if i % 5 == 0 {
+            *slot = 18.25 + ((i % 9) as f64) * 1.375;
+        } else if i % 3 == 0 {
+            *slot = -3.125;
+        }
+    }
+    f64_vol[7] = 999_999.5;
+    f64_vol[29] = f64::NAN;
+
+    for vol in [&u16_vol, &f64_vol] {
+        for method in [
+            ThresholdMethod::Otsu,
+            ThresholdMethod::Yen,
+            ThresholdMethod::Triangle,
+            ThresholdMethod::Li,
+        ] {
+            let expected = auto_threshold(vol, method).unwrap();
+            let seg = segment_and_measure_3d(
+                vol,
+                w,
+                h,
+                d,
+                &Objects3dParams {
+                    threshold_method: method,
+                    use_watershed: false,
+                    min_voxel_count: 1,
+                    ..Objects3dParams::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                seg.threshold_used.to_bits(),
+                expected.to_bits(),
+                "threshold mismatch for method {method:?}: got {} vs expected {}",
+                seg.threshold_used,
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn objects3d_border_interlocked_and_sparse_label_invariants() {
+    // Interlocked C-shaped component wrapping around an isolated sphere + a border-touching block
+    let (w, h, d) = (24usize, 24usize, 18usize);
+    let mut vol = vec![5.0_f64; w * h * d];
+    let idx3 = |x: usize, y: usize, z: usize| (z * h + y) * w + x;
+
+    // Component 1: C-shape in x in [2..16], y in [2..16], z in [3..14] wrapping around (9, 9, 8)
+    for z in 4..13 {
+        for y in 3..16 {
+            for x in 3..16 {
+                let on_top = y <= 5;
+                let on_bot = y >= 13;
+                let on_left = x <= 5;
+                if on_top || on_bot || on_left {
+                    vol[idx3(x, y, z)] = 600.0;
+                }
+            }
+        }
+    }
+    // Component 2: isolated sphere nestled strictly inside Component 1's bbox at (11, 9, 8), R=2.5
+    for z in 5..12 {
+        for y in 6..13 {
+            for x in 8..15 {
+                let d2 = ((x as f64) - 11.0).powi(2)
+                    + ((y as f64) - 9.0).powi(2)
+                    + ((z as f64) - 8.5).powi(2);
+                if d2 <= 2.4 * 2.4 {
+                    vol[idx3(x, y, z)] = 700.0;
+                }
+            }
+        }
+    }
+    // Component 3: corner block touching x=w-1, y=h-1, z=d-1 borders
+    for z in 13..d {
+        for y in 18..h {
+            for x in 18..w {
+                vol[idx3(x, y, z)] = 650.0;
+            }
+        }
+    }
+
+    for conn in [Connectivity3d::Six, Connectivity3d::TwentySix] {
+        for fb in [true, false] {
+            let params = Objects3dParams {
+                voxel_size_um: [0.5, 0.5, 0.8],
+                h_maxima_h_um: 0.6,
+                edt_smooth_sigma_vox: 0.75,
+                connectivity: conn,
+                min_voxel_count: 8,
+                fallback_unseeded_components: fb,
+                ..Objects3dParams::default()
+            };
+            let seg = segment_and_measure_3d(&vol, w, h, d, &params).unwrap();
+            assert!(seg.object_count >= 2);
+            assert_eq!(seg.objects.len(), seg.object_count as usize);
+
+            // Verify hash_u32_labels_sha256 matches manual little-endian byte hash
+            let mut raw = Vec::with_capacity(seg.labels.len() * 4);
+            for &l in &seg.labels {
+                raw.extend_from_slice(&l.to_le_bytes());
+            }
+            assert_eq!(hash_u32_labels_sha256(&seg.labels), hash_bytes_sha256(&raw));
+
+            // Verify measure_objects_3d public API matches internal bbox measurement bit-exact
+            let remeas =
+                measure_objects_3d(&seg.labels, Some(&vol), w, h, d, params.voxel_size_um).unwrap();
+            assert_eq!(seg.objects, remeas);
+        }
+    }
+
+    // Verify public h_maxima_3d and morphological_reconstruction_dilation_3d on negative volume
+    let neg_vol: Vec<f64> = vol.iter().map(|&v| v - 500.0).collect();
+    let hm_pos = h_maxima_3d(&vol, w, h, d, 50.0).unwrap();
+    let hm_neg = h_maxima_3d(&neg_vol, w, h, d, 50.0).unwrap();
+    assert_eq!(hm_pos, hm_neg);
+    let rec = morphological_reconstruction_dilation_3d(
+        &vol.iter().map(|&v| v - 50.0).collect::<Vec<_>>(),
+        &vol,
+        w,
+        h,
+        d,
+    )
+    .unwrap();
+    assert_eq!(rec.len(), vol.len());
+
+    // Verify sparse >1_000_000 label_id fallback in measure_objects_3d
+    let mut sparse_lbl = vec![0u32; 8 * 8 * 8];
+    for z in 2..6 {
+        for y in 2..6 {
+            for x in 2..6 {
+                sparse_lbl[(z * 8 + y) * 8 + x] = 2_000_007;
+            }
+        }
+    }
+    let m_sparse = measure_objects_3d(&sparse_lbl, None, 8, 8, 8, [1.0, 1.0, 1.0]).unwrap();
+    assert_eq!(m_sparse.len(), 1);
+    assert_eq!(m_sparse[0].label_id, 2_000_007);
+    assert_eq!(m_sparse[0].voxel_count, 64);
+
+    // Verify public watershed_3d matches expected 2-seed split
+    let mask: Vec<bool> = sparse_lbl.iter().map(|&l| l > 0).collect();
+    let edt = euclidean_distance_transform_3d(&mask, 8, 8, 8, [1.0, 1.0, 1.0]).unwrap();
+    let neg_edt: Vec<f64> = edt.iter().map(|&v| -v).collect();
+    let mut markers = vec![0u32; 8 * 8 * 8];
+    markers[(3 * 8 + 3) * 8 + 2] = 1;
+    markers[(3 * 8 + 3) * 8 + 5] = 2;
+    let ws = watershed_3d(
+        &neg_edt,
+        &markers,
+        &mask,
+        8,
+        8,
+        8,
+        Connectivity3d::TwentySix,
+    )
+    .unwrap();
+    assert_eq!(ws[(3 * 8 + 3) * 8 + 2], 1);
+    assert_eq!(ws[(3 * 8 + 3) * 8 + 5], 2);
+}
+
+#[test]
+fn objects3d_bounds_presmooth_min_volume_and_six_connectivity_hardening() {
+    let (w, h, d) = (16usize, 16usize, 12usize);
+    let vol = vec![10.0_f64; w * h * d];
+
+    // 1. Unbounded sigma (1e20 -> 2*usize::MAX+1 panic in older versions) and invalid params return Err
+    for bad in [
+        Objects3dParams {
+            edt_smooth_sigma_vox: 1e20,
+            ..Objects3dParams::default()
+        },
+        Objects3dParams {
+            edt_smooth_sigma_vox: 128.5,
+            ..Objects3dParams::default()
+        },
+        Objects3dParams {
+            edt_smooth_sigma_vox: -0.1,
+            ..Objects3dParams::default()
+        },
+        Objects3dParams {
+            pre_smooth_sigma_vox: 129.0,
+            ..Objects3dParams::default()
+        },
+        Objects3dParams {
+            pre_smooth_sigma_vox: f64::NAN,
+            ..Objects3dParams::default()
+        },
+        Objects3dParams {
+            min_volume_um3: Some(-1.0),
+            ..Objects3dParams::default()
+        },
+        Objects3dParams {
+            min_volume_um3: Some(f64::INFINITY),
+            ..Objects3dParams::default()
+        },
+    ] {
+        assert!(
+            segment_and_measure_3d(&vol, w, h, d, &bad).is_err(),
+            "expected Err for invalid 3D params: {bad:?}"
+        );
+    }
+
+    // 2. Backward-compatible JSON serde defaults for pre_smooth_sigma_vox and min_volume_um3
+    let legacy_json = r#"{"voxel_size_um":[0.5,0.5,1.0],"min_voxel_count":10}"#;
+    let parsed: Objects3dParams = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.pre_smooth_sigma_vox, 0.0);
+    assert_eq!(parsed.min_volume_um3, None);
+    assert_eq!(parsed.min_voxel_count, 10);
+
+    // 3. pre_smooth_sigma_vox + min_volume_um3 suppresses shot-noise specks while measuring raw intensity
+    let (wc, hc, dc) = (32usize, 32usize, 18usize);
+    let mut noisy = vec![100.0_f64; wc * hc * dc];
+    let idx_c = |x: usize, y: usize, z: usize| (z * hc + y) * wc + x;
+    // Two real 3D spheres (radius 4.5 vox -> ~380 voxels -> ~1.5 um^3 at [0.1, 0.1, 0.4])
+    for z in 0..dc {
+        for y in 0..hc {
+            for x in 0..wc {
+                let d1 = ((x as f64) - 10.0).powi(2)
+                    + ((y as f64) - 16.0).powi(2)
+                    + ((z as f64) - 9.0).powi(2);
+                let d2 = ((x as f64) - 22.0).powi(2)
+                    + ((y as f64) - 16.0).powi(2)
+                    + ((z as f64) - 9.0).powi(2);
+                if d1 <= 20.25 || d2 <= 20.25 {
+                    noisy[idx_c(x, y, z)] = 320.0;
+                } else if (x * 7 + y * 13 + z * 17) % 19 == 0 {
+                    // Isolated shot-noise spikes above Otsu
+                    noisy[idx_c(x, y, z)] = 260.0;
+                }
+            }
+        }
+    }
+    // Also plant a small 2x2x2 (8 vox = 0.032 um^3) debris speck
+    for z in 1..3 {
+        for y in 1..3 {
+            for x in 1..3 {
+                noisy[idx_c(x, y, z)] = 310.0;
+            }
+        }
+    }
+    let clean = segment_and_measure_3d(
+        &noisy,
+        wc,
+        hc,
+        dc,
+        &Objects3dParams {
+            voxel_size_um: [0.1, 0.1, 0.4],
+            pre_smooth_sigma_vox: 1.0,
+            min_volume_um3: Some(0.4),
+            h_maxima_h_um: 0.25,
+            edt_smooth_sigma_vox: 0.5,
+            ..Objects3dParams::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        clean.object_count, 2,
+        "pre_smooth + min_volume_um3 must recover exactly 2 spheres and drop specks"
+    );
+    for obj in &clean.objects {
+        assert!(obj.volume_um3 >= 0.4);
+        assert!(
+            obj.mean_intensity > 280.0,
+            "object intensity must be measured on raw unsmoothed volume (got {})",
+            obj.mean_intensity
+        );
+    }
+
+    // 4. Connectivity3d::Six fast-path AND general-path never merge diagonally adjacent 6-disconnected blocks
+    let (ws, hs, ds) = (14usize, 14usize, 14usize);
+    let idx_s = |x: usize, y: usize, z: usize| (z * hs + y) * ws + x;
+    let mut diag_vol = vec![0.0_f64; ws * hs * ds];
+    // Block A: [2..6, 2..6, 2..6], Block B: [6..10, 6..10, 2..6] -> touch ONLY diagonally along x=5..6, y=5..6!
+    for z in 2..6 {
+        for y in 2..6 {
+            for x in 2..6 {
+                diag_vol[idx_s(x, y, z)] = 500.0;
+            }
+        }
+        for y in 6..10 {
+            for x in 6..10 {
+                diag_vol[idx_s(x, y, z)] = 500.0;
+            }
+        }
+    }
+    // Fast path (h_maxima_h_um = 10.0 > max_edt)
+    let six_fast = segment_and_measure_3d(
+        &diag_vol,
+        ws,
+        hs,
+        ds,
+        &Objects3dParams {
+            connectivity: Connectivity3d::Six,
+            h_maxima_h_um: 10.0,
+            edt_smooth_sigma_vox: 0.0,
+            min_voxel_count: 8,
+            ..Objects3dParams::default()
+        },
+    )
+    .unwrap();
+    // General path (h_maxima_h_um = 0.25 < max_edt, seeds inside both blocks)
+    let six_gen = segment_and_measure_3d(
+        &diag_vol,
+        ws,
+        hs,
+        ds,
+        &Objects3dParams {
+            connectivity: Connectivity3d::Six,
+            h_maxima_h_um: 0.25,
+            edt_smooth_sigma_vox: 0.0,
+            min_voxel_count: 8,
+            ..Objects3dParams::default()
+        },
+    )
+    .unwrap();
+    let twentysix = segment_and_measure_3d(
+        &diag_vol,
+        ws,
+        hs,
+        ds,
+        &Objects3dParams {
+            connectivity: Connectivity3d::TwentySix,
+            h_maxima_h_um: 10.0,
+            edt_smooth_sigma_vox: 0.0,
+            min_voxel_count: 8,
+            ..Objects3dParams::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        six_fast.object_count, 2,
+        "Six fast path must keep diagonal blocks separate"
+    );
+    assert_eq!(
+        six_gen.object_count, 2,
+        "Six general path must keep diagonal blocks separate"
+    );
+    assert_eq!(
+        six_fast.labels, six_gen.labels,
+        "Six fast vs general path must match identically"
+    );
+    assert_eq!(
+        twentysix.object_count, 1,
+        "TwentySix must connect diagonally touching blocks"
+    );
+
+    // 5. Border-edge / corner plateau shell-NaN parity between local component H-maxima and full h_maxima_3d
+    // Uniform foreground cube touching x=0, y=0, z=0 corner with flat EDT on corner edge:
+    // out-of-volume corner/edge shell voxels must be NaN (never leaking 0.0 background into edge checks).
+    let (wb, hb, db) = (10usize, 10usize, 10usize);
+    let idx_b = |x: usize, y: usize, z: usize| (z * hb + y) * wb + x;
+    let mut corner_vol = vec![0.0_f64; wb * hb * db];
+    for z in 0..5 {
+        for y in 0..5 {
+            for x in 0..5 {
+                corner_vol[idx_b(x, y, z)] = 500.0;
+            }
+        }
+    }
+    let seg_corner = segment_and_measure_3d(
+        &corner_vol,
+        wb,
+        hb,
+        db,
+        &Objects3dParams {
+            voxel_size_um: [1.0, 1.0, 1.0],
+            h_maxima_h_um: 0.5,
+            edt_smooth_sigma_vox: 0.0,
+            fallback_unseeded_components: false,
+            min_voxel_count: 8,
+            ..Objects3dParams::default()
+        },
+    )
+    .unwrap();
+    let mask_b: Vec<bool> = corner_vol
+        .iter()
+        .map(|&v| v > seg_corner.threshold_used)
+        .collect();
+    let full_edt = euclidean_distance_transform_3d(&mask_b, wb, hb, db, [1.0, 1.0, 1.0]).unwrap();
+    let full_hmax = h_maxima_3d(&full_edt, wb, hb, db, 0.5).unwrap();
+    let full_has_seed = full_hmax.iter().any(|&b| b);
+    assert_eq!(
+        seg_corner.object_count > 0,
+        full_has_seed,
+        "local component border-corner H-maxima must match full-volume h_maxima_3d"
     );
 }

@@ -12,6 +12,7 @@ import {
   isHttpsOrLoopbackHttpUrl,
 } from '@pixelogy/data';
 import { canonicalJson, sha256Hex } from '../utils/hash.js';
+import { PIXELOGY_VERSION } from '../version.js';
 import { sanitizeOsiHandoffLabel } from './osi-svg-handoff.js';
 
 // ---------------------------------------------------------------------------
@@ -129,7 +130,7 @@ function sanitizeId(raw: string, prefix: string): string {
 export function generatePzfxXml(
   tables: SigCurveTable[],
   studyTitle: string,
-  sourceVersion = '0.2.0',
+  sourceVersion = PIXELOGY_VERSION,
 ): string {
   const lines: string[] = [
     `<?xml version="1.0" encoding="UTF-8"?>`,
@@ -318,7 +319,7 @@ export function buildSigCurveHandoff(
     const assignKey = `${condition}::${donor}`;
     if (!assignmentMap.has(assignKey)) {
       // Omit `technicalReplicateId` on donor-aggregated wire rows so SigCurve's `.strict()`
-      // `SuiteHandoffPayloadSchema` parses every Pixelogy handoff with zero Zod errors (P0-XS-5).
+      // `SuiteHandoffPayloadSchema` parses every Pixelogy handoff with zero Zod errors.
       assignmentMap.set(assignKey, {
         sampleName: nonEmptyTrimmed(obs.sampleName) || `${donor}_${condition}`,
         condition,
@@ -430,7 +431,7 @@ export function buildSigCurveHandoff(
     }
   }
 
-  const resolvedSourceVersion = input.sourceVersion ?? '0.2.0';
+  const resolvedSourceVersion = input.sourceVersion ?? PIXELOGY_VERSION;
   const pzfxXml = generatePzfxXml(tables, input.studyTitle, resolvedSourceVersion);
   const handoffId = input.handoffId ?? `hnd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   const sentAt = input.sentAt ?? new Date().toISOString();
@@ -526,7 +527,7 @@ const CSV_FORMULA_TRIGGER_RE = /^[\s\u0000-\u001f]*[=+\-@]|^[\t\r]/;
 /**
  * Escapes a CSV cell while neutralizing spreadsheet formula injection EVEN when preceded by
  * leading spaces or control characters (`" =CMD()"` -> `"' =CMD()"`), exempting strict signed
- * numeric literals (`-1.25e-3`) (P1-XS-4).
+ * numeric literals (`-1.25e-3`).
  */
 export function escapeCsvCellFormulaSafe(value: string | number | null | undefined): string {
   if (value === null || value === undefined) return '';
@@ -611,7 +612,7 @@ function makeUuidV7(nowMs = Date.now()): string {
 
 /**
  * Builds a canonical `osi-handoff-v2` (`osi.table/1`, RFC 8785 JCS) bundle from a biological-replicate
- * SuperPlot aggregation result, compliant with `OpenScienceInfra/schemas/handoff.v2.schema.json` (P0-XS-5).
+ * SuperPlot aggregation result, compliant with `OpenScienceInfra/schemas/handoff.v2.schema.json`.
  */
 export function buildOsiHandoffV2TableBundle(params: {
   aggregation: SuperPlotAggregationResult;

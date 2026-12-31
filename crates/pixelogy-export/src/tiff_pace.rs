@@ -6,7 +6,9 @@
 //! - Lossless `Compression = 5` (LZW) + `Predictor = 2` (Horizontal differencing)
 //! - Exact `XResolution` / `YResolution` = `dpi / 1` and `ResolutionUnit = 2` (Inch)
 //! - Standard embedded IEC 61966-2.1 sRGB ICC v2 profile in TIFF tag `34675` (`IccProfile`)
-//! - Vector anti-aliased rendering via pure-Rust `resvg` + `tiny-skia`
+//! - Pure 7-bit printable ASCII `Tag::ImageDescription` (control/non-ASCII stripped)
+//! - Deterministic vector anti-aliased text rendering via pure-Rust `resvg` + `tiny-skia`
+//!   with explicit `fontdb` generic-family registration across headless Linux, macOS, and WASM
 
 use std::borrow::Cow;
 use std::io::Cursor;
@@ -18,8 +20,8 @@ use tiff::tags::{ResolutionUnit, Tag, Type};
 
 use crate::error::{ExportError, ExportResult};
 use crate::scene::{
-    journal_preset_spec, load_default_system_font, parse_hex_rgba, validate_scene, ExportAssets,
-    ExportOptions, FigurePanel, FigureSceneIR, InterpolationMode, JournalPresetId,
+    journal_preset_spec, load_default_system_font, parse_hex_rgba, validate_journal_preflight,
+    validate_scene, ExportAssets, ExportOptions, FigurePanel, FigureSceneIR, InterpolationMode,
 };
 use crate::svg::{export_global_overlay_svg, export_panel_overlay_svg, export_svg_internal};
 
@@ -38,6 +40,28 @@ impl TiffValue for UndefinedBytes<'_> {
     fn data(&self) -> Cow<'_, [u8]> {
         Cow::Borrowed(self.0)
     }
+}
+
+/// Sanitize a string for TIFF 6.0 `ASCII` (type 2) tags by stripping all C0/DEL control bytes
+/// (`0x00..=0x1F`, `0x7F`, including embedded NULs) and replacing non-ASCII codepoints with safe
+/// 7-bit printable ASCII (`0x20..=0x7E`).
+fn sanitize_tiff_ascii(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_ascii() {
+            if (' '..='~').contains(&ch) {
+                out.push(ch);
+            }
+        } else {
+            match ch {
+                '\u{00B5}' | '\u{03BC}' => out.push('u'),
+                '\u{2013}' | '\u{2014}' => out.push('-'),
+                _ if ch.is_control() => {}
+                _ => out.push('_'),
+            }
+        }
+    }
+    out
 }
 
 /// Build a valid, clean-room public-domain (CC0) minimal IEC 61966-2.1 sRGB ICC v2.1 profile
@@ -216,31 +240,12 @@ pub fn export_lzw_tiff(
             dpi
         )));
     }
-    if options.enforce_journal_preflight {
-        if dpi < spec.min_dpi {
-            return Err(ExportError::PreflightError(format!(
-                "{} requires >= {} DPI (got {})",
-                spec.display_name, spec.min_dpi, dpi
-            )));
-        }
-        if let Some(max_d) = spec.max_dpi {
-            if dpi > max_d {
-                return Err(ExportError::PreflightError(format!(
-                    "{} requires <= {} DPI (got {})",
-                    spec.display_name, max_d, dpi
-                )));
-            }
-        }
-        if scene.journal_preset == JournalPresetId::Plos && options.bit_depth_16 {
-            return Err(ExportError::PreflightError(
-                "PLOS PACE main figures require 8-bit RGB flattened LZW TIFF".into(),
-            ));
-        }
-    }
+    validate_journal_preflight(scene, options, true)?;
 
     // Configure usvg with explicit fonts (works identically on native and wasm32 without fontconfig).
-    // If no font data is available (e.g., bare wasm32 or fontless container), render vector-stroke
-    // fallback glyphs in the SVG fed to resvg so labels/ticks/annotations are never silently dropped.
+    // Register the loaded font's actual family name in `fontdb` generic families AND prepend it to
+    // both `usvg_opt.font_family` and the SVG `font-family` stack so custom and fallback fonts
+    // (`DejaVu Sans`, etc.) are never dropped when `Helvetica`/`Arial` are absent on headless Linux/WASM.
     let mut usvg_opt = usvg::Options::default();
     if let Some(reg) = options.regular_font_bytes.as_ref() {
         if !reg.is_empty() {
@@ -256,7 +261,23 @@ pub fn export_lzw_tiff(
     } else if let Some(sys_bold) = load_default_system_font(true) {
         usvg_opt.fontdb_mut().load_font_data(sys_bold);
     }
-    usvg_opt.font_family = spec.primary_font.to_string();
+
+    let loaded_family: Option<String> = usvg_opt
+        .fontdb
+        .faces()
+        .next()
+        .and_then(|face| face.families.first().map(|(name, _)| name.clone()))
+        .filter(|name| !name.trim().is_empty());
+
+    if let Some(fam) = &loaded_family {
+        let db = usvg_opt.fontdb_mut();
+        db.set_sans_serif_family(fam);
+        db.set_serif_family(fam);
+        db.set_monospace_family(fam);
+        usvg_opt.font_family = fam.clone();
+    } else {
+        usvg_opt.font_family = spec.primary_font.to_string();
+    }
 
     // Enforce OOM pixel cap regardless of enforce_journal_preflight BEFORE rendering/allocating.
     const MAX_TIFF_RASTER_PIXELS: usize = 64_000_000;
@@ -281,14 +302,19 @@ pub fn export_lzw_tiff(
             "raster dimensions {px_w}x{px_h} ({total_px} px) exceed maximum {MAX_TIFF_RASTER_PIXELS} px"
         )));
     }
+    let rgb_samples = total_px.checked_mul(3).ok_or_else(|| {
+        ExportError::RenderError(format!("RGB sample count overflow for {px_w}x{px_h}x3"))
+    })?;
 
-    let use_vector_text_fallback = usvg_opt.fontdb.is_empty();
+    let use_vector_text_fallback = !scene.editable_text || usvg_opt.fontdb.is_empty();
+    let prepend_fam = loaded_family.as_deref();
     let bg = parse_hex_rgba(&scene.background_color_hex);
     let icc = build_srgb_icc_profile();
-    let desc = format!(
-        "Pixelogy Publication Figure | id={} | preset={:?} | dpi={} | lossless=LZW+Predictor2 | alpha=none",
-        scene.figure_id, scene.journal_preset, dpi
-    );
+    let safe_fig_id = sanitize_tiff_ascii(&scene.figure_id);
+    let desc = sanitize_tiff_ascii(&format!(
+        "Pixelogy Publication Figure | id={safe_fig_id} | preset={:?} | dpi={dpi} | lossless=LZW+Predictor2 | alpha=none",
+        scene.journal_preset
+    ));
 
     let mut out_bytes = Vec::new();
     let mut encoder = TiffEncoder::new(Cursor::new(&mut out_bytes))
@@ -313,7 +339,7 @@ pub fn export_lzw_tiff(
         let bg_r16 = (bg[0] as u16) * 257;
         let bg_g16 = (bg[1] as u16) * 257;
         let bg_b16 = (bg[2] as u16) * 257;
-        let mut rgb16 = vec![0u16; total_px * 3];
+        let mut rgb16 = vec![0u16; rgb_samples];
         for px in rgb16.chunks_exact_mut(3) {
             px[0] = bg_r16;
             px[1] = bg_g16;
@@ -322,14 +348,19 @@ pub fn export_lzw_tiff(
 
         for panel in &scene.panels {
             let has_raster =
-                composite_native_16bit_panel(scene, panel, assets, px_w, px_h, &mut rgb16);
+                composite_native_16bit_panel(scene, panel, assets, px_w, px_h, &mut rgb16)?;
             let has_panel_vector = !has_raster
                 || panel.scale_bar.is_some()
                 || !panel.splice_markers.is_empty()
                 || !panel.kda_ticks.is_empty();
             if has_panel_vector {
-                let panel_svg =
-                    export_panel_overlay_svg(scene, panel, assets, use_vector_text_fallback)?;
+                let panel_svg = export_panel_overlay_svg(
+                    scene,
+                    panel,
+                    assets,
+                    use_vector_text_fallback,
+                    prepend_fam,
+                )?;
                 render_and_composite_overlay_rgba8_onto_rgb16(
                     &panel_svg,
                     &usvg_opt,
@@ -341,7 +372,7 @@ pub fn export_lzw_tiff(
             }
         }
 
-        let global_svg = export_global_overlay_svg(scene, use_vector_text_fallback)?;
+        let global_svg = export_global_overlay_svg(scene, use_vector_text_fallback, prepend_fam)?;
         render_and_composite_overlay_rgba8_onto_rgb16(
             &global_svg,
             &usvg_opt,
@@ -370,7 +401,14 @@ pub fn export_lzw_tiff(
         img.write_data(&rgb16)
             .map_err(|e| ExportError::TiffError(e.to_string()))?;
     } else {
-        let svg_str = export_svg_internal(scene, assets, options, use_vector_text_fallback, false)?;
+        let svg_str = export_svg_internal(
+            scene,
+            assets,
+            options,
+            use_vector_text_fallback,
+            false,
+            prepend_fam,
+        )?;
         let tree = usvg::Tree::from_str(&svg_str, &usvg_opt)
             .map_err(|e| ExportError::RenderError(format!("usvg parse error: {e}")))?;
 
@@ -388,7 +426,7 @@ pub fn export_lzw_tiff(
         );
 
         let rgba = pixmap.data();
-        let mut rgb8 = Vec::with_capacity(total_px * 3);
+        let mut rgb8 = Vec::with_capacity(rgb_samples);
         for chunk in rgba.chunks_exact(4) {
             let (r, g, b) = flatten_premul_rgb8(chunk, bg);
             rgb8.push(r);
@@ -454,6 +492,16 @@ fn render_and_composite_overlay_rgba8_onto_rgb16(
     px_h: u32,
     rgb16: &mut [u16],
 ) -> ExportResult<()> {
+    let expected_dst = (px_w as usize)
+        .checked_mul(px_h as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| ExportError::RenderError("overlay destination size overflow".into()))?;
+    if rgb16.len() < expected_dst {
+        return Err(ExportError::RenderError(format!(
+            "destination 16-bit canvas too small: expected {expected_dst}, got {}",
+            rgb16.len()
+        )));
+    }
     let tree = usvg::Tree::from_str(svg_overlay, usvg_opt)
         .map_err(|e| ExportError::RenderError(format!("usvg parse error: {e}")))?;
     overlay_pixmap.fill(tiny_skia::Color::TRANSPARENT);
@@ -470,18 +518,23 @@ fn render_and_composite_overlay_rgba8_onto_rgb16(
         if a == 0 {
             continue;
         }
-        let d_idx = i * 3;
+        let Some(d_idx) = i.checked_mul(3) else {
+            break;
+        };
+        let Some(dst_px) = rgb16.get_mut(d_idx..d_idx + 3) else {
+            break;
+        };
         if a == 255 {
-            rgb16[d_idx] = (chunk[0] as u16) * 257;
-            rgb16[d_idx + 1] = (chunk[1] as u16) * 257;
-            rgb16[d_idx + 2] = (chunk[2] as u16) * 257;
+            dst_px[0] = (chunk[0] as u16) * 257;
+            dst_px[1] = (chunk[1] as u16) * 257;
+            dst_px[2] = (chunk[2] as u16) * 257;
         } else {
             let inv_a = 255 - a;
             for c in 0..3 {
                 let src16 = (chunk[c] as u32) * 257;
-                let dst16 = rgb16[d_idx + c] as u32;
+                let dst16 = dst_px[c] as u32;
                 let blended = src16 + (dst16 * inv_a + 127) / 255;
-                rgb16[d_idx + c] = blended.min(65535) as u16;
+                dst_px[c] = blended.min(65535) as u16;
             }
         }
     }
@@ -489,8 +542,8 @@ fn render_and_composite_overlay_rgba8_onto_rgb16(
 }
 
 /// Composite a single panel's attached raster onto the 16-bit canvas at native 16-bit fidelity
-/// (honoring `source_crop_px` and `Nearest` / `Bilinear` / `Lanczos3`). Returns `true` if a
-/// raster asset was resolved and composited for this panel.
+/// (honoring validated `source_crop_px` and `Nearest` / `Bilinear` / `Lanczos3`).
+/// Returns `Ok(true)` if a raster asset was resolved and composited for this panel.
 fn composite_native_16bit_panel(
     scene: &FigureSceneIR,
     panel: &FigurePanel,
@@ -498,55 +551,93 @@ fn composite_native_16bit_panel(
     px_w: u32,
     px_h: u32,
     rgb16: &mut [u16],
-) -> bool {
-    let Some(raster) = assets.resolve_for_panel(panel) else {
-        return false;
+) -> ExportResult<bool> {
+    let Some(raster) = assets.resolve_for_panel_checked(panel)? else {
+        return Ok(false);
     };
-    let (sw, sh, src16) = raster.to_rgb16();
+    let (sw, sh, src16) = raster.to_rgb16_checked()?;
     if sw == 0 || sh == 0 {
-        return true;
+        return Ok(true);
     }
+    let sw_u = sw as usize;
+    let sh_u = sh as usize;
+    let expected_src = sw_u
+        .checked_mul(sh_u)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| {
+            ExportError::InvalidScene(format!("source 16-bit raster {sw}x{sh}x3 overflows usize"))
+        })?;
+    if src16.len() != expected_src {
+        return Err(ExportError::InvalidScene(format!(
+            "malformed 16-bit panel raster for '{}': expected {expected_src} samples, got {}",
+            panel.panel_id,
+            src16.len()
+        )));
+    }
+    let expected_dst = (px_w as usize)
+        .checked_mul(px_h as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| {
+            ExportError::RenderError(format!(
+                "destination 16-bit canvas {px_w}x{px_h}x3 overflows usize"
+            ))
+        })?;
+    if rgb16.len() < expected_dst {
+        return Err(ExportError::RenderError(format!(
+            "destination 16-bit canvas too short: expected {expected_dst} samples, got {}",
+            rgb16.len()
+        )));
+    }
+
     let b = panel.bounds_mm;
     // Compute unclamped panel pixel extent so partially off-canvas panels clip cleanly without squishing
     let fx0 = (b.x_mm / scene.width_mm) * (px_w as f64);
     let fy0 = (b.y_mm / scene.height_mm) * (px_h as f64);
     let fw = (b.width_mm / scene.width_mm) * (px_w as f64);
     let fh = (b.height_mm / scene.height_mm) * (px_h as f64);
-    if fw <= 0.0 || fh <= 0.0 {
-        return true;
+    if !fx0.is_finite()
+        || !fy0.is_finite()
+        || !fw.is_finite()
+        || !fh.is_finite()
+        || fw <= 0.0
+        || fh <= 0.0
+    {
+        return Ok(true);
     }
-    let x0_i = fx0.round() as isize;
-    let y0_i = fy0.round() as isize;
-    let x1_i = (fx0 + fw).round() as isize;
-    let y1_i = (fy0 + fh).round() as isize;
-    if x1_i <= 0 || y1_i <= 0 || x0_i >= (px_w as isize) || y0_i >= (px_h as isize) {
-        return true;
+    let max_coord = (px_w.max(px_h) as f64) * 4.0 + 16.0;
+    if fx0 >= (px_w as f64)
+        || fy0 >= (px_h as f64)
+        || fx0 + fw <= 0.0
+        || fy0 + fh <= 0.0
+        || fx0.abs() > max_coord && (fx0 + fw).signum() == fx0.signum()
+    {
+        return Ok(true);
     }
-    let cx0 = x0_i.clamp(0, px_w as isize) as u32;
-    let cy0 = y0_i.clamp(0, px_h as isize) as u32;
-    let cx1 = x1_i.clamp(0, px_w as isize) as u32;
-    let cy1 = y1_i.clamp(0, px_h as isize) as u32;
+    let cx0 = fx0.round().clamp(0.0, px_w as f64) as u32;
+    let cy0 = fy0.round().clamp(0.0, px_h as f64) as u32;
+    let cx1 = (fx0 + fw).round().clamp(0.0, px_w as f64) as u32;
+    let cy1 = (fy0 + fh).round().clamp(0.0, px_h as f64) as u32;
     if cx0 >= cx1 || cy0 >= cy1 {
-        return true;
+        return Ok(true);
     }
-    let sw_u = sw as usize;
-    let sh_u = sh as usize;
+
+    let px_w_u = px_w as usize;
     match panel.interpolation {
         InterpolationMode::Nearest => {
             for py in cy0..cy1 {
                 let v_norm = (((py as f64) + 0.5) - fy0) / fh;
-                let sy =
-                    ((v_norm * (sh as f64)).floor() as isize).clamp(0, (sh - 1) as isize) as usize;
-                let dst_row = (py * px_w) as usize;
+                let sy = ((v_norm * (sh as f64)).floor().clamp(0.0, (sh - 1) as f64)) as usize;
+                let dst_row = (py as usize) * px_w_u;
                 for px in cx0..cx1 {
                     let u_norm = (((px as f64) + 0.5) - fx0) / fw;
-                    let sx = ((u_norm * (sw as f64)).floor() as isize).clamp(0, (sw - 1) as isize)
-                        as usize;
+                    let sx = ((u_norm * (sw as f64)).floor().clamp(0.0, (sw - 1) as f64)) as usize;
                     let s_idx = (sy * sw_u + sx) * 3;
                     let d_idx = (dst_row + (px as usize)) * 3;
-                    rgb16[d_idx] = src16[s_idx];
-                    rgb16[d_idx + 1] = src16[s_idx + 1];
-                    rgb16[d_idx + 2] = src16[s_idx + 2];
+                    if let (Some(src_px), Some(dst_px)) =
+                        (src16.get(s_idx..s_idx + 3), rgb16.get_mut(d_idx..d_idx + 3))
+                    {
+                        dst_px.copy_from_slice(src_px);
+                    }
                 }
             }
         }
@@ -558,7 +649,7 @@ fn composite_native_16bit_panel(
                 let y1 = (y0 + 1).min(sh_u - 1);
                 let wy = fy - (y0 as f64);
                 let wy0 = 1.0 - wy;
-                let dst_row = (py * px_w) as usize;
+                let dst_row = (py as usize) * px_w_u;
                 for px in cx0..cx1 {
                     let u_norm = (((px as f64) + 0.5) - fx0) / fw;
                     let fx = (u_norm * (sw as f64) - 0.5).clamp(0.0, (sw - 1) as f64);
@@ -571,11 +662,19 @@ fn composite_native_16bit_panel(
                     let i01 = (y1 * sw_u + x0) * 3;
                     let i11 = (y1 * sw_u + x1) * 3;
                     let d_idx = (dst_row + (px as usize)) * 3;
+                    let (Some(p00), Some(p10), Some(p01), Some(p11), Some(dst_px)) = (
+                        src16.get(i00..i00 + 3),
+                        src16.get(i10..i10 + 3),
+                        src16.get(i01..i01 + 3),
+                        src16.get(i11..i11 + 3),
+                        rgb16.get_mut(d_idx..d_idx + 3),
+                    ) else {
+                        continue;
+                    };
                     for c in 0..3 {
-                        let top = (src16[i00 + c] as f64) * wx0 + (src16[i10 + c] as f64) * wx;
-                        let bot = (src16[i01 + c] as f64) * wx0 + (src16[i11 + c] as f64) * wx;
-                        rgb16[d_idx + c] =
-                            (top * wy0 + bot * wy).round().clamp(0.0, 65535.0) as u16;
+                        let top = (p00[c] as f64) * wx0 + (p10[c] as f64) * wx;
+                        let bot = (p01[c] as f64) * wx0 + (p11[c] as f64) * wx;
+                        dst_px[c] = (top * wy0 + bot * wy).round().clamp(0.0, 65535.0) as u16;
                     }
                 }
             }
@@ -586,7 +685,7 @@ fn composite_native_16bit_panel(
                 let fy = (v_norm * (sh as f64) - 0.5).clamp(0.0, (sh - 1) as f64);
                 let iy_min = (fy.floor() as isize - 2).max(0);
                 let iy_max = (fy.floor() as isize + 3).min((sh - 1) as isize);
-                let dst_row = (py * px_w) as usize;
+                let dst_row = (py as usize) * px_w_u;
                 for px in cx0..cx1 {
                     let u_norm = (((px as f64) + 0.5) - fx0) / fw;
                     let fx = (u_norm * (sw as f64) - 0.5).clamp(0.0, (sw - 1) as f64);
@@ -600,23 +699,27 @@ fn composite_native_16bit_panel(
                         for sx in ix_min..=ix_max {
                             let w = wy * lanczos3_kernel(fx - (sx as f64));
                             let s_idx = (row_off + (sx as usize)) * 3;
-                            acc[0] += (src16[s_idx] as f64) * w;
-                            acc[1] += (src16[s_idx + 1] as f64) * w;
-                            acc[2] += (src16[s_idx + 2] as f64) * w;
-                            wsum += w;
+                            if let Some(src_px) = src16.get(s_idx..s_idx + 3) {
+                                acc[0] += (src_px[0] as f64) * w;
+                                acc[1] += (src_px[1] as f64) * w;
+                                acc[2] += (src_px[2] as f64) * w;
+                                wsum += w;
+                            }
                         }
                     }
                     let d_idx = (dst_row + (px as usize)) * 3;
                     if wsum.abs() > 1e-12 {
-                        for c in 0..3 {
-                            rgb16[d_idx + c] = (acc[c] / wsum).round().clamp(0.0, 65535.0) as u16;
+                        if let Some(dst_px) = rgb16.get_mut(d_idx..d_idx + 3) {
+                            for c in 0..3 {
+                                dst_px[c] = (acc[c] / wsum).round().clamp(0.0, 65535.0) as u16;
+                            }
                         }
                     }
                 }
             }
         }
     }
-    true
+    Ok(true)
 }
 
 /// Convenience wrapper for PLOS-PACE compliant 8-bit flattened LZW TIFF export (`300..=600` DPI).

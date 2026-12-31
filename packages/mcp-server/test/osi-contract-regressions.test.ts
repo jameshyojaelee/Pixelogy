@@ -123,8 +123,8 @@ afterEach(async () => {
   }
 });
 
-describe('Pixelogy OSI Phase 0 P0 & OSI v2 Regression Suite (P0-PX-1 .. P0-PX-7)', () => {
-  it('P0-PX-1: uncalibrated TIFF preserves um_per_px: null, calibrationSource: uncalibrated, refuses physical units, and triggers INT-006', async () => {
+describe('Pixelogy OSI v2 & Security/Metrology Regression Suite', () => {
+  it('uncalibrated TIFF preserves um_per_px: null, calibrationSource: uncalibrated, refuses physical units, and triggers INT-006', async () => {
     const dir = makeTempDir();
     const home = makeTempDir();
     const tiffPath = path.join(dir, 'uncalibrated_nuclei.tif');
@@ -180,7 +180,7 @@ describe('Pixelogy OSI Phase 0 P0 & OSI v2 Regression Suite (P0-PX-1 .. P0-PX-7)
     expect(findings.some((f) => f.rule_id === 'INT-006')).toBe(true);
   });
 
-  it('P0-PX-2: typed metadata allowlist drops aperio.* & image_description, path redaction uses non-deterministic opaque handles, and symlinked/malformed desktop-runtime.json fails closed', () => {
+  it('typed metadata allowlist drops aperio.* & image_description, path redaction uses non-deterministic opaque handles, and symlinked/malformed desktop-runtime.json fails closed', () => {
     // 1. Typed metadata allowlist drops aperio.* and image_description while keeping safe technical keys
     const scrubbed = scrubImageMetadataAllowlist(
       {
@@ -252,7 +252,7 @@ describe('Pixelogy OSI Phase 0 P0 & OSI v2 Regression Suite (P0-PX-1 .. P0-PX-7)
     expect(pSym.tier).toBe('airgapped_local_only');
   });
 
-  it('P0-PX-3: empty default workspace (no demo preload), closed-schema UNKNOWN_ARGUMENT + did_you_mean, honest Methods text, native Float32/Int16 preservation, and honest assay refusals', async () => {
+  it('empty default workspace (no demo preload), closed-schema UNKNOWN_ARGUMENT + did_you_mean, honest Methods text, native Float32/Int16 preservation, and honest assay refusals', async () => {
     const dir = makeTempDir();
     const home = makeTempDir();
     const server = new PixelogyMcpServer({
@@ -390,7 +390,7 @@ describe('Pixelogy OSI Phase 0 P0 & OSI v2 Regression Suite (P0-PX-1 .. P0-PX-7)
     expect((oversizedThumb!.result as { isError: boolean }).isError).toBe(true);
   });
 
-  it('P0-PX-6: png.ts computes nice-number physical scale bars from umPerExportedPx and omits fake bars when uncalibrated', () => {
+  it('png.ts computes nice-number physical scale bars from umPerExportedPx and omits fake bars when uncalibrated', () => {
     const pixels = new Uint16Array(1024 * 512).fill(12000);
     const calPreview = renderAnnotatedPreviewPng({
       width: 1024,
@@ -424,7 +424,7 @@ describe('Pixelogy OSI Phase 0 P0 & OSI v2 Regression Suite (P0-PX-1 .. P0-PX-7)
     expect(uncalPreview.scaleBar).toEqual({ status: 'refused', reason: 'uncalibrated_image' });
   });
 
-  it('P0-PX-7: rotates MCP bearer token per launch (0600) and requires explicit bounded workspaceRoot', async () => {
+  it('rotates MCP bearer token per launch (0600) and requires explicit bounded workspaceRoot', async () => {
     const home = makeTempDir();
     const h1 = await startMcpHttpServer({ pixelogyHomeDir: home, port: 0 });
     const token1 = h1.token;

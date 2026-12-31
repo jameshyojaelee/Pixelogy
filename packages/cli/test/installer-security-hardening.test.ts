@@ -22,10 +22,10 @@ afterEach(() => {
   }
 });
 
-describe('Wave 1 CLI Installer, Shell Quoting & TOML Hardening (D4B-01, D4B-05, D4B-11)', () => {
-  it('D4B-01: defaults cloud hosts to metrics_only_redaction while keeping Ollama on airgapped_local_only', async () => {
-    const home = makeTempDir('px-w1-home-');
-    const proj = makeTempDir('px-w1-proj-');
+describe('CLI Installer, Shell Quoting & TOML Hardening', () => {
+  it('defaults cloud hosts to metrics_only_redaction while keeping Ollama on airgapped_local_only', async () => {
+    const home = makeTempDir('px-inst-home-');
+    const proj = makeTempDir('px-inst-proj-');
 
     const res = installAgentHosts({
       host: 'all',
@@ -74,8 +74,8 @@ describe('Wave 1 CLI Installer, Shell Quoting & TOML Hardening (D4B-01, D4B-05, 
     );
   });
 
-  it('D4B-05: safely single-quotes ChatGPT startCommand on POSIX and double-quotes safely on win32', () => {
-    const home = makeTempDir('px-w1-gpt-home-');
+  it('safely single-quotes ChatGPT startCommand on POSIX and double-quotes safely on win32', () => {
+    const home = makeTempDir('px-inst-gpt-home-');
     const trickyVault = path.join(home, "lab's $(whoami) `id` vault");
     fs.mkdirSync(trickyVault, { recursive: true });
 
@@ -103,8 +103,8 @@ describe('Wave 1 CLI Installer, Shell Quoting & TOML Hardening (D4B-01, D4B-05, 
     );
   });
 
-  it('D4B-11: enforces separator-safe CODEX_HOME/APPDATA containment, rejects forbidden roots, quotes TOML keys, and strips inline env table keys', () => {
-    const base = makeTempDir('px-w1-d4b11-');
+  it('enforces separator-safe CODEX_HOME/APPDATA containment, rejects forbidden roots, quotes TOML keys, and strips inline env table keys', () => {
+    const base = makeTempDir('px-inst-codex-');
     const home = path.join(base, 'alice');
     const siblingPrefixDir = path.join(base, 'alice2');
     fs.mkdirSync(home, { recursive: true });

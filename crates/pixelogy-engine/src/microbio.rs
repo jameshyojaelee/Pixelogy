@@ -658,7 +658,7 @@ fn default_kb_disk_diameter_mm() -> f64 {
     6.0
 }
 fn default_kb_max_halo_radius_mm() -> f64 {
-    25.0
+    30.0
 }
 fn default_kb_radial_step_px() -> f64 {
     0.5
@@ -830,6 +830,151 @@ fn categorize_susceptibility(
     }
 }
 
+/// Detect interior agar plate mask when a circular Petri dish sits inside a distinct dark/bright
+/// imaging frame; returns all-`true` on full-plate agar crops.
+fn detect_kirby_bauer_agar_mask(img: &[f64], width: usize, height: usize) -> Vec<bool> {
+    let n = width * height;
+    if width < 24 || height < 24 {
+        return vec![true; n];
+    }
+    let cw = (width / 16).max(2);
+    let ch = (height / 16).max(2);
+    let mut corners = Vec::with_capacity(4 * cw * ch);
+    for &(x0, y0) in &[
+        (0usize, 0usize),
+        (width - cw, 0),
+        (0, height - ch),
+        (width - cw, height - ch),
+    ] {
+        for y in y0..(y0 + ch) {
+            for x in x0..(x0 + cw) {
+                corners.push(img[y * width + x]);
+            }
+        }
+    }
+
+    // Probe 4 mid-edge patches inset slightly from the frame border: a circular Petri dish inside
+    // a square imaging frame reaches near the 4 mid-edges while missing the 4 outer corners,
+    // whereas a large centered clearing zone on a full-agar crop leaves corners and mid-edges both on lawn.
+    let mx = (width / 20).max(1);
+    let my = (height / 20).max(1);
+    let mid_patches = [
+        ((width - cw) / 2, my),
+        ((width - cw) / 2, height.saturating_sub(my + ch)),
+        (mx, (height - ch) / 2),
+        (width.saturating_sub(mx + cw), (height - ch) / 2),
+    ];
+    let mut mid_meds = [0.0_f64; 4];
+    for (pi, &(px0, py0)) in mid_patches.iter().enumerate() {
+        let mut vals = Vec::with_capacity(cw * ch);
+        for y in py0..(py0 + ch).min(height) {
+            for x in px0..(px0 + cw).min(width) {
+                vals.push(img[y * width + x]);
+            }
+        }
+        mid_meds[pi] = median_f64(&vals).unwrap_or(0.0);
+    }
+
+    let mut center_vals = Vec::new();
+    let ix0 = width / 4;
+    let ix1 = (width * 3) / 4;
+    let iy0 = height / 4;
+    let iy1 = (height * 3) / 4;
+    let step = (width.min(height) / 80).max(1);
+    for y in (iy0..iy1).step_by(step) {
+        for x in (ix0..ix1).step_by(step) {
+            center_vals.push(img[y * width + x]);
+        }
+    }
+    if corners.is_empty() || center_vals.is_empty() {
+        return vec![true; n];
+    }
+    let corner_med = median_f64(&corners).unwrap_or(0.0);
+    let corner_mad = mad_sigma_f64(&corners).unwrap_or(0.0);
+    let int_p15 = percentile_f64(&center_vals, 15.0).unwrap_or(corner_med);
+    let int_med = median_f64(&center_vals).unwrap_or(corner_med);
+    let int_p85 = percentile_f64(&center_vals, 85.0).unwrap_or(corner_med);
+    let min_v = img.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_v = img.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = (max_v - min_v).max(1e-6);
+
+    let mid_above_corner = mid_meds
+        .iter()
+        .filter(|&&m| m > corner_med + 0.15 * span)
+        .count();
+    let mid_below_corner = mid_meds
+        .iter()
+        .filter(|&&m| m < corner_med - 0.18 * span)
+        .count();
+
+    let dark_bench = corner_med < int_p15 - 0.20 * span
+        && corner_mad < 0.08 * span
+        && int_med > corner_med
+        && mid_above_corner >= 3;
+    let bright_bench = corner_med >= min_v + 0.88 * span
+        && corner_med > int_p85 + 0.20 * span
+        && corner_mad < 0.05 * span
+        && int_med < corner_med
+        && mid_below_corner == 4;
+    if !dark_bench && !bright_bench {
+        return vec![true; n];
+    }
+
+    let thr = if dark_bench {
+        0.5 * (corner_med + int_p15)
+    } else {
+        0.5 * (corner_med + int_p85)
+    };
+    let raw_plate: Vec<bool> = if dark_bench {
+        img.iter().map(|&v| v > thr).collect()
+    } else {
+        img.iter().map(|&v| v < thr).collect()
+    };
+    let filled = binary_fill_holes(&raw_plate, width, height);
+    let (cc, cnt) = connected_components_2d(&filled, width, height);
+    if cnt == 0 {
+        return vec![true; n];
+    }
+    let mut best_l = 0u32;
+    let mut best_area = 0usize;
+    let mut areas = vec![0usize; (cnt as usize) + 1];
+    for &l in &cc {
+        if l > 0 {
+            areas[l as usize] += 1;
+        }
+    }
+    for (l, &a) in areas.iter().enumerate().skip(1) {
+        if a > best_area {
+            best_area = a;
+            best_l = l as u32;
+        }
+    }
+    if best_area < (n * 45) / 100 {
+        return vec![true; n];
+    }
+    let corner_hits = [
+        cc[0] == best_l,
+        cc[width - 1] == best_l,
+        cc[(height - 1) * width] == best_l,
+        cc[height * width - 1] == best_l,
+    ]
+    .into_iter()
+    .filter(|&b| b)
+    .count();
+    if corner_hits > 0 {
+        return vec![true; n];
+    }
+    let dish: Vec<bool> = cc.into_iter().map(|l| l == best_l).collect();
+    let eq_r = det_sqrt((best_area as f64) / PI);
+    let rim_erode = (det_ceil(0.05 * eq_r) as usize).clamp(1, 24);
+    let eroded = binary_erode_disk(&dish, width, height, rim_erode);
+    if eroded.iter().filter(|&&b| b).count() >= n / 4 {
+        eroded
+    } else {
+        dish
+    }
+}
+
 /// Analyze Kirby–Bauer antibiotic disk diffusion plates: concentric radial profiling,
 /// sub-pixel clearing halo diameter (`mm`), and optional research `S/I/R` classification.
 pub fn analyze_kirby_bauer(
@@ -856,6 +1001,12 @@ pub fn analyze_kirby_bauer(
     }
 
     let img = sanitize_f32_to_f64(image);
+    let kb_max = img.iter().copied().fold(0.0_f64, f64::max);
+    let kb_noise_floor = if kb_max > 0.0 && kb_max <= 1.5 {
+        1e-3 / 255.0
+    } else {
+        1e-3
+    };
     let px_mm = params.pixel_size_mm;
     let step_px = if params.radial_step_px.is_finite() && params.radial_step_px >= 0.1 {
         params.radial_step_px
@@ -863,6 +1014,7 @@ pub fn analyze_kirby_bauer(
         0.5
     };
     let expected_disk_radius_px = 0.5 * params.disk_diameter_mm / px_mm;
+    let agar_mask = detect_kirby_bauer_agar_mask(&img, width, height);
 
     let specs: Vec<KirbyBauerDiskSpec> = if params.disks.is_empty() {
         auto_detect_kirby_bauer_disks(&img, width, height, expected_disk_radius_px)
@@ -882,10 +1034,59 @@ pub fn analyze_kirby_bauer(
     };
 
     let centers: Vec<(f64, f64)> = specs.iter().map(|s| (s.center_x, s.center_y)).collect();
-    let max_r_px = (params.max_halo_radius_mm / px_mm)
+    // Allow large susceptible zones (up to 58-60 mm diameter) when using standard >= 25 mm search radius,
+    // while honoring smaller explicit radii (e.g. 11 mm or 18 mm) verbatim.
+    let eff_max_halo_mm = if params.max_halo_radius_mm >= 24.9 {
+        params.max_halo_radius_mm.max(29.0)
+    } else {
+        params.max_halo_radius_mm
+    };
+    let max_r_px = (eff_max_halo_mm / px_mm)
         .min(det_hypot(width as f64, height as f64))
         .max(expected_disk_radius_px + 2.0);
     let num_steps = (det_floor(max_r_px / step_px) as usize).max(2);
+
+    // Sample plate-wide bacterial lawn from agar pixels furthest from all antibiotic disks
+    // (staying strictly inside `agar_mask` and outside every disk body).
+    let sample_stride = (width.min(height) / 120).max(1);
+    let min_disk_clear = expected_disk_radius_px + (1.5_f64).max(0.25 / px_mm);
+    let mut dist_samples: Vec<(f64, f64)> = Vec::new();
+    let bx = (width / 40).max(1);
+    let by = (height / 40).max(1);
+    for y in (by..(height.saturating_sub(by)).max(by + 1)).step_by(sample_stride) {
+        let row = y * width;
+        for x in (bx..(width.saturating_sub(bx)).max(bx + 1)).step_by(sample_stride) {
+            if !agar_mask[row + x] {
+                continue;
+            }
+            let xf = x as f64;
+            let yf = y as f64;
+            let mut min_d = f64::INFINITY;
+            for &(dcx, dcy) in &centers {
+                let d = det_hypot(xf - dcx, yf - dcy);
+                if d < min_d {
+                    min_d = d;
+                }
+            }
+            if centers.is_empty() || min_d > min_disk_clear {
+                dist_samples.push((min_d, img[row + x]));
+            }
+        }
+    }
+    let plate_far_lawn: Option<(f64, f64)> = if dist_samples.len() >= 20 {
+        dist_samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let start = (dist_samples.len() * 82) / 100;
+        let far_vals: Vec<f64> = dist_samples[start..].iter().map(|p| p.1).collect();
+        if far_vals.len() >= 8 {
+            let med = median_f64(&far_vals).unwrap_or(0.0);
+            let mad = mad_sigma_f64(&far_vals).unwrap_or(0.0);
+            Some((med, mad))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let mut disk_results = Vec::with_capacity(specs.len());
 
@@ -898,7 +1099,7 @@ pub fn analyze_kirby_bauer(
             .unwrap_or(params.disk_diameter_mm);
         let r_disk_px = 0.5 * d_mm / px_mm;
 
-        // Build concentric Voronoi-exclusive radial intensity profile
+        // Build concentric Voronoi-exclusive radial intensity profile inside agar plate rim
         let mut profile = Vec::with_capacity(num_steps + 1);
         for s in 0..=num_steps {
             let r = (s as f64) * step_px;
@@ -912,6 +1113,16 @@ pub fn analyze_kirby_bauer(
                 let theta = TAU * (a as f64) / (n_ang as f64);
                 let sx = cx + r * det_cos(theta);
                 let sy = cy + r * det_sin(theta);
+                let ix = det_floor(sx + 0.5) as isize;
+                let iy = det_floor(sy + 0.5) as isize;
+                if ix < 0
+                    || iy < 0
+                    || ix >= width as isize
+                    || iy >= height as isize
+                    || !agar_mask[(iy as usize) * width + (ix as usize)]
+                {
+                    continue;
+                }
                 // Voronoi exclusion against neighboring disks so overlapping zones do not bias
                 let d_self2 = (sx - cx) * (sx - cx) + (sy - cy) * (sy - cy);
                 let mut closest_self = true;
@@ -965,22 +1176,7 @@ pub fn analyze_kirby_bauer(
                 let last_idx = *outer_bins.last().unwrap();
                 let n_out = outer_bins.len();
 
-                // Estimate bacterial lawn plateau from outer 25% of radial profile
-                let lawn_start = first_idx + ((n_out * 3) / 4).min(n_out - 1);
-                let lawn_slice: Vec<f64> = profile[lawn_start..=last_idx]
-                    .iter()
-                    .map(|b| b.median_intensity)
-                    .collect();
-                let lawn_i = median_f64(&lawn_slice).unwrap_or(0.0);
-                let lawn_ring_noise: Vec<f64> = profile[lawn_start..=last_idx]
-                    .iter()
-                    .map(|b| b.std_intensity)
-                    .collect();
-                let lawn_mad = mad_sigma_f64(&lawn_slice).unwrap_or(0.0);
-                let ring_std_med = median_f64(&lawn_ring_noise).unwrap_or(0.0);
-                let noise_scale = lawn_mad.max(ring_std_med * 0.25).max(1e-3);
-
-                // Estimate inner clearing zone intensity from band right outside disk edge
+                // Estimate inner clearing zone intensity right outside disk edge first
                 let max_inner = (n_out / 3).max(1);
                 let min_inner = 3.min(max_inner);
                 let inner_span =
@@ -990,7 +1186,58 @@ pub fn analyze_kirby_bauer(
                     .iter()
                     .map(|b| b.median_intensity)
                     .collect();
-                let zone_i = median_f64(&zone_slice).unwrap_or(lawn_i);
+                let zone_i = median_f64(&zone_slice).unwrap_or(0.0);
+
+                // Standard outer-25% radial plateau estimate
+                let lawn_start_r25 = first_idx + ((n_out * 3) / 4).min(n_out - 1);
+                let lawn_slice_r25: Vec<f64> = profile[lawn_start_r25..=last_idx]
+                    .iter()
+                    .map(|b| b.median_intensity)
+                    .collect();
+                let mut lawn_i = median_f64(&lawn_slice_r25).unwrap_or(zone_i);
+                let lawn_ring_noise_r25: Vec<f64> = profile[lawn_start_r25..=last_idx]
+                    .iter()
+                    .map(|b| b.std_intensity)
+                    .collect();
+                let mut lawn_mad = mad_sigma_f64(&lawn_slice_r25).unwrap_or(0.0);
+                let mut ring_std_med = median_f64(&lawn_ring_noise_r25).unwrap_or(0.0);
+
+                // Guard against large clearing zones (>= 45 mm, up to 55+ mm) where >50% of the
+                // outer-25% radial window still lies inside the clearing zone!
+                let tip_len = (n_out / 16).clamp(3, n_out);
+                let tip_start = (last_idx + 1).saturating_sub(tip_len).max(first_idx);
+                let tip_slice: Vec<f64> = profile[tip_start..=last_idx]
+                    .iter()
+                    .map(|b| b.median_intensity)
+                    .collect();
+                let tip_i = median_f64(&tip_slice).unwrap_or(lawn_i);
+                let base_noise = lawn_mad.max(ring_std_med * 0.25).max(kb_noise_floor);
+                if det_fabs(tip_i - zone_i) > 1.5 * det_fabs(lawn_i - zone_i) + 2.0 * base_noise {
+                    lawn_i = tip_i;
+                    lawn_mad = mad_sigma_f64(&tip_slice).unwrap_or(0.0);
+                    let tip_ring_noise: Vec<f64> = profile[tip_start..=last_idx]
+                        .iter()
+                        .map(|b| b.std_intensity)
+                        .collect();
+                    ring_std_med = median_f64(&tip_ring_noise).unwrap_or(ring_std_med);
+                }
+
+                // Also cross-check against plate-wide far-from-disk bacterial lawn: if the disk's
+                // inner `zone_i` is depleted relative to `plate_far_lawn` while `lawn_i` was still
+                // trapped inside a massive clearing zone, adopt the plate-wide lawn reference.
+                if let Some((pl_i, pl_mad)) = plate_far_lawn {
+                    let pl_noise = pl_mad.max(ring_std_med * 0.25).max(kb_noise_floor);
+                    let zone_diff_from_plate = det_fabs(pl_i - zone_i);
+                    let cur_diff = det_fabs(lawn_i - zone_i);
+                    if zone_diff_from_plate > params.min_contrast_snr * pl_noise
+                        && zone_diff_from_plate > 1.5 * cur_diff + 3.0 * pl_noise
+                    {
+                        lawn_i = pl_i;
+                        lawn_mad = pl_mad;
+                    }
+                }
+
+                let noise_scale = lawn_mad.max(ring_std_med * 0.25).max(kb_noise_floor);
 
                 let delta = lawn_i - zone_i;
                 let signed_delta = match params.halo_mode {
@@ -1225,6 +1472,10 @@ pub struct ViralPlaqueParams {
     /// Inoculum volume (mL) used when `wells` is empty (single-dish mode, default `0.1`).
     #[serde(default = "default_inoculum_ml")]
     pub single_dish_inoculum_volume_ml: f64,
+    /// When `true`, divide per-well titer by `inspected_area_fraction` (`effective / nominal` well area)
+    /// to compensate for `rim_exclusion_fraction` area loss (default `false`; `area_corrected_*` fields are always populated).
+    #[serde(default)]
+    pub rim_area_correction: bool,
 }
 
 impl Default for ViralPlaqueParams {
@@ -1244,6 +1495,7 @@ impl Default for ViralPlaqueParams {
             wells: Vec::new(),
             single_dish_dilution_fraction: default_dilution_fraction(),
             single_dish_inoculum_volume_ml: default_inoculum_ml(),
+            rim_area_correction: false,
         }
     }
 }
@@ -1268,10 +1520,20 @@ pub struct ViralPlaqueWellResult {
     pub dilution_fraction: f64,
     pub inoculum_volume_ml: f64,
     pub effective_well_area_px: usize,
+    #[serde(default)]
+    pub nominal_well_area_px: usize,
+    #[serde(default)]
+    pub inspected_area_fraction: f64,
     pub plaque_count: usize,
     pub in_countable_range: bool,
+    #[serde(default)]
+    pub is_confluent_or_tntc: bool,
     pub pfu_per_ml: f64,
     pub ffu_per_ml: f64,
+    #[serde(default)]
+    pub area_corrected_pfu_per_ml: f64,
+    #[serde(default)]
+    pub area_corrected_ffu_per_ml: f64,
     pub mean_plaque_diameter_mm: f64,
     pub pct_lysed_area: f64,
     pub plaques: Vec<PlaqueObject>,
@@ -1288,6 +1550,8 @@ pub struct ViralReplicateSummary {
     pub cv_pct: f64,
     /// Exact Poisson maximum-likelihood pooled titer across serial dilutions: `sum(N_i) / sum(d_i * V_i)`.
     pub pooled_titer_per_ml: f64,
+    #[serde(default)]
+    pub area_corrected_pooled_titer_per_ml: f64,
 }
 
 /// Complete viral plaque / FFU assay report.
@@ -1304,6 +1568,8 @@ pub struct ViralPlaqueReport {
     pub overall_mean_ffu_per_ml: f64,
     pub overall_sd_ffu_per_ml: f64,
     pub overall_pooled_titer_per_ml: f64,
+    #[serde(default)]
+    pub area_corrected_pooled_titer_per_ml: f64,
     pub report_sha256: String,
 }
 
@@ -1372,9 +1638,94 @@ pub fn analyze_viral_plaque(
         }
     }
 
+    let max_img_v = img.iter().copied().fold(0.0_f64, f64::max);
+    let vp_unit_scale = if max_img_v > 0.0 && max_img_v <= 1.5 {
+        1.0 / 255.0
+    } else {
+        1.0
+    };
+
+    // First pass across wells on multi-well plates: establish intact monolayer reference so
+    // >75%-lysed confluent low-dilution wells (e.g., 10^-1) do not absorb lysed sheet intensity as background!
+    let mut plate_bg_refs = Vec::with_capacity(specs.len());
+    let mut plate_lysed_extremes = Vec::with_capacity(specs.len());
+    for spec in &specs {
+        let r_eff = (spec.radius_px * (1.0 - params.rim_exclusion_fraction)).max(1.0);
+        let r_eff2 = r_eff * r_eff;
+        let x0 =
+            (det_floor(spec.center_x - r_eff) as isize).clamp(0, (width - 1) as isize) as usize;
+        let x1 = (det_ceil(spec.center_x + r_eff) as isize).clamp(0, (width - 1) as isize) as usize;
+        let y0 =
+            (det_floor(spec.center_y - r_eff) as isize).clamp(0, (height - 1) as isize) as usize;
+        let y1 =
+            (det_ceil(spec.center_y + r_eff) as isize).clamp(0, (height - 1) as isize) as usize;
+        let mut vals = Vec::new();
+        for gy in y0..=y1 {
+            let dy = (gy as f64) - spec.center_y;
+            for gx in x0..=x1 {
+                let dx = (gx as f64) - spec.center_x;
+                if dx * dx + dy * dy <= r_eff2 {
+                    vals.push(img[gy * width + gx]);
+                }
+            }
+        }
+        if !vals.is_empty() {
+            if params.bright_plaques_on_dark_bg {
+                plate_bg_refs.push(percentile_f64(&vals, 25.0).unwrap_or(0.0));
+                plate_lysed_extremes.push(percentile_f64(&vals, 95.0).unwrap_or(0.0));
+            } else {
+                plate_bg_refs.push(percentile_f64(&vals, 75.0).unwrap_or(255.0));
+                plate_lysed_extremes.push(percentile_f64(&vals, 5.0).unwrap_or(0.0));
+            }
+        }
+    }
+    let plate_anchor_bg: Option<(f64, f64)> = if specs.len() >= 2 && !plate_bg_refs.is_empty() {
+        if params.bright_plaques_on_dark_bg {
+            let intact = plate_bg_refs.iter().copied().fold(f64::INFINITY, f64::min);
+            let peak = plate_lysed_extremes
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            Some((intact, (peak - intact).max(0.0)))
+        } else {
+            let intact = plate_bg_refs
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let trough = plate_lysed_extremes
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            Some((intact, (intact - trough).max(0.0)))
+        }
+    } else {
+        None
+    };
+
     let mut well_results = Vec::with_capacity(specs.len());
 
     for spec in &specs {
+        let r_nom = spec.radius_px.max(1.0);
+        let r_nom2 = r_nom * r_nom;
+        let nx0 =
+            (det_floor(spec.center_x - r_nom) as isize).clamp(0, (width - 1) as isize) as usize;
+        let nx1 =
+            (det_ceil(spec.center_x + r_nom) as isize).clamp(0, (width - 1) as isize) as usize;
+        let ny0 =
+            (det_floor(spec.center_y - r_nom) as isize).clamp(0, (height - 1) as isize) as usize;
+        let ny1 =
+            (det_ceil(spec.center_y + r_nom) as isize).clamp(0, (height - 1) as isize) as usize;
+        let mut nominal_well_area_px = 0usize;
+        for gy in ny0..=ny1 {
+            let dy = (gy as f64) - spec.center_y;
+            for gx in nx0..=nx1 {
+                let dx = (gx as f64) - spec.center_x;
+                if dx * dx + dy * dy <= r_nom2 {
+                    nominal_well_area_px += 1;
+                }
+            }
+        }
+
         let r_eff = (spec.radius_px * (1.0 - params.rim_exclusion_fraction)).max(1.0);
         let r_eff2 = r_eff * r_eff;
         let x0 =
@@ -1409,21 +1760,44 @@ pub fn analyze_viral_plaque(
                 dilution_fraction: spec.dilution_fraction,
                 inoculum_volume_ml: spec.inoculum_volume_ml,
                 effective_well_area_px: 0,
+                nominal_well_area_px,
+                inspected_area_fraction: 0.0,
                 plaque_count: 0,
                 in_countable_range: false,
+                is_confluent_or_tntc: false,
                 pfu_per_ml: 0.0,
                 ffu_per_ml: 0.0,
+                area_corrected_pfu_per_ml: 0.0,
+                area_corrected_ffu_per_ml: 0.0,
                 mean_plaque_diameter_mm: 0.0,
                 pct_lysed_area: 0.0,
                 plaques: Vec::new(),
             });
             continue;
         }
+        let nom_area = nominal_well_area_px.max(well_area_px);
+        let inspected_area_fraction = ((well_area_px as f64) / (nom_area as f64)).clamp(1e-6, 1.0);
 
-        let bg_ref = if params.bright_plaques_on_dark_bg {
+        let local_bg_ref = if params.bright_plaques_on_dark_bg {
             percentile_f64(&roi_raw, 25.0).unwrap_or(0.0)
         } else {
             percentile_f64(&roi_raw, 75.0).unwrap_or(255.0)
+        };
+        let mut anchored_confluent = false;
+        let bg_ref = if let Some((intact_bg, plate_span)) = plate_anchor_bg {
+            let shift = if params.bright_plaques_on_dark_bg {
+                local_bg_ref - intact_bg
+            } else {
+                intact_bg - local_bg_ref
+            };
+            if plate_span > 10.0 * vp_unit_scale && shift > 0.35 * plate_span {
+                anchored_confluent = true;
+                intact_bg
+            } else {
+                local_bg_ref
+            }
+        } else {
+            local_bg_ref
         };
 
         let mut sig = vec![0.0_f64; cw * ch];
@@ -1447,7 +1821,17 @@ pub fn analyze_viral_plaque(
 
         let thresh = match params.manual_threshold {
             Some(t) if t.is_finite() => t,
-            _ => robust_signal_threshold(&sig_vals, 4.5, 1e-3),
+            _ => {
+                if anchored_confluent {
+                    if let Some((_, plate_span)) = plate_anchor_bg {
+                        (0.35 * plate_span).max(1e-3 * vp_unit_scale)
+                    } else {
+                        robust_signal_threshold(&sig_vals, 4.5, 1e-3 * vp_unit_scale)
+                    }
+                } else {
+                    robust_signal_threshold(&sig_vals, 4.5, 1e-3 * vp_unit_scale)
+                }
+            }
         };
 
         let fg_raw: Vec<bool> = (0..(cw * ch))
@@ -1458,6 +1842,23 @@ pub fn analyze_viral_plaque(
         } else {
             fg_raw
         };
+
+        // Measure raw lysed area and giant confluent lysis sheets BEFORE max_plaque_area_px discards them!
+        let raw_fg_px = fg.iter().filter(|&&b| b).count();
+        let raw_lysed_fraction = (raw_fg_px as f64) / (well_area_px as f64);
+        let (raw_cc, raw_cc_cnt) = connected_components_2d(&fg, cw, ch);
+        let mut max_cc_area = 0usize;
+        if raw_cc_cnt > 0 {
+            let mut cc_areas = vec![0usize; (raw_cc_cnt as usize) + 1];
+            for &l in &raw_cc {
+                if l > 0 {
+                    cc_areas[l as usize] += 1;
+                }
+            }
+            max_cc_area = cc_areas.into_iter().max().unwrap_or(0);
+        }
+        let is_confluent_or_tntc = raw_lysed_fraction > 0.40
+            || (max_cc_area > params.max_plaque_area_px && max_cc_area > well_area_px / 4);
 
         let (labels, _) = watershed_split_binary(
             &fg,
@@ -1496,8 +1897,20 @@ pub fn analyze_viral_plaque(
 
         let count = plaques.len();
         let denom = spec.dilution_fraction * spec.inoculum_volume_ml;
-        let titer = (count as f64) / denom;
-        let in_countable = count >= params.countable_min && count <= params.countable_max;
+        let raw_titer = (count as f64) / denom;
+        let area_corrected_titer = raw_titer / inspected_area_fraction;
+        let titer = if params.rim_area_correction {
+            area_corrected_titer
+        } else {
+            raw_titer
+        };
+        let in_countable =
+            !is_confluent_or_tntc && count >= params.countable_min && count <= params.countable_max;
+        let reported_lysed_px = if is_confluent_or_tntc {
+            raw_fg_px.max(total_lysed_px)
+        } else {
+            total_lysed_px
+        };
 
         well_results.push(ViralPlaqueWellResult {
             well_id: spec.well_id.clone(),
@@ -1505,16 +1918,21 @@ pub fn analyze_viral_plaque(
             dilution_fraction: spec.dilution_fraction,
             inoculum_volume_ml: spec.inoculum_volume_ml,
             effective_well_area_px: well_area_px,
+            nominal_well_area_px: nom_area,
+            inspected_area_fraction,
             plaque_count: count,
             in_countable_range: in_countable,
+            is_confluent_or_tntc,
             pfu_per_ml: titer,
             ffu_per_ml: titer,
+            area_corrected_pfu_per_ml: area_corrected_titer,
+            area_corrected_ffu_per_ml: area_corrected_titer,
             mean_plaque_diameter_mm: if count > 0 {
                 diam_sum.total() / (count as f64)
             } else {
                 0.0
             },
-            pct_lysed_area: 100.0 * (total_lysed_px as f64) / (well_area_px as f64),
+            pct_lysed_area: 100.0 * (reported_lysed_px as f64) / (well_area_px as f64),
             plaques,
         });
     }
@@ -1540,12 +1958,24 @@ pub fn analyze_viral_plaque(
         };
         let mut total_n = 0usize;
         let mut total_eff_vol = NeumaierSum::new();
+        let mut total_area_corr_vol = NeumaierSum::new();
         for w in &countable {
             total_n += w.plaque_count;
-            total_eff_vol.add(w.dilution_fraction * w.inoculum_volume_ml);
+            let base_v = w.dilution_fraction * w.inoculum_volume_ml;
+            if params.rim_area_correction {
+                total_eff_vol.add(base_v * w.inspected_area_fraction);
+            } else {
+                total_eff_vol.add(base_v);
+            }
+            total_area_corr_vol.add(base_v * w.inspected_area_fraction);
         }
         let pooled = if total_eff_vol.total() > 0.0 {
             (total_n as f64) / total_eff_vol.total()
+        } else {
+            0.0
+        };
+        let area_corr_pooled = if total_area_corr_vol.total() > 0.0 {
+            (total_n as f64) / total_area_corr_vol.total()
         } else {
             0.0
         };
@@ -1557,6 +1987,7 @@ pub fn analyze_viral_plaque(
             sd_titer_per_ml: sd_t,
             cv_pct,
             pooled_titer_per_ml: pooled,
+            area_corrected_pooled_titer_per_ml: area_corr_pooled,
         });
     }
 
@@ -1568,12 +1999,24 @@ pub fn analyze_viral_plaque(
     let (overall_mean, overall_sd) = mean_std_f64(&all_countable_titers).unwrap_or((0.0, 0.0));
     let mut all_n = 0usize;
     let mut all_vol = NeumaierSum::new();
+    let mut all_area_corr_vol = NeumaierSum::new();
     for w in well_results.iter().filter(|w| w.in_countable_range) {
         all_n += w.plaque_count;
-        all_vol.add(w.dilution_fraction * w.inoculum_volume_ml);
+        let base_v = w.dilution_fraction * w.inoculum_volume_ml;
+        if params.rim_area_correction {
+            all_vol.add(base_v * w.inspected_area_fraction);
+        } else {
+            all_vol.add(base_v);
+        }
+        all_area_corr_vol.add(base_v * w.inspected_area_fraction);
     }
     let overall_pooled = if all_vol.total() > 0.0 {
         (all_n as f64) / all_vol.total()
+    } else {
+        0.0
+    };
+    let area_corrected_pooled_titer_per_ml = if all_area_corr_vol.total() > 0.0 {
+        (all_n as f64) / all_area_corr_vol.total()
     } else {
         0.0
     };
@@ -1606,6 +2049,7 @@ pub fn analyze_viral_plaque(
         overall_mean_ffu_per_ml: overall_mean,
         overall_sd_ffu_per_ml: overall_sd,
         overall_pooled_titer_per_ml: overall_pooled,
+        area_corrected_pooled_titer_per_ml,
         report_sha256: dig.finish(),
     })
 }
@@ -1808,6 +2252,18 @@ pub fn analyze_colony_screening_xgal(
     let bg_g = median_f64(&gg).unwrap_or(200.0);
     let bg_b = median_f64(&bb).unwrap_or(200.0);
 
+    let max_rgb = rf
+        .iter()
+        .chain(gf.iter())
+        .chain(bf.iter())
+        .copied()
+        .fold(0.0_f64, f64::max);
+    let xgal_unit_scale = if max_rgb > 0.0 && max_rgb <= 1.5 {
+        1.0 / 255.0
+    } else {
+        1.0
+    };
+
     // Color distance from agar background separates BOTH blue colonies and white/cream colonies!
     let mut dist_map = vec![0.0_f64; n];
     let mut roi_dists = Vec::with_capacity(rr.len());
@@ -1825,7 +2281,7 @@ pub fn analyze_colony_screening_xgal(
 
     let thresh = match params.manual_detection_threshold {
         Some(t) if t.is_finite() => t,
-        _ => robust_signal_threshold(&roi_dists, 5.0, 6.0),
+        _ => robust_signal_threshold(&roi_dists, 5.0, 6.0 * xgal_unit_scale),
     };
 
     let fg_raw: Vec<bool> = (0..n)
@@ -1869,7 +2325,8 @@ pub fn analyze_colony_screening_xgal(
         e.3 += 1;
     }
 
-    let bg_chroma = (bg_b - bg_r) / (bg_r + bg_g + bg_b).max(1.0);
+    let chroma_denom_floor = xgal_unit_scale.max(1e-9);
+    let bg_chroma = (bg_b - bg_r) / (bg_r + bg_g + bg_b).max(chroma_denom_floor);
     let mut colonies = Vec::with_capacity(stats.len());
     let mut blue_count = 0usize;
     let mut white_count = 0usize;
@@ -1882,7 +2339,7 @@ pub fn analyze_colony_screening_xgal(
         let mr = sr.total() * inv;
         let mg = sg.total() * inv;
         let mb = sb.total() * inv;
-        let chroma = (mb - mr) / (mr + mg + mb).max(1.0);
+        let chroma = (mb - mr) / (mr + mg + mb).max(chroma_denom_floor);
         let rel_chroma = chroma - bg_chroma.max(0.0);
         let is_blue = rel_chroma >= params.blue_chrominance_threshold;
         if is_blue {
@@ -2008,9 +2465,22 @@ pub fn analyze_colony_screening_gfp(
         sig_roi.push(s);
     }
 
+    let tot_max = tot_roi.iter().copied().fold(0.0_f64, f64::max);
+    let tot_unit_scale = if tot_max > 0.0 && tot_max <= 1.5 {
+        1.0 / 255.0
+    } else {
+        1.0
+    };
+    let gfp_max = gfp.iter().copied().fold(0.0_f64, f64::max);
+    let gfp_unit_scale = if gfp_max > 0.0 && gfp_max <= 1.5 {
+        1.0 / 255.0
+    } else {
+        1.0
+    };
+
     let thresh = match params.manual_detection_threshold {
         Some(t) if t.is_finite() => t,
-        _ => robust_signal_threshold(&sig_roi, 4.5, 1e-3),
+        _ => robust_signal_threshold(&sig_roi, 4.5, 1e-3 * tot_unit_scale),
     };
     let fg_raw: Vec<bool> = (0..n).map(|i| roi_mask[i] && sig[i] > thresh).collect();
     let fg = if params.min_colony_area_px >= 9 {
@@ -2037,7 +2507,9 @@ pub fn analyze_colony_screening_gfp(
         }
     }
     let gfp_bg = median_f64(&gfp_bg_vals).unwrap_or(0.0);
-    let gfp_sigma = mad_sigma_f64(&gfp_bg_vals).unwrap_or(0.0).max(1e-3);
+    let gfp_sigma = mad_sigma_f64(&gfp_bg_vals)
+        .unwrap_or(0.0)
+        .max(1e-3 * gfp_unit_scale);
 
     let mut gfp_sums: BTreeMap<u32, (NeumaierSum, usize)> = BTreeMap::new();
     for i in 0..n {
@@ -2076,6 +2548,24 @@ pub fn analyze_colony_screening_gfp(
                     threshold_otsu(&colony_gfp_means)
                         .unwrap_or(gfp_noise_floor)
                         .max(gfp_noise_floor)
+                } else if max_m > 10.0 * gfp_noise_floor && min_m < 0.20 * max_m {
+                    threshold_otsu(&colony_gfp_means)
+                        .unwrap_or(0.35 * max_m)
+                        .max(gfp_noise_floor)
+                } else {
+                    gfp_noise_floor
+                }
+            } else if colony_gfp_means.len() >= 2 {
+                let min_m = colony_gfp_means
+                    .iter()
+                    .copied()
+                    .fold(f64::INFINITY, f64::min);
+                let max_m = colony_gfp_means
+                    .iter()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, f64::max);
+                if max_m > 10.0 * gfp_noise_floor && min_m < 0.20 * max_m {
+                    (0.35 * max_m).max(gfp_noise_floor)
                 } else {
                     gfp_noise_floor
                 }
@@ -2299,6 +2789,10 @@ pub struct EliSpotParams {
     /// Optional explicit well list (if both `wells` and `grid` are empty, single full-image well).
     #[serde(default)]
     pub wells: Vec<EliSpotWellSpec>,
+    /// When `true`, scale `sfu_per_million` by `1 / inspected_area_fraction` to compensate for
+    /// `rim_exclusion_fraction` area loss (default `false`; `area_corrected_sfu_per_million` is always populated).
+    #[serde(default)]
+    pub rim_area_correction: bool,
 }
 
 impl Default for EliSpotParams {
@@ -2318,6 +2812,7 @@ impl Default for EliSpotParams {
             channel_names: Vec::new(),
             grid: None,
             wells: Vec::new(),
+            rim_area_correction: false,
         }
     }
 }
@@ -2367,6 +2862,15 @@ pub struct FluoroSpotCoexpression {
     pub total_unique_events: usize,
     pub dual_positive_sfu_per_million: f64,
     pub triple_positive_sfu_per_million: f64,
+    /// Total strictly dual-positive events across all 3 channel pairs (`ch0_ch1_only + ch0_ch2_only + ch1_ch2_only`).
+    #[serde(default)]
+    pub all_dual_only_count: usize,
+    /// SFU per `1e6` cells for all strictly dual-positive events across all channel pairs.
+    #[serde(default)]
+    pub all_dual_only_sfu_per_million: f64,
+    /// SFU per `1e6` cells for all polyfunctional (`>= 2`-cytokine positive) events.
+    #[serde(default)]
+    pub polyfunctional_sfu_per_million: f64,
 }
 
 /// Per-channel quantification inside one ELISPOT / FluoroSpot well.
@@ -2376,6 +2880,8 @@ pub struct EliSpotChannelResult {
     pub channel_name: String,
     pub spot_count: usize,
     pub sfu_per_million: f64,
+    #[serde(default)]
+    pub area_corrected_sfu_per_million: f64,
     pub area_distribution: SpotAreaDistribution,
     pub spots: Vec<EliSpotRecord>,
 }
@@ -2385,6 +2891,12 @@ pub struct EliSpotChannelResult {
 pub struct EliSpotWellResult {
     pub well_id: String,
     pub cells_seeded: f64,
+    #[serde(default)]
+    pub effective_well_area_px: usize,
+    #[serde(default)]
+    pub nominal_well_area_px: usize,
+    #[serde(default)]
+    pub inspected_area_fraction: f64,
     pub channels: Vec<EliSpotChannelResult>,
     pub coexpression: Option<FluoroSpotCoexpression>,
 }
@@ -2482,30 +2994,26 @@ fn compute_fluorospot_coexpression(
     channels: &[EliSpotChannelResult],
     max_dist: f64,
     cells_seeded: f64,
+    area_scale: f64,
 ) -> Option<FluoroSpotCoexpression> {
     if channels.len() < 2 {
         return None;
     }
     let s0 = &channels[0].spots;
     let s1 = &channels[1].spots;
-    let m01 = match_spots_1to1(s0, s1, max_dist);
-    let mut c0_to_c1: Vec<Option<usize>> = vec![None; s0.len()];
-    let mut c1_matched0 = vec![false; s1.len()];
-    for &(i0, i1) in &m01 {
-        c0_to_c1[i0] = Some(i1);
-        c1_matched0[i1] = true;
-    }
 
     let sfu_scale = if cells_seeded > 0.0 {
-        1_000_000.0 / cells_seeded
+        (1_000_000.0 / cells_seeded) * area_scale
     } else {
         0.0
     };
 
     if channels.len() == 2 {
+        let m01 = match_spots_1to1(s0, s1, max_dist);
         let ch0_ch1_only = m01.len();
         let ch0_only = s0.len() - ch0_ch1_only;
         let ch1_only = s1.len() - ch0_ch1_only;
+        let dual_sfu = (ch0_ch1_only as f64) * sfu_scale;
         return Some(FluoroSpotCoexpression {
             ch0_only,
             ch1_only,
@@ -2518,56 +3026,155 @@ fn compute_fluorospot_coexpression(
             ch0_ch2_total: 0,
             ch1_ch2_total: 0,
             total_unique_events: ch0_only + ch1_only + ch0_ch1_only,
-            dual_positive_sfu_per_million: (ch0_ch1_only as f64) * sfu_scale,
+            dual_positive_sfu_per_million: dual_sfu,
             triple_positive_sfu_per_million: 0.0,
+            all_dual_only_count: ch0_ch1_only,
+            all_dual_only_sfu_per_million: dual_sfu,
+            polyfunctional_sfu_per_million: dual_sfu,
         });
     }
 
-    // 3-color FluoroSpot exact Venn partition
+    // 3-color FluoroSpot channel-permutation-invariant 3-clique (triangle) + unified 2-clique matching!
+    // Every triple-positive call requires ALL THREE pairwise distances <= max_dist.
     let s2 = &channels[2].spots;
-    let m02 = match_spots_1to1(s0, s2, max_dist);
-    let mut c0_to_c2: Vec<Option<usize>> = vec![None; s0.len()];
-    let mut c2_used = vec![false; s2.len()];
-    for &(i0, i2) in &m02 {
-        c0_to_c2[i0] = Some(i2);
-        c2_used[i2] = true;
+    let mut used0 = vec![false; s0.len()];
+    let mut used1 = vec![false; s1.len()];
+    let mut used2 = vec![false; s2.len()];
+
+    struct TriCand {
+        perimeter: f64,
+        coords_key: [[u64; 2]; 3],
+        i0: usize,
+        i1: usize,
+        i2: usize,
     }
+    let canon_bits = |v: f64| -> u64 {
+        if !v.is_finite() || v == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            v.to_bits()
+        }
+    };
+    let mut tris: Vec<TriCand> = Vec::new();
+    for (i0, a) in s0.iter().enumerate() {
+        for (i1, b) in s1.iter().enumerate() {
+            let d01 = det_hypot(a.centroid_x - b.centroid_x, a.centroid_y - b.centroid_y);
+            if d01 > max_dist {
+                continue;
+            }
+            for (i2, c) in s2.iter().enumerate() {
+                let d02 = det_hypot(a.centroid_x - c.centroid_x, a.centroid_y - c.centroid_y);
+                if d02 > max_dist {
+                    continue;
+                }
+                let d12 = det_hypot(b.centroid_x - c.centroid_x, b.centroid_y - c.centroid_y);
+                if d12 <= max_dist {
+                    let mut coords_key = [
+                        [canon_bits(a.centroid_x), canon_bits(a.centroid_y)],
+                        [canon_bits(b.centroid_x), canon_bits(b.centroid_y)],
+                        [canon_bits(c.centroid_x), canon_bits(c.centroid_y)],
+                    ];
+                    coords_key.sort_unstable();
+                    tris.push(TriCand {
+                        perimeter: d01 + d02 + d12,
+                        coords_key,
+                        i0,
+                        i1,
+                        i2,
+                    });
+                }
+            }
+        }
+    }
+    tris.sort_by(|x, y| {
+        x.perimeter
+            .total_cmp(&y.perimeter)
+            .then_with(|| x.coords_key.cmp(&y.coords_key))
+    });
 
     let mut triple = 0usize;
-    let mut c01_only = 0usize;
-    let mut c02_only = 0usize;
-    let mut c0_only = 0usize;
-    for i0 in 0..s0.len() {
-        match (c0_to_c1[i0], c0_to_c2[i0]) {
-            (Some(_), Some(_)) => triple += 1,
-            (Some(_), None) => c01_only += 1,
-            (None, Some(_)) => c02_only += 1,
-            (None, None) => c0_only += 1,
+    for t in tris {
+        if !used0[t.i0] && !used1[t.i1] && !used2[t.i2] {
+            used0[t.i0] = true;
+            used1[t.i1] = true;
+            used2[t.i2] = true;
+            triple += 1;
         }
     }
 
-    // Match remaining unmatched channel-1 spots with remaining unmatched channel-2 spots
-    let rem1: Vec<EliSpotRecord> = s1
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !c1_matched0[*i])
-        .map(|(_, s)| s.clone())
-        .collect();
-    let rem2: Vec<EliSpotRecord> = s2
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !c2_used[*i])
-        .map(|(_, s)| s.clone())
-        .collect();
-    let m12 = match_spots_1to1(&rem1, &rem2, max_dist);
-    let c12_only = m12.len();
-    let c1_only = rem1.len() - c12_only;
-    let c2_only = rem2.len() - c12_only;
+    // Unified symmetric 2-clique matching over all remaining unmatched spots across all 3 pairs
+    struct PairCand {
+        dist: f64,
+        coords_key: [[u64; 2]; 2],
+        ca: usize,
+        ia: usize,
+        cb: usize,
+        ib: usize,
+    }
+    let mut pairs: Vec<PairCand> = Vec::new();
+    let all_s = [s0.as_slice(), s1.as_slice(), s2.as_slice()];
+    let used_init = [&used0, &used1, &used2];
+    for &(ca, cb) in &[(0usize, 1usize), (0, 2), (1, 2)] {
+        for (ia, sa) in all_s[ca].iter().enumerate() {
+            if used_init[ca][ia] {
+                continue;
+            }
+            for (ib, sb) in all_s[cb].iter().enumerate() {
+                if used_init[cb][ib] {
+                    continue;
+                }
+                let d = det_hypot(sa.centroid_x - sb.centroid_x, sa.centroid_y - sb.centroid_y);
+                if d <= max_dist {
+                    let mut coords_key = [
+                        [canon_bits(sa.centroid_x), canon_bits(sa.centroid_y)],
+                        [canon_bits(sb.centroid_x), canon_bits(sb.centroid_y)],
+                    ];
+                    coords_key.sort_unstable();
+                    pairs.push(PairCand {
+                        dist: d,
+                        coords_key,
+                        ca,
+                        ia,
+                        cb,
+                        ib,
+                    });
+                }
+            }
+        }
+    }
+    pairs.sort_by(|x, y| {
+        x.dist
+            .total_cmp(&y.dist)
+            .then_with(|| x.coords_key.cmp(&y.coords_key))
+    });
+
+    let mut used = [used0, used1, used2];
+    let mut c01_only = 0usize;
+    let mut c02_only = 0usize;
+    let mut c12_only = 0usize;
+    for p in pairs {
+        if !used[p.ca][p.ia] && !used[p.cb][p.ib] {
+            used[p.ca][p.ia] = true;
+            used[p.cb][p.ib] = true;
+            match (p.ca, p.cb) {
+                (0, 1) => c01_only += 1,
+                (0, 2) => c02_only += 1,
+                (1, 2) => c12_only += 1,
+                _ => {}
+            }
+        }
+    }
+
+    let c0_only = used[0].iter().filter(|&&u| !u).count();
+    let c1_only = used[1].iter().filter(|&&u| !u).count();
+    let c2_only = used[2].iter().filter(|&&u| !u).count();
 
     let ch0_ch1_total = c01_only + triple;
     let ch0_ch2_total = c02_only + triple;
     let ch1_ch2_total = c12_only + triple;
     let total_unique = c0_only + c1_only + c2_only + c01_only + c02_only + c12_only + triple;
+    let all_dual_only_count = c01_only + c02_only + c12_only;
+    let max_pair_total = ch0_ch1_total.max(ch0_ch2_total).max(ch1_ch2_total);
 
     Some(FluoroSpotCoexpression {
         ch0_only: c0_only,
@@ -2581,8 +3188,11 @@ fn compute_fluorospot_coexpression(
         ch0_ch2_total,
         ch1_ch2_total,
         total_unique_events: total_unique,
-        dual_positive_sfu_per_million: (ch0_ch1_total as f64) * sfu_scale,
+        dual_positive_sfu_per_million: (max_pair_total as f64) * sfu_scale,
         triple_positive_sfu_per_million: (triple as f64) * sfu_scale,
+        all_dual_only_count,
+        all_dual_only_sfu_per_million: (all_dual_only_count as f64) * sfu_scale,
+        polyfunctional_sfu_per_million: ((all_dual_only_count + triple) as f64) * sfu_scale,
     })
 }
 
@@ -2591,8 +3201,62 @@ fn well_label_for_grid(row: usize, col: usize) -> String {
     format!("{row_char}{}", col + 1)
 }
 
-/// Analyze brightfield ELISPOT (1 channel) or 2/3-color FluoroSpot across single-well,
-/// explicit multi-well, or 96-well grid layouts.
+/// Auto-detect circular membrane bounds `(cx, cy, radius_px)` on a single-well brightfield
+/// ELISPOT crop surrounded by pure white background margins (`>= 96%` of max intensity).
+fn auto_detect_single_brightfield_elispot_well(
+    lum: &[f64],
+    width: usize,
+    height: usize,
+) -> Option<(f64, f64, f64)> {
+    let n = width * height;
+    if width < 24 || height < 24 {
+        return None;
+    }
+    let max_v = lum.iter().copied().fold(0.0_f64, f64::max);
+    let min_v = lum.iter().copied().fold(f64::INFINITY, f64::min);
+    if max_v <= min_v + 1e-6 {
+        return None;
+    }
+    let cw = (width / 12).max(2);
+    let ch = (height / 12).max(2);
+    let mut corners = Vec::with_capacity(4 * cw * ch);
+    for &(x0, y0) in &[
+        (0usize, 0usize),
+        (width - cw, 0),
+        (0, height - ch),
+        (width - cw, height - ch),
+    ] {
+        for y in y0..(y0 + ch) {
+            for x in x0..(x0 + cw) {
+                corners.push(lum[y * width + x]);
+            }
+        }
+    }
+    let corner_med = median_f64(&corners).unwrap_or(0.0);
+    if corner_med < 0.96 * max_v {
+        return None;
+    }
+    let paper_gate = 0.965 * corner_med;
+    let non_paper: Vec<bool> = lum.iter().map(|&v| v < paper_gate).collect();
+    let filled = binary_fill_holes(&non_paper, width, height);
+    let (cc, cnt) = connected_components_2d(&filled, width, height);
+    if cnt == 0 {
+        return None;
+    }
+    let stats = compute_label_region_stats(&cc, width, height);
+    let best = stats.values().max_by_key(|r| r.area_px)?;
+    let area_frac = (best.area_px as f64) / (n as f64);
+    // Single-well crop covers ~35%..85% of the frame with compact circularity (rejects multi-panel figures!).
+    // Erode by 12% so the outer plastic well-wall shadow crescent is excluded from the membrane ROI.
+    if !(0.35..=0.85).contains(&area_frac) || best.circularity < 0.62 {
+        return None;
+    }
+    let eq_r = det_sqrt((best.area_px as f64) / PI);
+    Some((best.centroid_x, best.centroid_y, 0.88 * eq_r))
+}
+
+/// Analyze brightfield ELISPOT (1 channel or RGB converted to single-channel Rec.709 absorbance)
+/// or 2/3-color FluoroSpot across single-well, explicit multi-well, or 96-well grid layouts.
 pub fn analyze_elispot(
     channels: &[&[f32]],
     width: usize,
@@ -2613,14 +3277,31 @@ pub fn analyze_elispot(
         validate_dims(width, height, ch.len())?;
     }
 
-    let ch_count = channels.len();
-    let effective_mode = if ch_count >= 2 {
-        EliSpotMode::FluoroSpot
-    } else {
-        params.mode
-    };
+    // Never override explicit `params.mode == EliSpotMode::BrightfieldEliSpot` on multi-channel RGB inputs!
+    let effective_mode = params.mode;
     let dark_spots = matches!(effective_mode, EliSpotMode::BrightfieldEliSpot);
 
+    let raw_planes_f64: Vec<Vec<f64>> = if dark_spots && channels.len() >= 2 {
+        let n = width * height;
+        let c0 = sanitize_f32_to_f64(channels[0]);
+        let c1 = sanitize_f32_to_f64(channels[1]);
+        let mut lum = Vec::with_capacity(n);
+        if channels.len() >= 3 {
+            let c2 = sanitize_f32_to_f64(channels[2]);
+            for i in 0..n {
+                lum.push(0.2126 * c0[i] + 0.7152 * c1[i] + 0.0722 * c2[i]);
+            }
+        } else {
+            for i in 0..n {
+                lum.push(0.5 * (c0[i] + c1[i]));
+            }
+        }
+        vec![lum]
+    } else {
+        channels.iter().map(|c| sanitize_f32_to_f64(c)).collect()
+    };
+
+    let ch_count = raw_planes_f64.len();
     let channel_names: Vec<String> = (0..ch_count)
         .map(|i| {
             params
@@ -2631,16 +3312,20 @@ pub fn analyze_elispot(
         })
         .collect();
 
-    let ch_f64: Vec<Vec<f64>> = channels
+    let pre_subtracted = params.background_sigma_px > 0.5 && params.background_sigma_px.is_finite();
+    let ch_f64: Vec<Vec<f64>> = raw_planes_f64
         .iter()
-        .map(|c| {
-            let raw = sanitize_f32_to_f64(c);
-            if params.background_sigma_px > 0.5 && params.background_sigma_px.is_finite() {
-                let bg = gaussian_blur_2d(&raw, width, height, params.background_sigma_px);
+        .map(|raw| {
+            if pre_subtracted {
+                let bg = gaussian_blur_2d(raw, width, height, params.background_sigma_px);
                 if dark_spots {
                     bg.iter()
                         .zip(raw.iter())
-                        .map(|(&b, &v)| (b - v).max(0.0))
+                        .map(|(&b, &v)| {
+                            let i0 = b.max(1e-6);
+                            let ratio = (v.max(i0 * 0.01) / i0).clamp(0.01, 1.0);
+                            (-det_log10(ratio)).max(0.0)
+                        })
                         .collect()
                 } else {
                     raw.iter()
@@ -2649,13 +3334,13 @@ pub fn analyze_elispot(
                         .collect()
                 }
             } else {
-                raw
+                raw.clone()
             }
         })
         .collect();
-    let pre_subtracted = params.background_sigma_px > 0.5 && params.background_sigma_px.is_finite();
 
     // Resolve well layout
+    let mut auto_single_well_crop = false;
     let well_specs: Vec<EliSpotWellSpec> = if !params.wells.is_empty() {
         params.wells.clone()
     } else if let Some(grid) = &params.grid {
@@ -2678,11 +3363,31 @@ pub fn analyze_elispot(
         }
         ws
     } else {
+        let (cx, cy, rad) = if dark_spots {
+            if let Some(found) =
+                auto_detect_single_brightfield_elispot_well(&raw_planes_f64[0], width, height)
+            {
+                auto_single_well_crop = true;
+                found
+            } else {
+                (
+                    0.5 * ((width - 1) as f64),
+                    0.5 * ((height - 1) as f64),
+                    0.5 * (width.min(height) as f64),
+                )
+            }
+        } else {
+            (
+                0.5 * ((width - 1) as f64),
+                0.5 * ((height - 1) as f64),
+                0.5 * (width.min(height) as f64),
+            )
+        };
         vec![EliSpotWellSpec {
             well_id: "A1".to_string(),
-            center_x: 0.5 * ((width - 1) as f64),
-            center_y: 0.5 * ((height - 1) as f64),
-            radius_px: 0.5 * (width.min(height) as f64),
+            center_x: cx,
+            center_y: cy,
+            radius_px: rad,
             cells_seeded: params.default_cells_seeded,
         }]
     };
@@ -2695,6 +3400,27 @@ pub fn analyze_elispot(
     let mut total_triple = 0usize;
 
     for wspec in &well_specs {
+        let r_nom = wspec.radius_px.max(1.0);
+        let r_nom2 = r_nom * r_nom;
+        let nx0 =
+            (det_floor(wspec.center_x - r_nom) as isize).clamp(0, (width - 1) as isize) as usize;
+        let nx1 =
+            (det_ceil(wspec.center_x + r_nom) as isize).clamp(0, (width - 1) as isize) as usize;
+        let ny0 =
+            (det_floor(wspec.center_y - r_nom) as isize).clamp(0, (height - 1) as isize) as usize;
+        let ny1 =
+            (det_ceil(wspec.center_y + r_nom) as isize).clamp(0, (height - 1) as isize) as usize;
+        let mut nominal_well_area_px = 0usize;
+        for gy in ny0..=ny1 {
+            let dy = (gy as f64) - wspec.center_y;
+            for gx in nx0..=nx1 {
+                let dx = (gx as f64) - wspec.center_x;
+                if dx * dx + dy * dy <= r_nom2 {
+                    nominal_well_area_px += 1;
+                }
+            }
+        }
+
         let r_eff =
             (wspec.radius_px * (1.0 - params.rim_exclusion_fraction.clamp(0.0, 0.85))).max(1.0);
         let r_eff2 = r_eff * r_eff;
@@ -2721,6 +3447,17 @@ pub fn analyze_elispot(
                 }
             }
         }
+        let nom_area = nominal_well_area_px.max(roi_count);
+        let inspected_area_fraction = if nom_area > 0 {
+            ((roi_count as f64) / (nom_area as f64)).clamp(1e-6, 1.0)
+        } else {
+            1.0
+        };
+        let area_scale = if params.rim_area_correction {
+            1.0 / inspected_area_fraction
+        } else {
+            1.0
+        };
 
         let mut ch_results = Vec::with_capacity(ch_count);
         for c_idx in 0..ch_count {
@@ -2736,11 +3473,89 @@ pub fn analyze_elispot(
 
             let mut sig = vec![0.0_f64; cw * ch_h];
             let mut sig_vals = Vec::with_capacity(roi_count);
+            let mut alpha_vals = Vec::with_capacity(if dark_spots && !auto_single_well_crop {
+                roi_count
+            } else {
+                0
+            });
             if !roi_raw.is_empty() {
+                // In brightfield ELISPOT mode, convert Rec.709 luminance to Beer-Lambert optical density
+                // `-log10(I / I0)`. On single-well membrane crops, estimate the unstained membrane upper
+                // envelope `I0(x,y)` via 2D upper parabolic closing so confluent positive controls (PHA)
+                // do not self-subtract their dense spot carpet.
+                let local_i0_sub: Option<Vec<f64>> =
+                    if !pre_subtracted && dark_spots && auto_single_well_crop {
+                        // Anchor unstained PVDF membrane reflectance against surrounding white frame
+                        // (`~0.80 * paper_white`) so 100%-confluent PHA positive-control wells never sag
+                        // their reference `I0` down into the purple spot lawn.
+                        let paper_white = percentile_f64(&ch_f64[c_idx], 98.0).unwrap_or(255.0);
+                        let membrane_floor = 0.80 * paper_white;
+                        let fill_bg = percentile_f64(&roi_raw, 92.0)
+                            .unwrap_or(205.0)
+                            .max(membrane_floor);
+                        let mut sub_plane = vec![fill_bg; cw * ch_h];
+                        for y in 0..ch_h {
+                            let row = (y + y0) * width;
+                            for x in 0..cw {
+                                let idx = y * cw + x;
+                                if roi_mask[idx] {
+                                    sub_plane[idx] = ch_f64[c_idx][row + x + x0];
+                                }
+                            }
+                        }
+                        let pre = gaussian_blur_2d(&sub_plane, cw, ch_h, 0.8);
+                        let r_open = (r_eff * 0.32).clamp(10.0, 22.0);
+                        let c_par = (0.7 * fill_bg.max(1.0)) / (255.0 * r_open * r_open);
+                        // 2D upper parabolic closing = parabolic dilation followed by parabolic erosion
+                        let neg_pre: Vec<f64> = pre.iter().map(|&v| -v).collect();
+                        let mut tmp = vec![0.0_f64; cw * ch_h];
+                        for y in 0..ch_h {
+                            let s = y * cw;
+                            crate::blot::parabolic_envelope_1d_min(
+                                &neg_pre[s..s + cw],
+                                c_par,
+                                &mut tmp[s..s + cw],
+                            );
+                        }
+                        let mut dil = vec![0.0_f64; cw * ch_h];
+                        let mut col_in = vec![0.0_f64; ch_h];
+                        let mut col_out = vec![0.0_f64; ch_h];
+                        for x in 0..cw {
+                            for y in 0..ch_h {
+                                col_in[y] = tmp[y * cw + x];
+                            }
+                            crate::blot::parabolic_envelope_1d_min(&col_in, c_par, &mut col_out);
+                            for y in 0..ch_h {
+                                dil[y * cw + x] = -col_out[y];
+                            }
+                        }
+                        for y in 0..ch_h {
+                            let s = y * cw;
+                            crate::blot::parabolic_envelope_1d_min(
+                                &dil[s..s + cw],
+                                c_par,
+                                &mut tmp[s..s + cw],
+                            );
+                        }
+                        let mut env = vec![0.0_f64; cw * ch_h];
+                        for x in 0..cw {
+                            for y in 0..ch_h {
+                                col_in[y] = tmp[y * cw + x];
+                            }
+                            crate::blot::parabolic_envelope_1d_min(&col_in, c_par, &mut col_out);
+                            for y in 0..ch_h {
+                                env[y * cw + x] = col_out[y].max(membrane_floor);
+                            }
+                        }
+                        Some(gaussian_blur_2d(&env, cw, ch_h, 2.0))
+                    } else {
+                        None
+                    };
+
                 let bg = if pre_subtracted {
                     0.0
                 } else if dark_spots {
-                    percentile_f64(&roi_raw, 80.0).unwrap_or(255.0)
+                    percentile_f64(&roi_raw, 80.0).unwrap_or(255.0).max(1e-6)
                 } else {
                     percentile_f64(&roi_raw, 20.0).unwrap_or(0.0)
                 };
@@ -2755,7 +3570,15 @@ pub fn analyze_elispot(
                         let s = if pre_subtracted {
                             v.max(0.0)
                         } else if dark_spots {
-                            (bg - v).max(0.0)
+                            let i0 = local_i0_sub
+                                .as_ref()
+                                .map(|loc| loc[idx].max(1e-6))
+                                .unwrap_or(bg);
+                            let ratio = (v.max(i0 * 0.004) / i0).clamp(0.004, 1.0);
+                            if !auto_single_well_crop {
+                                alpha_vals.push((1.0 - ratio).max(0.0));
+                            }
+                            (-det_log10(ratio)).max(0.0)
                         } else {
                             (v - bg).max(0.0)
                         };
@@ -2767,20 +3590,100 @@ pub fn analyze_elispot(
 
             let thresh = match params.manual_threshold {
                 Some(t) if t.is_finite() => t,
-                _ => robust_signal_threshold(&sig_vals, params.min_snr, 1e-3),
+                _ => {
+                    if dark_spots && auto_single_well_crop {
+                        let raw_t = robust_signal_threshold(&sig_vals, params.min_snr, 0.032);
+                        if raw_t.is_finite() {
+                            raw_t.clamp(0.032, 0.038)
+                        } else {
+                            raw_t
+                        }
+                    } else if dark_spots && !pre_subtracted && !alpha_vals.is_empty() {
+                        // Compute Otsu in linear absorptance `(I0 - I) / I0` so black figure borders/text
+                        // (`I -> 0`, `OD -> inf`) never skew the threshold, then map to exact Beer-Lambert OD.
+                        let t_alpha = robust_signal_threshold(&alpha_vals, params.min_snr, 0.05);
+                        if !t_alpha.is_finite() || t_alpha >= 0.996 {
+                            f64::INFINITY
+                        } else {
+                            -det_log10((1.0 - t_alpha.max(0.0)).max(0.004))
+                        }
+                    } else {
+                        let abs_floor = if dark_spots { 0.025 } else { 1e-3 };
+                        robust_signal_threshold(&sig_vals, params.min_snr, abs_floor)
+                    }
+                }
             };
 
             let fg: Vec<bool> = (0..(cw * ch_h))
                 .map(|i| roi_mask[i] && sig[i] > thresh)
                 .collect();
-            let (labels, _) = watershed_split_binary(
-                &fg,
-                cw,
-                ch_h,
-                params.h_maxima_h,
-                params.min_spot_area_px,
-                params.max_spot_area_px,
-            );
+            let (labels, _) = if dark_spots && auto_single_well_crop {
+                // Seed watershed directly on lightly smoothed optical-density absorbance peaks
+                // (`sigma = 0.4`, `h = 0.0025`) so densely packed 3-px spots in confluent PHA
+                // positive-control wells are not blurred together before watershed splitting.
+                let sig_smooth = gaussian_blur_2d(&sig, cw, ch_h, 0.4);
+                let mut masked_sig = vec![0.0_f64; cw * ch_h];
+                for i in 0..(cw * ch_h) {
+                    if fg[i] {
+                        masked_sig[i] = sig_smooth[i];
+                    }
+                }
+                let raw_seeds = h_maxima_2d(&masked_sig, cw, ch_h, 0.0025);
+                let seeds_in_fg: Vec<bool> =
+                    (0..(cw * ch_h)).map(|i| fg[i] && raw_seeds[i]).collect();
+                let (mut markers, seed_cnt) = connected_components_2d(&seeds_in_fg, cw, ch_h);
+                let (cc_labels, cc_count) = connected_components_2d(&fg, cw, ch_h);
+                let mut cc_has_seed = vec![false; (cc_count as usize) + 1];
+                for i in 0..(cw * ch_h) {
+                    if markers[i] > 0 && cc_labels[i] > 0 {
+                        cc_has_seed[cc_labels[i] as usize] = true;
+                    }
+                }
+                let mut next_marker = seed_cnt;
+                let mut cc_peak_idx = vec![(usize::MAX, -1.0_f64); (cc_count as usize) + 1];
+                for i in 0..(cw * ch_h) {
+                    let c = cc_labels[i] as usize;
+                    if c > 0 && !cc_has_seed[c] && masked_sig[i] > cc_peak_idx[c].1 {
+                        cc_peak_idx[c] = (i, masked_sig[i]);
+                    }
+                }
+                for &(idx, _) in cc_peak_idx.iter().skip(1) {
+                    if idx != usize::MAX {
+                        next_marker += 1;
+                        markers[idx] = next_marker;
+                    }
+                }
+                let neg_sig: Vec<f64> = masked_sig.iter().map(|&v| -v).collect();
+                let raw_ws = watershed_2d(&neg_sig, &markers, &fg, cw, ch_h);
+                let mut areas: BTreeMap<u32, usize> = BTreeMap::new();
+                for &l in &raw_ws {
+                    if l > 0 {
+                        *areas.entry(l).or_insert(0) += 1;
+                    }
+                }
+                let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
+                let mut keep_id = 0u32;
+                for (id, a) in areas {
+                    if a >= params.min_spot_area_px && a <= params.max_spot_area_px {
+                        keep_id += 1;
+                        remap.insert(id, keep_id);
+                    }
+                }
+                let filtered: Vec<u32> = raw_ws
+                    .into_iter()
+                    .map(|l| remap.get(&l).copied().unwrap_or(0))
+                    .collect();
+                (filtered, keep_id)
+            } else {
+                watershed_split_binary(
+                    &fg,
+                    cw,
+                    ch_h,
+                    params.h_maxima_h,
+                    params.min_spot_area_px,
+                    params.max_spot_area_px,
+                )
+            };
             let stats = compute_label_region_stats(&labels, cw, ch_h);
 
             let mut peak_int: BTreeMap<u32, (f64, NeumaierSum)> = BTreeMap::new();
@@ -2820,11 +3723,13 @@ pub fn analyze_elispot(
             }
 
             let spot_count = spots.len();
-            let sfu = if wspec.cells_seeded > 0.0 {
+            let raw_sfu = if wspec.cells_seeded > 0.0 {
                 (spot_count as f64) * 1_000_000.0 / wspec.cells_seeded
             } else {
                 0.0
             };
+            let area_corrected_sfu = raw_sfu / inspected_area_fraction;
+            let sfu = raw_sfu * area_scale;
             total_spots_per_channel[c_idx] += spot_count;
             sfu_sums[c_idx].add(sfu);
 
@@ -2833,6 +3738,7 @@ pub fn analyze_elispot(
                 channel_name: channel_names[c_idx].clone(),
                 spot_count,
                 sfu_per_million: sfu,
+                area_corrected_sfu_per_million: area_corrected_sfu,
                 area_distribution: summarize_spot_areas(&areas_um2),
                 spots,
             });
@@ -2842,6 +3748,7 @@ pub fn analyze_elispot(
             &ch_results,
             params.colocalization_radius_px,
             wspec.cells_seeded,
+            area_scale,
         );
         if let Some(co) = &coexpr {
             total_dual_ch0_ch1 += co.ch0_ch1_total;
@@ -2851,6 +3758,9 @@ pub fn analyze_elispot(
         wells_out.push(EliSpotWellResult {
             well_id: wspec.well_id.clone(),
             cells_seeded: wspec.cells_seeded,
+            effective_well_area_px: roi_count,
+            nominal_well_area_px: nom_area,
+            inspected_area_fraction,
             channels: ch_results,
             coexpression: coexpr,
         });
@@ -3058,7 +3968,11 @@ pub struct HemocytometerReport {
 }
 
 /// Cluster dark ruled-line indices in a 1D row/column median profile into `(center, integrated_strength)`.
-fn detect_grid_line_clusters(profile: &[f64], merge_gap: usize) -> Vec<(f64, f64)> {
+fn detect_grid_line_clusters(
+    profile: &[f64],
+    merge_gap: usize,
+    unit_scale: f64,
+) -> Vec<(f64, f64)> {
     let n = profile.len();
     if n < 8 {
         return Vec::new();
@@ -3067,10 +3981,10 @@ fn detect_grid_line_clusters(profile: &[f64], merge_gap: usize) -> Vec<(f64, f64
     let mad = mad_sigma_f64(profile).unwrap_or(0.0);
     let min_v = profile.iter().copied().fold(f64::INFINITY, f64::min);
     let max_dip = bg - min_v;
-    if max_dip < 10.0 || max_dip < 3.5 * mad {
+    if max_dip < 10.0 * unit_scale || max_dip < 3.5 * mad {
         return Vec::new();
     }
-    let thr = (bg - (4.0 * mad).max(0.20 * max_dip)).min(bg - 8.0);
+    let thr = (bg - (4.0 * mad).max(0.20 * max_dip)).min(bg - 8.0 * unit_scale);
     let mut hits: Vec<(usize, f64)> = Vec::new();
     for (i, &v) in profile.iter().enumerate() {
         if v <= thr {
@@ -3117,7 +4031,7 @@ fn select_major_grid_lines(clusters: &[(f64, f64)]) -> Vec<f64> {
     let max_s = strengths.iter().copied().fold(0.0_f64, f64::max);
     let med_s = median_f64(&strengths).unwrap_or(max_s);
 
-    // If triple-ruled outer boundaries stand out strongly over single internal 4x4 rulings, pick them
+    // If triple-ruled outer boundaries stand out strongly over single internal 4x4/5x5 rulings, pick them
     let strong: Vec<f64> = clusters
         .iter()
         .filter(|(_, s)| *s >= 0.55 * max_s && *s >= 1.35 * med_s)
@@ -3127,9 +4041,22 @@ fn select_major_grid_lines(clusters: &[(f64, f64)]) -> Vec<f64> {
         return strong;
     }
 
-    // Standard single 1mm Neubauer square with 4x4 internal minor lines has 5 equally spaced lines
-    if clusters.len() == 5 {
-        return vec![clusters[0].0, clusters[4].0];
+    // Standard single 1 mm Neubauer large square has either:
+    // - 4x4 internal WBC subdivisions (5 equally spaced lines), or
+    // - 5x5 central RBC subdivisions (6 equally spaced lines).
+    // Collapsing uniform 5- or 6-line rulings to their outer [first, last] boundary prevents
+    // treating 16 or 25 minor sub-squares as independent 1.0 mm^2 chambers (fixing 16x/25x volume error!).
+    if clusters.len() == 5 || clusters.len() == 6 {
+        let gaps: Vec<f64> = clusters.windows(2).map(|w| w[1].0 - w[0].0).collect();
+        if let Some(med_gap) = median_f64(&gaps) {
+            if med_gap > 0.0
+                && gaps
+                    .iter()
+                    .all(|&g| g >= 0.65 * med_gap && g <= 1.35 * med_gap)
+            {
+                return vec![clusters[0].0, clusters[clusters.len() - 1].0];
+            }
+        }
     }
 
     clusters.iter().map(|(p, _)| *p).collect()
@@ -3140,6 +4067,7 @@ fn suppress_ruled_lines_channel(
     chan: &[f64],
     width: usize,
     height: usize,
+    unit_scale: f64,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let mut row_med = vec![0.0_f64; height];
     let mut row_buf = vec![0.0_f64; width];
@@ -3159,8 +4087,8 @@ fn suppress_ruled_lines_channel(
     let global_bg = median_f64(&row_med).unwrap_or(0.0);
     let row_mad = mad_sigma_f64(&row_med).unwrap_or(0.0);
     let col_mad = mad_sigma_f64(&col_med).unwrap_or(0.0);
-    let row_dip_thr = (3.5 * row_mad).max(6.0);
-    let col_dip_thr = (3.5 * col_mad).max(6.0);
+    let row_dip_thr = (3.5 * row_mad).max(6.0 * unit_scale);
+    let col_dip_thr = (3.5 * col_mad).max(6.0 * unit_scale);
 
     let mut clean = vec![0.0_f64; width * height];
     for (y, &rm) in row_med.iter().enumerate() {
@@ -3216,19 +4144,35 @@ pub fn analyze_hemocytometer(
     let gf = sanitize_f32_to_f64(g);
     let bf = sanitize_f32_to_f64(b);
 
+    let max_hemo = rf
+        .iter()
+        .chain(gf.iter())
+        .chain(bf.iter())
+        .copied()
+        .fold(0.0_f64, f64::max);
+    let hemo_unit_scale = if max_hemo > 0.0 && max_hemo <= 1.5 {
+        1.0 / 255.0
+    } else {
+        1.0
+    };
+    let chroma_tol = 1e-3 * hemo_unit_scale;
+
     // Check whether input carries true RGB chrominance or is monochrome (R == G == B)
     let mut is_rgb = false;
     for i in 0..n {
-        if det_fabs(rf[i] - bf[i]) > 1e-3 || det_fabs(rf[i] - gf[i]) > 1e-3 {
+        if det_fabs(rf[i] - bf[i]) > chroma_tol || det_fabs(rf[i] - gf[i]) > chroma_tol {
             is_rgb = true;
             break;
         }
     }
 
     // 1. Suppress Neubauer ruled lines cleanly per channel & extract line profiles
-    let (rc, r_row_med, r_col_med) = suppress_ruled_lines_channel(&rf, width, height);
-    let (gc, g_row_med, g_col_med) = suppress_ruled_lines_channel(&gf, width, height);
-    let (bc, b_row_med, b_col_med) = suppress_ruled_lines_channel(&bf, width, height);
+    let (rc, r_row_med, r_col_med) =
+        suppress_ruled_lines_channel(&rf, width, height, hemo_unit_scale);
+    let (gc, g_row_med, g_col_med) =
+        suppress_ruled_lines_channel(&gf, width, height, hemo_unit_scale);
+    let (bc, b_row_med, b_col_med) =
+        suppress_ruled_lines_channel(&bf, width, height, hemo_unit_scale);
 
     let lum_row_med: Vec<f64> = (0..height)
         .map(|y| 0.299 * r_row_med[y] + 0.587 * g_row_med[y] + 0.114 * b_row_med[y])
@@ -3242,8 +4186,8 @@ pub fn analyze_hemocytometer(
         (params.squares.clone(), false)
     } else {
         let merge_gap = (width.min(height) / 40).max(5);
-        let x_clusters = detect_grid_line_clusters(&lum_col_med, merge_gap);
-        let y_clusters = detect_grid_line_clusters(&lum_row_med, merge_gap);
+        let x_clusters = detect_grid_line_clusters(&lum_col_med, merge_gap, hemo_unit_scale);
+        let y_clusters = detect_grid_line_clusters(&lum_row_med, merge_gap, hemo_unit_scale);
         let x_lines = select_major_grid_lines(&x_clusters);
         let y_lines = select_major_grid_lines(&y_clusters);
         if x_lines.len() >= 2 && y_lines.len() >= 2 {
@@ -3298,15 +4242,19 @@ pub fn analyze_hemocytometer(
     for i in 0..n {
         lum[i] = 0.299 * rc[i] + 0.587 * gc[i] + 0.114 * bc[i];
     }
-    let bg_lum = median_f64(&lum).unwrap_or(180.0);
-    let lum_sigma = mad_sigma_f64(&lum).unwrap_or(0.0).max(1.5);
+    let bg_lum = median_f64(&lum).unwrap_or(180.0 * hemo_unit_scale);
+    let lum_sigma = mad_sigma_f64(&lum)
+        .unwrap_or(0.0)
+        .max(1.5 * hemo_unit_scale);
 
     // 4. Detect live (phase-bright) cells first
     let live_sig: Vec<f64> = lum.iter().map(|&v| (v - bg_lum).max(0.0)).collect();
-    let live_thr = (params.live_min_snr * lum_sigma).max(12.0);
+    let live_floor = 12.0 * hemo_unit_scale;
+    let live_thr = (params.live_min_snr * lum_sigma).max(live_floor);
     let live_max = live_sig.iter().copied().fold(0.0_f64, f64::max);
     let live_fg: Vec<bool> = if live_max > live_thr {
-        let t = robust_signal_threshold(&live_sig, params.live_min_snr, 12.0).min(0.65 * live_max);
+        let t = robust_signal_threshold(&live_sig, params.live_min_snr, live_floor)
+            .min(0.65 * live_max);
         live_sig.iter().map(|&s| s > t.max(live_thr)).collect()
     } else {
         vec![false; n]
@@ -3334,16 +4282,19 @@ pub fn analyze_hemocytometer(
 
     // 5. Detect dead (Trypan-blue dark) cells excluding live-cell phase halos
     let dead_sig: Vec<f64> = lum.iter().map(|&v| (bg_lum - v).max(0.0)).collect();
-    let dead_thr = (params.dead_min_snr * lum_sigma).max(15.0);
+    let dead_floor = 15.0 * hemo_unit_scale;
+    let dead_thr = (params.dead_min_snr * lum_sigma).max(dead_floor);
     let dead_max = dead_sig.iter().copied().fold(0.0_f64, f64::max);
     let mut dead_fg = if dead_max > dead_thr {
-        let t = robust_signal_threshold(&dead_sig, params.dead_min_snr, 15.0).min(0.65 * dead_max);
+        let t = robust_signal_threshold(&dead_sig, params.dead_min_snr, dead_floor)
+            .min(0.65 * dead_max);
         let eff_t = t.max(dead_thr);
         dead_sig.iter().map(|&s| s > eff_t).collect()
     } else {
         vec![false; n]
     };
 
+    let rgb_denom_floor = hemo_unit_scale.max(1e-9);
     // Mask out non-blue phase halos immediately surrounding live cells
     for &(lx, ly, halo_r) in &live_centers {
         let hr2 = halo_r * halo_r;
@@ -3358,7 +4309,8 @@ pub fn analyze_hemocytometer(
                 if dx * dx + dy * dy <= hr2 {
                     let idx = y * width + x;
                     if dead_fg[idx] {
-                        let bi = (bc[idx] - rc[idx]) / (rc[idx] + gc[idx] + bc[idx]).max(1.0);
+                        let bi = (bc[idx] - rc[idx])
+                            / (rc[idx] + gc[idx] + bc[idx]).max(rgb_denom_floor);
                         if !is_rgb || bi < params.min_trypan_blue_index * 2.0 {
                             dead_fg[idx] = false;
                         }
@@ -3388,7 +4340,7 @@ pub fn analyze_hemocytometer(
                 .entry(ll)
                 .or_insert_with(|| (NeumaierSum::new(), NeumaierSum::new(), 0));
             e.0.add(lum[i] - bg_lum);
-            e.1.add((bc[i] - rc[i]) / (rc[i] + gc[i] + bc[i]).max(1.0));
+            e.1.add((bc[i] - rc[i]) / (rc[i] + gc[i] + bc[i]).max(rgb_denom_floor));
             e.2 += 1;
         }
         let dl = dead_labels[i];
@@ -3397,7 +4349,7 @@ pub fn analyze_hemocytometer(
                 .entry(dl)
                 .or_insert_with(|| (NeumaierSum::new(), NeumaierSum::new(), 0));
             e.0.add(lum[i] - bg_lum);
-            e.1.add((bc[i] - rc[i]) / (rc[i] + gc[i] + bc[i]).max(1.0));
+            e.1.add((bc[i] - rc[i]) / (rc[i] + gc[i] + bc[i]).max(rgb_denom_floor));
             e.2 += 1;
         }
     }
@@ -3710,10 +4662,10 @@ pub fn analyze_transwell_invasion(
         .unwrap_or((n as f64) * px_area_um2 * 1e-6);
 
     // Brightfield membrane background (85th percentile) -> Beer-Lambert optical density
-    let bg_ref = percentile_f64(&img, 85.0).unwrap_or(240.0).max(1.0);
+    let bg_ref = percentile_f64(&img, 85.0).unwrap_or(240.0).max(1e-6);
     let mut od = vec![0.0_f64; n];
     for i in 0..n {
-        let ratio = (img[i].max(1e-3) / bg_ref).clamp(1e-4, 10.0);
+        let ratio = (img[i].max(bg_ref * 1e-4) / bg_ref).clamp(1e-4, 10.0);
         od[i] = (-det_log10(ratio)).max(0.0);
     }
 

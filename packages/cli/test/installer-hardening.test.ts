@@ -13,7 +13,7 @@ import {
 
 const tempDirs: string[] = [];
 
-function makeTempDir(prefix = 'pixelogy-loop6-cli-'): string {
+function makeTempDir(prefix = 'pixelogy-cli-hardening-'): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
@@ -39,11 +39,11 @@ afterEach(() => {
   }
 });
 
-describe('Loop 6 CLI installer security & TOML/JSONC hardening (P0-PX-1, P0-XS-1..3, P1-XS-2, P2-XS-1)', () => {
+describe('CLI installer security & TOML/JSONC hardening', () => {
   it('refuses live symlinks, dangling symlinks, and read-only 0444 config files under --scope user while enforcing 0600/0700', async () => {
-    const home = makeTempDir('px-l6-home-');
-    const proj = makeTempDir('px-l6-proj-');
-    const victimDir = makeTempDir('px-l6-victim-');
+    const home = makeTempDir('px-inst-home-');
+    const proj = makeTempDir('px-inst-proj-');
+    const victimDir = makeTempDir('px-inst-victim-');
 
     // 1. Live symlink at ~/.claude.json -> external victim file MUST fail with SYMLINK_REFUSED
     const victimFile = path.join(victimDir, 'secret-target.json');
@@ -158,7 +158,7 @@ describe('Loop 6 CLI installer security & TOML/JSONC hardening (P0-PX-1, P0-XS-1
     expect(mergedJson.mcpServers.sigcurve!.command).toBe('sigcurve-mcp');
     expect(mergedJson.mcpServers.pixelogy!.command).toBe('pixelogy');
 
-    // P0-XS-3 [Repro 2d]: Unclosed single-line string MUST throw
+    // Unclosed single-line string MUST throw
     expect(() =>
       validateTomlStructure('model = "unclosed\n[mcp_servers.pixelogy]\ncommand = "pixelogy"\n'),
     ).toThrow(/Unterminated single-line TOML string/i);

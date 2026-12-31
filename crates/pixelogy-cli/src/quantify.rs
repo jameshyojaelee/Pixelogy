@@ -7,8 +7,9 @@ use pixelogy_codecs::types::{
     DecodedImage, DecodedImageSummary, DetectedFormat, ImagePlane, PixelBuffer,
 };
 use pixelogy_engine::assays::{
-    quantify_clonogenic_plate_with_mask, quantify_scratch_wound_series, quantify_spheroid,
-    ColonyAssayParams, ScratchWoundParams, WellSpec,
+    quantify_clonogenic_plate_with_mask, quantify_scratch_wound_series,
+    quantify_scratch_wound_series_with_masks, quantify_spheroid, ColonyAssayParams,
+    ScratchWoundParams, WellSpec,
 };
 use pixelogy_engine::blot::{
     deconvolve_lane_peaks, detect_blot_polarity, estimate_lane_width_px,
@@ -32,6 +33,7 @@ use pixelogy_engine::microscopy::{
     compute_colocalization, segment_nuclei_watershed, voronoi_cytoplasmic_rings,
     ColocalizationParams, NucleiWatershedParams,
 };
+use pixelogy_engine::pathology::RUO_NOTICE as PATHOLOGY_RUO_NOTICE;
 use pixelogy_engine::provenance::{hash_bytes_sha256, hash_decoded_image, RawProvenance};
 use pixelogy_engine::spatial::{compute_ripley_k_l, extract_cell_table};
 use pixelogy_export::PanelRasterBuffer;
@@ -91,6 +93,28 @@ impl StainOption {
     }
 }
 
+/// Explicit polarity override for `quantify --mode segment` and `--mode spatial`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SegmentPolarity {
+    #[value(name = "auto")]
+    Auto,
+    #[value(name = "light-on-dark", alias = "light_on_dark")]
+    LightOnDark,
+    #[value(name = "dark-on-light", alias = "dark_on_light")]
+    DarkOnLight,
+}
+
+/// Strictly validate a lateral physical calibration value in micrometers per pixel (`finite && > 0.0`).
+pub fn validate_um_per_px(um: f64) -> Result<f64, CliError> {
+    if !um.is_finite() || um <= 0.0 {
+        return Err(CliError::UsageOrSchema(format!(
+            "--um-per-px must be a finite positive number > 0.0 (got {um})"
+        )));
+    }
+    Ok(um)
+}
+
 /// Optional parameters controlling quantification execution (CLI flags + validated recipe).
 #[derive(Debug, Clone, Default)]
 pub struct QuantifyOptions {
@@ -101,6 +125,9 @@ pub struct QuantifyOptions {
     pub min_nucleus_area_px: Option<usize>,
     pub nuclei_h_maxima_h: Option<f64>,
     pub mask_output_prefix: Option<PathBuf>,
+    pub um_per_px: Option<f64>,
+    pub allow_brightfield_segment: bool,
+    pub polarity: Option<SegmentPolarity>,
 }
 
 /// Artifacts written alongside JSON metrics for mask/overlay visual QC.
@@ -110,6 +137,10 @@ pub struct MaskOverlayArtifacts {
     pub label_mask_sha256: Option<String>,
     pub overlay_png_file: Option<String>,
     pub overlay_png_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frame_mask_png_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frame_mask_png_sha256s: Vec<String>,
 }
 
 /// Supported deterministic recipe operations executable by `pixelogy-hpc`.
@@ -239,6 +270,9 @@ fn write_mask_and_overlay(
     let label_bytes: Vec<u8> = labels.iter().flat_map(|v| v.to_le_bytes()).collect();
     let label_sha = hash_bytes_sha256(&label_bytes);
     let label_path = PathBuf::from(format!("{}_labels.u32", prefix.display()));
+    if let Some(parent) = label_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
     fs::write(&label_path, &label_bytes)?;
 
     // Build RGB8 base image + Okabe-Ito categorical mask/tier overlay for visual QC.
@@ -246,23 +280,57 @@ fn write_mask_and_overlay(
     let mut rgb = vec![0u8; n * 3];
     let spp = usize::from(base_plane.samples_per_pixel).max(1);
     let flat = pixel_buffer_to_f64(&base_plane.pixels);
-    let max_val = flat
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .fold(1.0_f64, f64::max);
-    let scale = if max_val <= 255.0 {
-        1.0
-    } else {
-        255.0 / max_val
+    let mut min_val = f64::INFINITY;
+    let mut max_val = f64::NEG_INFINITY;
+    for &v in &flat {
+        if v.is_finite() {
+            if v < min_val {
+                min_val = v;
+            }
+            if v > max_val {
+                max_val = v;
+            }
+        }
+    }
+    if !min_val.is_finite() || !max_val.is_finite() {
+        min_val = 0.0;
+        max_val = 1.0;
+    }
+    let (offset, scale) = match &base_plane.pixels {
+        PixelBuffer::U8(_) => (0.0, 1.0),
+        PixelBuffer::F32(_) => {
+            if min_val >= 0.0 && max_val <= 1.05 {
+                // Normalized float32 [0..1] microscopy/RGB range
+                (0.0, 255.0)
+            } else if min_val < 0.0 && max_val > min_val {
+                (min_val, 255.0 / (max_val - min_val))
+            } else if max_val > 255.0 {
+                (0.0, 255.0 / max_val)
+            } else {
+                (0.0, 1.0)
+            }
+        }
+        PixelBuffer::U16(_) | PixelBuffer::I16(_) => {
+            if min_val < 0.0 && max_val > min_val {
+                (min_val, 255.0 / (max_val - min_val))
+            } else if max_val > 255.0 {
+                (0.0, 255.0 / max_val)
+            } else {
+                (0.0, 1.0)
+            }
+        }
     };
     for i in 0..n {
         if spp >= 3 && i * spp + 2 < flat.len() {
-            rgb[i * 3] = (flat[i * spp] * scale).clamp(0.0, 255.0) as u8;
-            rgb[i * 3 + 1] = (flat[i * spp + 1] * scale).clamp(0.0, 255.0) as u8;
-            rgb[i * 3 + 2] = (flat[i * spp + 2] * scale).clamp(0.0, 255.0) as u8;
+            rgb[i * 3] = ((flat[i * spp] - offset) * scale).round().clamp(0.0, 255.0) as u8;
+            rgb[i * 3 + 1] = ((flat[i * spp + 1] - offset) * scale)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            rgb[i * 3 + 2] = ((flat[i * spp + 2] - offset) * scale)
+                .round()
+                .clamp(0.0, 255.0) as u8;
         } else if i * spp < flat.len() {
-            let g = (flat[i * spp] * scale).clamp(0.0, 255.0) as u8;
+            let g = ((flat[i * spp] - offset) * scale).round().clamp(0.0, 255.0) as u8;
             rgb[i * 3] = g;
             rgb[i * 3 + 1] = g;
             rgb[i * 3 + 2] = g;
@@ -316,7 +384,53 @@ fn write_mask_and_overlay(
         label_mask_sha256: Some(label_sha),
         overlay_png_file: Some(png_path.to_string_lossy().to_string()),
         overlay_png_sha256: Some(png_sha),
+        frame_mask_png_files: Vec::new(),
+        frame_mask_png_sha256s: Vec::new(),
     })
+}
+
+fn write_wound_series_masks(
+    prefix: &Path,
+    series_planes: &[&ImagePlane],
+    masks: &[Vec<u8>],
+    width: usize,
+    height: usize,
+) -> Result<MaskOverlayArtifacts, CliError> {
+    if let Some(parent) = prefix.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut frame_mask_png_files = Vec::with_capacity(masks.len());
+    let mut frame_mask_png_sha256s = Vec::with_capacity(masks.len());
+    for (idx, mask) in masks.iter().enumerate() {
+        let gray: Vec<u8> = mask
+            .iter()
+            .map(|&v| if v > 0 { 255u8 } else { 0u8 })
+            .collect();
+        let buf = PanelRasterBuffer::Gray8 {
+            width: width as u32,
+            height: height as u32,
+            data: gray,
+        };
+        let png_bytes = buf.to_lossless_png().map_err(|e| {
+            CliError::FormatOrIo(format!("Failed to encode wound frame {idx} mask PNG: {e}"))
+        })?;
+        let sha = hash_bytes_sha256(&png_bytes);
+        let mask_path = PathBuf::from(format!("{}_frame_{idx:03}_mask.png", prefix.display()));
+        fs::write(&mask_path, &png_bytes)?;
+        frame_mask_png_files.push(mask_path.to_string_lossy().to_string());
+        frame_mask_png_sha256s.push(sha);
+    }
+
+    let mut artifacts =
+        if let (Some(base_plane), Some(first_mask)) = (series_planes.first(), masks.first()) {
+            let labels_u32: Vec<u32> = first_mask.iter().map(|&v| u32::from(v > 0)).collect();
+            write_mask_and_overlay(prefix, base_plane, &labels_u32, None, width, height)?
+        } else {
+            MaskOverlayArtifacts::default()
+        };
+    artifacts.frame_mask_png_files = frame_mask_png_files;
+    artifacts.frame_mask_png_sha256s = frame_mask_png_sha256s;
+    Ok(artifacts)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -343,6 +457,10 @@ pub struct QuantifyOutput {
     pub plane0_histogram: Histogram,
     pub plane0_auto_contrast: AutoContrastBounds,
     pub plane0_saturation: SaturationReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruo_notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub metrics: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask_artifacts: Option<MaskOverlayArtifacts>,
@@ -462,68 +580,163 @@ fn detect_plane_saturation(plane: &ImagePlane) -> SaturationReport {
     if spp == 1 {
         return detect_saturation(&plane.pixels, w, h, plane.effective_bit_depth);
     }
+    // Exclude alpha channel on 4-sample RGBA planes (opaque alpha=255/65535 is NOT detector saturation).
+    let active_ch = if spp == 4 { 3 } else { spp };
     // Collapse multi-sample (e.g. RGB) planes via per-pixel channel maximum so
     // `detect_saturation` receives a `w * h` plane and detects exact 4-connected plateaus.
     let collapsed = match &plane.pixels {
         PixelBuffer::U8(v) => PixelBuffer::U8(
             v.chunks_exact(spp)
-                .map(|px| px.iter().copied().max().unwrap_or(0))
+                .map(|px| px[..active_ch].iter().copied().max().unwrap_or(0))
                 .collect(),
         ),
         PixelBuffer::U16(v) => PixelBuffer::U16(
             v.chunks_exact(spp)
-                .map(|px| px.iter().copied().max().unwrap_or(0))
+                .map(|px| px[..active_ch].iter().copied().max().unwrap_or(0))
                 .collect(),
         ),
         PixelBuffer::I16(v) => PixelBuffer::I16(
             v.chunks_exact(spp)
-                .map(|px| px.iter().copied().max().unwrap_or(0))
+                .map(|px| px[..active_ch].iter().copied().max().unwrap_or(0))
                 .collect(),
         ),
         PixelBuffer::F32(v) => PixelBuffer::F32(
             v.chunks_exact(spp)
-                .map(|px| px.iter().copied().fold(f32::NEG_INFINITY, f32::max))
+                .map(|px| {
+                    px[..active_ch]
+                        .iter()
+                        .copied()
+                        .fold(f32::NEG_INFINITY, f32::max)
+                })
                 .collect(),
         ),
     };
     detect_saturation(&collapsed, w, h, plane.effective_bit_depth)
 }
 
+fn infer_plane_ceiling(plane: &ImagePlane, gray: &[f64]) -> f64 {
+    match &plane.pixels {
+        PixelBuffer::U8(_) => 255.0,
+        PixelBuffer::U16(_) | PixelBuffer::I16(_) => match plane.effective_bit_depth {
+            0..=8 => 255.0,
+            9..=12 => 4095.0,
+            13..=14 => 16383.0,
+            _ => 65535.0,
+        },
+        PixelBuffer::F32(_) => {
+            let max_v = gray
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .fold(0.0_f64, f64::max);
+            if max_v <= 1.05 {
+                1.0
+            } else if max_v <= 255.5 {
+                255.0
+            } else if max_v <= 4095.5 {
+                4095.0
+            } else {
+                65535.0_f64.max(max_v)
+            }
+        }
+    }
+}
+
 /// Infer whether an image is a brightfield transmitted-light / histology slide
-/// (e.g., Aperio `.svs`, H&E, H-DAB) vs dark-background fluorescence.
-fn infer_is_brightfield(img: &DecodedImage, p0: &ImagePlane) -> bool {
-    if img.format == DetectedFormat::AperioSvs {
+/// (e.g., Aperio `.svs`, Hamamatsu `.ndpi`, MIRAX `.mrxs`, H&E, H-DAB) vs dark-background
+/// fluorescence using strictly WSI container formats and RGB pixel statistics (NEVER filename
+/// substrings, preventing dark-background `ihc_if_panel.png` audit suppression).
+pub(crate) fn infer_is_brightfield(img: &DecodedImage, p0: &ImagePlane) -> bool {
+    if matches!(
+        img.format,
+        DetectedFormat::AperioSvs | DetectedFormat::HamamatsuNdpi | DetectedFormat::MiraxMrxs
+    ) {
         return true;
     }
-    let lower = img.name.to_ascii_lowercase();
-    if lower.contains("ihc")
-        || lower.contains("hdab")
-        || lower.contains("h_dab")
-        || lower.contains("histol")
-        || lower.contains("brightfield")
-        || lower.contains("h&e")
-    {
-        return true;
-    }
-    let is_rgb = p0.samples_per_pixel >= 3
-        || (img.size_c == 3 && img.size_z == 1 && img.size_t == 1 && img.planes.len() == 3);
-    if !is_rgb {
+
+    let is_interleaved_rgb = p0.samples_per_pixel >= 3;
+    let is_planar_rgb = p0.samples_per_pixel == 1
+        && img.size_c == 3
+        && img.size_z == 1
+        && img.size_t == 1
+        && img.planes.len() == 3;
+    if !is_interleaved_rgb && !is_planar_rgb {
         return false;
     }
-    let ceiling = match p0.effective_bit_depth {
-        0..=8 => 255.0,
-        9..=12 => 4095.0,
-        13..=14 => 16383.0,
-        _ => 65535.0,
+
+    let (gray, min_rgb): (Vec<f64>, Vec<f64>) = if is_interleaved_rgb {
+        let spp = usize::from(p0.samples_per_pixel);
+        let flat = pixel_buffer_to_f64(&p0.pixels);
+        let n = (p0.width as usize).saturating_mul(p0.height as usize);
+        let mut g = Vec::with_capacity(n);
+        let mut m = Vec::with_capacity(n);
+        for px in flat.chunks_exact(spp) {
+            let r = px[0];
+            let gr = px[1];
+            let b = px[2];
+            g.push(0.2126 * r + 0.7152 * gr + 0.0722 * b);
+            m.push(r.min(gr).min(b));
+        }
+        (g, m)
+    } else {
+        let chs = extract_channel_planes_at(img, 0, 0);
+        if chs.len() < 3 {
+            return false;
+        }
+        let (_, wr, hr, ref r) = chs[0];
+        let (_, wg, hg, ref gr) = chs[1];
+        let (_, wb, hb, ref b) = chs[2];
+        if wr != wg || wg != wb || hr != hg || hg != hb {
+            return false;
+        }
+        let n = r.len().min(gr.len()).min(b.len());
+        let mut g = Vec::with_capacity(n);
+        let mut m = Vec::with_capacity(n);
+        for i in 0..n {
+            g.push(0.2126 * r[i] + 0.7152 * gr[i] + 0.0722 * b[i]);
+            m.push(r[i].min(gr[i]).min(b[i]));
+        }
+        (g, m)
     };
-    let gray = plane_to_grayscale_f64(
-        &p0.pixels,
-        p0.width as usize,
-        p0.height as usize,
-        p0.samples_per_pixel,
-    );
-    let median = percentile_f64(&gray, 50.0).unwrap_or(0.0);
-    median >= 0.45 * ceiling
+
+    if gray.is_empty() {
+        return false;
+    }
+    let ceiling = infer_plane_ceiling(p0, &gray);
+    if !ceiling.is_finite() || ceiling <= 0.0 {
+        return false;
+    }
+    let p01 = percentile_f64(&gray, 1.0).unwrap_or(0.0);
+    let p50 = percentile_f64(&gray, 50.0).unwrap_or(0.0);
+    let p85 = percentile_f64(&gray, 85.0).unwrap_or(0.0);
+    let min_rgb_p85 = percentile_f64(&min_rgb, 85.0).unwrap_or(0.0);
+
+    // Require BOTH a bright neutral/achromatic transmitted-light background (p50 & p85 high,
+    // and all 3 RGB channels high in bright background) AND genuine darker stained structures
+    // (rejecting dark-background fluorescence and flat/clipped all-white saturation frames).
+    let has_bright_neutral_bg =
+        p50 >= 0.48 * ceiling && p85 >= 0.65 * ceiling && min_rgb_p85 >= 0.50 * ceiling;
+    let has_dark_structures = p01 <= 0.80 * ceiling && (p85 - p01) >= 0.10 * ceiling;
+    has_bright_neutral_bg && has_dark_structures
+}
+
+fn invert_plane_for_dark_on_light(plane: &[f64], ceiling: f64) -> Vec<f64> {
+    let max_val = plane
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(0.0_f64, f64::max)
+        .max(ceiling);
+    plane
+        .iter()
+        .map(|&v| {
+            if v.is_finite() {
+                (max_val - v).max(0.0)
+            } else {
+                0.0
+            }
+        })
+        .collect()
 }
 
 fn infer_histology_preset(img: &DecodedImage) -> StainPreset {
@@ -539,7 +752,61 @@ fn infer_histology_preset(img: &DecodedImage) -> StainPreset {
     }
 }
 
-fn check_wsi_downsample_guard(img: &DecodedImage, mode: QuantMode) -> Result<(), CliError> {
+pub(crate) fn check_wsi_downsample_guard(
+    img: &DecodedImage,
+    context_label: &str,
+) -> Result<(), CliError> {
+    for (prefix, label) in [("svs", "SVS"), ("ndpi", "NDPI"), ("mrxs", "MRXS")] {
+        let is_downsampled = img
+            .metadata
+            .get(&format!("{prefix}.downsampled_fallback"))
+            .is_some_and(|v| v == "true");
+        let downsample_factor = img
+            .metadata
+            .get(&format!("{prefix}.downsample_factor"))
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(1.0);
+        if is_downsampled && downsample_factor > 2.0 {
+            let eff_um = img
+                .metadata
+                .get(&format!("{prefix}.effective_um_per_px"))
+                .cloned()
+                .or_else(|| calibrated_um_per_px_from(&img.calibration).map(|u| format!("{u:.6}")))
+                .unwrap_or_else(|| "unknown".to_string());
+            return Err(CliError::UsageOrSchema(format!(
+                "WSI_DOWNSAMPLE_REFUSED: {label} slide decoded at {downsample_factor:.1}x downsampled pyramid level (effective_um_per_px={eff_um}). Running {context_label} on a heavily downsampled WSI overview causes invalid nuclear/IHC counts (e.g. 0% Ki-67). Quantify full-resolution tiles via read_pyramid_tile_path on Level 0."
+            )));
+        }
+    }
+    if matches!(
+        img.format,
+        DetectedFormat::AperioSvs | DetectedFormat::HamamatsuNdpi | DetectedFormat::MiraxMrxs
+    ) {
+        if let Some(level0) = img.pyramid_levels.first() {
+            let ds_x = (level0.width as f64) / (img.size_x.max(1) as f64);
+            let ds_y = (level0.height as f64) / (img.size_y.max(1) as f64);
+            let ds = ds_x.max(ds_y);
+            if ds > 2.0 {
+                let label = match img.format {
+                    DetectedFormat::AperioSvs => "SVS",
+                    DetectedFormat::HamamatsuNdpi => "NDPI",
+                    DetectedFormat::MiraxMrxs => "MRXS",
+                    _ => "WSI",
+                };
+                return Err(CliError::UsageOrSchema(format!(
+                    "WSI_DOWNSAMPLE_REFUSED: {label} slide decoded at {ds:.1}x downsampled pyramid level (Level 0 is {}x{}, decoded {}x{}). Running {context_label} on a heavily downsampled WSI overview is refused; quantify full-resolution tiles via read_pyramid_tile_path on Level 0.",
+                    level0.width, level0.height, img.size_x, img.size_y
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_quantify_wsi_downsample_guard(
+    img: &DecodedImage,
+    mode: QuantMode,
+) -> Result<(), CliError> {
     if !matches!(
         mode,
         QuantMode::Histology
@@ -551,27 +818,7 @@ fn check_wsi_downsample_guard(img: &DecodedImage, mode: QuantMode) -> Result<(),
     ) {
         return Ok(());
     }
-    let is_downsampled = img
-        .metadata
-        .get("svs.downsampled_fallback")
-        .is_some_and(|v| v == "true");
-    let downsample_factor = img
-        .metadata
-        .get("svs.downsample_factor")
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(1.0);
-    if is_downsampled && downsample_factor > 2.0 {
-        let eff_um = img
-            .metadata
-            .get("svs.effective_um_per_px")
-            .cloned()
-            .unwrap_or_else(|| "unknown".to_string());
-        return Err(CliError::UsageOrSchema(format!(
-            "WSI_DOWNSAMPLE_REFUSED: SVS slide decoded at {downsample_factor:.1}x downsampled pyramid level (effective_um_per_px={eff_um}). Running {:?} on a heavily downsampled WSI overview causes invalid nuclear/IHC counts (e.g. 0% Ki-67). Quantify full-resolution tiles via read_pyramid_tile_path on Level 0.",
-            mode
-        )));
-    }
-    Ok(())
+    check_wsi_downsample_guard(img, &format!("{mode:?}"))
 }
 
 pub(crate) fn calibrated_um_per_px_from(cal: &pixelogy_codecs::PhysicalCalibration) -> Option<f64> {
@@ -603,12 +850,19 @@ pub(crate) fn nullify_uncalibrated_physical_fields(val: &mut serde_json::Value) 
         serde_json::Value::Object(map) => {
             for (k, v) in map.iter_mut() {
                 if k != "um_per_px"
-                    && (k.ends_with("_um")
+                    && (k == "nm_per_px"
+                        || k == "pixel_size_nm"
+                        || k.ends_with("_nm")
+                        || k.ends_with("_nm2")
+                        || k.ends_with("_nm3")
+                        || k.ends_with("_um")
                         || k.ends_with("_um2")
                         || k.ends_with("_um3")
                         || k.ends_with("_mm")
                         || k.ends_with("_mm2")
                         || k.ends_with("_mm3")
+                        || k.ends_with("_per_mm2")
+                        || k.ends_with("_per_um2")
                         || k.ends_with("_um_per_h")
                         || k.ends_with("_um2_per_h")
                         || k.ends_with("_um_per_hr")
@@ -640,13 +894,29 @@ pub fn run_quantification_with_options(
     mode: QuantMode,
     options: &QuantifyOptions,
 ) -> Result<QuantifyOutput, CliError> {
+    let (out, _) = run_quantification_and_optional_audit(input, mode, options, false)?;
+    Ok(out)
+}
+
+/// Run deterministic quantification and (optionally) the 11-rule Reviewer #2 Integrity Audit
+/// reusing the exact same decoded `DecodedImage`, `RawProvenance`, and `SaturationReport`
+/// (eliminating redundant disk I/O, image decoding, and SHA-256 hashing in cohort batch runs).
+pub fn run_quantification_and_optional_audit(
+    input: &str,
+    mode: QuantMode,
+    options: &QuantifyOptions,
+    run_audit: bool,
+) -> Result<(QuantifyOutput, Option<(AuditCommandOutput, i32)>), CliError> {
     let mut resolved_opts = options.clone();
+    if let Some(um) = resolved_opts.um_per_px {
+        validate_um_per_px(um)?;
+    }
     if let Some(recipe_path) = &options.recipe_path {
         let _ = apply_recipe_file(recipe_path, &mut resolved_opts)?;
     }
 
     let (img, companions, provenance, gt_opt) = load_input_image(input)?;
-    check_wsi_downsample_guard(&img, mode)?;
+    check_quantify_wsi_downsample_guard(&img, mode)?;
 
     let p0 = img
         .planes
@@ -659,17 +929,27 @@ pub fn run_quantification_with_options(
     // `auto_contrast_bounds` takes percentiles in [0.0, 100.0] (1st to 99th percentile).
     let plane0_auto_contrast = auto_contrast_bounds(&p0.pixels, 1.0, 99.0);
     let plane0_saturation = detect_plane_saturation(p0);
-    let calibrated_um_per_px = calibrated_um_per_px_from(&img.calibration);
-    let calibration_source = if calibrated_um_per_px.is_some() {
-        if img.calibration.source.trim().is_empty() {
-            "embedded_metadata".to_string()
-        } else {
-            img.calibration.source.clone()
-        }
-    } else {
-        "uncalibrated".to_string()
+    let (mut calibrated_um_per_px, mut calibration_source) = match resolved_opts.um_per_px {
+        Some(um) => (Some(um), "cli_override".to_string()),
+        None => match calibrated_um_per_px_from(&img.calibration) {
+            Some(um) => {
+                let src = if img.calibration.source.trim().is_empty() {
+                    "embedded_metadata".to_string()
+                } else {
+                    img.calibration.source.clone()
+                };
+                (Some(um), src)
+            }
+            None => (None, "uncalibrated".to_string()),
+        },
     };
     let mut mask_artifacts: Option<MaskOverlayArtifacts> = None;
+    let mut warnings: Vec<String> = Vec::new();
+    let ruo_notice = if mode == QuantMode::Histology {
+        Some(PATHOLOGY_RUO_NOTICE.to_string())
+    } else {
+        None
+    };
 
     let metrics = match mode {
         QuantMode::Blot => {
@@ -777,7 +1057,48 @@ pub fn run_quantification_with_options(
             serde_json::to_value(coloc)?
         }
         QuantMode::Segment => {
-            let gray = plane_to_grayscale_f64(&p0.pixels, w, h, p0.samples_per_pixel);
+            let is_brightfield = infer_is_brightfield(&img, p0);
+            let mut polarity_inverted = false;
+            let raw_gray = plane_to_grayscale_f64(&p0.pixels, w, h, p0.samples_per_pixel);
+            let gray = match resolved_opts.polarity {
+                Some(SegmentPolarity::LightOnDark) => raw_gray,
+                Some(SegmentPolarity::DarkOnLight) => {
+                    polarity_inverted = true;
+                    if is_brightfield {
+                        warnings.push(
+                            "BRIGHTFIELD_LUMINANCE_INVERTED: Running 2D segment with inverted luminance (--polarity dark-on-light) on brightfield RGB image. For Beer-Lambert H&E/H-DAB stain separation, prefer `--mode histology --stain <he|hdab>`."
+                                .to_string(),
+                        );
+                    }
+                    let ceiling = infer_plane_ceiling(p0, &raw_gray);
+                    invert_plane_for_dark_on_light(&raw_gray, ceiling)
+                }
+                None | Some(SegmentPolarity::Auto) => {
+                    if is_brightfield {
+                        if !resolved_opts.allow_brightfield_segment {
+                            return Err(CliError::UsageOrSchema(
+                                "BRIGHTFIELD_SEGMENT_REFUSED: Detected brightfield/histology RGB image (bright background with dark structures). `quantify --mode segment` assumes bright fluorescence nuclei on a dark background and would mis-segment white slide glass. Use `--mode histology --stain <he|hdab>` for Beer-Lambert brightfield analysis, or pass `--allow-brightfield-segment` / `--polarity dark-on-light` to explicitly invert luminance."
+                                    .to_string(),
+                            ));
+                        }
+                        polarity_inverted = true;
+                        warnings.push(
+                            "BRIGHTFIELD_LUMINANCE_INVERTED: Brightfield RGB image detected and `--allow-brightfield-segment` was supplied; luminance was inverted so dark nuclei are segmented instead of white glass. For Beer-Lambert H&E/H-DAB stain deconvolution, prefer `--mode histology --stain <he|hdab>`."
+                                .to_string(),
+                        );
+                        let ceiling = infer_plane_ceiling(p0, &raw_gray);
+                        invert_plane_for_dark_on_light(&raw_gray, ceiling)
+                    } else {
+                        raw_gray
+                    }
+                }
+            };
+            if img.size_z > 1 {
+                warnings.push(format!(
+                    "2D_SLICE_ONLY_ON_3D_STACK: Input is a 3D Z-stack (size_z={}); `quantify --mode segment` segments 2D plane z=0 only. Use `pixelogy-hpc v2 objects3d <input>` for true 3D volumetric segmentation.",
+                    img.size_z
+                ));
+            }
             let mut seg_params = NucleiWatershedParams::default();
             if let Some(min_a) = resolved_opts.min_nucleus_area_px {
                 seg_params.min_area_px = min_a;
@@ -815,9 +1136,15 @@ pub fn run_quantification_with_options(
                     "mm2": null,
                 }),
             };
-            serde_json::json!({
+            let mut m = serde_json::json!({
                 "width": w,
                 "height": h,
+                "size_z": img.size_z,
+                "is_3d_stack": img.size_z > 1,
+                "segmented_z_slice": 0,
+                "brightfield_detected": is_brightfield,
+                "polarity": if polarity_inverted { "dark_on_light" } else { "light_on_dark" },
+                "polarity_inverted": polarity_inverted,
                 "calibrated": calibrated_um_per_px.is_some(),
                 "units": ring_unit,
                 "um_per_px": calibrated_um_per_px,
@@ -828,25 +1155,120 @@ pub fn run_quantification_with_options(
                 "cytoplasm_ring_pixels": ring_nonzero,
                 "nuclei_mask_sha256": hash_bytes_sha256(&label_bytes),
                 "physical_metrics": physical_metrics,
-            })
+            });
+            if !warnings.is_empty() {
+                if let Some(obj) = m.as_object_mut() {
+                    obj.insert("warning".to_string(), serde_json::json!(warnings[0]));
+                    obj.insert("warnings".to_string(), serde_json::json!(warnings));
+                }
+            }
+            m
         }
         QuantMode::Spatial => {
             let mid_z = img.size_z / 2;
             let unpacked = extract_channel_planes_at(&img, mid_z, 0);
-            let channels_vec = if unpacked.is_empty() {
-                extract_channel_planes_at(&img, 0, 0)
+            let (used_z, channels_vec) = if unpacked.is_empty() {
+                (0usize, extract_channel_planes_at(&img, 0, 0))
             } else {
-                unpacked
+                (mid_z, unpacked)
             };
-            let (sw, sh, ref seg_plane) = if let Some((_, cw, ch, data)) = channels_vec.first() {
-                (*cw, *ch, data.clone())
-            } else {
-                (
-                    w,
-                    h,
-                    plane_to_grayscale_f64(&p0.pixels, w, h, p0.samples_per_pixel),
-                )
+            let overlay_plane = img
+                .planes
+                .iter()
+                .find(|p| p.z == used_z && p.t == 0 && p.c == 0)
+                .or_else(|| img.planes.iter().find(|p| p.z == used_z && p.t == 0))
+                .unwrap_or(p0);
+            let is_brightfield = infer_is_brightfield(&img, overlay_plane);
+            let mut polarity_inverted = false;
+
+            let (sw, sh, seg_plane) = {
+                let (base_w, base_h, base_seg) = match resolved_opts.polarity {
+                    Some(SegmentPolarity::DarkOnLight) => {
+                        let ow = overlay_plane.width as usize;
+                        let oh = overlay_plane.height as usize;
+                        let raw_g = plane_to_grayscale_f64(
+                            &overlay_plane.pixels,
+                            ow,
+                            oh,
+                            overlay_plane.samples_per_pixel,
+                        );
+                        polarity_inverted = true;
+                        if is_brightfield {
+                            warnings.push(
+                                "BRIGHTFIELD_LUMINANCE_INVERTED: Running spatial segmentation with inverted luminance (--polarity dark-on-light) on brightfield RGB image. For Beer-Lambert H&E/H-DAB stain separation, prefer `--mode histology --stain <he|hdab>`."
+                                    .to_string(),
+                            );
+                        }
+                        let ceiling = infer_plane_ceiling(overlay_plane, &raw_g);
+                        (ow, oh, invert_plane_for_dark_on_light(&raw_g, ceiling))
+                    }
+                    Some(SegmentPolarity::LightOnDark) => {
+                        if let Some((_, cw, ch, data)) = channels_vec.first() {
+                            (*cw, *ch, data.clone())
+                        } else {
+                            let ow = overlay_plane.width as usize;
+                            let oh = overlay_plane.height as usize;
+                            (
+                                ow,
+                                oh,
+                                plane_to_grayscale_f64(
+                                    &overlay_plane.pixels,
+                                    ow,
+                                    oh,
+                                    overlay_plane.samples_per_pixel,
+                                ),
+                            )
+                        }
+                    }
+                    None | Some(SegmentPolarity::Auto) => {
+                        if is_brightfield {
+                            if !resolved_opts.allow_brightfield_segment {
+                                return Err(CliError::UsageOrSchema(
+                                    "BRIGHTFIELD_SEGMENT_REFUSED: Detected brightfield/histology RGB image (bright background with dark structures). `quantify --mode spatial` assumes bright fluorescence nuclei on a dark background and would mis-segment white slide glass. Use `--mode histology --stain <he|hdab>` for Beer-Lambert brightfield analysis, or pass `--allow-brightfield-segment` / `--polarity dark-on-light` to explicitly invert luminance."
+                                        .to_string(),
+                                ));
+                            }
+                            let ow = overlay_plane.width as usize;
+                            let oh = overlay_plane.height as usize;
+                            let raw_g = plane_to_grayscale_f64(
+                                &overlay_plane.pixels,
+                                ow,
+                                oh,
+                                overlay_plane.samples_per_pixel,
+                            );
+                            polarity_inverted = true;
+                            warnings.push(
+                                "BRIGHTFIELD_LUMINANCE_INVERTED: Brightfield RGB image detected and `--allow-brightfield-segment` was supplied; luminance was inverted so dark nuclei are segmented instead of white glass. For Beer-Lambert H&E/H-DAB stain deconvolution, prefer `--mode histology --stain <he|hdab>`."
+                                    .to_string(),
+                            );
+                            let ceiling = infer_plane_ceiling(overlay_plane, &raw_g);
+                            (ow, oh, invert_plane_for_dark_on_light(&raw_g, ceiling))
+                        } else if let Some((_, cw, ch, data)) = channels_vec.first() {
+                            (*cw, *ch, data.clone())
+                        } else {
+                            let ow = overlay_plane.width as usize;
+                            let oh = overlay_plane.height as usize;
+                            (
+                                ow,
+                                oh,
+                                plane_to_grayscale_f64(
+                                    &overlay_plane.pixels,
+                                    ow,
+                                    oh,
+                                    overlay_plane.samples_per_pixel,
+                                ),
+                            )
+                        }
+                    }
+                };
+                (base_w, base_h, base_seg)
             };
+            if img.size_z > 1 {
+                warnings.push(format!(
+                    "2D_SLICE_ONLY_ON_3D_STACK: Input is a 3D Z-stack (size_z={}); `quantify --mode spatial` analyzes 2D plane z={used_z} only.",
+                    img.size_z
+                ));
+            }
             let mut seg_params = NucleiWatershedParams::default();
             if let Some(min_a) = resolved_opts.min_nucleus_area_px {
                 seg_params.min_area_px = min_a;
@@ -854,11 +1276,12 @@ pub fn run_quantification_with_options(
             if let Some(h_max) = resolved_opts.nuclei_h_maxima_h {
                 seg_params.h_maxima_h = h_max;
             }
-            let (nuc_labels, nuc_count) = segment_nuclei_watershed(seg_plane, sw, sh, &seg_params)?;
+            let (nuc_labels, nuc_count) =
+                segment_nuclei_watershed(&seg_plane, sw, sh, &seg_params)?;
             if let Some(prefix) = &resolved_opts.mask_output_prefix {
                 mask_artifacts = Some(write_mask_and_overlay(
                     prefix,
-                    p0,
+                    overlay_plane,
                     &nuc_labels,
                     None,
                     sw,
@@ -920,7 +1343,15 @@ pub fn run_quantification_with_options(
                     "mm2": null,
                 }),
             };
-            serde_json::json!({
+            let mut m = serde_json::json!({
+                "width": sw,
+                "height": sh,
+                "size_z": img.size_z,
+                "is_3d_stack": img.size_z > 1,
+                "segmented_z_slice": used_z,
+                "brightfield_detected": is_brightfield,
+                "polarity": if polarity_inverted { "dark_on_light" } else { "light_on_dark" },
+                "polarity_inverted": polarity_inverted,
                 "calibrated": calibrated_um_per_px.is_some(),
                 "units": spatial_unit,
                 "um_per_px": calibrated_um_per_px,
@@ -930,7 +1361,14 @@ pub fn run_quantification_with_options(
                 "cell_records": cells.len(),
                 "ripley_k_l": ripley,
                 "physical_metrics": physical_metrics,
-            })
+            });
+            if !warnings.is_empty() {
+                if let Some(obj) = m.as_object_mut() {
+                    obj.insert("warning".to_string(), serde_json::json!(warnings[0]));
+                    obj.insert("warnings".to_string(), serde_json::json!(warnings));
+                }
+            }
+            m
         }
         QuantMode::Histology => {
             let mut params = HistologyParams {
@@ -984,7 +1422,18 @@ pub fn run_quantification_with_options(
                     res.report.height,
                 )?);
             }
-            serde_json::to_value(res.report)?
+            let mut val = serde_json::to_value(res.report)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "calibration_source".to_string(),
+                    serde_json::Value::String(calibration_source.clone()),
+                );
+                obj.insert(
+                    "ruo_notice".to_string(),
+                    serde_json::Value::String(PATHOLOGY_RUO_NOTICE.to_string()),
+                );
+            }
+            val
         }
         QuantMode::Colony => {
             // In `assays_colony_wound_v1`, `img` is the 13T scratch-wound stack and
@@ -1024,8 +1473,23 @@ pub fn run_quantification_with_options(
                 // Full-frame single-dish fallback (no hardcoded circle crop or fabricated seeded_cells)
                 Vec::new()
             };
-            let calibrated_mm =
-                calibrated_um_per_px_from(&target_img.calibration).map(|um| um / 1000.0);
+            let colony_um = resolved_opts
+                .um_per_px
+                .or_else(|| calibrated_um_per_px_from(&target_img.calibration));
+            let colony_src = if resolved_opts.um_per_px.is_some() {
+                "cli_override".to_string()
+            } else if colony_um.is_some() {
+                if target_img.calibration.source.trim().is_empty() {
+                    "embedded_metadata".to_string()
+                } else {
+                    target_img.calibration.source.clone()
+                }
+            } else {
+                "uncalibrated".to_string()
+            };
+            calibrated_um_per_px = colony_um;
+            calibration_source = colony_src.clone();
+            let calibrated_mm = colony_um.map(|um| um / 1000.0);
             let (colony_scale_mm, colony_units) = match calibrated_mm {
                 Some(mm) => (mm, "mm"),
                 None => (1.0, "px"),
@@ -1049,6 +1513,16 @@ pub fn run_quantification_with_options(
                 obj.insert(
                     "units".to_string(),
                     serde_json::Value::String(colony_units.to_string()),
+                );
+                obj.insert(
+                    "um_per_px".to_string(),
+                    colony_um
+                        .map(serde_json::Value::from)
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                obj.insert(
+                    "calibration_source".to_string(),
+                    serde_json::Value::String(colony_src),
                 );
                 if calibrated_mm.is_none() {
                     obj.insert(
@@ -1160,7 +1634,22 @@ pub fn run_quantification_with_options(
                 .map(|pl| plane_to_grayscale_f64(&pl.pixels, fw, fh, pl.samples_per_pixel))
                 .collect();
             let slices: Vec<&[f64]> = frames.iter().map(Vec::as_slice).collect();
-            let wound_um_per_px = calibrated_um_per_px_from(&target_img.calibration);
+            let wound_um_per_px = resolved_opts
+                .um_per_px
+                .or_else(|| calibrated_um_per_px_from(&target_img.calibration));
+            let wound_src = if resolved_opts.um_per_px.is_some() {
+                "cli_override".to_string()
+            } else if wound_um_per_px.is_some() {
+                if target_img.calibration.source.trim().is_empty() {
+                    "embedded_metadata".to_string()
+                } else {
+                    target_img.calibration.source.clone()
+                }
+            } else {
+                "uncalibrated".to_string()
+            };
+            calibrated_um_per_px = wound_um_per_px;
+            calibration_source = wound_src.clone();
             let (wound_scale, wound_units) = match wound_um_per_px {
                 Some(um) => (um, "um"),
                 None => (1.0, "px"),
@@ -1169,7 +1658,20 @@ pub fn run_quantification_with_options(
                 pixel_size_um: wound_scale,
                 ..ScratchWoundParams::default()
             };
-            let report = quantify_scratch_wound_series(&slices, fw, fh, &wound_params)?;
+            let report = if let Some(prefix) = &resolved_opts.mask_output_prefix {
+                let (rep, masks) =
+                    quantify_scratch_wound_series_with_masks(&slices, fw, fh, &wound_params)?;
+                mask_artifacts = Some(write_wound_series_masks(
+                    prefix,
+                    &series_planes,
+                    &masks,
+                    fw,
+                    fh,
+                )?);
+                rep
+            } else {
+                quantify_scratch_wound_series(&slices, fw, fh, &wound_params)?
+            };
             let mut val = serde_json::to_value(report)?;
             if wound_um_per_px.is_none() {
                 nullify_uncalibrated_physical_fields(&mut val);
@@ -1189,6 +1691,10 @@ pub fn run_quantification_with_options(
                         .map(serde_json::Value::from)
                         .unwrap_or(serde_json::Value::Null),
                 );
+                obj.insert(
+                    "calibration_source".to_string(),
+                    serde_json::Value::String(wound_src),
+                );
                 if wound_um_per_px.is_none() {
                     obj.insert(
                         "physical_metrics".to_string(),
@@ -1205,7 +1711,19 @@ pub fn run_quantification_with_options(
         }
     };
 
-    Ok(QuantifyOutput {
+    let audit_result = if run_audit {
+        Some(run_audit_on_decoded_image(
+            input,
+            &img,
+            &provenance,
+            Some(&plane0_saturation),
+            false,
+        )?)
+    } else {
+        None
+    };
+
+    let quant_output = QuantifyOutput {
         input: input.to_string(),
         mode,
         um_per_px: calibrated_um_per_px,
@@ -1215,125 +1733,133 @@ pub fn run_quantification_with_options(
         plane0_histogram,
         plane0_auto_contrast,
         plane0_saturation,
+        ruo_notice,
+        warnings,
         metrics,
         mask_artifacts,
-    })
+    };
+
+    Ok((quant_output, audit_result))
 }
 
-/// Run the full 11-rule Reviewer #2 Integrity Auditor on either an `IntegrityAuditInput` JSON file
-/// or an image/fixture path (exiting with code `4` on `ERROR` unless `--allow-flagged` is set).
-pub fn run_audit_command(
+/// Run the full 11-rule Reviewer #2 Integrity Auditor directly on an already-decoded image,
+/// reusing its provenance hash and optional precomputed saturation report (zero double disk read
+/// or double SHA-256 hashing).
+pub fn run_audit_on_decoded_image(
     input: &str,
+    img: &DecodedImage,
+    provenance: &RawProvenance,
+    precomputed_saturation: Option<&SaturationReport>,
     allow_flagged: bool,
 ) -> Result<(AuditCommandOutput, i32), CliError> {
-    let audit_input = if Path::new(input).is_file() && input.to_ascii_lowercase().ends_with(".json")
-    {
-        let raw = std::fs::read_to_string(input)?;
-        serde_json::from_str::<IntegrityAuditInput>(&raw)?
-    } else {
-        let (img, _companions, provenance, _gt) = load_input_image(input)?;
-        let p0 = img
-            .planes
-            .first()
-            .ok_or_else(|| CliError::FormatOrIo("Image has zero planes".to_string()))?;
-        let w = p0.width as usize;
-        let h = p0.height as usize;
-        let sat = detect_plane_saturation(p0);
-        let is_brightfield = infer_is_brightfield(&img, p0);
-        let patch_u16 = match &p0.pixels {
-            PixelBuffer::U16(v) if p0.samples_per_pixel == 1 => Some(v.clone()),
-            _ => None,
-        };
-        let patch_f64 = if patch_u16.is_none() {
-            Some(plane_to_grayscale_f64(
-                &p0.pixels,
-                w,
-                h,
-                p0.samples_per_pixel,
-            ))
-        } else {
-            None
-        };
-
-        let modality = if is_brightfield {
-            PanelModality::BrightfieldHistology
-        } else if img.name.to_ascii_lowercase().contains("blot") {
-            PanelModality::WesternBlot
-        } else if img.name.to_ascii_lowercase().contains("gel") {
-            PanelModality::DnaGel
-        } else {
-            PanelModality::FluorescenceMicroscopy
-        };
-
-        let panel = AuditPanel {
-            panel_id: "panel_0".to_string(),
-            label: "a".to_string(),
-            modality,
-            is_brightfield,
-            source_asset_id: Some(provenance.sha256.clone()),
-            raw_sha256_verified: true,
-            comparison_group_id: None,
-            inset_parent_id: None,
-            source_crop: None,
-            channels: img
-                .channels
-                .iter()
-                .map(|c| AuditChannelDisplay {
-                    channel_index: c.index,
-                    channel_name: c.name.clone(),
-                    display_min: c.display_min.unwrap_or(0.0),
-                    display_max: c.display_max.unwrap_or(65535.0),
-                    gamma: 1.0,
-                    invert: false,
-                    lut_name: "Grays".to_string(),
-                    color_hex: c.color_hex.clone(),
-                    bg_median: None,
-                    bg_mad: None,
-                })
-                .collect(),
-            quant: AuditQuantInfo {
-                is_quantitative: true,
-                background_method: Some("sliding_paraboloid".to_string()),
-                background_radius_px: Some(50.0),
-                threshold_method: None,
-                zero_clamped_negatives: false,
-                saturated_pixel_count: Some(sat.saturated_pixel_count),
-                declared_bit_depth: Some(p0.effective_bit_depth),
-            },
-            blot: None,
-            scale_bar: calibrated_um_per_px_from(&img.calibration).map(|sx| AuditScaleBar {
-                present: true,
-                unit: "\u{00b5}m".to_string(),
-                physical_size_x: Some(sx),
-                physical_size_y: img
-                    .calibration
-                    .size_y
-                    .filter(|&v| v.is_finite() && v > 0.0)
-                    .map(|sy| {
-                        let ratio = img
-                            .calibration
-                            .size_x
-                            .filter(|&x| x.is_finite() && x > 0.0)
-                            .map_or(1.0, |x| sx / x);
-                        sy * ratio
-                    })
-                    .or(Some(sx)),
-                length_value: Some(10.0),
-            }),
-            gamma_disclosed_in_legend: false,
-            patch_width: Some(w),
-            patch_height: Some(h),
-            patch_pixels: patch_f64,
-            patch_u16_pixels: patch_u16,
-        };
-
-        IntegrityAuditInput {
-            journal_profile: JournalProfile::NaturePortfolio,
-            strict_cvd: false,
-            is_brightfield,
-            panels: vec![panel],
-            technical_spec: None,
+    let p0 = img
+        .planes
+        .first()
+        .ok_or_else(|| CliError::FormatOrIo("Image has zero planes".to_string()))?;
+    let w = p0.width as usize;
+    let h = p0.height as usize;
+    let computed_sat;
+    let sat = match precomputed_saturation {
+        Some(s) => s,
+        None => {
+            computed_sat = detect_plane_saturation(p0);
+            &computed_sat
         }
+    };
+    let is_brightfield = infer_is_brightfield(img, p0);
+    let patch_u16 = match &p0.pixels {
+        PixelBuffer::U16(v) if p0.samples_per_pixel == 1 => Some(v.clone()),
+        _ => None,
+    };
+    let patch_f64 = if patch_u16.is_none() {
+        Some(plane_to_grayscale_f64(
+            &p0.pixels,
+            w,
+            h,
+            p0.samples_per_pixel,
+        ))
+    } else {
+        None
+    };
+
+    let modality = if is_brightfield {
+        PanelModality::BrightfieldHistology
+    } else if img.name.to_ascii_lowercase().contains("blot") {
+        PanelModality::WesternBlot
+    } else if img.name.to_ascii_lowercase().contains("gel") {
+        PanelModality::DnaGel
+    } else {
+        PanelModality::FluorescenceMicroscopy
+    };
+
+    let panel = AuditPanel {
+        panel_id: "panel_0".to_string(),
+        label: "a".to_string(),
+        modality,
+        is_brightfield,
+        source_asset_id: Some(provenance.sha256.clone()),
+        raw_sha256_verified: true,
+        comparison_group_id: None,
+        inset_parent_id: None,
+        source_crop: None,
+        channels: img
+            .channels
+            .iter()
+            .map(|c| AuditChannelDisplay {
+                channel_index: c.index,
+                channel_name: c.name.clone(),
+                display_min: c.display_min.unwrap_or(0.0),
+                display_max: c.display_max.unwrap_or(65535.0),
+                gamma: 1.0,
+                invert: false,
+                lut_name: "Grays".to_string(),
+                color_hex: c.color_hex.clone(),
+                bg_median: None,
+                bg_mad: None,
+            })
+            .collect(),
+        quant: AuditQuantInfo {
+            is_quantitative: true,
+            background_method: Some("sliding_paraboloid".to_string()),
+            background_radius_px: Some(50.0),
+            threshold_method: None,
+            zero_clamped_negatives: false,
+            saturated_pixel_count: Some(sat.saturated_pixel_count),
+            declared_bit_depth: Some(p0.effective_bit_depth),
+        },
+        blot: None,
+        scale_bar: calibrated_um_per_px_from(&img.calibration).map(|sx| AuditScaleBar {
+            present: true,
+            unit: "\u{00b5}m".to_string(),
+            physical_size_x: Some(sx),
+            physical_size_y: img
+                .calibration
+                .size_y
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .map(|sy| {
+                    let ratio = img
+                        .calibration
+                        .size_x
+                        .filter(|&x| x.is_finite() && x > 0.0)
+                        .map_or(1.0, |x| sx / x);
+                    sy * ratio
+                })
+                .or(Some(sx)),
+            length_value: Some(10.0),
+        }),
+        gamma_disclosed_in_legend: false,
+        patch_width: Some(w),
+        patch_height: Some(h),
+        patch_pixels: patch_f64,
+        patch_u16_pixels: patch_u16,
+    };
+
+    let audit_input = IntegrityAuditInput {
+        journal_profile: JournalProfile::NaturePortfolio,
+        strict_cvd: false,
+        is_brightfield,
+        panels: vec![panel],
+        technical_spec: None,
     };
 
     let report = run_integrity_audit(&audit_input);
@@ -1350,6 +1876,34 @@ pub fn run_audit_command(
         report,
     };
     Ok((out, exit_code))
+}
+
+/// Run the full 11-rule Reviewer #2 Integrity Auditor on either an `IntegrityAuditInput` JSON file
+/// or an image/fixture path (exiting with code `4` on `ERROR` unless `--allow-flagged` is set).
+pub fn run_audit_command(
+    input: &str,
+    allow_flagged: bool,
+) -> Result<(AuditCommandOutput, i32), CliError> {
+    if Path::new(input).is_file() && input.to_ascii_lowercase().ends_with(".json") {
+        let raw = std::fs::read_to_string(input)?;
+        let audit_input = serde_json::from_str::<IntegrityAuditInput>(&raw)?;
+        let report = run_integrity_audit(&audit_input);
+        let exit_code = if report.error_count > 0 && !allow_flagged {
+            EXIT_INTEGRITY_BLOCKER
+        } else {
+            EXIT_OK
+        };
+        let out = AuditCommandOutput {
+            input: input.to_string(),
+            allow_flagged,
+            exit_code,
+            report,
+        };
+        Ok((out, exit_code))
+    } else {
+        let (img, _companions, provenance, _gt) = load_input_image(input)?;
+        run_audit_on_decoded_image(input, &img, &provenance, None, allow_flagged)
+    }
 }
 
 #[cfg(test)]

@@ -97,14 +97,26 @@ pub fn detect_blot_polarity(
 
     let image_median = median_f64(&finite_all).unwrap_or(0.0);
     let border_median = median_f64(&border_vals).unwrap_or(image_median);
+    let p001 = percentile_f64(&finite_all, 0.1).unwrap_or(min_v);
     let p01 = percentile_f64(&finite_all, 1.0).unwrap_or(min_v);
     let p99 = percentile_f64(&finite_all, 99.0).unwrap_or(max_v);
+    let p999 = percentile_f64(&finite_all, 99.9).unwrap_or(max_v);
     let mid_range = 0.5 * (min_v + max_v);
-    let tail_low = (image_median - p01).max(0.0);
-    let tail_high = (p99 - image_median).max(0.0);
+    let mid_robust = 0.5 * (p001 + p999);
+    let tail_low = (image_median - p001).max(0.0);
+    let tail_high = (p999 - image_median).max(0.0);
+    let border_low = (border_median - p001).max(0.0);
+    let border_high = (p999 - border_median).max(0.0);
 
-    let light_background = (border_median > mid_range && tail_low > 1.25 * tail_high)
-        || (image_median > mid_range && tail_low > 1.35 * tail_high);
+    // Supports standard blots, tight single-band strips (where the dark band occupies up to ~45%
+    // of the strip while borders stay on the bright membrane), and ultra-sparse (<1%) dark bands.
+    let light_background = (border_median > mid_range
+        && (tail_low > 1.25 * tail_high
+            || (border_low > 1.5 * border_high && image_median >= p001 + 0.40 * (p999 - p001))))
+        || (image_median > mid_robust && tail_low > 1.35 * tail_high)
+        || (border_median > mid_range
+            && image_median > mid_range
+            && (border_median - min_v) > 2.5 * (max_v - border_median).max(0.0));
 
     Ok(BlotPolarityReport {
         light_background,
@@ -156,21 +168,27 @@ fn box_smooth_3x3(image: &[f64], width: usize, height: usize) -> Vec<f64> {
     out
 }
 
-/// Exact 1D lower parabolic envelope in $O(N)$ (Felzenszwalb-Huttenlocher):
+/// Exact 1D lower parabolic envelope in $O(N)$ (Felzenszwalb-Huttenlocher) using caller-provided
+/// scratch buffers (`v.len() >= f.len()`, `z.len() >= f.len() + 1`):
 /// `out[q] = min_p (f[p] + c * (q - p)^2)` for `c > 0`.
-pub(crate) fn parabolic_envelope_1d_min(f: &[f64], c: f64, out: &mut [f64]) {
+pub(crate) fn parabolic_envelope_1d_min_with_scratch(
+    f: &[f64],
+    c: f64,
+    out: &mut [f64],
+    v: &mut [usize],
+    z: &mut [f64],
+) {
     let n = f.len();
     debug_assert_eq!(n, out.len());
     if n == 0 {
         return;
     }
-    if n == 1 || c <= 0.0 {
+    if n == 1 || !c.is_finite() || c <= 0.0 {
         out.copy_from_slice(f);
         return;
     }
+    debug_assert!(v.len() >= n && z.len() > n);
 
-    let mut v = vec![0usize; n];
-    let mut z = vec![0.0_f64; n + 1];
     let mut k: usize = 0;
     v[0] = 0;
     z[0] = f64::NEG_INFINITY;
@@ -178,10 +196,11 @@ pub(crate) fn parabolic_envelope_1d_min(f: &[f64], c: f64, out: &mut [f64]) {
 
     for q in 1..n {
         let qf = q as f64;
+        let fq_term = f[q] + c * qf * qf;
         loop {
             let r = v[k];
             let rf = r as f64;
-            let s = ((f[q] + c * qf * qf) - (f[r] + c * rf * rf)) / (2.0 * c * (qf - rf));
+            let s = (fq_term - (f[r] + c * rf * rf)) / (2.0 * c * (qf - rf));
             if s <= z[k] {
                 if k == 0 {
                     v[0] = q;
@@ -209,6 +228,23 @@ pub(crate) fn parabolic_envelope_1d_min(f: &[f64], c: f64, out: &mut [f64]) {
         let d = qf - (r as f64);
         *dst = f[r] + c * d * d;
     }
+}
+
+/// Exact 1D lower parabolic envelope in $O(N)$ (Felzenszwalb-Huttenlocher):
+/// `out[q] = min_p (f[p] + c * (q - p)^2)` for `c > 0`.
+pub(crate) fn parabolic_envelope_1d_min(f: &[f64], c: f64, out: &mut [f64]) {
+    let n = f.len();
+    debug_assert_eq!(n, out.len());
+    if n == 0 {
+        return;
+    }
+    if n == 1 || !c.is_finite() || c <= 0.0 {
+        out.copy_from_slice(f);
+        return;
+    }
+    let mut v = vec![0usize; n];
+    let mut z = vec![0.0_f64; n + 1];
+    parabolic_envelope_1d_min_with_scratch(f, c, out, &mut v, &mut z);
 }
 
 /// Exact 1D upper parabolic envelope: `out[q] = max_p (f[p] - c * (q - p)^2)`.
@@ -259,6 +295,29 @@ fn parabolic_opening_2d(data: &[f64], width: usize, height: usize, c: f64) -> Ve
         }
     }
     opened
+}
+
+/// Estimate background-anchored curvature reference span from the lower-65% background
+/// distribution so isolated bright/saturated bands never steepen the paraboloid or rolling ball
+/// by 50x-100x across neighboring weak bands. Falls back to `full_span` on noiseless flat inputs.
+fn robust_background_reference_span(oriented_pos: &[f64], full_span: f64) -> f64 {
+    if oriented_pos.is_empty() || full_span <= 0.0 {
+        return full_span.max(1e-12);
+    }
+    let p02 = percentile_f64(oriented_pos, 2.0).unwrap_or(0.0);
+    let p55 = percentile_f64(oriented_pos, 55.0).unwrap_or(0.0);
+    let bg_slice: Vec<f64> = oriented_pos
+        .iter()
+        .copied()
+        .filter(|&v| v <= p55 + 1e-12)
+        .collect();
+    let bg_mad = mad_sigma_f64(&bg_slice).unwrap_or(0.0);
+    let bg_span = (3.0 * (p55 - p02).max(0.0)).max(10.0 * bg_mad);
+    if bg_span > 1e-12 {
+        bg_span.min(full_span)
+    } else {
+        full_span
+    }
 }
 
 /// Fiji/ImageJ-parity Sliding Paraboloid background subtraction.
@@ -320,12 +379,17 @@ pub fn sliding_paraboloid_background(
             "sliding_paraboloid_background pixel dynamic range overflows finite f64".into(),
         ));
     }
-    let scale = 255.0 / span;
-    let mut norm = vec![0.0_f64; image.len()];
-    for (i, &v) in work_raw.iter().enumerate() {
-        let s = (v - min_v) * scale;
-        norm[i] = if light_background { 255.0 - s } else { s };
+    let mut oriented = Vec::with_capacity(work_raw.len());
+    for &v in &work_raw {
+        oriented.push(if light_background {
+            max_v - v
+        } else {
+            v - min_v
+        });
     }
+    let ref_span = robust_background_reference_span(&oriented, span);
+    let scale = 255.0 / ref_span;
+    let norm: Vec<f64> = oriented.iter().map(|&s| s * scale).collect();
 
     // Exact 2D parabolic opening with curvature c = 1 / (2 * R)
     let c = 0.5 / radius_px;
@@ -333,14 +397,14 @@ pub fn sliding_paraboloid_background(
 
     let mut background = vec![0.0_f64; image.len()];
     let mut corrected = vec![0.0_f64; image.len()];
-    let inv_scale = span / 255.0;
+    let inv_scale = ref_span / 255.0;
     for i in 0..image.len() {
-        let b_s = if light_background {
-            255.0 - bg_norm[i]
+        let b_pos = bg_norm[i] * inv_scale;
+        let b = if light_background {
+            max_v - b_pos
         } else {
-            bg_norm[i]
+            min_v + b_pos
         };
-        let b = min_v + b_s * inv_scale;
         background[i] = b;
         corrected[i] = if light_background {
             b - image[i]
@@ -408,12 +472,17 @@ pub fn rolling_ball_background(
             "rolling_ball_background pixel dynamic range overflows finite f64".into(),
         ));
     }
-    let scale = 255.0 / span;
-    let mut norm = vec![0.0_f64; image.len()];
-    for (i, &v) in work_raw.iter().enumerate() {
-        let s = (v - min_v) * scale;
-        norm[i] = if light_background { 255.0 - s } else { s };
+    let mut oriented = Vec::with_capacity(work_raw.len());
+    for &v in &work_raw {
+        oriented.push(if light_background {
+            max_v - v
+        } else {
+            v - min_v
+        });
     }
+    let ref_span = robust_background_reference_span(&oriented, span);
+    let scale = 255.0 / ref_span;
+    let norm: Vec<f64> = oriented.iter().map(|&s| s * scale).collect();
 
     // Exact ImageJ shrink factor & arcTrimPer schedule
     let (shrink, arc_trim_per): (usize, usize) = if radius_px <= 10.0 {
@@ -516,7 +585,7 @@ pub fn rolling_ball_background(
     // Bilinear upsampling back to (width, height)
     let mut background = vec![0.0_f64; image.len()];
     let mut corrected = vec![0.0_f64; image.len()];
-    let inv_scale = span / 255.0;
+    let inv_scale = ref_span / 255.0;
     for y in 0..height {
         let fy = if shrink == 1 {
             y as f64
@@ -545,12 +614,12 @@ pub fn rolling_ball_background(
             let bot = v01 * (1.0 - wx) + v11 * wx;
             let b_norm = top * (1.0 - wy) + bot * wy;
 
-            let b_s = if light_background {
-                255.0 - b_norm
+            let b_pos = b_norm * inv_scale;
+            let b = if light_background {
+                max_v - b_pos
             } else {
-                b_norm
+                min_v + b_pos
             };
-            let b = min_v + b_s * inv_scale;
             let idx = y * width + x;
             background[idx] = b;
             corrected[idx] = if light_background {
@@ -764,20 +833,20 @@ pub fn rolling_disk_1d_baseline(profile: &[f64], radius_px: f64) -> Vec<f64> {
     if !min_v.is_finite() || max_v <= min_v {
         return profile.to_vec();
     }
-    let scale = 255.0 / (max_v - min_v);
-    let norm: Vec<f64> = profile
+    let full_span = max_v - min_v;
+    let oriented: Vec<f64> = profile
         .iter()
-        .map(|&v| {
-            let safe = if v.is_finite() { v } else { min_v };
-            (safe - min_v) * scale
-        })
+        .map(|&v| (if v.is_finite() { v } else { min_v }) - min_v)
         .collect();
+    let ref_span = robust_background_reference_span(&oriented, full_span);
+    let scale = 255.0 / ref_span;
+    let norm: Vec<f64> = oriented.iter().map(|&s| s * scale).collect();
     let c = 0.5 / radius_px;
     let mut eroded = vec![0.0_f64; n];
     let mut opened = vec![0.0_f64; n];
     parabolic_envelope_1d_min(&norm, c, &mut eroded);
     parabolic_envelope_1d_max(&eroded, c, &mut opened);
-    let inv = (max_v - min_v) / 255.0;
+    let inv = ref_span / 255.0;
     opened.into_iter().map(|v| min_v + v * inv).collect()
 }
 
@@ -1438,11 +1507,11 @@ pub fn deconvolve_lane_peaks(
         || !params.delta_bic_threshold.is_finite()
         || params.min_sigma_px <= 0.0
         || params.min_sigma_px > params.max_sigma_px
-        || params.smooth_sigma_px < 0.0
+        || !(0.0..=128.0).contains(&params.smooth_sigma_px)
         || params.min_snr < 0.0
     {
         return Err(EngineError::InvalidInput(
-            "invalid PeakDeconvParams: sigma bounds, min_snr, smooth_sigma_px, and delta_bic_threshold must be finite with 0 < min_sigma_px <= max_sigma_px".into(),
+            "invalid PeakDeconvParams: sigma bounds, min_snr, smooth_sigma_px (0..=128), and delta_bic_threshold must be finite with 0 < min_sigma_px <= max_sigma_px".into(),
         ));
     }
     if profile.iter().any(|v| !v.is_finite()) {
@@ -1463,9 +1532,67 @@ pub fn deconvolve_lane_peaks(
         return Ok(Vec::new());
     }
 
-    // First-difference MAD noise scale estimator (robust to wide bands)
-    let diffs: Vec<f64> = profile.windows(2).map(|w| w[1] - w[0]).collect();
-    let mut noise_sigma = mad_sigma_f64(&diffs).unwrap_or(0.0) / SQRT_2;
+    // Difference MAD noise scale estimator: preserves exact lag-1 MAD on smooth noiseless profiles
+    // while upgrading to multi-lag & half-rectified estimation when oscillatory film grain is present.
+    let diffs1: Vec<f64> = profile.windows(2).map(|w| w[1] - w[0]).collect();
+    let mut noise_sigma = mad_sigma_f64(&diffs1).unwrap_or(0.0) / SQRT_2;
+
+    let slope_eps = 1e-12 * dyn_span.max(1.0);
+    let mut sign_flips = 0usize;
+    let mut prev_sign = 0i8;
+    for &d in &diffs1 {
+        let s = if d > slope_eps {
+            1i8
+        } else if d < -slope_eps {
+            -1i8
+        } else {
+            0i8
+        };
+        if s != 0 {
+            if prev_sign != 0 && s != prev_sign {
+                sign_flips += 1;
+            }
+            prev_sign = s;
+        }
+    }
+
+    if sign_flips >= 8 {
+        let p55 = percentile_f64(profile, 55.0).unwrap_or(max_val);
+        for &lag in &[3usize, 6usize] {
+            if n > lag + 2 {
+                // Restrict multi-lag differences to lower-55% background-like rows so dense
+                // multi-band MW/DNA ladder lanes do not poison the noise floor with inter-band
+                // peak slopes; divide by 0.635 to correct for lower-55% normal truncation.
+                let dk: Vec<f64> = profile
+                    .windows(lag + 1)
+                    .filter(|w| w[0] <= p55 && w[lag] <= p55)
+                    .map(|w| w[lag] - w[0])
+                    .collect();
+                if dk.len() >= 8 {
+                    let s_k = (mad_sigma_f64(&dk).unwrap_or(0.0) / SQRT_2) / 0.635;
+                    if s_k > noise_sigma {
+                        noise_sigma = s_k;
+                    }
+                }
+            }
+        }
+        let floor_eps = min_val + slope_eps;
+        let p05 = percentile_f64(profile, 5.0).unwrap_or(min_val);
+        let p35 = percentile_f64(profile, 35.0).unwrap_or(min_val);
+        if (noise_sigma < 1e-9 || (p35 - p05) <= slope_eps) && n > 10 {
+            let nz_diffs: Vec<f64> = profile
+                .windows(7)
+                .filter(|w| w[0] > floor_eps || w[6] > floor_eps)
+                .map(|w| w[6] - w[0])
+                .collect();
+            if nz_diffs.len() >= 8 {
+                let s_nz = mad_sigma_f64(&nz_diffs).unwrap_or(0.0);
+                if s_nz > noise_sigma {
+                    noise_sigma = s_nz;
+                }
+            }
+        }
+    }
     if noise_sigma < 1e-9 {
         // Noiseless synthetic profile fallback
         noise_sigma = (dyn_span * 1e-4).max(1e-6);
@@ -1540,8 +1667,60 @@ pub fn deconvolve_lane_peaks(
         let n_f = cl_len as f64;
         let mut best_bic = n_f * det_ln((best_rss / n_f).max(1e-18)) + 3.0 * det_ln(n_f);
 
+        // Detect flat-top clipped / saturated single-band plateaus so BIC does not shatter a single
+        // boxcar-clipped band into 4-14 edge-fitting sub-Gaussians.
+        let s_cluster: Vec<f64> = smooth[c_start..=c_end]
+            .iter()
+            .map(|&v| (v - baseline).max(0.0))
+            .collect();
+        let max_s_val = s_cluster.iter().copied().fold(0.0_f64, f64::max);
+        let plateau_tol = (2.5 * noise_sigma).max(0.015 * max_y_val);
+        let mut max_plateau_run = 0usize;
+        let mut cur_run = 0usize;
+        for &v in &vals {
+            if max_y_val - v <= plateau_tol {
+                cur_run += 1;
+                if cur_run > max_plateau_run {
+                    max_plateau_run = cur_run;
+                }
+            } else {
+                cur_run = 0;
+            }
+        }
+        // Check if smoothed cluster has any genuine interior valley (> 4% dip + > 2*noise)
+        let mut has_interior_valley = false;
+        if cl_len >= 5 && max_s_val > 0.0 {
+            let mut prefix_max = s_cluster[0];
+            let mut suffix_max = vec![0.0_f64; cl_len];
+            suffix_max[cl_len - 1] = s_cluster[cl_len - 1];
+            for k in (0..(cl_len - 1)).rev() {
+                suffix_max[k] = suffix_max[k + 1].max(s_cluster[k]);
+            }
+            let min_dip = (2.5 * noise_sigma).max(0.04 * max_s_val);
+            for k in 1..(cl_len - 1) {
+                prefix_max = prefix_max.max(s_cluster[k - 1]);
+                let flank = prefix_max.min(suffix_max[k + 1]);
+                if flank - s_cluster[k] > min_dip {
+                    has_interior_valley = true;
+                    break;
+                }
+            }
+        }
+        let is_unimodal_flattop = max_plateau_run >= 5 && !has_interior_valley;
+
+        // Collect distinct interior local maxima of the smoothed cluster to escape symmetric
+        // bimodal local minima when adding peaks to a wide 1-Gaussian fit.
+        let mut local_maxima: Vec<usize> = Vec::new();
+        for k in 1..cl_len.saturating_sub(1) {
+            if s_cluster[k] >= s_cluster[k - 1] && s_cluster[k] > s_cluster[k + 1] {
+                local_maxima.push(k);
+            }
+        }
+        local_maxima.sort_by(|&a, &b| s_cluster[b].total_cmp(&s_cluster[a]));
+
         // Iteratively try adding another peak at largest positive residual, gated by BIC + Rayleigh floor
-        while best_peaks.len() < params.max_peaks_per_cluster
+        while !is_unimodal_flattop
+            && best_peaks.len() < params.max_peaks_per_cluster
             && cl_len > 3 * (best_peaks.len() + 1) + 1
         {
             let mut max_res = f64::NEG_INFINITY;
@@ -1556,6 +1735,7 @@ pub fn deconvolve_lane_peaks(
             if max_res < params.min_snr * noise_sigma * 0.5 {
                 break;
             }
+            let target_k = best_peaks.len() + 1;
             let mut cand_init = best_peaks.clone();
             cand_init.push(GaussParam {
                 amp: max_res.max(1e-6),
@@ -1563,7 +1743,7 @@ pub fn deconvolve_lane_peaks(
                 sigma: (init_sigma * 0.7).clamp(params.min_sigma_px, params.max_sigma_px),
             });
 
-            let (cand_peaks, cand_rss) = fit_multi_gaussian_lm(
+            let (mut cand_peaks, mut cand_rss) = fit_multi_gaussian_lm(
                 &ys,
                 &vals,
                 &cand_init,
@@ -1572,6 +1752,33 @@ pub fn deconvolve_lane_peaks(
                 params.min_sigma_px,
                 params.max_sigma_px,
             );
+
+            if local_maxima.len() >= target_k {
+                let mode_sigma = ((cl_len as f64 / target_k as f64) * 0.22)
+                    .clamp(params.min_sigma_px, params.max_sigma_px);
+                let lmax_init: Vec<GaussParam> = local_maxima
+                    .iter()
+                    .take(target_k)
+                    .map(|&idx| GaussParam {
+                        amp: vals[idx].max(1e-6),
+                        mu: ys[idx],
+                        sigma: mode_sigma,
+                    })
+                    .collect();
+                let (lm_peaks, lm_rss) = fit_multi_gaussian_lm(
+                    &ys,
+                    &vals,
+                    &lmax_init,
+                    c_start as f64,
+                    c_end as f64,
+                    params.min_sigma_px,
+                    params.max_sigma_px,
+                );
+                if lm_rss < cand_rss {
+                    cand_peaks = lm_peaks;
+                    cand_rss = lm_rss;
+                }
+            }
 
             // Check Rayleigh resolution floor across all peak pairs
             let mut rayleigh_ok = true;
@@ -1839,6 +2046,14 @@ pub fn fit_mw_calibration(
                 "ladder standard Rf positions must be strictly distinct".into(),
             ));
         }
+        // Physical electrophoresis constraint: smaller molecules migrate further (higher Rf),
+        // so log10(MW) must strictly decrease with increasing Rf.
+        if w[1].1 >= w[0].1 - 1e-12 {
+            return Err(EngineError::CalibrationError(
+                "ladder standard molecular weights must strictly decrease with increasing Rf"
+                    .into(),
+            ));
+        }
     }
 
     let rfs: Vec<f64> = pts.iter().map(|p| p.0).collect();
@@ -1907,7 +2122,8 @@ impl MwCalibration {
     /// Predict molecular weight (`kDa` or `bp`) at migration coordinate `rf`.
     pub fn predict(&self, rf: f64) -> MwPrediction {
         let n = self.rfs.len();
-        if n < 2
+        if !rf.is_finite()
+            || n < 2
             || self.log10_mws.len() != n
             || (self.kind == MwModelKind::Pchip && self.pchip_slopes.len() != n)
         {

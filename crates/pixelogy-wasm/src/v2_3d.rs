@@ -156,6 +156,7 @@ pub fn run_deconv_2d_wasm(
     psf_spec_json: &str,
     params_json: Option<String>,
 ) -> Result<WasmDeconvResult, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 1, 1).map_err(to_js_err)?;
     let psf_spec: PsfSpec = serde_json::from_str(psf_spec_json).map_err(to_js_err)?;
     let params: DeconvParams = parse_partial_params(params_json)?;
     let inner =
@@ -173,6 +174,8 @@ pub fn run_deconv_3d_wasm(
     psf_spec_json: &str,
     params_json: Option<String>,
 ) -> Result<WasmDeconvResult, JsValue> {
+    let bps = if depth > 1 { 4 } else { 1 };
+    crate::check_wasm_buffer_budget(width, height, depth.max(1), bps).map_err(to_js_err)?;
     let psf_spec: PsfSpec = serde_json::from_str(psf_spec_json).map_err(to_js_err)?;
     let params: DeconvParams = parse_partial_params(params_json)?;
     let inner = deconvolve_with_psf_spec(volume, width, height, depth, &psf_spec, &params)
@@ -194,6 +197,9 @@ pub fn run_deconv_custom_psf_wasm(
     psf_d: usize,
     params_json: Option<String>,
 ) -> Result<WasmDeconvResult, JsValue> {
+    let bps = if depth > 1 { 4 } else { 1 };
+    crate::check_wasm_buffer_budget(width, height, depth.max(1), bps).map_err(to_js_err)?;
+    crate::check_wasm_buffer_budget(psf_w, psf_h, psf_d.max(1), 1).map_err(to_js_err)?;
     let params: DeconvParams = parse_partial_params(params_json)?;
     let inner = richardson_lucy_3d(
         volume, width, height, depth, psf, psf_w, psf_h, psf_d, &params,
@@ -208,6 +214,8 @@ pub fn generate_gibson_lanni_psf_3d_f32(
     params_json: Option<String>,
 ) -> Result<Float32Array, JsValue> {
     let params: GibsonLanniPsfParams = parse_partial_params(params_json)?;
+    crate::check_wasm_buffer_budget(params.size_x, params.size_y, params.size_z.max(1), 4)
+        .map_err(to_js_err)?;
     let psf = generate_gibson_lanni_psf_3d(&params).map_err(to_js_err)?;
     let out: Vec<f32> = psf.into_iter().map(|v| v as f32).collect();
     Ok(Float32Array::from(out.as_slice()))
@@ -281,6 +289,8 @@ pub fn run_segment_objects_3d_wasm(
     depth: usize,
     params_json: Option<String>,
 ) -> Result<WasmObjects3dResult, JsValue> {
+    let bps = if depth > 1 { 4 } else { 1 };
+    crate::check_wasm_buffer_budget(width, height, depth.max(1), bps).map_err(to_js_err)?;
     let params: Objects3dParams = parse_partial_params(params_json)?;
     let inner = segment_and_measure_3d(volume, width, height, depth, &params).map_err(to_js_err)?;
     Ok(WasmObjects3dResult { inner })
@@ -299,6 +309,8 @@ pub fn run_measure_objects_3d_json(
     dy_um: f64,
     dz_um: f64,
 ) -> Result<String, JsValue> {
+    let bps = if depth > 1 { 4 } else { 1 };
+    crate::check_wasm_buffer_budget(width, height, depth.max(1), bps).map_err(to_js_err)?;
     let objects = measure_objects_3d(
         labels,
         intensity.as_deref(),
@@ -380,6 +392,7 @@ pub fn run_frangi_vesselness_2d_wasm(
     height: usize,
     params_json: Option<String>,
 ) -> Result<WasmVesselnessResult, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 1, 1).map_err(to_js_err)?;
     let params: FrangiParams = parse_partial_params(params_json)?;
     let inner = frangi_vesselness_2d(image, width, height, &params).map_err(to_js_err)?;
     Ok(WasmVesselnessResult { inner })
@@ -394,6 +407,8 @@ pub fn run_frangi_vesselness_3d_wasm(
     depth: usize,
     params_json: Option<String>,
 ) -> Result<WasmVesselnessResult, JsValue> {
+    let bps = if depth > 1 { 4 } else { 1 };
+    crate::check_wasm_buffer_budget(width, height, depth.max(1), bps).map_err(to_js_err)?;
     let params: FrangiParams = parse_partial_params(params_json)?;
     let inner = frangi_vesselness_3d(volume, width, height, depth, &params).map_err(to_js_err)?;
     Ok(WasmVesselnessResult { inner })

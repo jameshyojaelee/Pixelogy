@@ -44,7 +44,7 @@ function makeDataset(width: number, height: number, depth = 4, frames = 0): Data
   }
 }
 
-describe('Wave 2 Metrology, Downsampling, Bridges & Gate Export Regressions', () => {
+describe('Metrology, Downsampling, Bridges & Gate Export Regressions', () => {
   it('returns exact scaleX, scaleY, and downsampled flags from activeZStackF64 and activeTimeStackF32', () => {
     const large3d = makeDataset(512, 256, 4)
     const zDown = activeZStackF64(large3d, 0, 128)

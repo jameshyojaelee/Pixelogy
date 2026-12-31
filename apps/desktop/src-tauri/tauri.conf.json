@@ -34,8 +34,8 @@
     "createUpdaterArtifacts": false,
     "targets": "all",
     "category": "Education",
-    "shortDescription": "Compact (< 35 MB) MIT Rust bio-imaging workbench with 0-bit Desktop/Web/HPC parity, local manuscript error screening, 45 MCP AI tools, and Open BioSuite sync",
-    "longDescription": "Pixelogy is an MIT-licensed, compact (< 35 MB) pure-Rust scientific bio-imaging workbench running identical math across Desktop, WebGPU Browser, and Slurm HPC with 0-bit drift and zero Java, Conda, or license dongles. It enforces a compile-time Display-vs-Quantification firewall with 100% local pre-submission manuscript duplication and blot-splice screening, records macro-free reproducible recipes connected to 45 MCP tools behind a 3-tier Air-Gapped Privacy Shield with Python and Fiji export, and bridges live with pStash, SigCurve, and FlowCyto across 8 Studio modes and 35+ wet-lab assays (Research Use Only).",
+    "shortDescription": "Compact (< 35 MB) MIT Rust bio-imaging workbench with 0-bit Desktop/Web/HPC parity, local manuscript error screening, 51 MCP AI tools, and Open BioSuite sync",
+    "longDescription": "Pixelogy is an MIT-licensed, compact (< 35 MB) pure-Rust scientific bio-imaging workbench running identical math across Desktop, WebGPU Browser, and Slurm HPC with 0-bit drift and zero Java, Conda, or license dongles. It enforces a compile-time Display-vs-Quantification firewall with 100% local pre-submission manuscript duplication and blot-splice screening, records macro-free reproducible recipes connected to 51 MCP tools behind a 3-tier Air-Gapped Privacy Shield with Python and Fiji export, and bridges live with pStash, SigCurve, and FlowCyto across 8 Studio modes and 35+ wet-lab assays (Research Use Only).",
     "copyright": "MIT License - Open BioSuite",
     "resources": {
       "../../../NOTICE": "NOTICE"

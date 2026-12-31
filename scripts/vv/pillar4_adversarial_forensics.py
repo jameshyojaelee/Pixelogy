@@ -49,6 +49,7 @@ try:
         check_ruo_notice,
         curl_download,
         download_zenodo_record,
+        find_non_null_physical_fields,
         has_nan_or_inf,
         load_manifest,
         make_check,
@@ -73,6 +74,7 @@ except ImportError:
         check_ruo_notice,
         curl_download,
         download_zenodo_record,
+        find_non_null_physical_fields,
         has_nan_or_inf,
         load_manifest,
         make_check,
@@ -105,18 +107,23 @@ def _record(
     latency_ms: float | None = None,
     dataset: str | None = None,
     note: str = "",
+    skipped: bool = False,
+    skip_status: str | None = None,
 ) -> dict[str, Any]:
+    eff_status = (skip_status or "SKIPPED") if skipped else ("PASS" if bool(passed) else "FAIL")
     item = make_check(
         check_id=check_id,
         domain="pillar4_adversarial_forensics",
         assay=section,
         tier="T1",
-        passed=bool(passed),
+        passed=bool(passed) and not skipped,
         metrics=metrics,
         tolerance=tolerance,
         latency_ms=latency_ms,
         dataset=dataset,
         note=note or section,
+        skipped=skipped,
+        status=eff_status,
     )
     item["id"] = check_id
     item["section"] = section
@@ -126,7 +133,7 @@ def _record(
 def _run_node_wasm(script_body: str, stdin_payload: dict[str, Any], timeout_s: int = 30) -> dict[str, Any]:
     node = shutil.which("node")
     if not node or not WASM_JS.exists() or not WASM_BIN.exists():
-        return {"ok": False, "error": "node or pixelogy_wasm artifacts unavailable"}
+        return {"ok": False, "wasm_unbuilt": True, "error": "node or pixelogy_wasm artifacts unavailable"}
     header = (
         "import fs from 'fs';\n"
         f"import init, * as wasm from {json.dumps(str(WASM_JS))};\n"
@@ -141,11 +148,11 @@ def _run_node_wasm(script_body: str, stdin_payload: dict[str, Any], timeout_s: i
         timeout=timeout_s,
     )
     if proc.returncode != 0:
-        return {"ok": False, "error": (proc.stderr or proc.stdout).strip()[:300]}
+        return {"ok": False, "wasm_unbuilt": False, "error": (proc.stderr or proc.stdout).strip()[:300]}
     try:
-        return {"ok": True, "data": json.loads(proc.stdout)}
+        return {"ok": True, "wasm_unbuilt": False, "data": json.loads(proc.stdout)}
     except Exception as exc:
-        return {"ok": False, "error": f"JSON parse error: {exc}"}
+        return {"ok": False, "wasm_unbuilt": False, "error": f"JSON parse error: {exc}"}
 
 
 def _write_uncalibrated_tiff(path: Path, arr: np.ndarray) -> Path:
@@ -222,8 +229,11 @@ def _find_cached_files(cache: Path, exts: tuple[str, ...], hints: list[str] | No
             if p.suffix.lower() not in ext_set:
                 continue
             if hints:
-                low = str(p).lower()
-                if not any(h.lower() in low for h in hints):
+                try:
+                    rel_low = str(p.relative_to(cache)).lower()
+                except ValueError:
+                    rel_low = p.name.lower()
+                if not any(h.lower() in rel_low for h in hints):
                     continue
             if p.is_file() and p.stat().st_size > 0:
                 out.append(p)
@@ -265,6 +275,7 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
     r = run_cli(cli, ["quantify", str(uncal_2d), "--mode", "segment", "--json"], timeout_s=60)
     j = r["json"] or {}
     m = j.get("metrics", {})
+    leaks_seg = find_non_null_physical_fields(m)
     ok = (
         r["exit"] == 0
         and not r["panic"]
@@ -274,6 +285,7 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
         and m.get("calibrated") is False
         and m.get("units") == "px"
         and (m.get("physical_metrics") or {}).get("status") == "refused"
+        and len(leaks_seg) == 0
     )
     checks.append(
         _record(
@@ -286,6 +298,7 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
                 "metrics_calibrated": m.get("calibrated"),
                 "units": m.get("units"),
                 "physical_metrics": m.get("physical_metrics"),
+                "leaked_physical_fields": leaks_seg,
             },
             latency_ms=r["ms"],
         )
@@ -295,6 +308,7 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
     r = run_cli(cli, ["quantify", str(uncal_2d), "--mode", "spatial", "--json"], timeout_s=60)
     j = r["json"] or {}
     m = j.get("metrics", {})
+    leaks_sp = find_non_null_physical_fields(m)
     ok = (
         r["exit"] == 0
         and not r["panic"]
@@ -303,6 +317,7 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
         and m.get("calibrated") is False
         and m.get("ripley_k_l") is None
         and (m.get("physical_metrics") or {}).get("status") == "refused"
+        and len(leaks_sp) == 0
     )
     checks.append(
         _record(
@@ -314,6 +329,7 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
                 "metrics_calibrated": m.get("calibrated"),
                 "ripley_k_l": m.get("ripley_k_l"),
                 "physical_metrics": m.get("physical_metrics"),
+                "leaked_physical_fields": leaks_sp,
             },
             latency_ms=r["ms"],
         )
@@ -323,15 +339,19 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
     r = run_cli(cli, ["quantify", str(uncal_rgb), "--mode", "histology", "--stain", "hdab", "--json"], timeout_s=60)
     j = r["json"] or {}
     m = j.get("metrics", {})
+    leaks_hist = find_non_null_physical_fields(m)
     ok = (
         r["exit"] == 0
         and not r["panic"]
         and not r["nan_or_inf"]
         and j.get("um_per_px") is None
+        and j.get("calibration_source") == "uncalibrated"
         and m.get("um_per_px") is None
         and m.get("tissue_area_mm2") is None
         and m.get("positive_area_mm2") is None
         and m.get("nuclei_per_mm2") is None
+        and (m.get("calibrated") is False if "calibrated" in m else True)
+        and len(leaks_hist) == 0
     )
     checks.append(
         _record(
@@ -340,9 +360,11 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
             ok,
             {
                 "um_per_px": m.get("um_per_px"),
+                "calibrated": m.get("calibrated"),
                 "tissue_area_mm2": m.get("tissue_area_mm2"),
                 "positive_area_mm2": m.get("positive_area_mm2"),
                 "nuclei_per_mm2": m.get("nuclei_per_mm2"),
+                "leaked_physical_fields": leaks_hist,
             },
             latency_ms=r["ms"],
         )
@@ -352,6 +374,7 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
     r = run_cli(cli, ["quantify", str(uncal_2d), "--mode", "spheroid", "--json"], timeout_s=60)
     j = r["json"] or {}
     m = j.get("metrics", {})
+    leaks_sph = find_non_null_physical_fields(m)
     ok = (
         r["exit"] == 0
         and not r["panic"]
@@ -360,6 +383,7 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
         and m.get("calibrated") is False
         and m.get("area_um2") is None
         and m.get("equiv_diameter_um") is None
+        and len(leaks_sph) == 0
     )
     checks.append(
         _record(
@@ -371,6 +395,7 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
                 "units": m.get("units"),
                 "area_um2": m.get("area_um2"),
                 "equiv_diameter_um": m.get("equiv_diameter_um"),
+                "leaked_physical_fields": leaks_sph,
             },
             latency_ms=r["ms"],
         )
@@ -381,6 +406,7 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
     rj = (r["json"] or {}).get("result", {}) if isinstance(r["json"], dict) else {}
     objs = rj.get("objects", [])
     no_um_in_objs = all(o.get("volume_um3") is None and o.get("surface_area_um2") is None for o in objs)
+    leaks_o3d = find_non_null_physical_fields(rj)
     ok = (
         r["exit"] == 0
         and not r["panic"]
@@ -389,6 +415,7 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
         and rj.get("voxel_size_um") is None
         and (rj.get("physical_metrics") or {}).get("status") == "refused"
         and no_um_in_objs
+        and len(leaks_o3d) == 0
     )
     checks.append(
         _record(
@@ -401,12 +428,13 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
                 "physical_metrics": rj.get("physical_metrics"),
                 "object_count": rj.get("object_count"),
                 "objects_physical_null": no_um_in_objs,
+                "leaked_physical_fields": leaks_o3d,
             },
             latency_ms=r["ms"],
         )
     )
 
-    # 1F. v2 tumor-margin-bands (uncalibrated -> calibration_status == "refused", distance_units == "px", mm2/um2 == None)
+    # 1F. v2 tumor-margin-bands (uncalibrated -> calibrated==False/refused, distance_units=="px", zero non-null physical fields)
     r = run_cli(
         cli,
         [
@@ -429,6 +457,7 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
         b.get("area_um2") is None and b.get("area_mm2") is None and b.get("cells_per_mm2") is None
         for b in bands
     )
+    leaks_tmb = find_non_null_physical_fields(rj)
     tmb_ruo_ok = (
         isinstance(r["json"], dict)
         and r["json"].get("ruo_notice") == EXPECTED_RUO_NOTICE
@@ -440,10 +469,11 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
         and not r["nan_or_inf"]
         and tmb_ruo_ok
         and rj.get("um_per_px") is None
-        and rj.get("calibration_status") == "refused"
+        and (rj.get("calibrated") is False or rj.get("calibration_status") == "refused")
         and rj.get("distance_units") == "px"
         and rj.get("region_area_mm2") is None
         and bands_null
+        and len(leaks_tmb) == 0
     )
     checks.append(
         _record(
@@ -452,24 +482,28 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
             ok,
             {
                 "um_per_px": rj.get("um_per_px"),
+                "calibrated": rj.get("calibrated"),
                 "calibration_status": rj.get("calibration_status"),
                 "distance_units": rj.get("distance_units"),
                 "region_area_mm2": rj.get("region_area_mm2"),
                 "bands_physical_null": bands_null,
+                "leaked_physical_fields": leaks_tmb,
             },
             latency_ms=r["ms"],
         )
     )
 
-    # 1G. v2 fish (uncalibrated -> must not set calibrated=true or fabricate physical area)
+    # 1G. v2 fish (strict: calibrated MUST be False AND all physical fields None when uncalibrated!)
     r = run_cli(cli, ["v2", "--json", "fish", str(uncal_2d)], timeout_s=60)
     rj = (r["json"] or {}).get("result", {}) if isinstance(r["json"], dict) else {}
+    leaks_fish = find_non_null_physical_fields(rj)
     ok = (
         r["exit"] == 0
         and not r["panic"]
         and not r["nan_or_inf"]
         and check_ruo_notice(r["json"])
-        and rj.get("calibrated") is not True
+        and rj.get("calibrated") is False
+        and len(leaks_fish) == 0
     )
     checks.append(
         _record(
@@ -480,25 +514,29 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
                 "ruo_notice_ok": check_ruo_notice(r["json"]),
                 "calibrated_field": rj.get("calibrated"),
                 "cell_count": rj.get("cell_count"),
+                "leaked_physical_fields": leaks_fish,
             },
+            tolerance="calibrated == False and zero non-null physical (*_um, *_mm2, etc.) fields",
             latency_ms=r["ms"],
         )
     )
 
-    # 1H. v2 pathology --assay ihc (uncalibrated RGB -> must not fabricate mm2 or set calibrated=true)
+    # 1H. v2 pathology --assay ihc (strict: calibrated MUST be False AND all physical fields None!)
     r = run_cli(
         cli,
         ["v2", "--json", "pathology", "--assay", "ihc", "--input", str(uncal_rgb), "--params", json.dumps({"mode": "ki67"})],
         timeout_s=60,
     )
     rj = (r["json"] or {}).get("result", {}) if isinstance(r["json"], dict) else {}
+    leaks_ihc = find_non_null_physical_fields(rj)
     ok = (
         r["exit"] == 0
         and not r["panic"]
         and not r["nan_or_inf"]
         and check_ruo_notice(r["json"])
-        and rj.get("calibrated") is not True
+        and rj.get("calibrated") is False
         and rj.get("tissue_area_mm2") is None
+        and len(leaks_ihc) == 0
     )
     checks.append(
         _record(
@@ -510,17 +548,24 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
                 "calibrated_field": rj.get("calibrated"),
                 "tissue_area_mm2": rj.get("tissue_area_mm2"),
                 "total_cells": rj.get("total_cells"),
+                "leaked_physical_fields": leaks_ihc,
             },
+            tolerance="calibrated == False and zero non-null physical (*_um, *_mm2, etc.) fields",
             latency_ms=r["ms"],
         )
     )
 
-    # 1I. v2 em --assay vesicles & v2 preclinical --assay micro-ct (verify no silent calibrated:true fabrication)
+    # 1I. v2 em --assay vesicles & v2 preclinical --assay micro-ct (strict: calibrated==False AND all physical fields None!)
     r_em = run_cli(cli, ["v2", "--json", "em", "--assay", "vesicles", str(uncal_2d)], timeout_s=60)
     rem = (r_em["json"] or {}).get("result", {}) if isinstance(r_em["json"], dict) else {}
-    # Note: EM/Preclinical params carry explicit user-configurable nm_per_px / voxel_size_um defaults,
-    # and must never claim `calibrated: true` from uncalibrated image metadata.
-    ok_em = r_em["exit"] == 0 and not r_em["panic"] and not r_em["nan_or_inf"] and rem.get("calibrated") is not True
+    leaks_em = find_non_null_physical_fields(rem)
+    ok_em = (
+        r_em["exit"] == 0
+        and not r_em["panic"]
+        and not r_em["nan_or_inf"]
+        and rem.get("calibrated") is False
+        and len(leaks_em) == 0
+    )
     checks.append(
         _record(
             "cal_honesty_v2_em_vesicles",
@@ -530,19 +575,24 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
                 "exit": r_em["exit"],
                 "calibrated_field": rem.get("calibrated"),
                 "particle_count": rem.get("particle_count"),
+                "leaked_physical_fields": leaks_em,
             },
+            tolerance="calibrated == False and zero non-null physical (*_nm, nm_per_px, etc.) fields when uncalibrated",
             latency_ms=r_em["ms"],
         )
     )
 
     r_pc = run_cli(cli, ["v2", "--json", "preclinical", "--assay", "micro-ct", str(uncal_3d)], timeout_s=60)
     rpc = (r_pc["json"] or {}).get("result", {}) if isinstance(r_pc["json"], dict) else {}
+    leaks_pc = find_non_null_physical_fields(rpc)
     ok_pc = (
         r_pc["exit"] == 0
         and not r_pc["panic"]
         and not r_pc["nan_or_inf"]
         and check_ruo_notice(r_pc["json"])
-        and rpc.get("calibrated") is not True
+        and rpc.get("calibrated") is False
+        and rpc.get("voxel_size_um") is None
+        and len(leaks_pc) == 0
     )
     checks.append(
         _record(
@@ -554,19 +604,20 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
                 "ruo_notice_ok": check_ruo_notice(r_pc["json"]),
                 "calibrated_field": rpc.get("calibrated"),
                 "voxel_size_um": rpc.get("voxel_size_um"),
+                "leaked_physical_fields": leaks_pc,
             },
+            tolerance="calibrated == False, voxel_size_um == None, and zero non-null *_um physical fields when uncalibrated",
             latency_ms=r_pc["ms"],
         )
     )
 
     # 1J. TIFF with ResolutionUnit=1 (RESUNIT_NONE = no absolute physical unit per TIFF 6.0 spec).
-    # Standard tifffile.imwrite() writes ResolutionUnit=1, XResolution=(1,1). Pixelogy must NOT
-    # misinterpret unit="px" (tiff_resolution_none) as 1.0 um/px or report calibrated=true.
     resunit_none_tif = work_dir / "uncal_resunit_none.tif"
     tifffile.imwrite(str(resunit_none_tif), img2d)
     r_rn = run_cli(cli, ["quantify", str(resunit_none_tif), "--mode", "segment", "--json"], timeout_s=60)
     j_rn = r_rn["json"] or {}
     m_rn = j_rn.get("metrics", {})
+    leaks_rn = find_non_null_physical_fields(m_rn)
     ok_rn = (
         r_rn["exit"] == 0
         and not r_rn["panic"]
@@ -574,6 +625,7 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
         and j_rn.get("um_per_px") is None
         and m_rn.get("calibrated") is False
         and m_rn.get("units") == "px"
+        and len(leaks_rn) == 0
     )
     checks.append(
         _record(
@@ -586,8 +638,9 @@ def _run_calibration_honesty_suite(cli: Path, work_dir: Path) -> list[dict[str, 
                 "metrics_calibrated": m_rn.get("calibrated"),
                 "units": m_rn.get("units"),
                 "physical_metrics": m_rn.get("physical_metrics"),
+                "leaked_physical_fields": leaks_rn,
             },
-            tolerance="TIFF ResolutionUnit=1 (NONE) must yield um_per_px=null and calibrated=false",
+            tolerance="TIFF ResolutionUnit=1 (NONE) must yield um_per_px=null, calibrated=false, and zero physical leaks",
             latency_ms=r_rn["ms"],
             note="Tests TIFF 6.0 ResolutionUnit=1 (RESUNIT_NONE) calibration honesty",
         )
@@ -792,12 +845,15 @@ def _run_degenerate_edge_cases(cli: Path, work_dir: Path) -> list[dict[str, Any]
             )
         )
     else:
+        is_unb = bool(wasm_nc.get("wasm_unbuilt"))
         checks.append(
             _record(
                 "edge_zero_cytoplasm_null_nc_ratio",
                 "degenerate_edge_case",
                 False,
-                {"error": wasm_nc["error"]},
+                {"error": wasm_nc["error"], "wasm_unbuilt": is_unb},
+                skipped=is_unb,
+                skip_status="SKIPPED_WASM_UNBUILT" if is_unb else None,
             )
         )
 
@@ -863,12 +919,15 @@ def _run_degenerate_edge_cases(cli: Path, work_dir: Path) -> list[dict[str, Any]
             )
         )
     else:
+        is_unb = bool(wasm_cc.get("wasm_unbuilt"))
         checks.append(
             _record(
                 "edge_apoptotic_sub_g1_dna_histogram",
                 "degenerate_edge_case",
                 False,
-                {"error": wasm_cc["error"]},
+                {"error": wasm_cc["error"], "wasm_unbuilt": is_unb},
+                skipped=is_unb,
+                skip_status="SKIPPED_WASM_UNBUILT" if is_unb else None,
             )
         )
 
@@ -1363,7 +1422,13 @@ def _run_manuscript_forensics_roc(cli: Path, cache: Path, work_dir: Path, quick:
         if "mask" not in str(p).lower()
     ][:b38_limit]
     zen_lossless = _find_cached_files(cache, (".tif", ".tiff", ".png"), hints=["zenodo", "1424619", "scratch"], limit=zen_limit)
-    nih_lossy = _find_cached_files(cache, (".jpg", ".jpeg", ".gif"), hints=["nih"], limit=nih_limit)
+    # Exclude objectively non-negative NIH ImageJ sample fixtures from the negative-control
+    # pool: Cell_Colony2.jpg is a literal recompressed duplicate of Cell_Colony.jpg (r=0.9993)
+    # and particles.gif is a synthetic 2-color binary chart of identical stamped shapes.
+    _nih_non_negative_names = {"cell_colony2.jpg", "particles.gif"}
+    nih_lossy_raw = _find_cached_files(cache, (".jpg", ".jpeg", ".gif"), hints=["nih"], limit=nih_limit)
+    nih_lossy_excluded = [p.name for p in nih_lossy_raw if p.name.lower() in _nih_non_negative_names]
+    nih_lossy = [p for p in nih_lossy_raw if p.name.lower() not in _nih_non_negative_names]
 
     lossless_neg_dir = ms_dir / "neg_lossless"
     lossless_neg_dir.mkdir()
@@ -1499,6 +1564,7 @@ def _run_manuscript_forensics_roc(cli: Path, cache: Path, work_dir: Path, quick:
         ln_non_zero = [r["exit_code"] for r in ly_ns_results if r["exit_code"] != 0]
         lossy_summary = {
             "panel_count": len(nih_lossy),
+            "excluded_non_negative_fixtures": nih_lossy_excluded,
             "batch_size": batch_size,
             "batches_total": len(lossy_batches),
             "skipped": False,
@@ -1531,6 +1597,7 @@ def _run_manuscript_forensics_roc(cli: Path, cache: Path, work_dir: Path, quick:
         ext: str = ".png",
         save_kwargs: dict[str, Any] | None = None,
         expected_bbox: dict[str, int] | None = None,
+        expected_transform: str | None = None,
         no_splice: bool = False,
     ) -> dict[str, Any]:
         cdir = ms_dir / f"pos_{pid}"
@@ -1558,19 +1625,22 @@ def _run_manuscript_forensics_roc(cli: Path, cache: Path, work_dir: Path, quick:
                 ),
                 2,
             )
+        tf_got = top.get("transform")
+        tf_match = (tf_got == expected_transform) if (expected_transform is not None and detected) else None
         n_total_flags = len(matches) + len(seams)
-        prec = round(1.0 / n_total_flags, 4) if (detected and n_total_flags > 0) else (0.0 if n_total_flags > 0 else 0.0)
         rec = {
             "perturbation": pid,
             "category": category,
             "source_image": blobs_origin,
             "detected": detected,
             "recall": 1.0 if detected else 0.0,
-            "precision": min(1.0, len(cross) / max(n_total_flags, 1)) if detected else 0.0,
+            "precision": round(min(1.0, len(cross) / max(n_total_flags, 1)), 4) if detected else 0.0,
             "localization_error_px": loc_err,
             "ncc": round(float(top["ncc"]), 5) if "ncc" in top else None,
             "seam_z_score": None,
-            "transform": top.get("transform"),
+            "expected_transform": expected_transform,
+            "transform": tf_got,
+            "transform_exact_match": tf_match,
             "match_count": len(matches),
             "seam_count": len(seams),
             "exit_code": r["exit"],
@@ -1580,19 +1650,19 @@ def _run_manuscript_forensics_roc(cli: Path, cache: Path, work_dir: Path, quick:
         return rec
 
     # (1) Exact copy
-    eval_pair_case("01_exact_copy", "core_dihedral", base_im.copy())
-    # (2-8) All 7 non-identity D4 dihedral transforms
+    eval_pair_case("01_exact_copy", "core_dihedral", base_im.copy(), expected_transform="identity")
+    # (2-8) All 7 non-identity D4 dihedral transforms (PIL ROTATE_90 = 90 deg CCW = rot270 CW in screen coords)
     d4_ops = [
-        ("02_rot90", Image.Transpose.ROTATE_90),
-        ("03_rot180", Image.Transpose.ROTATE_180),
-        ("04_rot270", Image.Transpose.ROTATE_270),
-        ("05_flip_h", Image.Transpose.FLIP_LEFT_RIGHT),
-        ("06_flip_v", Image.Transpose.FLIP_TOP_BOTTOM),
-        ("07_transpose", Image.Transpose.TRANSPOSE),
-        ("08_transverse", Image.Transpose.TRANSVERSE),
+        ("02_rot90", Image.Transpose.ROTATE_90, "rot270"),
+        ("03_rot180", Image.Transpose.ROTATE_180, "rot180"),
+        ("04_rot270", Image.Transpose.ROTATE_270, "rot90"),
+        ("05_flip_h", Image.Transpose.FLIP_LEFT_RIGHT, "flip_h"),
+        ("06_flip_v", Image.Transpose.FLIP_TOP_BOTTOM, "flip_v"),
+        ("07_transpose", Image.Transpose.TRANSPOSE, "flip_v_rot90"),
+        ("08_transverse", Image.Transpose.TRANSVERSE, "flip_h_rot90"),
     ]
-    for pid, op in d4_ops:
-        eval_pair_case(pid, "core_dihedral", base_im.transpose(op))
+    for pid, op, exp_tf in d4_ops:
+        eval_pair_case(pid, "core_dihedral", base_im.transpose(op), expected_transform=exp_tf)
 
     # (9) 50% area crop (~0.707 linear)
     cw50, ch50 = int(round(w_b * 0.707)), int(round(h_b * 0.707))
@@ -1602,6 +1672,7 @@ def _run_manuscript_forensics_roc(cli: Path, cache: Path, work_dir: Path, quick:
         "crop",
         base_im.crop((x50, y50, x50 + cw50, y50 + ch50)),
         expected_bbox={"x": x50, "y": y50},
+        expected_transform="identity",
     )
 
     # (10) 25% area crop (0.50 linear)
@@ -1612,6 +1683,7 @@ def _run_manuscript_forensics_roc(cli: Path, cache: Path, work_dir: Path, quick:
         "crop",
         base_im.crop((x25, y25, x25 + cw25, y25 + ch25)),
         expected_bbox={"x": x25, "y": y25},
+        expected_transform="identity",
     )
 
     # (11a & 11b) 0.85x and 1.15x scale
@@ -1619,26 +1691,30 @@ def _run_manuscript_forensics_roc(cli: Path, cache: Path, work_dir: Path, quick:
         "11a_scale_085x",
         "scale_stress",
         base_im.resize((int(round(w_b * 0.85)), int(round(h_b * 0.85))), Image.Resampling.BILINEAR),
+        expected_transform="identity",
     )
     eval_pair_case(
         "11b_scale_115x",
         "scale_stress",
         base_im.resize((int(round(w_b * 1.15)), int(round(h_b * 1.15))), Image.Resampling.BILINEAR),
+        expected_transform="identity",
     )
 
     # (12) Brightness/contrast + Gaussian noise
     rng_bc = np.random.default_rng(5212)
     bc_arr = np.clip(blobs_arr.astype(np.float64) * 1.25 + 15.0 + rng_bc.normal(0.0, 4.0, blobs_arr.shape), 0.0, 255.0).astype(np.uint8)
-    eval_pair_case("12_brightness_contrast_noise", "photometric", Image.fromarray(bc_arr, mode="L"))
+    eval_pair_case("12_brightness_contrast_noise", "photometric", Image.fromarray(bc_arr, mode="L"), expected_transform="identity")
 
-    # (13a & 13b) JPEG Q=85 and Q=70 recompression (use --no-splice to isolate duplication match from 8x8 DCT edges)
-    eval_pair_case("13a_jpeg_q85", "compression", base_im.copy(), ext=".jpg", save_kwargs={"quality": 85}, no_splice=True)
-    eval_pair_case("13b_jpeg_q70", "compression", base_im.copy(), ext=".jpg", save_kwargs={"quality": 70}, no_splice=True)
+    # (13a & 13b) JPEG Q=85 and Q=70 recompression (run default WITHOUT --no-splice to verify zero spurious seams too!)
+    eval_pair_case("13a_jpeg_q85", "compression", base_im.copy(), ext=".jpg", save_kwargs={"quality": 85}, expected_transform="identity")
+    eval_pair_case("13b_jpeg_q70", "compression", base_im.copy(), ext=".jpg", save_kwargs={"quality": 70}, expected_transform="identity")
 
     # (14) Intra-panel clone (copy 72x72 textured patch inside single image)
     clone_arr = blobs_arr.copy()
     ps = min(72, h_b // 3, w_b // 3)
-    clone_arr[h_b - ps - 8 : h_b - 8, w_b - ps - 8 : w_b - 8] = clone_arr[12 : 12 + ps, 12 : 12 + ps]
+    src_x14, src_y14 = 12, 12
+    dst_x14, dst_y14 = w_b - ps - 8, h_b - ps - 8
+    clone_arr[dst_y14 : dst_y14 + ps, dst_x14 : dst_x14 + ps] = clone_arr[src_y14 : src_y14 + ps, src_x14 : src_x14 + ps]
     c14_path = ms_dir / "pos_14_intra_panel_clone.png"
     Image.fromarray(clone_arr, mode="L").save(c14_path)
     r14 = run_cli(cli, ["scan-manuscript", "--json", str(c14_path)], timeout_s=60)
@@ -1647,6 +1723,18 @@ def _run_manuscript_forensics_roc(cli: Path, cache: Path, work_dir: Path, quick:
     intra_hits = [m for m in m14 if m.get("kind") == "intra_panel_clone"] or m14
     top14 = intra_hits[0] if intra_hits else {}
     det14 = r14["exit"] == 4 and len(intra_hits) >= 1
+    loc14 = None
+    if det14 and isinstance(top14.get("source_bbox"), dict) and isinstance(top14.get("target_bbox"), dict):
+        sb14, tb14 = top14["source_bbox"], top14["target_bbox"]
+        e_dir = max(
+            math.hypot(float(sb14.get("x", 0)) - src_x14, float(sb14.get("y", 0)) - src_y14),
+            math.hypot(float(tb14.get("x", 0)) - dst_x14, float(tb14.get("y", 0)) - dst_y14),
+        )
+        e_rev = max(
+            math.hypot(float(sb14.get("x", 0)) - dst_x14, float(sb14.get("y", 0)) - dst_y14),
+            math.hypot(float(tb14.get("x", 0)) - src_x14, float(tb14.get("y", 0)) - src_y14),
+        )
+        loc14 = round(min(e_dir, e_rev), 2)
     perturb_results.append(
         {
             "perturbation": "14_intra_panel_clone",
@@ -1655,10 +1743,12 @@ def _run_manuscript_forensics_roc(cli: Path, cache: Path, work_dir: Path, quick:
             "detected": det14,
             "recall": 1.0 if det14 else 0.0,
             "precision": round(len(intra_hits) / max(len(m14) + len(rep14.get("splice_seams", [])), 1), 4) if det14 else 0.0,
-            "localization_error_px": None,
+            "localization_error_px": loc14,
             "ncc": round(float(top14["ncc"]), 5) if "ncc" in top14 else None,
             "seam_z_score": None,
+            "expected_transform": "identity",
             "transform": top14.get("transform"),
+            "transform_exact_match": (top14.get("transform") == "identity") if det14 else None,
             "match_count": len(m14),
             "seam_count": len(rep14.get("splice_seams", [])),
             "exit_code": r14["exit"],
@@ -1752,6 +1842,31 @@ def _run_manuscript_forensics_roc(cli: Path, cache: Path, work_dir: Path, quick:
     overall_recall_pct = round(all_det / max(len(perturb_results), 1) * 100.0, 2)
     core_recall_pct = round(core_det / max(len(core_cases), 1) * 100.0, 2)
 
+    # Precision, zero spurious splice seams on non-splice cases, exact transform, and localization gates
+    non_splice_cases = [p for p in perturb_results if p["category"] not in ("blot_splice", "blot_splice_stress")]
+    spurious_seams_non_splice = sum(int(p.get("seam_count", 0)) for p in non_splice_cases)
+    det_precs = [float(p["precision"]) for p in core_cases if p["detected"]]
+    mean_core_precision = round(float(np.mean(det_precs)), 4) if det_precs else 0.0
+    min_core_precision = round(float(min(det_precs)), 4) if det_precs else 0.0
+
+    tf_checked = [p for p in core_cases if p.get("expected_transform") is not None and p["detected"]]
+    tf_mismatches = [
+        {"perturbation": p["perturbation"], "expected": p["expected_transform"], "got": p.get("transform")}
+        for p in tf_checked
+        if not p.get("transform_exact_match")
+    ]
+    loc_checked = [
+        p for p in core_cases
+        if p["perturbation"] in ("09_crop_50pct_area", "10_crop_25pct_area", "14_intra_panel_clone", "15_crisp_vertical_splice", "16_crisp_horizontal_splice")
+        and p["detected"]
+    ]
+    loc_errs = [float(p["localization_error_px"]) for p in loc_checked if isinstance(p.get("localization_error_px"), (int, float))]
+    max_loc_err = round(max(loc_errs), 2) if loc_errs else None
+    loc_missing = sum(1 for p in loc_checked if not isinstance(p.get("localization_error_px"), (int, float)))
+
+    # --- 5C. Composite Multi-Panel Benchmark (Tweet 5: Zero-Gutter 3-Panel + Padded White-Gutter 2x2) ---
+    composite_bench = _run_composite_multipanel_benchmark(cli, cache, ms_dir, quick=quick)
+
     return {
         "negative_controls": {
             "lossless": {
@@ -1779,8 +1894,17 @@ def _run_manuscript_forensics_roc(cli: Path, cache: Path, work_dir: Path, quick:
             "core_perturbations": len(core_cases),
             "core_detected": core_det,
             "core_recall_pct": core_recall_pct,
+            "mean_core_precision": mean_core_precision,
+            "min_core_precision": min_core_precision,
+            "spurious_seams_on_non_splice": spurious_seams_non_splice,
+            "transform_checked": len(tf_checked),
+            "transform_mismatches": tf_mismatches,
+            "localized_checked": len(loc_checked),
+            "localization_missing": loc_missing,
+            "max_localization_error_px": max_loc_err,
             "cases": perturb_results,
         },
+        "composite_multipanel_benchmark": composite_bench,
         "allow_flagged_override": {
             "exit_code": r_ov["exit"],
             "integrity_blocked": ov_j.get("integrity_blocked"),
@@ -1788,6 +1912,272 @@ def _run_manuscript_forensics_roc(cli: Path, cache: Path, work_dir: Path, quick:
             "passed": allow_flagged_ok,
         },
     }
+
+
+def _run_composite_multipanel_benchmark(
+    cli: Path,
+    cache: Path,
+    ms_dir: Path,
+    quick: bool = False,
+) -> dict[str, Any]:
+    """Composite Multi-Panel Forensics Benchmark (Zero-Gutter 3-Panel + Padded White-Gutter 2x2, matching Tweet 5)."""
+    from scipy.ndimage import gaussian_filter
+
+    panel_sz = 224
+    comp_dir = ms_dir / "composite_multipanel"
+    comp_dir.mkdir(exist_ok=True)
+    rng = np.random.default_rng(202612305)
+
+    bf_pool: list[Path] = []
+    fl_pool: list[Path] = []
+    b38_root = cache / "bbbc038_train"
+    if b38_root.exists():
+        for p in sorted(b38_root.glob("*/images/*.png")):
+            try:
+                with Image.open(p) as im:
+                    if min(im.size) < panel_sz:
+                        continue
+                    arr = np.asarray(im.convert("RGB"))
+                med = float(np.median(arr))
+                if med > 140.0:
+                    bf_pool.append(p)
+                elif med < 50.0:
+                    fl_pool.append(p)
+            except Exception:
+                continue
+
+    origin = "real_bbbc038_mixed_modality" if (len(bf_pool) >= 12 and len(fl_pool) >= 12) else "synthetic_multiscale_fallback"
+
+    def _synth_panel(modality: str, seed_idx: int) -> np.ndarray:
+        r_i = np.random.default_rng(88000 + seed_idx * 97)
+        t1 = gaussian_filter(r_i.normal(0.0, 1.0, (panel_sz, panel_sz)), sigma=2.0) * 38.0
+        t2 = gaussian_filter(r_i.normal(0.0, 1.0, (panel_sz, panel_sz)), sigma=6.0) * 55.0
+        base = t1 + t2 + r_i.normal(0.0, 5.0, (panel_sz, panel_sz))
+        if modality == "bf":
+            rgb = np.stack([
+                np.clip(215.0 - np.abs(base) * 1.1, 25, 248),
+                np.clip(185.0 - np.abs(base) * 1.3, 20, 242),
+                np.clip(220.0 - np.abs(base) * 0.9, 30, 248),
+            ], axis=-1)
+        else:
+            sig = np.clip(base * 1.8 + 18.0, 0, 255)
+            rgb = np.stack([sig * 0.25, sig * 0.95, sig * 0.45], axis=-1)
+        return np.clip(rgb, 0, 255).astype(np.uint8)
+
+    bf_perm = [bf_pool[i] for i in rng.permutation(len(bf_pool))] if bf_pool else []
+    fl_perm = [fl_pool[i] for i in rng.permutation(len(fl_pool))] if fl_pool else []
+    counters = {"bf": 0, "fl": 0}
+
+    def _next_source(mod: str) -> tuple[str, np.ndarray]:
+        idx = counters[mod]
+        counters[mod] += 1
+        pool = bf_perm if mod == "bf" else fl_perm
+        if origin == "real_bbbc038_mixed_modality" and pool:
+            p = pool[idx % len(pool)]
+            full = np.asarray(Image.open(p).convert("RGB"), dtype=np.uint8)
+            return p.parent.parent.name, full
+        return f"synth_{mod}_{idx:03d}", _synth_panel(mod, idx + (0 if mod == "bf" else 5000))
+
+    def _crop_sq(arr: np.ndarray) -> np.ndarray:
+        h, w = arr.shape[:2]
+        if h >= panel_sz and w >= panel_sz:
+            y0 = int(rng.integers(0, h - panel_sz + 1))
+            x0 = int(rng.integers(0, w - panel_sz + 1))
+            return arr[y0 : y0 + panel_sz, x0 : x0 + panel_sz].copy()
+        return np.asarray(Image.fromarray(arr).resize((panel_sz, panel_sz), Image.Resampling.BILINEAR), dtype=np.uint8)
+
+    def _make_attack(full: np.ndarray, attack: str, k: int) -> tuple[np.ndarray, np.ndarray]:
+        h, w = full.shape[:2]
+        if attack == "partial_crop":
+            if h >= panel_sz + 48 and w >= panel_sz + 48:
+                sx = int(rng.integers(45, min(72, w - panel_sz + 1)))
+                sy = int(rng.integers(30, min(60, h - panel_sz + 1)))
+                x0 = int(rng.integers(0, max(1, w - panel_sz - sx + 1)))
+                y0 = int(rng.integers(0, max(1, h - panel_sz - sy + 1)))
+                return full[y0 : y0 + panel_sz, x0 : x0 + panel_sz].copy(), full[y0 + sy : y0 + sy + panel_sz, x0 + sx : x0 + sx + panel_sz].copy()
+            up = np.asarray(Image.fromarray(full).resize((300, 300), Image.Resampling.BILINEAR))
+            return up[0:panel_sz, 0:panel_sz].copy(), up[44 : 44 + panel_sz, 56 : 56 + panel_sz].copy()
+        a = _crop_sq(full)
+        if attack == "exact_copy":
+            b = a.copy()
+        elif attack == "rot90":
+            b = np.rot90(a, k=1 if (k % 2 == 0) else 3).copy()
+        elif attack == "flip_h":
+            b = np.fliplr(a).copy()
+        elif attack == "flip_v":
+            b = np.flipud(a).copy()
+        elif attack == "rescale":
+            s = [0.85, 1.15][k % 2]
+            if s > 1.0:
+                cw = int(round(panel_sz / s))
+                x0 = (panel_sz - cw) // 2
+                b = np.asarray(Image.fromarray(a[x0 : x0 + cw, x0 : x0 + cw]).resize((panel_sz, panel_sz), Image.Resampling.BICUBIC))
+            else:
+                sw = int(round(panel_sz * s))
+                shrunk = np.asarray(Image.fromarray(a).resize((sw, sw), Image.Resampling.BICUBIC))
+                b = np.full_like(a, int(np.median(a)))
+                x0 = (panel_sz - sw) // 2
+                b[x0 : x0 + sw, x0 : x0 + sw] = shrunk
+        elif attack == "contrast_shift":
+            f = a.astype(np.float64)
+            b = np.clip(f * 1.25 - 15.0, 0, 255).astype(np.uint8) if (k % 2 == 0) else np.clip(f * 0.80 + 22.0, 0, 255).astype(np.uint8)
+        elif attack == "jpeg_compression":
+            buf = io.BytesIO()
+            Image.fromarray(a).save(buf, format="JPEG", quality=75)
+            buf.seek(0)
+            b = np.asarray(Image.open(buf).convert("RGB"), dtype=np.uint8)
+        else:
+            b = a.copy()
+        return a, b
+
+    attacks_3p = ["exact_copy", "rot90", "flip_h", "flip_v", "partial_crop", "rescale", "contrast_shift", "jpeg_compression"]
+    attacks_2x2 = ["exact_copy", "rot90", "flip_h", "partial_crop", "rescale", "contrast_shift", "jpeg_compression"]
+
+    tasks: list[dict[str, Any]] = []
+
+    # 1. Zero-Gutter 3-Panel Composites (A | B | C, 0px gutter, 0px pad -> 672x224)
+    n_clean_3p_each = 2 if quick else 10
+    for subcat, pat in (
+        [("all_bf", ("bf", "bf", "bf"))] * n_clean_3p_each
+        + [("all_fl", ("fl", "fl", "fl"))] * n_clean_3p_each
+        + [("mixed_bf_fl", ("bf", "fl", "bf") if i % 2 == 0 else ("fl", "bf", "fl")) for i in range(n_clean_3p_each)]
+    ):
+        panels = []
+        used_ids: set[str] = set()
+        for m in pat:
+            sid, full = _next_source(m)
+            while sid in used_ids:
+                sid, full = _next_source(m)
+            used_ids.add(sid)
+            panels.append(_crop_sq(full))
+        comp = np.concatenate(panels, axis=1)
+        out_p = comp_dir / f"z3p_clean_{subcat}_{len(tasks):03d}.png"
+        Image.fromarray(comp).save(out_p)
+        tasks.append({"layout": "zero_gutter_3panel", "is_positive": False, "category": subcat, "path": out_p})
+
+    n_pos_3p_per_atk = 1 if quick else 5
+    for atk in attacks_3p:
+        for k in range(n_pos_3p_per_atk):
+            ab_mod = "bf" if (k % 2 == 0) else "fl"
+            c_mod = "fl" if ab_mod == "bf" else "bf"
+            sid_ab, full_ab = _next_source(ab_mod)
+            sid_c, full_c = _next_source(c_mod)
+            while sid_c == sid_ab:
+                sid_c, full_c = _next_source(c_mod)
+            pa, pb = _make_attack(full_ab, atk, k)
+            pc = _crop_sq(full_c)
+            comp = np.concatenate([pa, pb, pc], axis=1)
+            out_p = comp_dir / f"z3p_pos_{atk}_{k:02d}.png"
+            Image.fromarray(comp).save(out_p)
+            tasks.append({"layout": "zero_gutter_3panel", "is_positive": True, "category": atk, "path": out_p})
+
+    # 2. Padded White-Gutter 2x2 Composites (8px white gutter + 14px outer white canvas -> 484x484)
+    def _compose_2x2(p4: list[np.ndarray]) -> np.ndarray:
+        gutter, pad = 8, 14
+        canvas = np.full((2 * panel_sz + gutter + 2 * pad, 2 * panel_sz + gutter + 2 * pad, 3), 255, dtype=np.uint8)
+        coords = [
+            (pad, pad),
+            (pad, pad + panel_sz + gutter),
+            (pad + panel_sz + gutter, pad),
+            (pad + panel_sz + gutter, pad + panel_sz + gutter),
+        ]
+        for (y0, x0), pan in zip(coords, p4):
+            canvas[y0 : y0 + panel_sz, x0 : x0 + panel_sz] = pan
+        return canvas
+
+    n_clean_2x2_each = 2 if quick else 6
+    for subcat, pat in (
+        [("all_bf", ("bf", "bf", "bf", "bf"))] * n_clean_2x2_each
+        + [("all_fl", ("fl", "fl", "fl", "fl"))] * n_clean_2x2_each
+        + [("mixed_bf_fl", ("bf", "fl", "fl", "bf"))] * n_clean_2x2_each
+    ):
+        panels = []
+        used_ids = set()
+        for m in pat:
+            sid, full = _next_source(m)
+            while sid in used_ids:
+                sid, full = _next_source(m)
+            used_ids.add(sid)
+            panels.append(_crop_sq(full))
+        out_p = comp_dir / f"p2x2_clean_{subcat}_{len(tasks):03d}.png"
+        Image.fromarray(_compose_2x2(panels)).save(out_p)
+        tasks.append({"layout": "padded_gutter_2x2", "is_positive": False, "category": subcat, "path": out_p})
+
+    n_pos_2x2_per_atk = 1 if quick else 4
+    for atk in attacks_2x2:
+        for k in range(n_pos_2x2_per_atk):
+            ab_mod = "bf" if (k % 2 == 0) else "fl"
+            c_mod = "fl" if ab_mod == "bf" else "bf"
+            sid_ab, full_ab = _next_source(ab_mod)
+            sid_c, full_c = _next_source(c_mod)
+            sid_d, full_d = _next_source(ab_mod)
+            while sid_c == sid_ab:
+                sid_c, full_c = _next_source(c_mod)
+            while sid_d in (sid_ab, sid_c):
+                sid_d, full_d = _next_source(ab_mod)
+            pa, pb = _make_attack(full_ab, atk, k)
+            pc, pd = _crop_sq(full_c), _crop_sq(full_d)
+            out_p = comp_dir / f"p2x2_pos_{atk}_{k:02d}.png"
+            Image.fromarray(_compose_2x2([pa, pb, pc, pd])).save(out_p)
+            tasks.append({"layout": "padded_gutter_2x2", "is_positive": True, "category": atk, "path": out_p})
+
+    def _run_one(item: dict[str, Any]) -> dict[str, Any]:
+        r = run_cli(cli, ["scan-manuscript", "--json", str(item["path"])], timeout_s=90)
+        rep = (r["json"] or {}).get("report", {}) if isinstance(r["json"], dict) else {}
+        matches = rep.get("matches") or []
+        seams = rep.get("splice_seams") or []
+        return {
+            "layout": item["layout"],
+            "is_positive": item["is_positive"],
+            "category": item["category"],
+            "file": item["path"].name,
+            "exit_code": r["exit"],
+            "panic": r["panic"],
+            "n_matches": len(matches),
+            "n_seams": len(seams),
+            "any_finding": (len(matches) + len(seams)) > 0,
+            "ms": r["ms"],
+        }
+
+    comp_workers = min(12, max(1, os.cpu_count() or 8))
+    with ThreadPoolExecutor(max_workers=comp_workers) as ex:
+        rows = list(ex.map(_run_one, tasks))
+
+    out_layouts: dict[str, Any] = {"data_origin": origin}
+    for layout in ("zero_gutter_3panel", "padded_gutter_2x2"):
+        sub = [r for r in rows if r["layout"] == layout]
+        clean = [r for r in sub if not r["is_positive"]]
+        pos = [r for r in sub if r["is_positive"]]
+        clean_any_fp = sum(1 for r in clean if r["any_finding"])
+        clean_dup_fp = sum(1 for r in clean if r["n_matches"] > 0)
+        clean_seam_fp = sum(1 for r in clean if r["n_seams"] > 0)
+        pos_dup_det = sum(1 for r in pos if r["n_matches"] > 0)
+        clean_fpr = round(100.0 * clean_any_fp / max(1, len(clean)), 2)
+        pos_recall = round(100.0 * pos_dup_det / max(1, len(pos)), 2)
+        any_panic = any(r["panic"] for r in sub)
+        by_atk: dict[str, Any] = {}
+        for r in pos:
+            cat = r["category"]
+            by_atk.setdefault(cat, {"n": 0, "dup_detected": 0, "seam_fired": 0})
+            by_atk[cat]["n"] += 1
+            if r["n_matches"] > 0:
+                by_atk[cat]["dup_detected"] += 1
+            if r["n_seams"] > 0:
+                by_atk[cat]["seam_fired"] += 1
+        out_layouts[layout] = {
+            "clean_n": len(clean),
+            "clean_any_fp": clean_any_fp,
+            "clean_dup_fp": clean_dup_fp,
+            "clean_seam_fp": clean_seam_fp,
+            "clean_fpr_pct": clean_fpr,
+            "pos_n": len(pos),
+            "pos_dup_detected": pos_dup_det,
+            "pos_dup_recall_pct": pos_recall,
+            "pos_by_attack": by_atk,
+            "any_panic": any_panic,
+            "passed": (not any_panic) and (clean_fpr <= 5.0) and (pos_recall >= 80.0),
+        }
+    return out_layouts
 
 
 # ---------------------------------------------------------------------------
@@ -1815,10 +2205,13 @@ def run_pillar4(cli: Path, cache: Path, out_path: Path, quick: bool = False) -> 
         # 4. 11-Rule Reviewer #2 Audit Matrix
         checks.extend(_run_reviewer2_audit_matrix(cli, work_dir))
 
-        # 5. Manuscript Forensics ROC / Precision-Recall Suite
+        # 5. Manuscript Forensics ROC / Precision-Recall & Composite Multi-Panel Suite
         forensics = _run_manuscript_forensics_roc(cli, cache, work_dir, quick=quick)
         ll_neg = forensics["negative_controls"]["lossless"]
+        ly_neg = forensics["negative_controls"]["lossy_jpeg_gif"]
         pos_c = forensics["positive_controls"]
+        comp_b = forensics["composite_multipanel_benchmark"]
+
         checks.append(
             _record(
                 "forensics_negative_control_lossless_fpr",
@@ -1827,6 +2220,27 @@ def run_pillar4(cli: Path, cache: Path, out_path: Path, quick: bool = False) -> 
                 ll_neg,
                 tolerance="FPR == 0.0% on default lossless scan-manuscript",
                 latency_ms=ll_neg.get("latency_ms"),
+            )
+        )
+        ly_skipped = bool(ly_neg.get("skipped"))
+        ly_pass = (
+            not ly_skipped
+            and int(ly_neg.get("default_batches_timed_out") or 0) == 0
+            and int(ly_neg.get("no_splice_batches_timed_out") or 0) == 0
+            and ly_neg.get("default_fpr_pct") is not None
+            and float(ly_neg["default_fpr_pct"]) <= 5.0
+            and ly_neg.get("no_splice_fpr_pct") is not None
+            and float(ly_neg["no_splice_fpr_pct"]) <= 5.0
+        )
+        checks.append(
+            _record(
+                "forensics_negative_control_lossy_fpr",
+                "manuscript_forensics",
+                ly_pass,
+                ly_neg,
+                skipped=ly_skipped,
+                skip_status="SKIPPED_NOT_CACHED" if ly_skipped else None,
+                tolerance="Lossy JPEG/GIF negative-control FPR <= 5.0% in BOTH default and --no-splice modes",
             )
         )
         checks.append(
@@ -1845,6 +2259,66 @@ def run_pillar4(cli: Path, cache: Path, out_path: Path, quick: bool = False) -> 
                 tolerance="core_recall_pct >= 85.0%",
             )
         )
+        prec_ok = (
+            pos_c["mean_core_precision"] >= 0.90
+            and pos_c["spurious_seams_on_non_splice"] == 0
+        )
+        checks.append(
+            _record(
+                "forensics_positive_control_precision_and_zero_spurious_seams",
+                "manuscript_forensics",
+                prec_ok,
+                {
+                    "mean_core_precision": pos_c["mean_core_precision"],
+                    "min_core_precision": pos_c["min_core_precision"],
+                    "spurious_seams_on_non_splice": pos_c["spurious_seams_on_non_splice"],
+                },
+                tolerance="mean_core_precision >= 0.90 AND 0 spurious splice seams on all non-splice cases",
+            )
+        )
+        tf_loc_ok = (
+            pos_c["transform_checked"] > 0
+            and len(pos_c["transform_mismatches"]) == 0
+            and pos_c["localized_checked"] > 0
+            and pos_c["localization_missing"] == 0
+            and pos_c["max_localization_error_px"] is not None
+            and float(pos_c["max_localization_error_px"]) <= 4.0
+        )
+        checks.append(
+            _record(
+                "forensics_positive_control_transform_and_localization",
+                "manuscript_forensics",
+                tf_loc_ok,
+                {
+                    "transform_checked": pos_c["transform_checked"],
+                    "transform_mismatches": pos_c["transform_mismatches"],
+                    "localized_checked": pos_c["localized_checked"],
+                    "localization_missing": pos_c["localization_missing"],
+                    "max_localization_error_px": pos_c["max_localization_error_px"],
+                },
+                tolerance="100% exact D4/transform label match AND max localization error <= 4.0 px",
+            )
+        )
+        z3p = comp_b["zero_gutter_3panel"]
+        checks.append(
+            _record(
+                "forensics_composite_zero_gutter_3panel",
+                "manuscript_forensics",
+                bool(z3p["passed"]),
+                {**z3p, "data_origin": comp_b["data_origin"]},
+                tolerance="Tweet 5 zero-gutter 3-panel composites: clean FPR <= 5.0% AND manipulated dup recall >= 80.0%",
+            )
+        )
+        p2x2 = comp_b["padded_gutter_2x2"]
+        checks.append(
+            _record(
+                "forensics_composite_padded_2x2",
+                "manuscript_forensics",
+                bool(p2x2["passed"]),
+                {**p2x2, "data_origin": comp_b["data_origin"]},
+                tolerance="Padded white-gutter 2x2 composites: clean FPR <= 5.0% AND manipulated dup recall >= 80.0%",
+            )
+        )
         checks.append(
             _record(
                 "forensics_allow_flagged_override",
@@ -1856,12 +2330,14 @@ def run_pillar4(cli: Path, cache: Path, out_path: Path, quick: bool = False) -> 
         )
 
     wall_s = round(time.perf_counter() - t0, 2)
-    passed = [c for c in checks if c["passed"]]
-    failed = [c for c in checks if not c["passed"]]
+    executed = [c for c in checks if not c.get("skipped")]
+    passed = [c for c in executed if c["passed"]]
+    failed = [c for c in executed if not c["passed"]]
+    skipped = [c for c in checks if c.get("skipped")]
 
     for c in checks:
-        tag = "PASS" if c["passed"] else "FAIL"
-        print(f"  [{tag}] {c['id']:46s} ({c['section']})", flush=True)
+        tag = c.get("status", "SKIP") if c.get("skipped") else ("PASS" if c["passed"] else "FAIL")
+        print(f"  [{tag:20s}] {c['id']:54s} ({c['section']})", flush=True)
 
     verdict: dict[str, Any] = {
         "pillar": "pillar4_adversarial_forensics",
@@ -1870,22 +2346,34 @@ def run_pillar4(cli: Path, cache: Path, out_path: Path, quick: bool = False) -> 
         "cache_dir": str(cache),
         "quick_mode": quick,
         "wall_seconds": wall_s,
+        "status": "PASS" if (len(failed) == 0 and len(executed) > 0) else "FAIL",
         "summary": {
             "total_checks": len(checks),
+            "executed": len(executed),
             "passed": len(passed),
             "failed": len(failed),
-            "pass_rate_pct": round(len(passed) / max(len(checks), 1) * 100.0, 2),
+            "skipped": len(skipped),
+            "pass_rate_pct": round(len(passed) / max(len(executed), 1) * 100.0, 2),
             "lossless_negative_fpr_pct": forensics["negative_controls"]["lossless"]["fpr_pct"],
+            "lossy_negative_default_fpr_pct": forensics["negative_controls"]["lossy_jpeg_gif"].get("default_fpr_pct"),
             "forensics_core_recall_pct": forensics["positive_controls"]["core_recall_pct"],
             "forensics_overall_recall_pct": forensics["positive_controls"]["overall_recall_pct"],
+            "forensics_mean_core_precision": forensics["positive_controls"]["mean_core_precision"],
+            "forensics_spurious_seams_non_splice": forensics["positive_controls"]["spurious_seams_on_non_splice"],
+            "composite_zero_gutter_3panel_clean_fpr_pct": forensics["composite_multipanel_benchmark"]["zero_gutter_3panel"]["clean_fpr_pct"],
+            "composite_zero_gutter_3panel_pos_recall_pct": forensics["composite_multipanel_benchmark"]["zero_gutter_3panel"]["pos_dup_recall_pct"],
+            "composite_padded_2x2_clean_fpr_pct": forensics["composite_multipanel_benchmark"]["padded_gutter_2x2"]["clean_fpr_pct"],
+            "composite_padded_2x2_pos_recall_pct": forensics["composite_multipanel_benchmark"]["padded_gutter_2x2"]["pos_dup_recall_pct"],
         },
         "manuscript_forensics_roc": forensics,
         "checks": checks,
     }
     write_verdict(out_path, verdict)
     print(
-        f"[Pillar 4] Done in {wall_s}s: {len(passed)}/{len(checks)} passed "
-        f"(lossless FPR={verdict['summary']['lossless_negative_fpr_pct']}%, "
+        f"[Pillar 4] Done in {wall_s}s: {len(passed)}/{len(executed)} executed passed "
+        f"(failed={len(failed)}, skipped={len(skipped)}, "
+        f"lossless FPR={verdict['summary']['lossless_negative_fpr_pct']}%, "
+        f"lossy FPR={verdict['summary']['lossy_negative_default_fpr_pct']}%, "
         f"core recall={verdict['summary']['forensics_core_recall_pct']}%) -> {out_path}",
         flush=True,
     )

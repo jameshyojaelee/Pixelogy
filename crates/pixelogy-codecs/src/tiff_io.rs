@@ -14,6 +14,7 @@ pub const TAG_IMAGE_LENGTH: u16 = 257;
 pub const TAG_BITS_PER_SAMPLE: u16 = 258;
 pub const TAG_COMPRESSION: u16 = 259;
 pub const TAG_PHOTOMETRIC: u16 = 262;
+pub const TAG_FILL_ORDER: u16 = 266;
 pub const TAG_IMAGE_DESCRIPTION: u16 = 270;
 pub const TAG_STRIP_OFFSETS: u16 = 273;
 pub const TAG_SAMPLES_PER_PIXEL: u16 = 277;
@@ -134,6 +135,7 @@ pub struct TiffIfd {
     pub bits_per_sample: Vec<u16>,
     pub compression: u16,
     pub photometric: u16,
+    pub fill_order: u16,
     pub samples_per_pixel: u16,
     pub planar_config: u16,
     pub predictor: u16,
@@ -364,15 +366,13 @@ fn parse_single_ifd_budgeted(
                     TagStorage::Slice(data_off, 0)
                 }
             };
-            tags.insert(
+            // First-wins for duplicate tags (e.g. duplicate Tag 270 ImageDescription).
+            tags.entry(tag).or_insert(TiffTagEntry {
                 tag,
-                TiffTagEntry {
-                    tag,
-                    field_type,
-                    count,
-                    storage,
-                },
-            );
+                field_type,
+                count,
+                storage,
+            });
         }
         pos = pos.checked_add(entry_size).ok_or(CodecError::OutOfBounds)?;
     }
@@ -393,6 +393,7 @@ fn parse_single_ifd_budgeted(
         bits_per_sample: vec![1],
         compression: COMPRESSION_NONE,
         photometric: 1,
+        fill_order: 1,
         samples_per_pixel: 1,
         planar_config: 1,
         predictor: 1,
@@ -413,6 +414,7 @@ fn parse_single_ifd_budgeted(
         .tag_u64(bytes, TAG_COMPRESSION)
         .unwrap_or(u64::from(COMPRESSION_NONE)) as u16;
     ifd.photometric = ifd.tag_u64(bytes, TAG_PHOTOMETRIC).unwrap_or(1) as u16;
+    ifd.fill_order = ifd.tag_u64(bytes, TAG_FILL_ORDER).unwrap_or(1) as u16;
     ifd.samples_per_pixel = ifd.tag_u64(bytes, TAG_SAMPLES_PER_PIXEL).unwrap_or(1) as u16;
     ifd.planar_config = ifd.tag_u64(bytes, TAG_PLANAR_CONFIGURATION).unwrap_or(1) as u16;
     ifd.predictor = ifd.tag_u64(bytes, TAG_PREDICTOR).unwrap_or(1) as u16;
@@ -523,15 +525,13 @@ fn parse_single_ifd_reader<R: Read + Seek>(
                     TagStorage::Slice(data_off, 0)
                 }
             };
-            tags.insert(
+            // First-wins for duplicate tags (e.g. duplicate Tag 270 ImageDescription).
+            tags.entry(tag).or_insert(TiffTagEntry {
                 tag,
-                TiffTagEntry {
-                    tag,
-                    field_type,
-                    count,
-                    storage,
-                },
-            );
+                field_type,
+                count,
+                storage,
+            });
         }
         pos = pos.checked_add(entry_size).ok_or(CodecError::OutOfBounds)?;
     }
@@ -552,6 +552,7 @@ fn parse_single_ifd_reader<R: Read + Seek>(
         bits_per_sample: vec![1],
         compression: COMPRESSION_NONE,
         photometric: 1,
+        fill_order: 1,
         samples_per_pixel: 1,
         planar_config: 1,
         predictor: 1,
@@ -576,6 +577,7 @@ fn parse_single_ifd_reader<R: Read + Seek>(
         .tag_u64_reader(reader, TAG_COMPRESSION)?
         .unwrap_or(u64::from(COMPRESSION_NONE)) as u16;
     ifd.photometric = ifd.tag_u64_reader(reader, TAG_PHOTOMETRIC)?.unwrap_or(1) as u16;
+    ifd.fill_order = ifd.tag_u64_reader(reader, TAG_FILL_ORDER)?.unwrap_or(1) as u16;
     ifd.samples_per_pixel = ifd
         .tag_u64_reader(reader, TAG_SAMPLES_PER_PIXEL)?
         .unwrap_or(1) as u16;
@@ -607,11 +609,14 @@ fn parse_single_ifd_reader<R: Read + Seek>(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TiffSampleEncoding {
+    Bilevel1,
     U8,
     I8,
     U12,
     U16,
     I16,
+    U32,
+    I32,
     F16,
     F32,
     F64,
@@ -620,20 +625,31 @@ enum TiffSampleEncoding {
 impl TiffSampleEncoding {
     fn pixel_type(self) -> PixelType {
         match self {
-            Self::U8 => PixelType::U8,
+            Self::Bilevel1 | Self::U8 => PixelType::U8,
             Self::U12 => PixelType::U12,
             Self::U16 => PixelType::U16,
             Self::I8 | Self::I16 => PixelType::I16,
             Self::F16 => PixelType::F16,
-            Self::F32 => PixelType::F32,
+            Self::U32 | Self::I32 | Self::F32 => PixelType::F32,
             Self::F64 => PixelType::F64,
         }
     }
 
     fn effective_bit_depth(self) -> u8 {
         match self {
+            Self::Bilevel1 => 1,
             Self::I8 => 8,
+            Self::U32 | Self::I32 => 32,
             other => other.pixel_type().default_effective_bit_depth(),
+        }
+    }
+
+    fn source_dtype_label(self) -> Option<&'static str> {
+        match self {
+            Self::Bilevel1 => Some("bilevel_1bit"),
+            Self::U32 => Some("uint32"),
+            Self::I32 => Some("int32"),
+            _ => None,
         }
     }
 }
@@ -939,7 +955,7 @@ impl TiffIfd {
         self.decode_tag_f64(tag, self.tag_raw_bytes(bytes, tag)?)
     }
 
-    fn decode_tag_f64(&self, tag: u16, raw: &[u8]) -> Option<f64> {
+    pub(crate) fn decode_tag_f64(&self, tag: u16, raw: &[u8]) -> Option<f64> {
         let entry = self.tags.get(&tag)?;
         let r = EndianReader::new(raw, self.little_endian);
         match entry.field_type {
@@ -988,11 +1004,14 @@ impl TiffIfd {
         let bps = self.primary_bits_per_sample();
         let sf = self.primary_sample_format();
         match (sf, bps) {
+            (1, 1) => Ok(TiffSampleEncoding::Bilevel1),
             (1, 8) => Ok(TiffSampleEncoding::U8),
             (2, 8) => Ok(TiffSampleEncoding::I8),
             (1, 12) => Ok(TiffSampleEncoding::U12),
             (1, 16) => Ok(TiffSampleEncoding::U16),
             (2, 16) => Ok(TiffSampleEncoding::I16),
+            (1, 32) => Ok(TiffSampleEncoding::U32),
+            (2, 32) => Ok(TiffSampleEncoding::I32),
             (3, 16) => Ok(TiffSampleEncoding::F16),
             (3, 32) => Ok(TiffSampleEncoding::F32),
             (3, 64) => Ok(TiffSampleEncoding::F64),
@@ -1004,6 +1023,10 @@ impl TiffIfd {
 
     pub fn pixel_type(&self) -> Result<PixelType, CodecError> {
         Ok(self.sample_encoding()?.pixel_type())
+    }
+
+    pub(crate) fn effective_bit_depth(&self) -> Result<u8, CodecError> {
+        Ok(self.sample_encoding()?.effective_bit_depth())
     }
 
     pub fn is_tiled(&self) -> bool {
@@ -1059,7 +1082,20 @@ fn calibration_from_resolution_tags(
     let x_res = x_resolution.and_then(to_f64);
     let y_res = y_resolution.and_then(to_f64);
 
-    match unit_tag.unwrap_or(1) {
+    if x_res.is_none() && y_res.is_none() {
+        return PhysicalCalibration {
+            size_x: None,
+            size_y: None,
+            size_z: None,
+            unit: "px".to_string(),
+            time_increment_s: None,
+            source: "uncalibrated".to_string(),
+        };
+    }
+
+    // Per TIFF 6.0 §8, ResolutionUnit defaults to 2 (inch) when omitted, while explicit
+    // ResolutionUnit = 1 denotes "no absolute unit of measurement" (uncalibrated).
+    match unit_tag.unwrap_or(2) {
         // Inch -> 25400 µm / px_per_inch
         2 => PhysicalCalibration {
             size_x: x_res.map(|r| 25_400.0 / r),
@@ -1079,16 +1115,12 @@ fn calibration_from_resolution_tags(
             source: "tiff_resolution_cm".to_string(),
         },
         _ => PhysicalCalibration {
-            size_x: x_res.map(|r| 1.0 / r),
-            size_y: y_res.map(|r| 1.0 / r),
+            size_x: None,
+            size_y: None,
             size_z: None,
             unit: "px".to_string(),
             time_increment_s: None,
-            source: if x_res.is_some() || y_res.is_some() {
-                "tiff_resolution_none".to_string()
-            } else {
-                "uncalibrated".to_string()
-            },
+            source: "tiff_resolution_none".to_string(),
         },
     }
 }
@@ -1540,17 +1572,21 @@ pub fn inspect_tiff_ifd0_reader<R: Read + Seek>(
                 }
             }
             TAG_IMAGE_DESCRIPTION => {
-                if inline {
-                    let len = total_bytes as usize;
-                    let raw = &entries_buf[val_pos..val_pos + len];
-                    let trimmed = match raw.iter().position(|&b| b == 0) {
-                        Some(nul) => &raw[..nul],
-                        None => raw,
-                    };
-                    info.image_description = Some(String::from_utf8_lossy(trimmed).into_owned());
-                } else {
-                    let len = total_bytes.min(MAX_SNIFF_DESC_BYTES as u64) as usize;
-                    desc_loc = Some((data_off(), len));
+                // First-wins for duplicate Tag 270 (ImageDescription).
+                if info.image_description.is_none() && desc_loc.is_none() {
+                    if inline {
+                        let len = total_bytes as usize;
+                        let raw = &entries_buf[val_pos..val_pos + len];
+                        let trimmed = match raw.iter().position(|&b| b == 0) {
+                            Some(nul) => &raw[..nul],
+                            None => raw,
+                        };
+                        info.image_description =
+                            Some(String::from_utf8_lossy(trimmed).into_owned());
+                    } else {
+                        let len = total_bytes.min(MAX_SNIFF_DESC_BYTES as u64) as usize;
+                        desc_loc = Some((data_off(), len));
+                    }
                 }
             }
             TAG_MD_FILE_TAG => info.has_md_file_tag = true,
@@ -2392,6 +2428,7 @@ pub fn pack_12bit_row(samples: &[u16]) -> Vec<u8> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_row_to_typed(
     raw_row: &[u8],
     encoding: TiffSampleEncoding,
@@ -2399,6 +2436,7 @@ fn decode_row_to_typed(
     spp_in_chunk: usize,
     predictor: u16,
     little_endian: bool,
+    fill_order: u16,
     predecoded_u8: bool,
 ) -> Result<PixelBuffer, CodecError> {
     if predecoded_u8 {
@@ -2406,6 +2444,33 @@ fn decode_row_to_typed(
             return Err(CodecError::OutOfBounds);
         }
         return Ok(PixelBuffer::U8(raw_row[..num_samples].to_vec()));
+    }
+
+    if encoding == TiffSampleEncoding::Bilevel1 {
+        if predictor != 1 {
+            return Err(CodecError::UnsupportedFormat(format!(
+                "Unsupported TIFF Predictor={predictor} for 1-bit bilevel pixels"
+            )));
+        }
+        let needed_bytes = num_samples
+            .checked_add(7)
+            .map(|b| b / 8)
+            .ok_or(CodecError::OutOfBounds)?;
+        if raw_row.len() < needed_bytes {
+            return Err(CodecError::OutOfBounds);
+        }
+        let lsb_first = fill_order == 2;
+        let mut out = Vec::with_capacity(num_samples);
+        for s in 0..num_samples {
+            let byte = raw_row[s >> 3];
+            let bit = if lsb_first {
+                (byte >> (s & 7)) & 1
+            } else {
+                (byte >> (7 - (s & 7))) & 1
+            };
+            out.push(bit);
+        }
+        return Ok(PixelBuffer::U8(out));
     }
 
     if encoding == TiffSampleEncoding::U12 {
@@ -2426,9 +2491,9 @@ fn decode_row_to_typed(
     let bps = match encoding {
         TiffSampleEncoding::U8 | TiffSampleEncoding::I8 => 8u16,
         TiffSampleEncoding::U16 | TiffSampleEncoding::I16 | TiffSampleEncoding::F16 => 16u16,
-        TiffSampleEncoding::F32 => 32u16,
+        TiffSampleEncoding::U32 | TiffSampleEncoding::I32 | TiffSampleEncoding::F32 => 32u16,
         TiffSampleEncoding::F64 => 64u16,
-        TiffSampleEncoding::U12 => unreachable!(),
+        TiffSampleEncoding::Bilevel1 | TiffSampleEncoding::U12 => unreachable!(),
     };
     let expected_bytes = num_samples
         .checked_mul(usize::from(bps / 8))
@@ -2470,6 +2535,30 @@ fn decode_row_to_typed(
             }
             Ok(PixelBuffer::I16(out))
         }
+        TiffSampleEncoding::U32 => {
+            let mut out = Vec::with_capacity(num_samples);
+            for c in row.chunks_exact(4) {
+                let v = if little_endian {
+                    u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                } else {
+                    u32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                };
+                out.push(v as f32);
+            }
+            Ok(PixelBuffer::F32(out))
+        }
+        TiffSampleEncoding::I32 => {
+            let mut out = Vec::with_capacity(num_samples);
+            for c in row.chunks_exact(4) {
+                let v = if little_endian {
+                    i32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                } else {
+                    i32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                };
+                out.push(v as f32);
+            }
+            Ok(PixelBuffer::F32(out))
+        }
         TiffSampleEncoding::F16 => {
             let mut out = Vec::with_capacity(num_samples);
             for c in row.chunks_exact(2) {
@@ -2505,7 +2594,7 @@ fn decode_row_to_typed(
             }
             Ok(PixelBuffer::F32(out))
         }
-        TiffSampleEncoding::U12 => unreachable!(),
+        TiffSampleEncoding::Bilevel1 | TiffSampleEncoding::U12 => unreachable!(),
     }
 }
 
@@ -2623,6 +2712,10 @@ fn row_byte_stride(
         .checked_mul(spp_in_chunk)
         .ok_or(CodecError::OutOfBounds)?;
     match encoding {
+        TiffSampleEncoding::Bilevel1 => samples
+            .checked_add(7)
+            .map(|b| b / 8)
+            .ok_or(CodecError::OutOfBounds),
         TiffSampleEncoding::U8 | TiffSampleEncoding::I8 => Ok(samples),
         TiffSampleEncoding::U12 => samples
             .checked_mul(12)
@@ -2632,7 +2725,9 @@ fn row_byte_stride(
         TiffSampleEncoding::U16 | TiffSampleEncoding::I16 | TiffSampleEncoding::F16 => {
             samples.checked_mul(2).ok_or(CodecError::OutOfBounds)
         }
-        TiffSampleEncoding::F32 => samples.checked_mul(4).ok_or(CodecError::OutOfBounds),
+        TiffSampleEncoding::U32 | TiffSampleEncoding::I32 | TiffSampleEncoding::F32 => {
+            samples.checked_mul(4).ok_or(CodecError::OutOfBounds)
+        }
         TiffSampleEncoding::F64 => samples.checked_mul(8).ok_or(CodecError::OutOfBounds),
     }
 }
@@ -2761,6 +2856,7 @@ pub fn decode_ifd_tile_raw(
             spp_in_chunk,
             ifd.predictor,
             ifd.little_endian,
+            ifd.fill_order,
             predecoded_u8,
         )?;
         copy_row_samples(
@@ -2991,6 +3087,7 @@ pub fn decode_ifd_plane_reader<R: Read + Seek>(
                             spp_in_chunk,
                             ifd.predictor,
                             ifd.little_endian,
+                            ifd.fill_order,
                             predecoded_u8,
                         )?;
                         copy_row_samples(
@@ -3115,6 +3212,7 @@ pub fn decode_ifd_plane_reader<R: Read + Seek>(
                     spp_in_chunk,
                     ifd.predictor,
                     ifd.little_endian,
+                    ifd.fill_order,
                     predecoded_u8,
                 )?;
                 copy_row_samples(
@@ -3183,6 +3281,9 @@ pub fn decode_ifd_plane_reader<R: Read + Seek>(
         }
     }
 
+    let full_strip_bytes = rows_per_strip
+        .checked_mul(row_bytes)
+        .ok_or(CodecError::OutOfBounds)?;
     let mut output = alloc_pixel_buffer(pixel_type, total_samples);
     let mut raw = Vec::new();
     for plane_s in 0..planes {
@@ -3195,11 +3296,15 @@ pub fn decode_ifd_plane_reader<R: Read + Seek>(
             raw.resize(cnt_usize, 0);
             reader.seek(SeekFrom::Start(off))?;
             reader.read_exact(&mut raw)?;
+            let strip_limit = full_strip_bytes
+                .max(expected_bytes)
+                .saturating_add(4096)
+                .min(MAX_DECODED_IMAGE_BYTES);
             let decompressed = decompress_chunk_bounded_with_photometric(
                 ifd.compression,
                 &raw,
                 jpeg_tables.as_deref(),
-                expected_bytes.saturating_add(4096),
+                strip_limit,
                 Some(ifd.photometric),
             )?;
             for r in 0..strip_rows {
@@ -3217,6 +3322,7 @@ pub fn decode_ifd_plane_reader<R: Read + Seek>(
                     spp_in_chunk,
                     ifd.predictor,
                     ifd.little_endian,
+                    ifd.fill_order,
                     predecoded_u8,
                 )?;
                 copy_row_samples(
@@ -3377,6 +3483,7 @@ pub fn decode_ifd_plane(
                             spp_in_chunk,
                             ifd.predictor,
                             ifd.little_endian,
+                            ifd.fill_order,
                             predecoded_u8,
                         )?;
                         copy_row_samples(
@@ -3498,6 +3605,7 @@ pub fn decode_ifd_plane(
                         spp_in_chunk,
                         ifd.predictor,
                         ifd.little_endian,
+                        ifd.fill_order,
                         predecoded_u8,
                     )?;
                     copy_row_samples(
@@ -3568,6 +3676,9 @@ pub fn decode_ifd_plane(
             }
         }
 
+        let full_strip_bytes = rows_per_strip
+            .checked_mul(row_bytes)
+            .ok_or(CodecError::OutOfBounds)?;
         let mut output = alloc_pixel_buffer(pixel_type, total_samples);
         for plane_s in 0..planes {
             let planar_opt = (ifd.planar_config == 2).then_some(plane_s);
@@ -3576,11 +3687,15 @@ pub fn decode_ifd_plane(
                 let (off, end, row_start, strip_rows, expected_bytes) =
                     strip_ranges[plane_base + strip_idx_in_plane];
                 let raw = bytes.get(off..end).ok_or(CodecError::OutOfBounds)?;
+                let strip_limit = full_strip_bytes
+                    .max(expected_bytes)
+                    .saturating_add(4096)
+                    .min(MAX_DECODED_IMAGE_BYTES);
                 let decompressed = decompress_chunk_bounded_with_photometric(
                     ifd.compression,
                     raw,
                     jpeg_tables,
-                    expected_bytes.saturating_add(4096),
+                    strip_limit,
                     Some(ifd.photometric),
                 )?;
                 for r in 0..strip_rows {
@@ -3598,6 +3713,7 @@ pub fn decode_ifd_plane(
                         spp_in_chunk,
                         ifd.predictor,
                         ifd.little_endian,
+                        ifd.fill_order,
                         predecoded_u8,
                     )?;
                     copy_row_samples(
@@ -3697,6 +3813,11 @@ pub(crate) fn decode_tiff_source(
     metadata.insert("compression".to_string(), first.compression.to_string());
     metadata.insert("predictor".to_string(), first.predictor.to_string());
     metadata.insert("ifd_count".to_string(), doc.ifds.len().to_string());
+    if let Ok(enc) = first.sample_encoding() {
+        if let Some(lbl) = enc.source_dtype_label() {
+            metadata.insert("tiff.source_dtype".to_string(), lbl.to_string());
+        }
+    }
 
     let channels = (0..usize::from(first.samples_per_pixel))
         .map(|i| ChannelMeta {

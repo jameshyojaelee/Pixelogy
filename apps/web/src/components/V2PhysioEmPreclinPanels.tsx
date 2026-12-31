@@ -43,7 +43,13 @@ import {
 } from '@pixelogy/data'
 import { Download, Play, Plus, RotateCcw, Trash2, Upload } from 'lucide-react'
 import type { Session } from '../studio'
-import { download, effectivePixelSize, stats, type Samples } from '../lib/model'
+import {
+  download,
+  effectivePixelSize,
+  effectivePixelSizeZ,
+  stats,
+  type Samples,
+} from '../lib/model'
 import {
   activePlaneF32,
   activePlaneF64,
@@ -606,7 +612,7 @@ export function FrangiVesselnessPanel({ v }: { v: Session }) {
       const sigmas = [1.0, Math.max(1.5, sigmaMax * 0.5), sigmaMax]
       let res: VesselnessWasmResult
       if (d.planes.length > 1) {
-        const stack = activeZStackF64(d, runCh, 96)
+        const stack = activeZStackF64(d, runCh)
         res = await runFrangiVesselness3dWasm(stack.volume, stack.width, stack.height, stack.depth, {
           sigmas,
           polarity,
@@ -1445,7 +1451,7 @@ export function MicroCtTumorPanel({ v }: { v: Session }) {
       }
       const vx = voxelUm * scaleX
       const vy = voxelUm * scaleY
-      const vz = voxelUm
+      const vz = !forceDemo ? (effectivePixelSizeZ(d) ?? voxelUm) : voxelUm
       if (sub === 'bone') {
         const rep = await runMicroCtBoneWasm(vol, w, h, depth, {
           params: {

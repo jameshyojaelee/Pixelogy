@@ -1,4 +1,5 @@
 use crate::error::PluginError;
+use crate::privacy::open_regular_file_nofollow;
 use pixelogy_codecs::pyramid::{
     inspect_pyramid_levels_path, read_pyramid_tile_path, PyramidLevelInfo, MAX_PYRAMID_TILE_SIZE,
 };
@@ -11,7 +12,7 @@ use pixelogy_engine::provenance::{hash_bytes_sha256, hash_decoded_image, RawProv
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::SystemTime;
 
@@ -89,23 +90,265 @@ fn capture_regular_file_identity(path: &Path) -> Option<SourceFileIdentity> {
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
+    let file = open_regular_file_nofollow(path).ok()?;
+    let fd_meta = file.metadata().ok()?;
+    if !fd_meta.is_file() {
+        return None;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        if meta.dev() != fd_meta.dev() || meta.ino() != fd_meta.ino() {
+            return None;
+        }
         Some(SourceFileIdentity {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-            dev: meta.dev(),
-            ino: meta.ino(),
+            len: fd_meta.len(),
+            modified: fd_meta.modified().ok(),
+            dev: fd_meta.dev(),
+            ino: fd_meta.ino(),
         })
     }
     #[cfg(not(unix))]
     {
         Some(SourceFileIdentity {
-            len: meta.len(),
-            modified: meta.modified().ok(),
+            len: fd_meta.len(),
+            modified: fd_meta.modified().ok(),
         })
     }
+}
+
+fn is_forbidden_system_path(canon: &Path) -> bool {
+    if canon.parent().is_none() {
+        return true;
+    }
+    let Some(s) = canon.to_str() else {
+        return false;
+    };
+    if matches!(
+        s,
+        "/" | "/etc"
+            | "/private"
+            | "/private/etc"
+            | "/var"
+            | "/private/var"
+            | "/proc"
+            | "/sys"
+            | "/dev"
+            | "/usr"
+            | "/bin"
+            | "/sbin"
+            | "/System"
+            | "/Library"
+    ) {
+        return true;
+    }
+    for prefix in [
+        "/etc/",
+        "/private/etc/",
+        "/proc/",
+        "/sys/",
+        "/dev/",
+        "/System/",
+    ] {
+        if s.starts_with(prefix) {
+            return true;
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    lower == r"c:\windows"
+        || lower.starts_with(r"c:\windows\")
+        || lower == r"c:\system32"
+        || lower.starts_with(r"c:\system32\")
+}
+
+fn normalize_allowed_root(candidate: &Path) -> Option<PathBuf> {
+    let canon = fs::canonicalize(candidate).ok()?;
+    if !canon.is_dir() || is_forbidden_system_path(&canon) {
+        return None;
+    }
+    Some(canon)
+}
+
+fn default_allowed_sandbox_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if let Some(canon) = normalize_allowed_root(&p) {
+            if !roots.contains(&canon) {
+                roots.push(canon);
+            }
+        }
+    };
+
+    push_unique(std::env::temp_dir());
+    if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+        push_unique(PathBuf::from(tmpdir));
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home_pb = PathBuf::from(&home);
+        push_unique(home_pb.clone());
+        // On iOS/iPadOS, HOME is `/var/mobile/Containers/Data/Application/<UUID>`;
+        // ensure `/private/var/mobile/...` and standard subdirectories are included when present.
+        for sub in ["Documents", "Library", "tmp"] {
+            push_unique(home_pb.join(sub));
+        }
+    }
+    if let Some(extra) = std::env::var_os("PIXELOGY_ALLOWED_ROOTS") {
+        for p in std::env::split_paths(&extra) {
+            if !p.as_os_str().is_empty() {
+                push_unique(p);
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        push_unique(cwd);
+    }
+    roots
+}
+
+fn is_allowed_os_root_symlink(ancestor: &Path) -> bool {
+    cfg!(any(target_os = "macos", target_os = "ios"))
+        && matches!(ancestor.to_str(), Some("/var" | "/tmp"))
+}
+
+/// Validate that a plugin file-loader path:
+/// 1. Is non-empty, absolute, NUL/control-char-free, and contains no `..` traversal components.
+/// 2. Points to a real regular file (verified via `O_NOFOLLOW | O_NONBLOCK`) or real directory
+///    store (OME-Zarr / MRXS, with no symlinked or FIFO/device top-level entries), never a
+///    symlink, FIFO, socket, or device node, and traverses no symlinked directory components.
+/// 3. Resolves inside one of the plugin's configured sandbox roots (`allowed_roots`).
+pub fn validate_confined_image_path(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, PluginError> {
+    let raw_str = path.to_string_lossy();
+    if path.as_os_str().is_empty() || raw_str.trim().is_empty() {
+        return Err(PluginError::BadRequest(
+            "Image path must not be empty".to_string(),
+        ));
+    }
+    if raw_str.bytes().any(|b| b == 0 || (b < 0x20 && b != b'\t')) {
+        return Err(PluginError::BadRequest(
+            "Image path contains forbidden control characters".to_string(),
+        ));
+    }
+    if !path.is_absolute() {
+        return Err(PluginError::BadRequest(format!(
+            "Refusing relative image path: {}",
+            path.display()
+        )));
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(PluginError::BadRequest(format!(
+                "Refusing parent-directory traversal ('..') in image path: {}",
+                path.display()
+            )));
+        }
+    }
+
+    // Reject symlinked ancestor components before touching the leaf (allowing macOS/iOS `/var`, `/tmp` OS links).
+    let mut prefix = PathBuf::new();
+    let components: Vec<Component<'_>> = path.components().collect();
+    if components.len() > 1 {
+        for comp in &components[..components.len() - 1] {
+            prefix.push(comp.as_os_str());
+            if matches!(comp, Component::RootDir | Component::Prefix(_)) {
+                continue;
+            }
+            if is_allowed_os_root_symlink(&prefix) {
+                continue;
+            }
+            let anc_meta = fs::symlink_metadata(&prefix).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    PluginError::NotFound(format!("Image path not found: {}", path.display()))
+                } else {
+                    PluginError::Io(err)
+                }
+            })?;
+            if anc_meta.file_type().is_symlink() {
+                return Err(PluginError::BadRequest(format!(
+                    "Refusing image path traversing symlinked directory '{}': {}",
+                    prefix.display(),
+                    path.display()
+                )));
+            }
+        }
+    }
+
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            PluginError::NotFound(format!("Image path not found: {}", path.display()))
+        } else {
+            PluginError::Io(err)
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(PluginError::BadRequest(format!(
+            "Refusing symlinked image path: {}",
+            path.display()
+        )));
+    }
+    if !(meta.is_file() || meta.is_dir()) {
+        return Err(PluginError::BadRequest(format!(
+            "Refusing non-regular image path (FIFO, socket, or device node): {}",
+            path.display()
+        )));
+    }
+
+    if meta.is_file() {
+        let fd = open_regular_file_nofollow(path).map_err(|err| {
+            PluginError::BadRequest(format!(
+                "Refusing non-regular or symlinked image file '{}': {err}",
+                path.display()
+            ))
+        })?;
+        let fd_meta = fd.metadata().map_err(PluginError::Io)?;
+        if !fd_meta.is_file() {
+            return Err(PluginError::BadRequest(format!(
+                "Refusing non-regular file descriptor (FIFO/socket/device): {}",
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.dev() != fd_meta.dev() || meta.ino() != fd_meta.ino() {
+                return Err(PluginError::BadRequest(format!(
+                    "Detected concurrent file replacement while validating '{}'",
+                    path.display()
+                )));
+            }
+        }
+    } else if meta.is_dir() {
+        let entries = fs::read_dir(path).map_err(PluginError::Io)?;
+        for entry_res in entries.take(512) {
+            let entry = entry_res.map_err(PluginError::Io)?;
+            let ft = entry.file_type().map_err(PluginError::Io)?;
+            if ft.is_symlink() || !(ft.is_file() || ft.is_dir()) {
+                return Err(PluginError::BadRequest(format!(
+                    "Refusing directory store '{}' containing symlink or special file '{}'",
+                    path.display(),
+                    entry.path().display()
+                )));
+            }
+        }
+    }
+
+    let canon = fs::canonicalize(path).map_err(PluginError::Io)?;
+    if is_forbidden_system_path(&canon) {
+        return Err(PluginError::PrivacyBlocked(format!(
+            "SANDBOX_PATH_DENIED: Refusing protected system path '{}'",
+            path.display()
+        )));
+    }
+    if allowed_roots.is_empty() || !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        return Err(PluginError::PrivacyBlocked(format!(
+            "SANDBOX_PATH_DENIED: Image path '{}' is outside allowed sandbox roots",
+            path.display()
+        )));
+    }
+
+    Ok(canon)
 }
 
 fn verify_regular_file_identity(
@@ -251,6 +494,7 @@ impl AssetCache {
 pub struct AssetStore {
     cache: Arc<RwLock<AssetCache>>,
     fixture_index: Arc<RwLock<BTreeMap<String, Vec<String>>>>,
+    allowed_roots: Arc<RwLock<Vec<PathBuf>>>,
 }
 
 impl Default for AssetStore {
@@ -268,7 +512,48 @@ impl AssetStore {
         Self {
             cache: Arc::new(RwLock::new(AssetCache::new(max_cache_bytes))),
             fixture_index: Arc::new(RwLock::new(BTreeMap::new())),
+            allowed_roots: Arc::new(RwLock::new(default_allowed_sandbox_roots())),
         }
+    }
+
+    /// Extend the store's allowed sandbox roots with canonicalized host/app directories.
+    pub fn with_allowed_roots(self, extra_roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        if let Ok(mut guard) = self.allowed_roots.write() {
+            for candidate in extra_roots {
+                if let Some(canon) = normalize_allowed_root(&candidate) {
+                    if !guard.contains(&canon) {
+                        guard.push(canon);
+                    }
+                }
+            }
+        }
+        self
+    }
+
+    /// Replace the allowed sandbox roots explicitly (useful for strict vault confinement & tests).
+    pub fn set_allowed_roots(&self, roots: Vec<PathBuf>) -> Result<(), PluginError> {
+        let mut guard = self
+            .allowed_roots
+            .write()
+            .map_err(|_| PluginError::ToolError("AssetStore allowed_roots lock poisoned".into()))?;
+        guard.clear();
+        for candidate in roots {
+            if let Some(canon) = normalize_allowed_root(&candidate) {
+                if !guard.contains(&canon) {
+                    guard.push(canon);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate a candidate image or store path against symlink, FIFO/device, and sandbox confinement rules.
+    pub fn validate_input_path(&self, path: &Path) -> Result<PathBuf, PluginError> {
+        let roots = self
+            .allowed_roots
+            .read()
+            .map_err(|_| PluginError::ToolError("AssetStore allowed_roots lock poisoned".into()))?;
+        validate_confined_image_path(path, &roots)
     }
 
     fn read_cache(&self) -> Result<RwLockReadGuard<'_, AssetCache>, PluginError> {
@@ -335,10 +620,11 @@ impl AssetStore {
     /// provenance, cache in RAM with LRU byte budgeting, and return JSON metadata +
     /// `bioimg://` binary URL templates.
     pub fn load_path(&self, path: &Path) -> Result<LoadedAssetResponse, PluginError> {
-        let image = pixelogy_codecs::decode_path(path)?;
+        let canon_path = self.validate_input_path(path)?;
+        let image = pixelogy_codecs::decode_path(&canon_path)?;
         let provenance = hash_decoded_image(&image);
         let source_path_str = path.to_string_lossy().to_string();
-        let canonical_source_path = fs::canonicalize(path).ok().filter(|p| p.is_file());
+        let canonical_source_path = Some(canon_path).filter(|p| p.is_file());
         let source_identity = canonical_source_path
             .as_deref()
             .and_then(capture_regular_file_identity);
@@ -618,10 +904,7 @@ impl AssetStore {
     }
 
     /// Inspect available multi-resolution pyramid levels for a loaded asset.
-    pub fn get_pyramid_levels(
-        &self,
-        asset_id: &str,
-    ) -> Result<Vec<PyramidLevelInfo>, PluginError> {
+    pub fn get_pyramid_levels(&self, asset_id: &str) -> Result<Vec<PyramidLevelInfo>, PluginError> {
         let asset = self.get_asset_checked(asset_id)?;
         if is_tiff_pyramid_format(asset.image.format) {
             if let (Some(ref canon_path), Some(ref expected_id)) =
@@ -730,10 +1013,8 @@ pub fn crop_plane_le_bytes(
     let w = usize::try_from(plane.width)
         .map_err(|_| PluginError::BadRequest("Plane width overflow".into()))?;
     let spp = usize::from(plane.samples_per_pixel).max(1);
-    let x0 =
-        usize::try_from(x0).map_err(|_| PluginError::BadRequest("Tile x0 overflow".into()))?;
-    let y0 =
-        usize::try_from(y0).map_err(|_| PluginError::BadRequest("Tile y0 overflow".into()))?;
+    let x0 = usize::try_from(x0).map_err(|_| PluginError::BadRequest("Tile x0 overflow".into()))?;
+    let y0 = usize::try_from(y0).map_err(|_| PluginError::BadRequest("Tile y0 overflow".into()))?;
     let tw =
         usize::try_from(tw).map_err(|_| PluginError::BadRequest("Tile width overflow".into()))?;
     let th =

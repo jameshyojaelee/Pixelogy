@@ -175,7 +175,7 @@ function buildNumericSummaryRows(
 
 /**
  * Build a machine-readable, formula-safe quantification CSV and companion `.table.json`
- * (`osi.table/1`) strictly separated from formatted UI display text (P0-PX-6 / P0-PX-11-3).
+ * (`osi.table/1`) strictly separated from formatted UI display text.
  */
 export function buildQuantificationCsv(v: Session): QuantificationCsvPackage {
   const { d, s, ch } = v

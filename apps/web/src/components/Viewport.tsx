@@ -99,7 +99,8 @@ function display(
     return
   }
   const sum = s.projection === 'Sum' ? d.planes.length : 1
-  const validDetector = !isFloatPlane && Number.isFinite(d.ceiling) && s.projection === 'Slice'
+  const detectorLimit = Number.isFinite(s.detector) && s.detector > 0 ? s.detector : d.ceiling
+  const validDetector = !isFloatPlane && Number.isFinite(detectorLimit) && s.projection === 'Slice'
   const channels: ChannelRenderConfig[] = s.channels.map((c, channel) => ({
     channel,
     visible: c.visible,
@@ -108,7 +109,7 @@ function display(
     displayMax: Math.max(c.max, c.min + Math.max(1, Math.abs(c.min)) * 0.000001) * sum,
     gamma: c.gamma,
     detectorFloor: 0,
-    detectorCeiling: validDetector ? d.ceiling : 3.4e38,
+    detectorCeiling: validDetector ? detectorLimit : 3.4e38,
     hiLo: validDetector && s.hilo,
   }))
   const overlay: RenderOverlayState = {

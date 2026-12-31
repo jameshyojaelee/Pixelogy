@@ -1682,11 +1682,11 @@ fn test_claude_model_selection_and_effort_flags() {
 }
 
 #[test]
-fn wave1_http_ai_cli_blocks_image_attachments_and_redacts_error_secrets_and_paths() {
+fn http_ai_cli_blocks_image_attachments_and_redacts_error_secrets_and_paths() {
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
-    let tmp = unique_temp_dir("wave1_http_ai_cli");
+    let tmp = unique_temp_dir("http_ai_cli");
     let privacy = PrivacyState::new(PrivacyTier::MetricsOnlyRedaction);
     let mut handle =
         register_desktop_runtime_managed_with_privacy(&tmp, 0, privacy.clone()).unwrap();

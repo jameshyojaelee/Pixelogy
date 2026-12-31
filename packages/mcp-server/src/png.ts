@@ -415,7 +415,7 @@ export function renderAnnotatedPreviewPng(options: RenderPreviewOptions): Render
       umPerExportedPx,
     };
   } else {
-    // Uncalibrated image: NEVER draw a fake physical scale bar (P0-PX-6)
+    // Uncalibrated image: NEVER draw a fake physical scale bar
     const label = 'UNCALIBRATED';
     const textX = Math.max(rampStartX + rampWidth + 4, outW - label.length * 4 - 6);
     drawBitmapText(rgb, outW, outH, textX, imgH + 11, label, [230, 159, 0]);

@@ -871,7 +871,7 @@ aside {
   }
 }
 
-/* Wave 1 Track C: Polygon/Wand ROIs, 3D MIP Volume Viewer, Batch Folder Runner, Wave-2 Lab Controls */
+/* Polygon/Wand ROIs, 3D MIP Volume Viewer, Batch Folder Runner & Lab Controls */
 .viewport.eyedropper-active,
 .viewport.eyedropper-active .sensor {
   cursor: crosshair;

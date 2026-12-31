@@ -352,7 +352,7 @@ describe('SigCurve Bridge (:47841): Anti-Pseudoreplication SuperPlots, .pzfx & 4
     expect(xyFallbackXml).toContain('<d>15</d>');
     expect(xyFallbackXml).toContain('<YColumn Width="100" Decimals="4" Subcolumns="1">\n      <Title>Fluorescence</Title>');
 
-    // 6. yUnits: null is normalized to omitted/undefined so SigCurve's strict SuiteHandoffPayloadSchema parses cleanly (P0-XS-5)
+    // 6. yUnits: null is normalized to omitted/undefined so SigCurve's strict SuiteHandoffPayloadSchema parses cleanly
     const nullUnits = buildSigCurveHandoff({
       studyTitle: 'Null Units Check',
       yTitle: 'Ratio',

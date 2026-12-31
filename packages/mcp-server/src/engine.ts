@@ -54,6 +54,7 @@ import {
   scrubMetadataRecord,
 } from './privacy.js';
 import { assertWorkspacePathAllowed } from './security.js';
+import { MCP_SERVER_VERSION } from './types.js';
 
 export type FixtureId =
   | 'western_blot_dilution_v1'
@@ -77,11 +78,17 @@ export interface LoadedImageAsset {
   bitDepth: number;
   dtype: 'uint8' | 'uint16' | 'int16' | 'float32';
   detectorCeiling: number;
-  /** Physical pixel size in µm/px (`null` when uncalibrated; NEVER fabricated as 1.0). */
+  /** Physical X pixel size in µm/px (`null` when uncalibrated; NEVER fabricated as 1.0). */
   pixelSizeUm: number | null;
+  /** Physical Y pixel size in µm/px (`null` when uncalibrated). */
+  pixelSizeYUm?: number | null;
+  /** Physical Z step in µm/slice (`null` when uncalibrated; NEVER fabricated as `pixelSizeUm`!). */
+  pixelSizeZUm?: number | null;
   calibrationSource: 'embedded_metadata' | 'user_calibrated' | 'uncalibrated';
   /** Per-channel 2D representative slice preserving native typed pixel array (immutable raw sensor units). */
   planes: TypedPixelArray[];
+  /** Full 3D Z-stack slices indexed as `[z][c]` (`t = 0`), preserving ALL `z = 0..depthZ-1` planes. */
+  zPlanes?: TypedPixelArray[][];
   metadata: Record<string, unknown>;
   groundTruth?: Record<string, unknown>;
 }
@@ -1058,7 +1065,7 @@ export function detectFlatTopClipping(
 
   const saturatedFraction = ceilingPixels / n;
   // Detect localized flat-top saturated bands (< 0.5% area, e.g. Western blot peak clipping at ADC ceiling
-  // or contiguous horizontal/vertical plateau at >= 98% of effective ceiling — P1-PX-3).
+  // or contiguous horizontal/vertical plateau at >= 98% of effective ceiling).
   let flatTopClipped = false;
   if (Number.isFinite(maxVal) && maxVal > 0 && maxVal >= effectiveCeiling * 0.98) {
     let exactMaxCount = 0;
@@ -1090,9 +1097,46 @@ export function detectFlatTopClipping(
   return { flatTopClipped, ceilingPixels, saturatedFraction };
 }
 
+export function extractWsiDownsampleInfo(
+  metadata: Record<string, unknown> | undefined,
+  format?: string,
+): {
+  isDownsampled: boolean;
+  factor: number;
+  vendorLabel: 'SVS' | 'NDPI' | 'MRXS' | 'WSI';
+  effectiveUmPerPx: string;
+} {
+  const md = metadata ?? {};
+  for (const [prefix, label] of [
+    ['svs', 'SVS'],
+    ['ndpi', 'NDPI'],
+    ['mrxs', 'MRXS'],
+  ] as const) {
+    const flag = md[`${prefix}.downsampled_fallback`];
+    const rawFactor = Number(
+      md[`${prefix}.downsample_factor`] ?? md[`${prefix}.level_downsample`] ?? Number.NaN,
+    );
+    if (flag === 'true' || flag === true || (Number.isFinite(rawFactor) && rawFactor > 1.0)) {
+      const factor = Number.isFinite(rawFactor) && rawFactor > 0 ? rawFactor : 1;
+      const isDownsampled = flag === 'true' || flag === true || factor > 1.0001;
+      const effectiveUmPerPx = String(md[`${prefix}.effective_um_per_px`] ?? 'unknown');
+      return { isDownsampled, factor, vendorLabel: label, effectiveUmPerPx };
+    }
+  }
+  const fmtLower = (format ?? '').toLowerCase();
+  const vendorLabel = fmtLower.includes('ndpi')
+    ? 'NDPI'
+    : fmtLower.includes('mrxs')
+      ? 'MRXS'
+      : fmtLower.includes('svs')
+        ? 'SVS'
+        : 'WSI';
+  return { isDownsampled: false, factor: 1, vendorLabel, effectiveUmPerPx: 'unknown' };
+}
+
 export function computeAssetMetrologyQc(asset: LoadedImageAsset): MetrologyQc {
-  const factorRaw = Number(asset.metadata['svs.downsample_factor'] ?? 1);
-  const downsampleFactor = Number.isFinite(factorRaw) && factorRaw > 0 ? factorRaw : 1;
+  const wsi = extractWsiDownsampleInfo(asset.metadata, asset.format);
+  const downsampleFactor = wsi.factor;
   let maxSatFrac = 0;
   let anyFlatTop = false;
   for (let c = 0; c < asset.planes.length; c += 1) {
@@ -2565,13 +2609,10 @@ export function assertWsiNotHeavilyDownsampled(
   allowDownsampledWsi = false,
 ): void {
   if (allowDownsampledWsi) return;
-  const isDownsampled =
-    asset.metadata['svs.downsampled_fallback'] === 'true' ||
-    asset.metadata['svs.downsampled_fallback'] === true;
-  const factor = Number(asset.metadata['svs.downsample_factor'] ?? 1);
-  if (isDownsampled && Number.isFinite(factor) && factor > 2.0) {
+  const wsi = extractWsiDownsampleInfo(asset.metadata, asset.format);
+  if (wsi.isDownsampled && Number.isFinite(wsi.factor) && wsi.factor > 2.0) {
     throw new Error(
-      `WSI_DOWNSAMPLE_REFUSED: Asset "${asset.assetId}" was decoded from a ${factor.toFixed(1)}x downsampled SVS pyramid level. Refusing ${operation} because downsampled WSI overviews yield invalid nuclear/cell quantification; quantify Level 0 tiles via read_pyramid_tile_path (or pass allowDownsampledWsi: true with scientific justification).`,
+      `WSI_DOWNSAMPLE_REFUSED: Asset "${asset.assetId}" was decoded from a ${wsi.factor.toFixed(1)}x downsampled ${wsi.vendorLabel} pyramid level. Refusing ${operation} because downsampled WSI overviews yield invalid nuclear/cell quantification; quantify Level 0 tiles via read_pyramid_tile_path (or pass allowDownsampledWsi: true with scientific justification).`,
     );
   }
 }
@@ -3448,7 +3489,7 @@ export function quantifyBioAssay(
     };
   }
 
-  // P0-PX-3: wound_healing MUST require a genuine multi-frame time series (`timepointsT >= 2`).
+  // wound_healing MUST require a genuine multi-frame time series (`timepointsT >= 2`).
   // Never treat RGB color channels of a single photo as fake 0/1/2h timepoints!
   if (asset.timepointsT < 2 || asset.planes.length < 2) {
     return {
@@ -3554,7 +3595,7 @@ export function runReviewer2AuditOnWorkspace(
   const findings: IntegrityFinding[] = [];
   const preset = JOURNAL_PRESETS[journalProfile];
 
-  // INT-001: Saturation & flat-top clipping check across all channels of raw_assets (P1-PX-3)
+  // INT-001: Saturation & flat-top clipping check across all channels of raw_assets
   for (const asset of workspace.raw_assets) {
     const flatTopMap =
       asset.acquisition_metadata &&
@@ -4148,7 +4189,7 @@ export class PixelogyMcpState {
   lastAuditRunId: string | undefined;
 
   constructor(options?: { preloadStarterFixture?: boolean }) {
-    // P0-PX-3: Default to an empty workspace (--no-demo) so tools NEVER silently analyze a preloaded demo blot!
+    // Default to an empty workspace (--no-demo) so tools NEVER silently analyze a preloaded demo blot!
     if (options?.preloadStarterFixture) {
       const blot = generateSyntheticFixture('western_blot_dilution_v1');
       this.assets.set(blot.assetId, blot);
@@ -4291,58 +4332,130 @@ export class PixelogyMcpState {
       return 'uint16';
     };
 
-    // P0-PX-3: Preserve native typed arrays (Float32Array / Int16Array / Uint16Array / Uint8Array)
-    // without truncating float or negative signed-16 planes into Uint16Array!
+    // Preserve native typed arrays AND ALL 3D Z-slices (`z = 0..depthZ-1`)
+    // without discarding `z > 0` or truncating float/signed-16 planes into Uint16Array!
     const planes: TypedPixelArray[] = [];
+    let zPlanes: TypedPixelArray[][] = [];
     const channels: string[] = [];
+
+    const extractSamplePlane = (
+      p: (typeof decoded.planes)[number],
+      sampleIdx = 0,
+    ): TypedPixelArray => {
+      const spp = Math.max(1, p.meta.samples_per_pixel || 1);
+      const n = p.meta.width * p.meta.height;
+      const src = p.pixels;
+      if (spp === 1 && sampleIdx === 0 && src.length === n) {
+        const out = allocateSameTypedArray(src, n);
+        out.set(src as never);
+        return out;
+      }
+      const out = allocateSameTypedArray(src, n);
+      const s = Math.max(0, Math.min(spp - 1, sampleIdx));
+      for (let i = 0; i < n; i += 1) {
+        out[i] = src[i * spp + s] ?? 0;
+      }
+      return out;
+    };
+
+    const summarySizeT = Math.max(1, decoded.summary.size_t || 1);
+    const summarySizeZ = Math.max(1, decoded.summary.size_z || 1);
 
     if (decoded.planes.length === 1 && firstPlane.meta.samples_per_pixel >= 3) {
       const spp = firstPlane.meta.samples_per_pixel;
-      const src = firstPlane.pixels;
-      const n = width * height;
       const rgbLabels = ['Red', 'Green', 'Blue', 'Alpha'];
       for (let c = 0; c < spp; c += 1) {
-        const chPlane = allocateSameTypedArray(src, n);
-        for (let i = 0; i < n; i += 1) {
-          chPlane[i] = src[i * spp + c] ?? 0;
-        }
-        planes.push(chPlane);
+        planes.push(extractSamplePlane(firstPlane, c));
         channels.push(
           decoded.summary.channels[c]?.name || rgbLabels[c] || `Channel_${c}`,
         );
       }
-    } else {
-      const repPlanes =
-        (decoded.summary.size_t || 1) > 1
-          ? decoded.planes.filter((p) => p.meta.c === 0 && p.meta.z === 0)
-          : decoded.planes.filter((p) => p.meta.z === 0 && p.meta.t === 0);
-      const selected = repPlanes.length > 0 ? repPlanes : decoded.planes;
+      zPlanes = [planes.slice()];
+    } else if (summarySizeT > 1 && summarySizeZ === 1) {
+      const timeSeries = decoded.planes
+        .filter((p) => (p.meta.c ?? 0) === 0 && (p.meta.z ?? 0) === 0)
+        .sort((a, b) => (a.meta.t ?? 0) - (b.meta.t ?? 0));
+      const selected = timeSeries.length > 0 ? timeSeries : decoded.planes;
       for (let idx = 0; idx < selected.length; idx += 1) {
         const p = selected[idx]!;
-        const spp = Math.max(1, p.meta.samples_per_pixel || 1);
-        const n = p.meta.width * p.meta.height;
-        const src = p.pixels;
-        let out: TypedPixelArray;
-        if (spp === 1 && src.length === n) {
-          out = allocateSameTypedArray(src, n);
-          out.set(src as never);
-        } else {
-          out = allocateSameTypedArray(src, n);
-          for (let i = 0; i < n; i += 1) {
-            out[i] = src[i * spp] ?? 0;
-          }
-        }
-        planes.push(out);
+        planes.push(extractSamplePlane(p, 0));
         channels.push(
           decoded.summary.channels[p.meta.c]?.name ||
             p.meta.label ||
-            `Channel_${p.meta.c ?? idx}`,
+            `Frame_${p.meta.t ?? idx}`,
         );
+      }
+      zPlanes = [planes.slice(0, 1)];
+    } else {
+      const t0Planes = decoded.planes.filter((p) => (p.meta.t ?? 0) === 0);
+      const activePlanes = t0Planes.length > 0 ? t0Planes : decoded.planes;
+      const zValues = Array.from(new Set(activePlanes.map((p) => p.meta.z ?? 0))).sort(
+        (a, b) => a - b,
+      );
+      const firstPlaneSpp = Math.max(1, firstPlane.meta.samples_per_pixel || 1);
+
+      if (
+        activePlanes.length === zValues.length &&
+        firstPlaneSpp >= 3 &&
+        (decoded.summary.size_c || 1) <= 1
+      ) {
+        // Multi-Z interleaved RGB stack: split every Z slice into planar R/G/B channels.
+        const rgbLabels = ['Red', 'Green', 'Blue', 'Alpha'];
+        for (let c = 0; c < firstPlaneSpp; c += 1) {
+          channels.push(
+            decoded.summary.channels[c]?.name || rgbLabels[c] || `Channel_${c}`,
+          );
+        }
+        const byZ = new Map<number, (typeof activePlanes)[number]>();
+        for (const p of activePlanes) {
+          byZ.set(p.meta.z ?? 0, p);
+        }
+        zPlanes = zValues.map((zv) => {
+          const pz = byZ.get(zv) ?? firstPlane;
+          return Array.from({ length: firstPlaneSpp }, (_, c) => extractSamplePlane(pz, c));
+        });
+      } else {
+        const cValues = Array.from(new Set(activePlanes.map((p) => p.meta.c ?? 0))).sort(
+          (a, b) => a - b,
+        );
+        const byZC = new Map<string, (typeof activePlanes)[number]>();
+        for (const p of activePlanes) {
+          const key = `${p.meta.z ?? 0}:${p.meta.c ?? 0}`;
+          if (!byZC.has(key)) {
+            byZC.set(key, p);
+          }
+        }
+        for (let ci = 0; ci < cValues.length; ci += 1) {
+          const cIdx = cValues[ci]!;
+          const sampleMeta = activePlanes.find((p) => (p.meta.c ?? 0) === cIdx);
+          channels.push(
+            decoded.summary.channels[cIdx]?.name ||
+              sampleMeta?.meta.label ||
+              `Channel_${cIdx}`,
+          );
+        }
+        zPlanes = zValues.map((zv) =>
+          cValues.map((cv) => {
+            const match =
+              byZC.get(`${zv}:${cv}`) ??
+              activePlanes.find((p) => (p.meta.c ?? 0) === cv) ??
+              firstPlane;
+            return extractSamplePlane(match, 0);
+          }),
+        );
+      }
+
+      const repSlice = zPlanes[0] ?? [extractSamplePlane(firstPlane, 0)];
+      for (const chPlane of repSlice) {
+        planes.push(chPlane);
       }
     }
 
-    // P0-PX-1 & P1-PX-1: Never fabricate 1.0 um/px or accept non-physical units ("pixel", "px", "reference frame")!
+    // Never fabricate 1.0 um/px, never accept non-physical units,
+    // and NEVER fabricate isotropic `dz = dx` when `calibration.size_z` is absent!
     const calX = decoded.summary.calibration?.size_x;
+    const calY = decoded.summary.calibration?.size_y;
+    const calZ = decoded.summary.calibration?.size_z;
     const rawUnit = (decoded.summary.calibration?.unit ?? 'µm').trim().toLowerCase();
     const isPhysicalMicronUnit =
       rawUnit === 'µm' ||
@@ -4356,6 +4469,15 @@ export class PixelogyMcpState {
       isPhysicalMicronUnit && typeof calX === 'number' && Number.isFinite(calX) && calX > 0
         ? calX
         : null;
+    const pixelSizeYUm =
+      isPhysicalMicronUnit && typeof calY === 'number' && Number.isFinite(calY) && calY > 0
+        ? calY
+        : pixelSizeUm;
+    const pixelSizeZUm =
+      isPhysicalMicronUnit && typeof calZ === 'number' && Number.isFinite(calZ) && calZ > 0
+        ? calZ
+        : null;
+    const resolvedDepthZ = Math.max(summarySizeZ, zPlanes.length, 1);
     const calibrationSource: 'embedded_metadata' | 'uncalibrated' =
       pixelSizeUm !== null ? 'embedded_metadata' : 'uncalibrated';
     const sha256 = decoded.provenance.sha256 || sniff.sha256;
@@ -4365,26 +4487,36 @@ export class PixelogyMcpState {
       assetId: `img_${sha256.slice(0, 12)}`,
       uri: resolved,
       format: sniff.format,
-      modality: sniff.format === 'cytiva_gel' ? 'dna_gel' : 'fluorescence_2d',
+      modality:
+        sniff.format === 'cytiva_gel'
+          ? 'dna_gel'
+          : resolvedDepthZ > 1
+            ? 'confocal_3d'
+            : 'fluorescence_2d',
       sha256,
       width,
       height,
-      depthZ: Math.max(1, decoded.summary.size_z || 1),
-      timepointsT: Math.max(1, decoded.summary.size_t || 1),
+      depthZ: resolvedDepthZ,
+      timepointsT: summarySizeT,
       channels,
       bitDepth,
       dtype,
       detectorCeiling: ceiling,
       pixelSizeUm,
+      pixelSizeYUm,
+      pixelSizeZUm,
       calibrationSource,
       planes,
+      zPlanes,
       metadata: {
         ...decoded.summary.metadata,
         width,
         height,
+        depth_z: resolvedDepthZ,
         bit_depth: bitDepth,
         channel_count: channels.length,
         um_per_px: pixelSizeUm,
+        um_per_px_z: pixelSizeZUm,
         calibration_source: calibrationSource,
         sourcePath: resolved,
         format: sniff.format,
@@ -4449,7 +4581,13 @@ export class PixelogyMcpState {
         hash_mode: 'full_file_sha256' as const,
         sha256: a.sha256,
         blake3: a.sha256,
-        file_bytes: a.planes.reduce((acc, p) => acc + p.byteLength, 0),
+        file_bytes:
+          a.zPlanes && a.zPlanes.length > 1
+            ? a.zPlanes.reduce(
+                (acc, slice) => acc + slice.reduce((s, p) => s + p.byteLength, 0),
+                0,
+              )
+            : a.planes.reduce((acc, p) => acc + p.byteLength, 0),
         dimensions: {
           T: a.timepointsT,
           C: a.channels.length,
@@ -4463,7 +4601,8 @@ export class PixelogyMcpState {
         pixel_calibration: {
           um_per_px: a.pixelSizeUm,
           physical_size_x: a.pixelSizeUm,
-          physical_size_y: a.pixelSizeUm,
+          physical_size_y: a.pixelSizeYUm ?? a.pixelSizeUm,
+          ...(typeof a.pixelSizeZUm === 'number' ? { physical_size_z: a.pixelSizeZUm } : {}),
           unit: 'um',
           source: a.calibrationSource,
         },
@@ -4477,7 +4616,7 @@ export class PixelogyMcpState {
       recipeId: 'rcp_default_session',
       name: 'Active Session Pipeline',
       createdAt: new Date().toISOString(),
-      engineVersion: '0.2.0',
+      engineVersion: MCP_SERVER_VERSION,
       determinism: {
         prng: 'chacha8' as const,
         seed: 42,
@@ -4500,7 +4639,7 @@ export class PixelogyMcpState {
       name: 'Pixelogy Active MCP Workspace',
       created_utc: new Date().toISOString(),
       privacy_tier: policy.tier,
-      software: { name: 'Pixelogy', version: '0.2.0' },
+      software: { name: 'Pixelogy', version: MCP_SERVER_VERSION },
       raw_assets: rawAssets,
       replicate_hierarchy: [],
       quant_dag: latestRecipe,
@@ -4857,7 +4996,7 @@ export class PixelogyMcpState {
         style: 'white_gap_2pt' as const,
         crossGel: false,
       }));
-      // P1-PX-1: Compute TRUE physical effectiveDpi = assetWidthPx / (panelWidthMm / 25.4),
+      // Compute TRUE physical effectiveDpi = assetWidthPx / (panelWidthMm / 25.4),
       // never fabricate Math.max(300, preset.minDpi), never stamp a 20 µm scale bar on
       // uncalibrated micrographs, and never stamp hardcoded 60/37 kDa ticks on uncalibrated blots or DNA gels!
       const panelWidthInches = Math.max(1e-6, panelW / 25.4);
@@ -4979,7 +5118,7 @@ export class PixelogyMcpState {
     const handoff = SigCurveHandoffV1Schema.parse({
       protocol: 'sigcurve-handoff-v1',
       sourceApp: 'Pixelogy',
-      sourceVersion: '0.2.0',
+      sourceVersion: MCP_SERVER_VERSION,
       handoffId: `hnd_${crypto.randomBytes(6).toString('hex')}`,
       sentAt: new Date().toISOString(),
       studyTitle: params.studyTitle,
@@ -5036,7 +5175,7 @@ export class PixelogyMcpState {
     const handoff = FlowCytoHandoffV1Schema.parse({
       protocol: 'flowcyto-handoff-v1',
       sourceApp: 'Pixelogy',
-      sourceVersion: '0.2.0',
+      sourceVersion: MCP_SERVER_VERSION,
       handoffId,
       sentAt: new Date().toISOString(),
       studyTitle: params.studyTitle,
@@ -5179,115 +5318,131 @@ export function applyPreprocessingStepToAsset(
   let rollingBallSelfSubtracted = false;
   const hash = crypto.createHash('sha256');
 
-  for (let c = 0; c < asset.planes.length; c += 1) {
-    const srcPlane = asset.planes[c]!;
-    if (targetChannel !== null && c !== targetChannel) {
-      const untouched = cloneIntoTypedPlane(Float64Array.from(srcPlane), srcPlane);
-      newPlanes.push(untouched);
-      hash.update(Buffer.from(untouched.buffer, untouched.byteOffset, untouched.byteLength));
-      continue;
-    }
-
-    for (let i = 0; i < n; i += 1) sumBefore += srcPlane[i] ?? 0;
-
-    let transformed: Float64Array = new Float64Array(n);
-    if (op === 'preprocess.gaussian') {
-      const sigma =
-        typeof params.sigmaPx === 'number' && Number.isFinite(params.sigmaPx) && params.sigmaPx > 0
-          ? params.sigmaPx
-          : typeof params.sigma === 'number' && Number.isFinite(params.sigma) && params.sigma > 0
-            ? params.sigma
-            : 1.0;
-      transformed = separableGaussian2d(srcPlane, sigma);
-    } else if (op === 'preprocess.subtractBackground') {
-      const radius =
-        typeof params.radiusPx === 'number' && Number.isFinite(params.radiusPx) && params.radiusPx > 0
-          ? params.radiusPx
-          : typeof params.radius === 'number' && Number.isFinite(params.radius) && params.radius > 0
-            ? params.radius
-            : 25;
-      const lightBg = params.lightBackground === true;
-      const presmooth = params.presmooth !== false;
-      // Estimate true lower-envelope (or upper-envelope for lightBackground) background via
-      // morphological rolling-ball opening instead of Gaussian blur (prevents bright-band halos
-      // from clipping 70%+ of clean Western blot pixels!)
-      let bgField: Float64Array;
-      if (lightBg) {
-        const negSrc = new Float64Array(n);
-        for (let i = 0; i < n; i += 1) negSrc[i] = -(srcPlane[i] ?? 0);
-        const negBg = computeRollingOpeningBackground2d(negSrc, width, height, radius, presmooth);
-        bgField = new Float64Array(n);
-        for (let i = 0; i < n; i += 1) bgField[i] = -negBg[i]!;
-      } else {
-        bgField = computeRollingOpeningBackground2d(srcPlane, width, height, radius, presmooth);
+  const transformPlaneSet = (
+    planeSet: readonly TypedPixelArray[],
+    collectStats: boolean,
+  ): TypedPixelArray[] => {
+    const outSet: TypedPixelArray[] = [];
+    for (let c = 0; c < planeSet.length; c += 1) {
+      const srcPlane = planeSet[c]!;
+      if (targetChannel !== null && c !== targetChannel) {
+        const untouched = cloneIntoTypedPlane(Float64Array.from(srcPlane), srcPlane);
+        outSet.push(untouched);
+        if (collectStats) {
+          hash.update(Buffer.from(untouched.buffer, untouched.byteOffset, untouched.byteLength));
+        }
+        continue;
       }
 
-      // Detect rolling-ball self-subtraction when radius is too small and rides up into bright bands/features
-      const refRadius = Math.min(48, Math.max(20, Math.round(Math.min(width, height) * 0.25)));
-      if (!lightBg && radius < refRadius) {
-        const refBg = computeRollingOpeningBackground2d(srcPlane, width, height, refRadius, false);
-        let signalAboveRef = 0;
-        let signalEaten = 0;
-        for (let i = 0; i < n; i += 1) {
-          const raw = srcPlane[i] ?? 0;
-          const rb = refBg[i]!;
-          const sig = Math.max(0, raw - rb);
-          signalAboveRef += sig;
-          if (sig > 0) {
-            signalEaten += Math.max(0, Math.min(raw, bgField[i]!) - rb);
+      if (collectStats) {
+        for (let i = 0; i < n; i += 1) sumBefore += srcPlane[i] ?? 0;
+      }
+
+      let transformed: Float64Array = new Float64Array(n);
+      if (op === 'preprocess.gaussian') {
+        const sigma =
+          typeof params.sigmaPx === 'number' && Number.isFinite(params.sigmaPx) && params.sigmaPx > 0
+            ? params.sigmaPx
+            : typeof params.sigma === 'number' && Number.isFinite(params.sigma) && params.sigma > 0
+              ? params.sigma
+              : 1.0;
+        transformed = separableGaussian2d(srcPlane, sigma);
+      } else if (op === 'preprocess.subtractBackground') {
+        const radius =
+          typeof params.radiusPx === 'number' && Number.isFinite(params.radiusPx) && params.radiusPx > 0
+            ? params.radiusPx
+            : typeof params.radius === 'number' && Number.isFinite(params.radius) && params.radius > 0
+              ? params.radius
+              : 25;
+        const lightBg = params.lightBackground === true;
+        const presmooth = params.presmooth !== false;
+        let bgField: Float64Array;
+        if (lightBg) {
+          const negSrc = new Float64Array(n);
+          for (let i = 0; i < n; i += 1) negSrc[i] = -(srcPlane[i] ?? 0);
+          const negBg = computeRollingOpeningBackground2d(negSrc, width, height, radius, presmooth);
+          bgField = new Float64Array(n);
+          for (let i = 0; i < n; i += 1) bgField[i] = -negBg[i]!;
+        } else {
+          bgField = computeRollingOpeningBackground2d(srcPlane, width, height, radius, presmooth);
+        }
+
+        const refRadius = Math.min(48, Math.max(20, Math.round(Math.min(width, height) * 0.25)));
+        if (collectStats && !lightBg && radius < refRadius) {
+          const refBg = computeRollingOpeningBackground2d(srcPlane, width, height, refRadius, false);
+          let signalAboveRef = 0;
+          let signalEaten = 0;
+          for (let i = 0; i < n; i += 1) {
+            const raw = srcPlane[i] ?? 0;
+            const rb = refBg[i]!;
+            const sig = Math.max(0, raw - rb);
+            signalAboveRef += sig;
+            if (sig > 0) {
+              signalEaten += Math.max(0, Math.min(raw, bgField[i]!) - rb);
+            }
+          }
+          if (signalAboveRef > 0 && signalEaten / signalAboveRef >= 0.35) {
+            rollingBallSelfSubtracted = true;
           }
         }
-        if (signalAboveRef > 0 && signalEaten / signalAboveRef >= 0.35) {
-          rollingBallSelfSubtracted = true;
+
+        for (let i = 0; i < n; i += 1) {
+          const raw = srcPlane[i] ?? 0;
+          const bg = bgField[i]!;
+          if (lightBg) {
+            if (collectStats && raw > bg) bgClippedPixels += 1;
+            transformed[i] = Math.max(0, bg - raw);
+          } else if (dtype === 'float32' || dtype === 'int16') {
+            transformed[i] = raw - bg;
+          } else {
+            if (collectStats && bg > raw) bgClippedPixels += 1;
+            transformed[i] = Math.max(0, raw - bg);
+          }
+        }
+      } else {
+        const explicitField = Array.isArray(params.flatfield) ? (params.flatfield as number[]) : null;
+        const illum =
+          explicitField && explicitField.length === n
+            ? Float64Array.from(explicitField, Number)
+            : separableGaussian2d(
+                srcPlane,
+                typeof params.sigmaPx === 'number' && params.sigmaPx > 0
+                  ? params.sigmaPx
+                  : Math.max(4, Math.min(width, height) * 0.2),
+              );
+        let illumMean = 0;
+        let validCount = 0;
+        for (let i = 0; i < n; i += 1) {
+          if (Number.isFinite(illum[i]) && illum[i]! > 1e-6) {
+            illumMean += illum[i]!;
+            validCount += 1;
+          }
+        }
+        illumMean = validCount > 0 ? illumMean / validCount : 1;
+        for (let i = 0; i < n; i += 1) {
+          const denom = illum[i]! > 1e-6 ? illum[i]! : illumMean;
+          transformed[i] = ((srcPlane[i] ?? 0) * illumMean) / Math.max(1e-6, denom);
         }
       }
 
-      for (let i = 0; i < n; i += 1) {
-        const raw = srcPlane[i] ?? 0;
-        const bg = bgField[i]!;
-        if (lightBg) {
-          if (raw > bg) bgClippedPixels += 1;
-          transformed[i] = Math.max(0, bg - raw);
-        } else if (dtype === 'float32' || dtype === 'int16') {
-          transformed[i] = raw - bg;
-        } else {
-          if (bg > raw) bgClippedPixels += 1;
-          transformed[i] = Math.max(0, raw - bg);
-        }
+      const outPlane = cloneIntoTypedPlane(transformed, srcPlane);
+      if (collectStats) {
+        for (let i = 0; i < n; i += 1) sumAfter += outPlane[i] ?? 0;
+        totalElems += n;
+        hash.update(Buffer.from(outPlane.buffer, outPlane.byteOffset, outPlane.byteLength));
       }
-    } else {
-      // preprocess.flatfield
-      const explicitField = Array.isArray(params.flatfield) ? (params.flatfield as number[]) : null;
-      const illum =
-        explicitField && explicitField.length === n
-          ? Float64Array.from(explicitField, Number)
-          : separableGaussian2d(
-              srcPlane,
-              typeof params.sigmaPx === 'number' && params.sigmaPx > 0
-                ? params.sigmaPx
-                : Math.max(4, Math.min(width, height) * 0.2),
-            );
-      let illumMean = 0;
-      let validCount = 0;
-      for (let i = 0; i < n; i += 1) {
-        if (Number.isFinite(illum[i]) && illum[i]! > 1e-6) {
-          illumMean += illum[i]!;
-          validCount += 1;
-        }
-      }
-      illumMean = validCount > 0 ? illumMean / validCount : 1;
-      for (let i = 0; i < n; i += 1) {
-        const denom = illum[i]! > 1e-6 ? illum[i]! : illumMean;
-        transformed[i] = ((srcPlane[i] ?? 0) * illumMean) / Math.max(1e-6, denom);
-      }
+      outSet.push(outPlane);
     }
+    return outSet;
+  };
 
-    const outPlane = cloneIntoTypedPlane(transformed, srcPlane);
-    for (let i = 0; i < n; i += 1) sumAfter += outPlane[i] ?? 0;
-    totalElems += n;
-    newPlanes.push(outPlane);
-    hash.update(Buffer.from(outPlane.buffer, outPlane.byteOffset, outPlane.byteLength));
-  }
+  newPlanes.push(...transformPlaneSet(asset.planes, true));
+  const nextZPlanes =
+    asset.zPlanes && asset.zPlanes.length > 0
+      ? asset.zPlanes.map((zSlice, zIdx) =>
+          zIdx === 0 ? newPlanes : transformPlaneSet(zSlice, false),
+        )
+      : undefined;
 
   const denom = Math.max(1, totalElems);
   const workingPlanesSha256 = hash.digest('hex');
@@ -5321,6 +5476,7 @@ export function applyPreprocessingStepToAsset(
     derivedAsset: {
       ...asset,
       planes: newPlanes,
+      ...(nextZPlanes ? { zPlanes: nextZPlanes } : {}),
       metadata: nextMetadata,
     },
     meanIntensityBefore: Number((sumBefore / denom).toFixed(4)),

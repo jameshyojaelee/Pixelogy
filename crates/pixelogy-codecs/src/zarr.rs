@@ -6,7 +6,7 @@ use crate::types::{
 };
 use ome_zarr_metadata::v0_4::{
     Axis, AxisType, AxisUnit, AxisUnitSpace, AxisUnitTime, CoordinateTransform,
-    CoordinateTransformScale, MultiscaleImageDataset, Omero,
+    CoordinateTransformScale, MultiscaleImageDataset,
 };
 use ome_zarr_metadata::AnyOmeFields;
 use std::collections::BTreeMap;
@@ -36,12 +36,17 @@ fn space_unit_to_um_factor(unit: &Option<AxisUnit>) -> Option<f64> {
             _ => None,
         },
         Some(AxisUnit::Custom(s)) => match s.trim().to_ascii_lowercase().as_str() {
-            "µm" | "μm" | "um" | "micron" | "microns" | "micrometer" | "micrometers" | "µ"
-            | "μ" => Some(1.0),
-            "nm" | "nanometer" | "nanometers" => Some(1e-3),
-            "mm" | "millimeter" | "millimeters" => Some(1e3),
-            "cm" | "centimeter" | "centimeters" => Some(1e4),
-            "m" | "meter" | "meters" => Some(1e6),
+            "µm" | "μm" | "um" | "micron" | "microns" | "micrometer" | "micrometers"
+            | "micrometre" | "micrometres" | "µ" | "μ" => Some(1.0),
+            "nm" | "nanometer" | "nanometers" | "nanometre" | "nanometres" => Some(1e-3),
+            "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => Some(1e3),
+            "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => Some(1e4),
+            "dm" | "decimeter" | "decimeters" | "decimetre" | "decimetres" => Some(1e5),
+            "m" | "meter" | "meters" | "metre" | "metres" => Some(1e6),
+            "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" => Some(1e9),
+            "pm" | "picometer" | "picometers" | "picometre" | "picometres" => Some(1e-6),
+            "fm" | "femtometer" | "femtometers" | "femtometre" | "femtometres" => Some(1e-9),
+            "in" | "inch" | "inches" => Some(25_400.0),
             "å" | "angstrom" | "angstroms" => Some(1e-4),
             _ => None,
         },
@@ -146,6 +151,78 @@ struct ResolvedOmeTarget<S: ReadableStorageTraits + 'static> {
     plate_field: Option<String>,
 }
 
+fn is_security_storage_error(err: &impl std::fmt::Display) -> bool {
+    let msg = err.to_string();
+    msg.contains("SYMLINK_REFUSED")
+        || msg.contains("PATH_ESCAPE")
+        || msg.contains("NON_REGULAR_FILE")
+}
+
+fn parse_tolerant_omero_channels(raw_omero: &serde_json::Value) -> Vec<ChannelMeta> {
+    let Some(ch_arr) = raw_omero.get("channels").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut channels = Vec::with_capacity(ch_arr.len().min(MAX_CHANNELS));
+    for (i, ch) in ch_arr.iter().take(MAX_CHANNELS).enumerate() {
+        let label = ch
+            .get("label")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Channel {i}"));
+        let color_hex = ch.get("color").and_then(|v| v.as_str()).and_then(|raw| {
+            let clean = raw.trim().trim_start_matches('#');
+            if clean.len() == 6 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                Some(format!("#{}", clean.to_ascii_uppercase()))
+            } else {
+                None
+            }
+        });
+        let window = ch.get("window").and_then(|v| v.as_object());
+        let display_min = window
+            .and_then(|w| w.get("start"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite());
+        let display_max = window
+            .and_then(|w| w.get("end"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite());
+        channels.push(ChannelMeta {
+            index: i,
+            id: format!("ZARR:Channel:{i}"),
+            name: label,
+            color_hex,
+            excitation_nm: None,
+            emission_nm: None,
+            fluorophore: None,
+            exposure_ms: None,
+            display_min,
+            display_max,
+        });
+    }
+    channels
+}
+
+fn strip_omero_field(
+    mut attrs: serde_json::Value,
+) -> (serde_json::Value, Option<serde_json::Value>) {
+    let mut extracted = None;
+    if let Some(obj) = attrs.as_object_mut() {
+        if let Some(top_omero) = obj.remove("omero") {
+            extracted = Some(top_omero);
+        }
+        if let Some(ome_obj) = obj.get_mut("ome").and_then(|v| v.as_object_mut()) {
+            if let Some(v05_omero) = ome_obj.remove("omero") {
+                if extracted.is_none() {
+                    extracted = Some(v05_omero);
+                }
+            }
+        }
+    }
+    (attrs, extracted)
+}
+
 fn resolve_ome_target_group<S>(
     store: Arc<S>,
     root_group: Group<S>,
@@ -181,8 +258,12 @@ where
             let Ok(well_path) = join_group_path("/", well_rel) else {
                 continue;
             };
-            let Ok(well_group) = Group::open(store.clone(), &well_path) else {
-                continue;
+            let well_group = match Group::open(store.clone(), &well_path) {
+                Ok(g) => g,
+                Err(e) if is_security_storage_error(&e) => {
+                    return Err(CodecError::Zarr(e.to_string()));
+                }
+                Err(_) => continue,
             };
             let well_attrs = serde_json::Value::Object(well_group.attributes().clone());
             if let Some(well_meta) = extract_ome_subobj(&well_attrs, "well") {
@@ -198,8 +279,12 @@ where
                         let Ok(field_path) = join_group_path(&well_path, field_rel) else {
                             continue;
                         };
-                        let Ok(field_group) = Group::open(store.clone(), &field_path) else {
-                            continue;
+                        let field_group = match Group::open(store.clone(), &field_path) {
+                            Ok(g) => g,
+                            Err(e) if is_security_storage_error(&e) => {
+                                return Err(CodecError::Zarr(e.to_string()));
+                            }
+                            Err(_) => continue,
                         };
                         let field_attrs =
                             serde_json::Value::Object(field_group.attributes().clone());
@@ -241,8 +326,12 @@ where
                 let Ok(field_path) = join_group_path("/", field_rel) else {
                     continue;
                 };
-                let Ok(field_group) = Group::open(store.clone(), &field_path) else {
-                    continue;
+                let field_group = match Group::open(store.clone(), &field_path) {
+                    Ok(g) => g,
+                    Err(e) if is_security_storage_error(&e) => {
+                        return Err(CodecError::Zarr(e.to_string()));
+                    }
+                    Err(_) => continue,
                 };
                 let field_attrs = serde_json::Value::Object(field_group.attributes().clone());
                 if has_multiscales(&field_attrs) {
@@ -412,7 +501,10 @@ where
     } = resolve_ome_target_group(store.clone(), root_group)?;
 
     let attrs_value = serde_json::Value::Object(target_group.attributes().clone());
-    let ome_fields: AnyOmeFields = serde_json::from_value(attrs_value)
+    // Strip `omero` before strict `AnyOmeFields` deserialization so real-world OMERO quirks
+    // (e.g. leading `#` in hex color or omitted `window`) never reject valid multiscale images.
+    let (attrs_for_ome, raw_omero) = strip_omero_field(attrs_value);
+    let ome_fields: AnyOmeFields = serde_json::from_value(attrs_for_ome)
         .map_err(|e| CodecError::Zarr(format!("Invalid OME-Zarr NGFF metadata: {e}")))?;
 
     struct ParsedOmeGroup {
@@ -422,7 +514,6 @@ where
         axes: Vec<Axis>,
         datasets: Vec<MultiscaleImageDataset>,
         global_ct: Option<Vec<CoordinateTransform>>,
-        omero: Option<Omero>,
     }
 
     let ParsedOmeGroup {
@@ -432,7 +523,6 @@ where
         axes,
         datasets,
         global_ct,
-        omero,
     } = match ome_fields {
         AnyOmeFields::V0_4(attrs) => {
             let ome_version = attrs.version();
@@ -449,7 +539,6 @@ where
                 axes: ms.axes,
                 datasets: ms.datasets,
                 global_ct: ms.coordinate_transformations,
-                omero: attrs.omero,
             }
         }
         AnyOmeFields::V0_5(fields) => {
@@ -467,7 +556,6 @@ where
                 axes: ms.axes,
                 datasets: ms.datasets,
                 global_ct: ms.coordinate_transformations,
-                omero: fields.omero,
             }
         }
     };
@@ -520,27 +608,35 @@ where
     let mut pyramid_levels = Vec::with_capacity(datasets.len());
     for (level, ds) in datasets.iter().enumerate() {
         let arr_path = join_group_path(&target_group_path, &ds.path)?;
-        if let Ok(arr) = Array::open(store.clone(), &arr_path) {
-            let shape = arr.shape();
-            let w = shape.get(x_idx).copied().unwrap_or(0) as u32;
-            let h = shape.get(y_idx).copied().unwrap_or(0) as u32;
-            let chunk_shape = arr.chunk_shape(&vec![0u64; shape.len()]).ok();
-            let tile_w = chunk_shape
-                .as_ref()
-                .and_then(|cs| cs.get(x_idx))
-                .map(|v| v.get() as u32);
-            let tile_h = chunk_shape
-                .as_ref()
-                .and_then(|cs| cs.get(y_idx))
-                .map(|v| v.get() as u32);
-            pyramid_levels.push(PyramidLevelMeta {
-                level,
-                width: w,
-                height: h,
-                tile_width: tile_w,
-                tile_height: tile_h,
-                ifd_index: None,
-            });
+        match Array::open(store.clone(), &arr_path) {
+            Ok(arr) => {
+                let shape = arr.shape();
+                let w = u32::try_from(shape.get(x_idx).copied().unwrap_or(0))
+                    .map_err(|_| CodecError::OutOfBounds)?;
+                let h = u32::try_from(shape.get(y_idx).copied().unwrap_or(0))
+                    .map_err(|_| CodecError::OutOfBounds)?;
+                let chunk_shape = arr.chunk_shape(&vec![0u64; shape.len()]).ok();
+                let tile_w = chunk_shape
+                    .as_ref()
+                    .and_then(|cs| cs.get(x_idx))
+                    .and_then(|v| u32::try_from(v.get()).ok());
+                let tile_h = chunk_shape
+                    .as_ref()
+                    .and_then(|cs| cs.get(y_idx))
+                    .and_then(|v| u32::try_from(v.get()).ok());
+                pyramid_levels.push(PyramidLevelMeta {
+                    level,
+                    width: w,
+                    height: h,
+                    tile_width: tile_w,
+                    tile_height: tile_h,
+                    ifd_index: None,
+                });
+            }
+            Err(e) if is_security_storage_error(&e) => {
+                return Err(CodecError::Zarr(e.to_string()));
+            }
+            Err(_) => {}
         }
     }
 
@@ -648,7 +744,7 @@ where
     }
 
     // Physical calibration from dataset[0] scale * global multiscale scale (never fabricate 1.0 µm/px
-    // when scale or physical axis unit is missing / "pixel" / non-positive — P1-PX-1).
+    // when scale or physical axis unit is missing / "pixel" / non-positive).
     let ds_scale = extract_scale_vec(&datasets[0].coordinate_transformations);
     let global_scale = global_ct.as_ref().and_then(|gct| extract_scale_vec(gct));
     let scale: Option<Vec<f64>> = match (ds_scale, global_scale) {
@@ -690,32 +786,12 @@ where
         },
     };
 
-    // Channel metadata from OMERO block when available
-    let mut channels = Vec::with_capacity(size_c);
-    if let Some(omero_md) = omero {
-        for (i, ch) in omero_md.channels.into_iter().enumerate() {
-            let label = ch
-                .other
-                .get("label")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("Channel {i}"));
-            let color_clean = ch.color.to_string();
-            channels.push(ChannelMeta {
-                index: i,
-                id: format!("ZARR:Channel:{i}"),
-                name: label,
-                color_hex: Some(format!("#{}", color_clean.trim_start_matches('#'))),
-                excitation_nm: None,
-                emission_nm: None,
-                fluorophore: None,
-                exposure_ms: None,
-                display_min: Some(ch.window.start),
-                display_max: Some(ch.window.end),
-            });
-        }
-    }
+    // Channel metadata from OMERO block when available (parsed tolerantly)
+    let mut channels = raw_omero
+        .as_ref()
+        .map(parse_tolerant_omero_channels)
+        .unwrap_or_default();
+    channels.truncate(size_c);
     while channels.len() < size_c {
         let i = channels.len();
         channels.push(ChannelMeta {
@@ -740,13 +816,19 @@ where
             for c in 0..size_c {
                 let mut ranges = vec![0u64..1u64; shape.len()];
                 if let Some(ti) = axis_t {
-                    ranges[ti] = (t as u64)..((t as u64) + 1);
+                    let t64 = u64::try_from(t).map_err(|_| CodecError::OutOfBounds)?;
+                    let t_end = t64.checked_add(1).ok_or(CodecError::OutOfBounds)?;
+                    ranges[ti] = t64..t_end;
                 }
                 if let Some(ci) = axis_c {
-                    ranges[ci] = (c as u64)..((c as u64) + 1);
+                    let c64 = u64::try_from(c).map_err(|_| CodecError::OutOfBounds)?;
+                    let c_end = c64.checked_add(1).ok_or(CodecError::OutOfBounds)?;
+                    ranges[ci] = c64..c_end;
                 }
                 if let Some(zi) = axis_z {
-                    ranges[zi] = (z as u64)..((z as u64) + 1);
+                    let z64 = u64::try_from(z).map_err(|_| CodecError::OutOfBounds)?;
+                    let z_end = z64.checked_add(1).ok_or(CodecError::OutOfBounds)?;
+                    ranges[zi] = z64..z_end;
                 }
                 ranges[y_idx] = 0..(size_y as u64);
                 ranges[x_idx] = 0..(size_x as u64);
@@ -891,13 +973,163 @@ pub fn decode_ome_zarr_memory(
     decode_ome_zarr_store(store, name)
 }
 
+/// Read-only filesystem store confined strictly inside a canonicalized OME-Zarr root directory.
+///
+/// Rejects any symlink component (directory or leaf, including broken symlinks), any path
+/// escaping `root_canon`, and any non-regular file (FIFOs, devices, sockets) using
+/// `symlink_metadata` + canonical containment + `O_NOFOLLOW | O_NONBLOCK`.
+#[cfg(not(target_arch = "wasm32"))]
+struct ConfinedFilesystemStore {
+    root_canon: std::path::PathBuf,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ConfinedFilesystemStore {
+    fn new(root: &std::path::Path) -> Result<Self, CodecError> {
+        let root_canon = std::fs::canonicalize(root)?;
+        if !root_canon.is_dir() {
+            return Err(CodecError::Zarr(format!(
+                "OME-Zarr store root is not a directory: {}",
+                root.display()
+            )));
+        }
+        Ok(Self { root_canon })
+    }
+
+    fn resolve_key_file(
+        &self,
+        key: &StoreKey,
+    ) -> Result<Option<(std::fs::File, u64)>, zarrs_storage::StorageError> {
+        let raw = key.as_str();
+        let rel = raw.strip_prefix('/').unwrap_or(raw);
+        if rel.is_empty() || rel.contains('\\') || rel.contains('\0') {
+            return Err(zarrs_storage::StorageError::Other(format!(
+                "PATH_ESCAPE: Invalid OME-Zarr store key: {raw:?}"
+            )));
+        }
+
+        let mut cur = self.root_canon.clone();
+        for seg in rel.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(zarrs_storage::StorageError::Other(format!(
+                    "PATH_ESCAPE: Invalid OME-Zarr store key segment: {raw:?}"
+                )));
+            }
+            let mut comps = std::path::Path::new(seg).components();
+            match (comps.next(), comps.next()) {
+                (Some(std::path::Component::Normal(_)), None) => {}
+                _ => {
+                    return Err(zarrs_storage::StorageError::Other(format!(
+                        "PATH_ESCAPE: Invalid OME-Zarr store key component: {raw:?}"
+                    )));
+                }
+            }
+            cur.push(seg);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(zarrs_storage::StorageError::Other(format!(
+                            "SYMLINK_REFUSED: OME-Zarr store entry is a symlink: {raw}"
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        let canon = match std::fs::canonicalize(&cur) {
+            Ok(p) => p,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        if !canon.starts_with(&self.root_canon) {
+            return Err(zarrs_storage::StorageError::Other(format!(
+                "PATH_ESCAPE: OME-Zarr store entry escapes root: {raw}"
+            )));
+        }
+
+        match crate::ome::open_regular_file_no_follow(&cur) {
+            Ok(opened) => Ok(Some(opened)),
+            Err(CodecError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(zarrs_storage::StorageError::Other(format!(
+                "NON_REGULAR_FILE: {err}"
+            ))),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ReadableStorageTraits for ConfinedFilesystemStore {
+    fn get_partial_many<'a>(
+        &'a self,
+        key: &StoreKey,
+        byte_ranges: zarrs_storage::byte_range::ByteRangeIterator<'a>,
+    ) -> Result<zarrs_storage::MaybeBytesIterator<'a>, zarrs_storage::StorageError> {
+        use std::io::{Read, Seek, SeekFrom};
+        use zarrs_storage::byte_range::{ByteRange, InvalidByteRangeError};
+
+        let Some((mut file, file_len)) = self.resolve_key_file(key)? else {
+            return Ok(None);
+        };
+        let mut results: Vec<Result<zarrs_storage::Bytes, zarrs_storage::StorageError>> =
+            Vec::new();
+        for range in byte_ranges {
+            let (start, len_u64) = match range {
+                ByteRange::FromStart(offset, None) => {
+                    if offset > file_len {
+                        return Err(InvalidByteRangeError::new(range, file_len).into());
+                    }
+                    (offset, file_len - offset)
+                }
+                ByteRange::FromStart(offset, Some(len)) => {
+                    let Some(end) = offset.checked_add(len) else {
+                        return Err(InvalidByteRangeError::new(range, file_len).into());
+                    };
+                    if end > file_len {
+                        return Err(InvalidByteRangeError::new(range, file_len).into());
+                    }
+                    (offset, len)
+                }
+                ByteRange::Suffix(len) => {
+                    if len > file_len {
+                        return Err(InvalidByteRangeError::new(range, file_len).into());
+                    }
+                    (file_len - len, len)
+                }
+            };
+            if len_u64 > MAX_DECODED_IMAGE_BYTES as u64 {
+                return Err(zarrs_storage::StorageError::Other(
+                    "OME-Zarr store entry exceeds 512 MiB read limit".to_string(),
+                ));
+            }
+            let len = usize::try_from(len_u64)
+                .map_err(|_| zarrs_storage::StorageError::Other("Read length overflow".into()))?;
+            let mut buf = vec![0u8; len];
+            if len > 0 {
+                file.seek(SeekFrom::Start(start))?;
+                file.read_exact(&mut buf)?;
+            }
+            results.push(Ok(buf.into()));
+        }
+        Ok(Some(Box::new(results.into_iter())))
+    }
+
+    fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, zarrs_storage::StorageError> {
+        Ok(self.resolve_key_file(key)?.map(|(_, len)| len))
+    }
+
+    fn supports_get_partial(&self) -> bool {
+        true
+    }
+}
+
 /// Decode an OME-Zarr v0.4 or v0.5 directory store from the local filesystem (native only).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn decode_ome_zarr_path(path: &std::path::Path) -> Result<DecodedImage, CodecError> {
-    let store = Arc::new(
-        zarrs::filesystem::FilesystemStore::new(path)
-            .map_err(|e| CodecError::Zarr(format!("Failed to open filesystem store: {e}")))?,
-    );
+    let store = Arc::new(ConfinedFilesystemStore::new(path)?);
     let name = path
         .file_name()
         .and_then(|s| s.to_str())

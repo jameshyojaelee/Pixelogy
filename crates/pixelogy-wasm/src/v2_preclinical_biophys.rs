@@ -103,6 +103,7 @@ pub fn run_ivis_flux_json(
     height: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 1, 1).map_err(to_js_err)?;
     let params: IvisFluxParams = parse_partial_params(params_json)?;
     let report = analyze_ivis_flux(image, width, height, &params).map_err(to_js_err)?;
     serde_json::to_string(&report).map_err(to_js_err)
@@ -119,6 +120,8 @@ pub fn run_micro_ct_bone_json(
     depth: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    let bps = if depth > 1 { 4 } else { 1 };
+    crate::check_wasm_buffer_budget(width, height, depth.max(1), bps).map_err(to_js_err)?;
     let params: MicroCtBoneParams = parse_partial_params(params_json)?;
     let voi_bool: Option<Vec<bool>> = voi_mask.map(|m| m.into_iter().map(|v| v != 0).collect());
     let report = analyze_micro_ct_bone(
@@ -145,6 +148,8 @@ pub fn run_3d_tumor_volume_json(
     depth: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    let bps = if depth > 1 { 4 } else { 1 };
+    crate::check_wasm_buffer_budget(width, height, depth.max(1), bps).map_err(to_js_err)?;
     let params: TumorVolume3dParams = parse_partial_params(params_json)?;
     let mask_bool: Vec<bool> = tumor_mask.iter().map(|&v| v != 0).collect();
     let report = analyze_3d_tumor_volume(volume, &mask_bool, width, height, depth, &params)
@@ -314,6 +319,7 @@ pub fn run_flim_phasor_wasm(
     reference_decay: Option<Vec<f64>>,
     params_json: Option<String>,
 ) -> Result<WasmFlimPhasorResult, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, time_bins.max(1), 1).map_err(to_js_err)?;
     let params: FlimPhasorParams = parse_partial_params(params_json)?;
     let inner = analyze_flim_phasor(
         decay_stack,

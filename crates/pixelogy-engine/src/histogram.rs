@@ -2,15 +2,67 @@
 //! linear LUT mapping, and HiLo detector saturation detection (catching 8/12/14/16-bit
 //! ceilings, left-shifted camera ceilings, and flat-top plateau saturation).
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 
 use pixelogy_codecs::types::PixelBuffer;
 use serde::{Deserialize, Serialize};
 
 use crate::math::{
-    det_ceil, det_fabs, det_floor, det_pow, det_sqrt, mad_f64, mean_std_f64, median_f64,
-    percentile_f64, sum_u16_exact, sum_u16_squared_exact, sum_u8_exact, NeumaierSum,
+    det_ceil, det_fabs, det_floor, det_pow, det_sqrt, mean_std_f64, sum_u16_exact,
+    sum_u16_squared_exact, sum_u8_exact, NeumaierSum,
 };
+
+/// Bit-exact O(N) linear-interpolated percentile on finite values (permutes `buf` in-place).
+fn percentile_in_place_f64(buf: &mut [f64], p: f64) -> Option<f64> {
+    if !p.is_finite() || buf.is_empty() {
+        return None;
+    }
+    let n = buf.len();
+    if n == 1 {
+        return Some(buf[0]);
+    }
+    let p_clamped = p.clamp(0.0, 100.0);
+    let pos = (p_clamped / 100.0) * ((n - 1) as f64);
+    let lo = det_floor(pos) as usize;
+    let hi = det_ceil(pos) as usize;
+    let frac = pos - (lo as f64);
+    let (_, lo_ref, right) = buf.select_nth_unstable_by(lo, f64::total_cmp);
+    let lo_v = *lo_ref;
+    if hi <= lo || right.is_empty() {
+        return Some(lo_v);
+    }
+    let mut hi_v = right[0];
+    for &x in &right[1..] {
+        if x.total_cmp(&hi_v) == Ordering::Less {
+            hi_v = x;
+        }
+    }
+    Some(lo_v * (1.0 - frac) + hi_v * frac)
+}
+
+/// Bit-exact O(N) median on finite values (permutes `buf` in-place).
+fn median_in_place_f64(buf: &mut [f64]) -> Option<f64> {
+    let n = buf.len();
+    if n == 0 {
+        return None;
+    }
+    if n % 2 == 1 {
+        let (_, mid, _) = buf.select_nth_unstable_by(n / 2, f64::total_cmp);
+        Some(*mid)
+    } else {
+        let half = n / 2;
+        let (left, hi_ref, _) = buf.select_nth_unstable_by(half, f64::total_cmp);
+        let hi_v = *hi_ref;
+        let mut lo_v = left[0];
+        for &x in &left[1..] {
+            if x.total_cmp(&lo_v) == Ordering::Greater {
+                lo_v = x;
+            }
+        }
+        Some(0.5 * (lo_v + hi_v))
+    }
+}
 
 /// Exact histogram and robust descriptive statistics for a single image plane or ROI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -382,9 +434,16 @@ pub fn compute_histogram_f32(pixels: &[f32], num_bins: usize) -> Histogram {
     }
 
     let (mean, std_dev) = mean_std_f64(&finite).unwrap_or((0.0, 0.0));
-    finite.sort_by(f64::total_cmp);
-    let min_v = finite[0];
-    let max_v = finite[finite.len() - 1];
+    let mut min_v = finite[0];
+    let mut max_v = finite[0];
+    for &v in &finite[1..] {
+        if v.total_cmp(&min_v) == Ordering::Less {
+            min_v = v;
+        }
+        if v.total_cmp(&max_v) == Ordering::Greater {
+            max_v = v;
+        }
+    }
     let hi = if max_v > min_v { max_v } else { min_v + 1.0 };
     let span = hi - min_v;
 
@@ -397,8 +456,16 @@ pub fn compute_histogram_f32(pixels: &[f32], num_bins: usize) -> Histogram {
         .map(|i| min_v + span * (i as f64) / (nb as f64))
         .collect();
 
-    let median = median_f64(&finite).unwrap_or(0.0);
-    let mad = mad_f64(&finite).unwrap_or(0.0);
+    let p01 = percentile_in_place_f64(&mut finite, 1.0).unwrap_or(min_v);
+    let p05 = percentile_in_place_f64(&mut finite, 5.0).unwrap_or(min_v);
+    let median = median_in_place_f64(&mut finite).unwrap_or(0.0);
+    let p95 = percentile_in_place_f64(&mut finite, 95.0).unwrap_or(max_v);
+    let p99 = percentile_in_place_f64(&mut finite, 99.0).unwrap_or(max_v);
+    let p99_9 = percentile_in_place_f64(&mut finite, 99.9).unwrap_or(max_v);
+    for v in &mut finite {
+        *v = det_fabs(*v - median);
+    }
+    let mad = median_in_place_f64(&mut finite).unwrap_or(0.0);
 
     Histogram {
         bins,
@@ -411,11 +478,11 @@ pub fn compute_histogram_f32(pixels: &[f32], num_bins: usize) -> Histogram {
         std_dev,
         median,
         mad,
-        p01: percentile_f64(&finite, 1.0).unwrap_or(min_v),
-        p05: percentile_f64(&finite, 5.0).unwrap_or(min_v),
-        p95: percentile_f64(&finite, 95.0).unwrap_or(max_v),
-        p99: percentile_f64(&finite, 99.0).unwrap_or(max_v),
-        p99_9: percentile_f64(&finite, 99.9).unwrap_or(max_v),
+        p01,
+        p05,
+        p95,
+        p99,
+        p99_9,
     }
 }
 
@@ -491,21 +558,21 @@ pub fn auto_contrast_bounds(
             (lo, hi, c_lo, c_hi)
         }
         PixelBuffer::I16(v) => {
-            let vals: Vec<f64> = v.iter().map(|&x| x as f64).collect();
-            let lo = percentile_f64(&vals, lo_p).unwrap_or(0.0);
-            let hi = percentile_f64(&vals, hi_p).unwrap_or(1.0);
+            let mut vals: Vec<f64> = v.iter().map(|&x| x as f64).collect();
+            let lo = percentile_in_place_f64(&mut vals, lo_p).unwrap_or(0.0);
+            let hi = percentile_in_place_f64(&mut vals, hi_p).unwrap_or(1.0);
             let c_lo = vals.iter().filter(|&&x| x < lo).count() as u64;
             let c_hi = vals.iter().filter(|&&x| x > hi).count() as u64;
             (lo, hi, c_lo, c_hi)
         }
         PixelBuffer::F32(v) => {
-            let vals: Vec<f64> = v
+            let mut vals: Vec<f64> = v
                 .iter()
                 .map(|&x| x as f64)
                 .filter(|x| x.is_finite())
                 .collect();
-            let lo = percentile_f64(&vals, lo_p).unwrap_or(0.0);
-            let hi = percentile_f64(&vals, hi_p).unwrap_or(1.0);
+            let lo = percentile_in_place_f64(&mut vals, lo_p).unwrap_or(0.0);
+            let hi = percentile_in_place_f64(&mut vals, hi_p).unwrap_or(1.0);
             let c_lo = vals.iter().filter(|&&x| x < lo).count() as u64;
             let c_hi = vals.iter().filter(|&&x| x > hi).count() as u64;
             (lo, hi, c_lo, c_hi)
@@ -666,6 +733,28 @@ pub fn detect_saturation(
     detect_saturation_in_roi(pixels, width, height, declared_bit_depth, None)
 }
 
+/// Direct zero-copy pixel length of a `PixelBuffer`.
+#[inline]
+fn pixel_buffer_len(pixels: &PixelBuffer) -> usize {
+    match pixels {
+        PixelBuffer::U8(v) => v.len(),
+        PixelBuffer::U16(v) => v.len(),
+        PixelBuffer::I16(v) => v.len(),
+        PixelBuffer::F32(v) => v.len(),
+    }
+}
+
+/// Direct zero-copy `f64` read at index `i` of a `PixelBuffer`.
+#[inline]
+fn pixel_buffer_get_f64(pixels: &PixelBuffer, i: usize) -> f64 {
+    match pixels {
+        PixelBuffer::U8(v) => v[i] as f64,
+        PixelBuffer::U16(v) => v[i] as f64,
+        PixelBuffer::I16(v) => v[i] as f64,
+        PixelBuffer::F32(v) => v[i] as f64,
+    }
+}
+
 /// Detect HiLo detector saturation restricted to an optional boolean ROI mask.
 pub fn detect_saturation_in_roi(
     pixels: &PixelBuffer,
@@ -674,37 +763,35 @@ pub fn detect_saturation_in_roi(
     declared_bit_depth: u8,
     roi_mask: Option<&[bool]>,
 ) -> SaturationReport {
-    let vals: Vec<f64> = match pixels {
-        PixelBuffer::U8(v) => v.iter().map(|&x| x as f64).collect(),
-        PixelBuffer::U16(v) => v.iter().map(|&x| x as f64).collect(),
-        PixelBuffer::I16(v) => v.iter().map(|&x| x as f64).collect(),
-        PixelBuffer::F32(v) => v.iter().map(|&x| x as f64).collect(),
-    };
-
-    let n = vals.len();
+    let n = pixel_buffer_len(pixels);
     let use_mask = roi_mask.filter(|m| m.len() == n);
 
-    let mut included = Vec::new();
+    let unit_tol = 1e-5_f64;
+    let mut total_pixels: u64 = 0;
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
-    for (i, &v) in vals.iter().enumerate() {
+    let mut has_unit_interior = false;
+    for i in 0..n {
         if let Some(m) = use_mask {
             if !m[i] {
                 continue;
             }
         }
+        let v = pixel_buffer_get_f64(pixels, i);
         if v.is_finite() {
-            included.push(v);
+            total_pixels += 1;
             if v < min_v {
                 min_v = v;
             }
             if v > max_v {
                 max_v = v;
             }
+            if !has_unit_interior && v > unit_tol && v < 1.0 - unit_tol {
+                has_unit_interior = true;
+            }
         }
     }
 
-    let total_pixels = included.len() as u64;
     let default_ceiling = match pixels {
         PixelBuffer::I16(_) => match declared_bit_depth {
             8 => 255.0,
@@ -726,12 +813,20 @@ pub fn detect_saturation_in_roi(
         },
     };
 
+    let default_floor = match pixels {
+        PixelBuffer::I16(_) => match declared_bit_depth {
+            8 | 12 | 14 => 0.0_f64,
+            _ => f64::from(i16::MIN),
+        },
+        _ => 0.0_f64,
+    };
+
     if total_pixels == 0 {
         return SaturationReport {
             declared_bit_depth,
             inferred_effective_bit_depth: declared_bit_depth,
             detector_ceiling: default_ceiling,
-            detector_floor: 0.0,
+            detector_floor: default_floor,
             total_pixels: 0,
             zero_pixel_count: 0,
             near_saturated_count: 0,
@@ -744,22 +839,40 @@ pub fn detect_saturation_in_roi(
         };
     }
 
-    // Build 2D mask of pixels equal to `max_v` (within ROI if provided) to find flat-top plateaus
+    // Count pixels equal to `max_v` (within ROI if provided); only allocate 2D mask & BFS
+    // when >= 2 pixels share `max_v`.
     let tol = match pixels {
         PixelBuffer::F32(_) => 1e-5 * max_v.abs().max(1.0),
         _ => 0.0,
     };
-    let max_flags: Vec<bool> = vals
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            let in_roi = use_mask.map(|m| m[i]).unwrap_or(true);
-            in_roi && v.is_finite() && det_fabs(v - max_v) <= tol
-        })
-        .collect();
-    let max_count = max_flags.iter().filter(|&&b| b).count() as u64;
+    let mut max_count: usize = 0;
+    for i in 0..n {
+        if let Some(m) = use_mask {
+            if !m[i] {
+                continue;
+            }
+        }
+        let v = pixel_buffer_get_f64(pixels, i);
+        if v.is_finite() && det_fabs(v - max_v) <= tol {
+            max_count += 1;
+        }
+    }
     let max_contiguous_plateau = if width.checked_mul(height) == Some(n) {
-        largest_4connected_plateau(&max_flags, width, height)
+        if max_count <= 1 {
+            max_count
+        } else {
+            let max_flags: Vec<bool> = (0..n)
+                .map(|i| {
+                    let in_roi = use_mask.map(|m| m[i]).unwrap_or(true);
+                    if !in_roi {
+                        return false;
+                    }
+                    let v = pixel_buffer_get_f64(pixels, i);
+                    v.is_finite() && det_fabs(v - max_v) <= tol
+                })
+                .collect();
+            largest_4connected_plateau(&max_flags, width, height)
+        }
     } else {
         0
     };
@@ -769,8 +882,6 @@ pub fn detect_saturation_in_roi(
     let mut ceiling = default_ceiling;
     let mut flat_top_plateau_detected = false;
 
-    let p95 = percentile_f64(&included, 95.0).unwrap_or(min_v);
-    let p99_9 = percentile_f64(&included, 99.9).unwrap_or(max_v);
     let is_non_constant = max_v > min_v;
 
     if let PixelBuffer::U16(raw_u16) = pixels {
@@ -830,6 +941,14 @@ pub fn detect_saturation_in_roi(
             ceiling = 65532.0;
             inferred_bit_depth = 14;
         }
+    } else if matches!(pixels, PixelBuffer::F32(_)) {
+        // Normalized [0, 1] float32 images have ceiling 1.0 even when < 4 pixels are clipped.
+        let is_f32_unit_range = min_v >= -unit_tol
+            && max_v <= 1.0 + unit_tol
+            && (declared_bit_depth == 32 || declared_bit_depth == 0 || has_unit_interior);
+        if is_f32_unit_range {
+            ceiling = 1.0;
+        }
     }
 
     // Flat-top plateau check:
@@ -837,8 +956,9 @@ pub fn detect_saturation_in_roi(
     //   >=4-px flat patches on bright non-saturated backgrounds (e.g., max=247 < 255 in blobs.tif),
     //   so plateau clipping only triggers at the actual 8-bit ceiling (`255`).
     // - On high-bit-depth sensors (`U16`/`I16`/`F32`), catches known detector ceilings
-    //   (`4095`, `16383`, `32767`, `65520`, `65532`, `65535`) AND gain-capped/scaled ADC plateaus
-    //   at `max_v >= 4095.0` (or `>= 0.99 * ceiling`).
+    //   (`4095`, `16383`, `32767`, `65520`, `65532`, `65535`, normalized `1.0`) AND gain-capped
+    //   ADC plateaus at `max_v >= 4095.0` (or `>= 0.99 * ceiling`), including heavily clipped
+    //   (>= 25% of frame) saturation plateaus.
     let plateau_eligible = match pixels {
         PixelBuffer::U8(_) => max_v >= ceiling - tol,
         PixelBuffer::U16(_) | PixelBuffer::I16(_) => {
@@ -859,16 +979,11 @@ pub fn detect_saturation_in_roi(
         }
     };
 
+    let at_known_ceiling = max_v >= ceiling - tol && max_v > 0.0;
     let non_background_plateau = plateau_eligible
-        && if use_mask.is_some() {
-            is_non_constant && max_contiguous_plateau >= 4 && max_v > 0.0 && max_v >= p99_9 - tol
-        } else {
-            is_non_constant
-                && max_contiguous_plateau >= 4
-                && max_v >= p99_9 - tol
-                && max_v > p95
-                && (max_count as f64) < 0.25 * (total_pixels as f64)
-        };
+        && max_contiguous_plateau >= 4
+        && max_v > 0.0
+        && (is_non_constant || at_known_ceiling);
 
     if non_background_plateau {
         flat_top_plateau_detected = true;
@@ -877,14 +992,36 @@ pub fn detect_saturation_in_roi(
         }
     }
 
-    let floor = 0.0_f64;
+    let floor = match pixels {
+        PixelBuffer::I16(_) => {
+            if declared_bit_depth == 12 && (-2048.0..0.0).contains(&min_v) {
+                -2048.0
+            } else if declared_bit_depth == 14 && (-8192.0..0.0).contains(&min_v) {
+                -8192.0
+            } else if matches!(declared_bit_depth, 8 | 12 | 14) && min_v >= 0.0 {
+                0.0
+            } else {
+                f64::from(i16::MIN)
+            }
+        }
+        _ => 0.0_f64,
+    };
     let near_thresh = 0.995 * ceiling;
 
     let mut zero_pixel_count: u64 = 0;
     let mut near_saturated_count: u64 = 0;
     let mut saturated_pixel_count: u64 = 0;
 
-    for &v in &included {
+    for i in 0..n {
+        if let Some(m) = use_mask {
+            if !m[i] {
+                continue;
+            }
+        }
+        let v = pixel_buffer_get_f64(pixels, i);
+        if !v.is_finite() {
+            continue;
+        }
         if v <= floor {
             zero_pixel_count += 1;
         }

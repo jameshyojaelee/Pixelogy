@@ -15,7 +15,7 @@ import { canonicalJson } from '@pixelogy/core';
 
 const tempDirs: string[] = [];
 
-function makeTempDir(prefix = 'pixelogy-loop9-test-'): string {
+function makeTempDir(prefix = 'pixelogy-densitometry-test-'): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
@@ -37,7 +37,7 @@ afterEach(() => {
   }
 });
 
-describe('Loop 9 Blot Densitometry SNR/Underflow Guardrails, Honest generate_methods_text & osi.panel.svg/1 Handoff', () => {
+describe('Blot Densitometry SNR/Underflow Guardrails, Honest generate_methods_text & osi.panel.svg/1 Handoff', () => {
   it('computes per-band local background noise SD & SNR (flagging LOW_BAND_SNR < 3.0) and preserves 0 false peaks on NTC gel lane', async () => {
     const wsDir = makeTempDir();
     const homeDir = makeTempDir();
@@ -605,7 +605,7 @@ describe('Loop 9 Blot Densitometry SNR/Underflow Guardrails, Honest generate_met
     expect(negBand.peakIntensity).toBe(-10);
   });
 
-  it('Loop 11 P0-PX-11-4 & P0-PX-11-2: eliminates multi-peak double-counting, blank rectification bias, false LOW_BAND_SNR/BACKGROUND_OVERSUBTRACTION, Gaussian-blur clipping, and compose_figure scale-bar errors', async () => {
+  it('eliminates multi-peak double-counting, blank rectification bias, false LOW_BAND_SNR/BACKGROUND_OVERSUBTRACTION, Gaussian-blur clipping, and compose_figure scale-bar errors', async () => {
     const wsDir = makeTempDir();
     const homeDir = makeTempDir();
     const server = new PixelogyMcpServer({ pixelogyHomeDir: homeDir, workspaceRoot: wsDir });
@@ -695,9 +695,9 @@ describe('Loop 9 Blot Densitometry SNR/Underflow Guardrails, Honest generate_met
         synthPlane[y * w + x] = Math.max(0, Math.min(65535, Math.round(v)));
       }
     }
-    server.state.assets.set('img_loop11_synth', {
-      assetId: 'img_loop11_synth',
-      uri: path.join(wsDir, 'loop11_synth.tif'),
+    server.state.assets.set('img_blot_synth', {
+      assetId: 'img_blot_synth',
+      uri: path.join(wsDir, 'blot_synth.tif'),
       format: 'tiff',
       modality: 'western_blot',
       sha256: 'd'.repeat(64),
@@ -716,7 +716,7 @@ describe('Loop 9 Blot Densitometry SNR/Underflow Guardrails, Honest generate_met
     });
 
     const synthQuant = await callTool('quantify_bands', {
-      assetId: 'img_loop11_synth',
+      assetId: 'img_blot_synth',
       expectedLaneCount: 2,
       backgroundMethod: 'local_flanking',
       bandRois: [
@@ -765,8 +765,8 @@ describe('Loop 9 Blot Densitometry SNR/Underflow Guardrails, Honest generate_met
     expect(svgOut).not.toContain('width="2.6051"');
   });
 
-  it('Loop 14 P1-3 & P2-2: auto-detects dark-on-light (Coomassie/HRP film) multi-peak blots with positive net density, high SNR, and strictly disjoint valley splits', async () => {
-    const tmp = makeTempDir('pixelogy-loop14-blot-');
+  it('auto-detects dark-on-light (Coomassie/HRP film) multi-peak blots with positive net density, high SNR, and strictly disjoint valley splits', async () => {
+    const tmp = makeTempDir('pixelogy-dark-blot-');
     const server = new PixelogyMcpServer({ workspaceRoot: tmp });
 
     // Clean 16-bit dark-on-light 2-band blot (bg = 50,000, two Gaussian dark bands dipping by

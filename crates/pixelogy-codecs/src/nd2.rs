@@ -59,6 +59,62 @@ struct Nd2ChunkRef {
     data_len: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nd2PixelFormat {
+    Signed,   // ePixelType = 0
+    Unsigned, // ePixelType = 1 (default)
+    Float,    // ePixelType = 2
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nd2SampleEncoding {
+    U8,
+    I8,
+    U12,
+    U16,
+    I16,
+    U32,
+    I32,
+    F32,
+}
+
+impl Nd2SampleEncoding {
+    fn source_pixel_type(self) -> PixelType {
+        match self {
+            Self::U8 => PixelType::U8,
+            Self::U12 => PixelType::U12,
+            Self::U16 => PixelType::U16,
+            Self::I8 | Self::I16 => PixelType::I16,
+            Self::U32 | Self::I32 | Self::F32 => PixelType::F32,
+        }
+    }
+
+    fn raw_bytes_per_sample(self) -> usize {
+        match self {
+            Self::U8 | Self::I8 => 1,
+            Self::U12 | Self::U16 | Self::I16 => 2,
+            Self::U32 | Self::I32 | Self::F32 => 4,
+        }
+    }
+
+    fn out_bytes_per_sample(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::I8 | Self::U12 | Self::U16 | Self::I16 => 2,
+            Self::U32 | Self::I32 | Self::F32 => 4,
+        }
+    }
+
+    fn source_dtype_label(self) -> Option<&'static str> {
+        match self {
+            Self::I8 => Some("int8"),
+            Self::U32 => Some("uint32"),
+            Self::I32 => Some("int32"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Nd2Metadata {
     version: Option<String>,
@@ -68,7 +124,7 @@ struct Nd2Metadata {
     comps: Option<usize>,
     bpc_in_memory: Option<u8>,
     bpc_significant: Option<u8>,
-    is_float: bool,
+    pixel_format: Option<Nd2PixelFormat>,
     sequence_count: Option<usize>,
     compression: Option<u32>,
     size_z: Option<usize>,
@@ -323,10 +379,12 @@ fn apply_nd2_scalar(
     }
     let in_z_loop = context
         .iter()
-        .any(|c| c.eq_ignore_ascii_case("ZStackLoop") || c.eq_ignore_ascii_case("pZStackLoop"));
+        .any(|c| c.eq_ignore_ascii_case("ZStackLoop") || c.eq_ignore_ascii_case("pZStackLoop"))
+        || exp_loop_type == Some(4);
     let in_t_loop = context
         .iter()
-        .any(|c| c.eq_ignore_ascii_case("TimeLoop") || c.eq_ignore_ascii_case("pTimeLoop"));
+        .any(|c| c.eq_ignore_ascii_case("TimeLoop") || c.eq_ignore_ascii_case("pTimeLoop"))
+        || matches!(exp_loop_type, Some(1 | 8));
     let in_u_loop_pars = context
         .last()
         .is_some_and(|c| c.eq_ignore_ascii_case("uLoopPars"));
@@ -362,10 +420,14 @@ fn apply_nd2_scalar(
                 meta.width_bytes = Some(val_num as usize);
             }
         }
-        "uiComp" | "uiVirtualComponents" | "components" | "channels"
-            if !in_camera_or_sample_desc =>
-        {
+        "uiComp" | "components" | "channels" if !in_camera_or_sample_desc => {
             if val_num >= 1.0 && val_num <= (MAX_CHANNELS as f64) {
+                meta.comps = Some(val_num as usize);
+            }
+        }
+        "uiVirtualComponents" if !in_camera_or_sample_desc => {
+            // Never let uiVirtualComponents overwrite an explicit uiComp count.
+            if meta.comps.is_none() && val_num >= 1.0 && val_num <= (MAX_CHANNELS as f64) {
                 meta.comps = Some(val_num as usize);
             }
         }
@@ -386,8 +448,12 @@ fn apply_nd2_scalar(
         }
         "ePixelType" if !in_camera_or_sample_desc => {
             // Nikon ND2 SLxImageAttributes.ePixelType: 0 = signed, 1 = unsigned, 2 = float
-            if val_num == 2.0 {
-                meta.is_float = true;
+            if val_num == 0.0 {
+                meta.pixel_format = Some(Nd2PixelFormat::Signed);
+            } else if val_num == 1.0 {
+                meta.pixel_format = Some(Nd2PixelFormat::Unsigned);
+            } else if val_num == 2.0 {
+                meta.pixel_format = Some(Nd2PixelFormat::Float);
             }
         }
         "uiSequenceCount" | "sequenceCount" if !in_camera_or_sample_desc => {
@@ -415,7 +481,12 @@ fn apply_nd2_scalar(
                 meta.calibration_y_um = Some(val_num);
             }
         }
-        "dZStep" | "dStep" | "zStepUm" if !in_focus => {
+        "dZStep" | "zStepUm" if !in_focus => {
+            if val_num > 0.0 {
+                meta.z_step_um = Some(val_num);
+            }
+        }
+        "dStep" if in_z_loop && !in_focus => {
             if val_num > 0.0 {
                 meta.z_step_um = Some(val_num);
             }
@@ -430,8 +501,8 @@ fn apply_nd2_scalar(
                 meta.time_increment_s = Some(val_num / 1000.0);
             }
         }
-        "dPeriod" if !in_period => {
-            if val_num > 0.0 {
+        "dPeriod" if (in_t_loop || in_period) && !in_z_loop && !in_focus => {
+            if val_num > 0.0 && meta.time_increment_s.is_none() {
                 meta.time_increment_s = Some(val_num / 1000.0);
             }
         }
@@ -442,9 +513,17 @@ fn apply_nd2_scalar(
         }
         "uiCount" => {
             if val_num >= 1.0 && val_num <= (MAX_PLANES as f64) {
-                if in_z_loop || (in_u_loop_pars && exp_loop_type == Some(4)) {
+                let in_named_z = context.iter().any(|c| {
+                    c.eq_ignore_ascii_case("ZStackLoop") || c.eq_ignore_ascii_case("pZStackLoop")
+                });
+                let in_named_t = context.iter().any(|c| {
+                    c.eq_ignore_ascii_case("TimeLoop") || c.eq_ignore_ascii_case("pTimeLoop")
+                });
+                if in_named_z || (in_u_loop_pars && exp_loop_type == Some(4)) {
                     meta.size_z = Some(val_num as usize);
-                } else if in_t_loop || (in_u_loop_pars && matches!(exp_loop_type, Some(1 | 8))) {
+                } else if (in_named_t && !in_period)
+                    || (in_u_loop_pars && matches!(exp_loop_type, Some(1 | 8)))
+                {
                     meta.size_t = Some(val_num as usize);
                 }
             }
@@ -507,11 +586,16 @@ fn apply_nd2_string(
                 }
             }
         },
-        "sPixelDataType" | "pixelType" => {
-            if trimmed.eq_ignore_ascii_case("float") || trimmed.eq_ignore_ascii_case("float32") {
-                meta.is_float = true;
+        "sPixelDataType" | "pixelType" => match trimmed.to_ascii_lowercase().as_str() {
+            "float" | "float32" | "f32" => meta.pixel_format = Some(Nd2PixelFormat::Float),
+            "signed" | "int" | "int8" | "int16" | "int32" => {
+                meta.pixel_format = Some(Nd2PixelFormat::Signed);
             }
-        }
+            "unsigned" | "uint" | "uint8" | "uint16" | "uint32" => {
+                meta.pixel_format = Some(Nd2PixelFormat::Unsigned);
+            }
+            _ => {}
+        },
         "sName" | "sDescription" | "name" if in_channel => {
             if let Some(ch) = meta.channels.last_mut() {
                 ch.name = trimmed.to_string();
@@ -802,8 +886,12 @@ fn parse_clx_items(
 
                 let child_exp_type = if name.eq_ignore_ascii_case("uLoopPars") {
                     local_exp_type
-                } else {
+                } else if name.eq_ignore_ascii_case("ppNextLevelEx")
+                    || name.eq_ignore_ascii_case("SLxExperiment")
+                {
                     None
+                } else {
+                    enclosing_exp_type
                 };
 
                 state.context.push(name);
@@ -1243,12 +1331,16 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
 
     let bpc_mem = meta.bpc_in_memory.unwrap_or(16);
     let bpc_sig = meta.bpc_significant.unwrap_or(bpc_mem).min(bpc_mem);
-    let (source_pixel_type, bytes_per_sample) = match (meta.is_float, bpc_mem) {
-        (true, 32) => (PixelType::F32, 4usize),
-        (false, 8) => (PixelType::U8, 1usize),
-        (false, 16) if bpc_sig == 12 => (PixelType::U12, 2usize),
-        (false, 16) => (PixelType::U16, 2usize),
-        (false, 32) => (PixelType::F32, 4usize),
+    let pixel_format = meta.pixel_format.unwrap_or(Nd2PixelFormat::Unsigned);
+    let sample_encoding = match (pixel_format, bpc_mem) {
+        (Nd2PixelFormat::Float, 32) => Nd2SampleEncoding::F32,
+        (Nd2PixelFormat::Unsigned, 8) => Nd2SampleEncoding::U8,
+        (Nd2PixelFormat::Signed, 8) => Nd2SampleEncoding::I8,
+        (Nd2PixelFormat::Unsigned, 16) if bpc_sig == 12 => Nd2SampleEncoding::U12,
+        (Nd2PixelFormat::Unsigned, 16) => Nd2SampleEncoding::U16,
+        (Nd2PixelFormat::Signed, 16) => Nd2SampleEncoding::I16,
+        (Nd2PixelFormat::Unsigned, 32) => Nd2SampleEncoding::U32,
+        (Nd2PixelFormat::Signed, 32) => Nd2SampleEncoding::I32,
         _ => {
             return Err(CodecError::ExternalBridgeRequired {
                 format: DetectedFormat::NikonNd2,
@@ -1256,6 +1348,9 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
             });
         }
     };
+    let source_pixel_type = sample_encoding.source_pixel_type();
+    let bytes_per_sample = sample_encoding.raw_bytes_per_sample();
+    let out_bytes_per_sample = sample_encoding.out_bytes_per_sample();
 
     let min_row_bytes = (width as usize)
         .checked_mul(comps)
@@ -1303,6 +1398,13 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
     let pixel_count = (width as usize)
         .checked_mul(height as usize)
         .ok_or(CodecError::OutOfBounds)?;
+    let total_output_bytes = pixel_count
+        .checked_mul(out_bytes_per_sample)
+        .and_then(|n| n.checked_mul(total_planes))
+        .ok_or(CodecError::OutOfBounds)?;
+    if total_output_bytes > MAX_DECODED_IMAGE_BYTES {
+        return Err(CodecError::OutOfBounds);
+    }
 
     let mut planes = Vec::with_capacity(total_planes);
     let mut timestamps_ms = Vec::with_capacity(frame_count);
@@ -1339,7 +1441,7 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         for c in 0..comps {
             let src_comp = if is_bgr_rgb { 2 - c } else { c };
             let plane_bytes = pixel_count
-                .checked_mul(bytes_per_sample)
+                .checked_mul(out_bytes_per_sample)
                 .ok_or(CodecError::OutOfBounds)?;
             cumulative_bytes = cumulative_bytes
                 .checked_add(plane_bytes)
@@ -1348,8 +1450,8 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
                 return Err(CodecError::OutOfBounds);
             }
 
-            let pixels = match source_pixel_type {
-                PixelType::U8 => {
+            let pixels = match sample_encoding {
+                Nd2SampleEncoding::U8 => {
                     let mut out = Vec::with_capacity(pixel_count);
                     for y in 0..(height as usize) {
                         let row_off = y * row_stride;
@@ -1360,7 +1462,19 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
                     }
                     PixelBuffer::U8(out)
                 }
-                PixelType::U12 | PixelType::U16 => {
+                Nd2SampleEncoding::I8 => {
+                    let mut out = Vec::with_capacity(pixel_count);
+                    for y in 0..(height as usize) {
+                        let row_off = y * row_stride;
+                        for x in 0..(width as usize) {
+                            let idx = row_off + (x * comps + src_comp);
+                            let b = *raw_frame.get(idx).ok_or(CodecError::OutOfBounds)?;
+                            out.push(i16::from(b as i8));
+                        }
+                    }
+                    PixelBuffer::I16(out)
+                }
+                Nd2SampleEncoding::U12 | Nd2SampleEncoding::U16 => {
                     let mut out = Vec::with_capacity(pixel_count);
                     for y in 0..(height as usize) {
                         let row_off = y * row_stride;
@@ -1371,7 +1485,40 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
                     }
                     PixelBuffer::U16(out)
                 }
-                PixelType::F32 => {
+                Nd2SampleEncoding::I16 => {
+                    let mut out = Vec::with_capacity(pixel_count);
+                    for y in 0..(height as usize) {
+                        let row_off = y * row_stride;
+                        for x in 0..(width as usize) {
+                            let idx = row_off + (x * comps + src_comp) * 2;
+                            out.push(le_u16(&raw_frame, idx)? as i16);
+                        }
+                    }
+                    PixelBuffer::I16(out)
+                }
+                Nd2SampleEncoding::U32 => {
+                    let mut out = Vec::with_capacity(pixel_count);
+                    for y in 0..(height as usize) {
+                        let row_off = y * row_stride;
+                        for x in 0..(width as usize) {
+                            let idx = row_off + (x * comps + src_comp) * 4;
+                            out.push(le_u32(&raw_frame, idx)? as f32);
+                        }
+                    }
+                    PixelBuffer::F32(out)
+                }
+                Nd2SampleEncoding::I32 => {
+                    let mut out = Vec::with_capacity(pixel_count);
+                    for y in 0..(height as usize) {
+                        let row_off = y * row_stride;
+                        for x in 0..(width as usize) {
+                            let idx = row_off + (x * comps + src_comp) * 4;
+                            out.push(le_i32(&raw_frame, idx)? as f32);
+                        }
+                    }
+                    PixelBuffer::F32(out)
+                }
+                Nd2SampleEncoding::F32 => {
                     let mut out = Vec::with_capacity(pixel_count);
                     for y in 0..(height as usize) {
                         let row_off = y * row_stride;
@@ -1383,7 +1530,6 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
                     }
                     PixelBuffer::F32(out)
                 }
-                _ => return Err(CodecError::OutOfBounds),
             };
 
             let label = if is_bgr_rgb {
@@ -1479,6 +1625,9 @@ pub fn decode_nd2(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         meta.compression.unwrap_or(ND2_COMPRESSION_NONE).to_string(),
     );
     metadata.insert("nd2.bpc_significant".to_string(), bpc_sig.to_string());
+    if let Some(dtype_label) = sample_encoding.source_dtype_label() {
+        metadata.insert("nd2.source_dtype".to_string(), dtype_label.to_string());
+    }
 
     Ok(DecodedImage {
         format: DetectedFormat::NikonNd2,

@@ -1,5 +1,5 @@
-//! Loop 6 regression tests for OME-Zarr / OME-XML calibration rigor (`P1-PX-1`)
-//! and `O_NOFOLLOW | O_NONBLOCK` bounded regular-file opens (`P2-PX-1`).
+//! Regression tests for OME-Zarr / OME-XML calibration rigor
+//! and `O_NOFOLLOW | O_NONBLOCK` bounded regular-file opens.
 
 use pixelogy_codecs::ome::{decode_ome_tiff_path, parse_ome_xml};
 use pixelogy_codecs::pyramid::{inspect_pyramid_levels_path, read_pyramid_tile_path};
@@ -101,7 +101,7 @@ fn ome_xml_rejects_non_physical_or_non_positive_calibration_and_converts_nm() {
 #[cfg(unix)]
 #[test]
 fn ome_and_pyramid_path_readers_refuse_symlinks_via_o_nofollow() {
-    let dir = std::env::temp_dir().join(format!("pixelogy_loop6_codec_sym_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pixelogy_codec_sym_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 

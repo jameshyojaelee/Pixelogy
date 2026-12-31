@@ -128,10 +128,17 @@ impl WasmManuscriptScanner {
         inset_parent_id: Option<String>,
         check_splice_seams: Option<bool>,
     ) -> Result<(), JsValue> {
+        crate::check_wasm_buffer_budget(width, height, 1, 1).map_err(to_js_err)?;
         let expected = width
             .checked_mul(height)
             .filter(|&n| n > 0)
             .ok_or_else(|| JsValue::from_str(&format!("invalid 2D dimensions {width}x{height}")))?;
+        let existing_total: u64 = self.panels.iter().map(|p| p.pixels.len() as u64).sum();
+        if existing_total.saturating_add(expected as u64) > crate::MAX_WASM_DECODED_BYTES {
+            return Err(JsValue::from_str(
+                "WASM_MEMORY_LIMIT_EXCEEDED: cumulative manuscript panels exceed WebAssembly safe memory budget. Scan in smaller batches or use pixelogy-hpc.",
+            ));
+        }
         if pixels.len() != expected {
             return Err(JsValue::from_str(&format!(
                 "panel '{panel_id}' buffer length {} does not match {width}x{height} ({expected})",
@@ -171,6 +178,7 @@ pub fn scan_manuscript_panels_wasm(
     let mut total_expected = 0usize;
     let mut lengths = Vec::with_capacity(metas.len());
     for m in &metas {
+        crate::check_wasm_buffer_budget(m.width, m.height, 1, 1).map_err(to_js_err)?;
         let len = m
             .width
             .checked_mul(m.height)
@@ -184,6 +192,11 @@ pub fn scan_manuscript_panels_wasm(
         total_expected = total_expected
             .checked_add(len)
             .ok_or_else(|| JsValue::from_str("total pixel buffer size overflow"))?;
+        if (total_expected as u64) > crate::MAX_WASM_DECODED_BYTES {
+            return Err(JsValue::from_str(
+                "WASM_MEMORY_LIMIT_EXCEEDED: cumulative manuscript panels exceed WebAssembly safe memory budget. Scan in smaller batches or use pixelogy-hpc.",
+            ));
+        }
         lengths.push(len);
     }
 
@@ -222,6 +235,7 @@ pub fn detect_blot_splice_seams_wasm(
     panel_id: &str,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 1, 1).map_err(to_js_err)?;
     let params: SpliceSeamParams = parse_partial_params(params_json)?;
     let seams =
         detect_blot_splice_seams(pixels, width, height, panel_id, &params).map_err(to_js_err)?;
@@ -237,6 +251,7 @@ pub fn apply_dihedral_transform_wasm(
     height: usize,
     transform_name: &str,
 ) -> Result<WasmTransformedPanel, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 1, 1).map_err(to_js_err)?;
     let transform: DihedralTransform =
         serde_json::from_str(&format!("\"{transform_name}\"")).map_err(to_js_err)?;
     let (out, dst_w, dst_h) =

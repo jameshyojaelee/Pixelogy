@@ -136,35 +136,87 @@ pub fn analyze_df_f0_series(
         let n = trace.values.len();
         max_frames = max_frames.max(n);
 
-        // Baseline F0
+        // Baseline F0 (spike-guarded when an early transient contaminates `0..baseline_frames`)
+        let abs_step_diffs: Vec<f64> = trace
+            .values
+            .windows(2)
+            .map(|w| det_fabs(w[1] - w[0]))
+            .collect();
+        // For i.i.d. N(0, sigma^2), median(|X_t - X_{t-1}|) = 0.67449 * sqrt(2) * sigma = 0.95387 * sigma.
+        let step_sigma = crate::math::median_f64(&abs_step_diffs).unwrap_or(0.0) / 0.953_872_6;
+
+        let mut early_spike_contaminated = false;
+        let mut quiet_base: Vec<f64> = Vec::new();
         let f0 = if params.use_p10_baseline || params.baseline_frames == 0 {
             percentile_f64(&trace.values, 10.0).unwrap_or(trace.values[0])
         } else {
             let k = params.baseline_frames.min(n);
-            let mut s = NeumaierSum::new();
-            for &v in &trace.values[..k] {
-                s.add(v);
+            if k >= 4 {
+                let b_min = trace.values[..k]
+                    .iter()
+                    .copied()
+                    .fold(f64::INFINITY, f64::min);
+                let b_max = trace.values[..k]
+                    .iter()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let noise_ref = step_sigma.max(1e-6 * det_fabs(b_min).max(1.0));
+                if (b_max - b_min) > 8.0 * noise_ref {
+                    early_spike_contaminated = true;
+                    let q_ref = percentile_f64(&trace.values[..k], 20.0).unwrap_or(b_min);
+                    let gate = q_ref + 4.0 * noise_ref;
+                    for &v in &trace.values[..k] {
+                        if v <= gate {
+                            quiet_base.push(v);
+                        }
+                    }
+                }
             }
-            s.total() / (k as f64)
+            if early_spike_contaminated {
+                if quiet_base.len() >= 2 {
+                    let mut s = NeumaierSum::new();
+                    for &v in &quiet_base {
+                        s.add(v);
+                    }
+                    s.total() / (quiet_base.len() as f64)
+                } else {
+                    percentile_f64(&trace.values, 10.0).unwrap_or(trace.values[0])
+                }
+            } else {
+                let mut s = NeumaierSum::new();
+                for &v in &trace.values[..k] {
+                    s.add(v);
+                }
+                s.total() / (k as f64)
+            }
         };
         let denom = det_fabs(f0).max(params.f0_floor);
         let df_f0: Vec<f64> = trace.values.iter().map(|&v| (v - f0) / denom).collect();
 
-        // Robust baseline noise SD on ΔF/F0
+        // Robust baseline noise SD on ΔF/F0 (uses unspiked frames + step_sigma when `0..k` had an early spike)
         let has_explicit_baseline = !params.use_p10_baseline && params.baseline_frames >= 3;
-        let base_window = if has_explicit_baseline {
-            &df_f0[..params.baseline_frames.min(n)]
-        } else {
-            &df_f0[..]
-        };
-        let mad_sd = mad_sigma_f64(base_window).unwrap_or(0.0);
-        let std_sd = mean_std_f64(base_window).map(|(_, sd)| sd).unwrap_or(0.0);
-        let mut baseline_sd = if has_explicit_baseline {
+        let mut baseline_sd = if has_explicit_baseline && early_spike_contaminated {
+            let step_sd_df = step_sigma / denom;
+            if quiet_base.len() >= 3 {
+                let quiet_df: Vec<f64> = quiet_base.iter().map(|&v| (v - f0) / denom).collect();
+                let q_std = mean_std_f64(&quiet_df).map(|(_, sd)| sd).unwrap_or(0.0);
+                q_std.max(step_sd_df)
+            } else {
+                step_sd_df.max(mad_sigma_f64(&df_f0).unwrap_or(0.0))
+            }
+        } else if has_explicit_baseline {
+            let base_window = &df_f0[..params.baseline_frames.min(n)];
+            let mad_sd = mad_sigma_f64(base_window).unwrap_or(0.0);
+            let std_sd = mean_std_f64(base_window).map(|(_, sd)| sd).unwrap_or(0.0);
             mad_sd.max(std_sd)
-        } else if mad_sd > 1e-6 {
-            mad_sd
         } else {
-            std_sd
+            let mad_sd = mad_sigma_f64(&df_f0).unwrap_or(0.0);
+            let std_sd = mean_std_f64(&df_f0).map(|(_, sd)| sd).unwrap_or(0.0);
+            if mad_sd > 1e-6 {
+                mad_sd
+            } else {
+                std_sd
+            }
         };
         if baseline_sd <= 1e-9 {
             baseline_sd = mad_sigma_f64(&df_f0).unwrap_or(0.0);
@@ -224,7 +276,28 @@ pub fn analyze_df_f0_series(
             all_peak_amps.add(*amp);
             total_peaks += 1;
 
-            let half = 0.5 * (*amp);
+            // Measure FWHM at half local prominence (`local_base + 0.5 * (amp - local_base)`)
+            // so slow baseline drift / sustained plateau never causes FWHM to span the whole trace.
+            let mut left_min = *amp;
+            for j in (0..*t).rev() {
+                if df_f0[j] < left_min {
+                    left_min = df_f0[j];
+                }
+                if df_f0[j] > *amp {
+                    break;
+                }
+            }
+            let mut right_min = *amp;
+            for &val in &df_f0[(*t + 1)..n] {
+                if val < right_min {
+                    right_min = val;
+                }
+                if val > *amp {
+                    break;
+                }
+            }
+            let local_base = left_min.max(right_min).max(0.0);
+            let half = local_base + 0.5 * ((*amp) - local_base).max(0.0);
             let mut left_x = *t as f64;
             for j in (0..*t).rev() {
                 if df_f0[j] <= half {

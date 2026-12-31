@@ -61,6 +61,7 @@ import {
   DIRECT_API_MODEL_PRESETS,
   LOCAL_VISION_MODEL_PRESETS,
   OPENROUTER_CLAUDE_SCIENCE_QUICK_PICKS,
+  PIXELOGY_VERSION,
   getClaudeScienceNotice,
   isPresetModel,
   isSafeAiModelId,
@@ -1046,7 +1047,9 @@ function guidedWorkflowResponse(
     const draft = [
       'Methods',
       (d.fixture != null ? 'Synthetic fixture. ' : '') +
-        'Pixelogy 0.2.0 recorded ' +
+        'Pixelogy ' +
+        PIXELOGY_VERSION +
+        ' recorded ' +
         d.width +
         ' × ' +
         d.height +

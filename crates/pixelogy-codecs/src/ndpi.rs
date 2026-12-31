@@ -6,7 +6,6 @@
 //! associated images. Decodes pyramids and on-demand tiles with zero LGPL OpenSlide linkage.
 
 use crate::error::CodecError;
-use crate::svs::is_structural_svs_pyramid_level;
 use crate::tiff_io::{
     decode_ifd_tile, estimate_ifd_decoded_bytes, physical_um_per_px, TiffBytesSource, TiffDocument,
     TiffIfd, TiffSource, MAX_DECODED_IMAGE_BYTES, TAG_IMAGE_DESCRIPTION,
@@ -38,11 +37,58 @@ fn parse_ndpi_kv(raw: &str) -> BTreeMap<String, String> {
     map
 }
 
+/// Structural WSI pyramid level classification for Hamamatsu `.ndpi` IFDs.
+///
+/// Unlike Aperio `.svs`, real Hamamatsu `.ndpi` slides routinely store pyramid tiers as stripped
+/// (non-tiled) JPEG/TIFF IFDs alongside tiled levels, distinguished from macro/map/label pages by
+/// positive `SourceLens` (`65421`), `NewSubfileType & 1`, and Level-0 aspect-ratio parity.
+pub(crate) fn is_structural_ndpi_pyramid_level(
+    base: &TiffIfd,
+    ifd: &TiffIfd,
+    desc_lower: &str,
+    source_lens: Option<f64>,
+) -> bool {
+    if desc_lower.contains("label")
+        || desc_lower.contains("macro")
+        || desc_lower.contains("map")
+        || desc_lower.contains("overview")
+        || desc_lower.contains("thumbnail")
+    {
+        return false;
+    }
+    if let Some(lens) = source_lens {
+        if !lens.is_finite() || lens <= 0.0 {
+            return false;
+        }
+    }
+    if ifd.width == 0 || ifd.height == 0 || ifd.width >= base.width || ifd.height >= base.height {
+        return false;
+    }
+    let has_pyramid_signal = ifd.is_tiled()
+        || (ifd.new_subfile_type & 1) != 0
+        || source_lens.is_some_and(|l| l.is_finite() && l > 0.0);
+    if !has_pyramid_signal {
+        return false;
+    }
+    // Aspect ratio parity against Level 0 (<= 5% relative tolerance or <= 1.5 px integer-rounding slack).
+    let expected_w_from_y =
+        f64::from(base.width) * (f64::from(ifd.height) / f64::from(base.height));
+    let expected_h_from_x = f64::from(base.height) * (f64::from(ifd.width) / f64::from(base.width));
+    if !expected_w_from_y.is_finite() || !expected_h_from_x.is_finite() {
+        return false;
+    }
+    let w_ok =
+        (f64::from(ifd.width) - expected_w_from_y).abs() <= (expected_w_from_y * 0.05).max(1.5);
+    let h_ok =
+        (f64::from(ifd.height) - expected_h_from_x).abs() <= (expected_h_from_x * 0.05).max(1.5);
+    w_ok && h_ok
+}
+
 fn is_ndpi_associated_ifd(
     source: &mut impl TiffSource,
     base: &TiffIfd,
     ifd: &TiffIfd,
-    idx: usize,
+    _idx: usize,
 ) -> Result<Option<&'static str>, CodecError> {
     let desc_lower = source
         .ascii(ifd, TAG_IMAGE_DESCRIPTION)?
@@ -60,7 +106,8 @@ fn is_ndpi_associated_ifd(
     if desc_lower.contains("thumbnail") {
         return Ok(Some("thumbnail"));
     }
-    if let Some(lens) = source.number(ifd, TAG_NDPI_SOURCE_LENS)? {
+    let source_lens = source.number(ifd, TAG_NDPI_SOURCE_LENS)?;
+    if let Some(lens) = source_lens {
         // Hamamatsu convention: -1.0 = macro image, -2.0 = map image, <= 0 = non-pyramid associated.
         if (lens + 1.0).abs() < 1e-6 {
             return Ok(Some("macro"));
@@ -72,7 +119,7 @@ fn is_ndpi_associated_ifd(
             return Ok(Some("associated"));
         }
     }
-    if !is_structural_svs_pyramid_level(base, ifd, idx, &desc_lower) {
+    if !is_structural_ndpi_pyramid_level(base, ifd, &desc_lower, source_lens) {
         return Ok(Some("unclassified_associated"));
     }
     Ok(None)

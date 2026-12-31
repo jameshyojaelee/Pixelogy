@@ -148,7 +148,11 @@ fn make_sample_scene(preset: JournalPresetId) -> (FigureSceneIR, ExportAssets) {
                     color_hex: "#FFFFFF".into(),
                     pill_background_hex: Some("#000000".into()),
                     show_label: true,
-                    font_pt: 7.0,
+                    font_pt: if preset == JournalPresetId::Plos {
+                        8.0
+                    } else {
+                        7.0
+                    },
                 }),
                 splice_markers: Vec::new(),
                 kda_ticks: Vec::new(),
@@ -263,7 +267,7 @@ fn test_plos_pace_lzw_tiff_8bit_and_16bit_decode_via_pixelogy_codecs() {
         x_mm: 14.0,
         y_mm: 4.0,
         width_mm: 9.0,
-        height_mm: 8.0,
+        height_mm: 7.2,
     };
 
     // 1. PLOS PACE 300 DPI flattened 8-bit LZW TIFF
@@ -400,8 +404,8 @@ fn scale_bar_uses_the_width_of_the_exported_crop() {
     let full_width = assets.rasters[&panel.panel_id].dimensions().0;
     panel.scale_bar.as_mut().unwrap().pill_background_hex = None;
 
-    // Clipping at the right edge and rounding a fractional width both yield 120 px.
-    for (x, width) in [(f64::from(full_width - 120), 240.0), (0.0, 120.4)] {
+    // Exact right-edge crop and rounding a fractional width both yield 120 px.
+    for (x, width) in [(f64::from(full_width - 120), 120.0), (0.0, 120.4)] {
         scene.panels[1].source_crop_px = Some(SourceCropPx {
             x,
             y: 0.0,
@@ -420,6 +424,18 @@ fn scale_bar_uses_the_width_of_the_exported_crop() {
         assert!(bar.contains(r#"width="20.000""#), "{bar}");
         assert!(bar.contains(">20 µm</text>"), "{bar}");
     }
+
+    // Out-of-bounds right-edge overrun must be rejected rather than silently clipped/smeared.
+    scene.panels[1].source_crop_px = Some(SourceCropPx {
+        x: f64::from(full_width - 120),
+        y: 0.0,
+        width: 240.0,
+        height: 96.0,
+    });
+    assert!(matches!(
+        export_svg(&scene, &assets, &ExportOptions::default()),
+        Err(ExportError::InvalidScene(_))
+    ));
 }
 
 #[test]
@@ -460,7 +476,7 @@ fn reg_export_p0_non_ascii_hex_sha_and_narrow_scale_bar_no_panic() {
         x_mm: 49.0,
         y_mm: 8.0,
         width_mm: 3.0, // < 6.67 mm previously panicked clamp(3.0, width*0.45)
-        height_mm: 3.0,
+        height_mm: 2.4,
     };
     scene.panels[1].scale_bar = Some(ScaleBarSpec {
         physical_length: 20.0,
@@ -628,7 +644,7 @@ fn reg_export_p1_multisample_rgb_plane_icc_undefined_and_multi_sheet_indexing() 
     // 3. Multiple raw_membranes in assemble_publication_package produce sequential sheet indices (1, 2, 3)
     let make_mem = |id: &str| RawMembraneSheetInput {
         asset_id: id.into(),
-        raw_sha256: "abcdef0123456789".into(),
+        raw_sha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".into(),
         width_px: 120,
         height_px: 80,
         target_name: id.into(),
@@ -695,6 +711,7 @@ fn reg_export_p1_fontless_vector_fallback_preflight_arrows_xml_and_16bit_overlay
     scene.title = "Test\u{0000}\u{0007}Title".into(); // C0 control chars must be stripped
     scene.panels.truncate(1);
     scene.panels[0].panel_id = "p16".into();
+    scene.panels[0].source_crop_px = None;
     scene.panels[0].splice_markers.clear();
     scene.panels[0].scale_bar = None;
     scene.panels[0].bounds_mm = RectMm {
@@ -801,13 +818,13 @@ fn reg_export_p1_fontless_vector_fallback_preflight_arrows_xml_and_16bit_overlay
 }
 
 #[test]
-fn loop14_p2_2_archival_16bit_tiff_preserves_panel_z_order_for_overlapping_overlays() {
+fn archival_16bit_tiff_preserves_panel_z_order_for_overlapping_overlays() {
     // Panel A (z=0): 40x40 mm dark 16-bit image (value 1000) with a bright white (#FFFFFF)
     // calibrated scale bar in the bottom-right corner.
     // Panel B (z=1): 22x22 mm inset zoom panel (uniform 16-bit value 32_123, non-multiple of 257!)
     // overlapping Panel A's bottom-right corner where Panel A's scale bar sits.
     let (mut scene, _) = make_sample_scene(JournalPresetId::Nature);
-    scene.figure_id = "loop14-zorder-16bit".into();
+    scene.figure_id = "zorder-16bit".into();
     scene.title = "Overlapping 16-bit Z-Order Test".into();
     scene.width_mm = 55.0;
     scene.height_mm = 55.0;

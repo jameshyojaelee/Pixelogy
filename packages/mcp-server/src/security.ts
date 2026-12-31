@@ -202,7 +202,7 @@ export function ensureMcpToken(
   return { token, tokenPath };
 }
 
-/** Generate and atomically persist a fresh per-launch 0600 MCP bearer token (P0-PX-7). */
+/** Generate and atomically persist a fresh per-launch 0600 MCP bearer token. */
 export function rotateMcpToken(pixelogyHomeDir?: string): { token: string; tokenPath: string } {
   return ensureMcpToken(pixelogyHomeDir, { rotate: true });
 }
@@ -211,7 +211,7 @@ const MACOS_SYSTEM_ALIASES = new Set(['/var', '/tmp', '/etc']);
 
 /**
  * Rejects any live or dangling symlink along `targetPath` (from `stopAtDir` down to leaf)
- * using `fs.lstatSync` (P0-PX-1).
+ * using `fs.lstatSync`.
  */
 export function assertNoSymlinkComponentsMcp(targetPath: string, stopAtDir?: string): void {
   const resolved = path.resolve(targetPath);
@@ -249,7 +249,7 @@ export function assertNoSymlinkComponentsMcp(targetPath: string, stopAtDir?: str
 
 /**
  * Atomically writes `content` to `targetPath` (`0600` file, `0700` newly created directories)
- * using `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW` and refusing any symlink target or ancestor (P0-PX-1).
+ * using `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW` and refusing any symlink target or ancestor.
  */
 export function writeAtomicPrivate0600(
   targetPath: string,
@@ -449,7 +449,7 @@ function isForbiddenWorkspaceRoot(candidate: string, homeVariants: string[], tmp
 
 /**
  * Enforces mandatory `workspaceRoot` filesystem containment using `fs.realpathSync` so neither
- * `..` traversal nor symlinks can escape the configured workspace root (P0-PX-7).
+ * `..` traversal nor symlinks can escape the configured workspace root.
  * Unbounded filesystem access (missing `workspaceRoot`, `/`, `$HOME`, `/tmp`, `/etc`, or credential dirs) is rejected.
  */
 export function assertWorkspacePathAllowed(filePath: string, workspaceRoot?: string): string {

@@ -171,6 +171,7 @@ export interface Dataset {
   dtHours?: number
   fps?: number
   pixelSize?: number
+  pixelSizeZ?: number
   fixture?: number
   fixtureId?: FixtureId | 'histology_hdab_v1'
   sampleId?: string
@@ -309,6 +310,12 @@ export function effectivePixelSize(d: Dataset, s?: Pick<Stage, 'pixelSizeOverrid
     return s.pixelSizeOverride
   }
   return d.pixelSize
+}
+
+export function effectivePixelSizeZ(d: Dataset): number | undefined {
+  return d.pixelSizeZ != null && Number.isFinite(d.pixelSizeZ) && d.pixelSizeZ > 0
+    ? d.pixelSizeZ
+    : undefined
 }
 
 export type Panel =

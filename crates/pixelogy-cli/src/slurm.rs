@@ -50,28 +50,58 @@ where
     };
 
     // Slurm reports SLURM_MEM_PER_NODE or SLURM_MEM_PER_CPU in megabytes
-    // (sometimes suffixed with K/KB/M/MB/G/GB/T/TB).
+    // (sometimes suffixed with K/KB/M/MB/G/GB/T/TB, including fractional values like 64.5G).
+    let parse_num = |num_str: &str, mult_mb: f64, is_kb: bool| -> Option<u64> {
+        let trimmed = num_str.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(int_val) = trimmed.parse::<u64>() {
+            return if is_kb {
+                Some(if int_val == 0 {
+                    0
+                } else {
+                    int_val.div_ceil(1024)
+                })
+            } else {
+                Some(int_val.saturating_mul(mult_mb as u64))
+            };
+        }
+        let f = trimmed.parse::<f64>().ok()?;
+        if !f.is_finite() || f < 0.0 {
+            return None;
+        }
+        let mb = if is_kb {
+            if f == 0.0 {
+                0.0
+            } else {
+                (f / 1024.0).ceil()
+            }
+        } else {
+            (f * mult_mb).floor()
+        };
+        if !mb.is_finite() || mb < 0.0 {
+            return None;
+        }
+        if mb >= (u64::MAX as f64) {
+            Some(u64::MAX)
+        } else {
+            Some(mb as u64)
+        }
+    };
+
     let parse_mb = |raw: &str| -> Option<u64> {
         let s = raw.trim().to_ascii_uppercase();
         if let Some(tb) = s.strip_suffix("TB").or_else(|| s.strip_suffix('T')) {
-            tb.trim()
-                .parse::<u64>()
-                .ok()
-                .map(|v| v.saturating_mul(1024 * 1024))
+            parse_num(tb, 1024.0 * 1024.0, false)
         } else if let Some(gb) = s.strip_suffix("GB").or_else(|| s.strip_suffix('G')) {
-            gb.trim()
-                .parse::<u64>()
-                .ok()
-                .map(|v| v.saturating_mul(1024))
+            parse_num(gb, 1024.0, false)
         } else if let Some(mb) = s.strip_suffix("MB").or_else(|| s.strip_suffix('M')) {
-            mb.trim().parse::<u64>().ok()
+            parse_num(mb, 1.0, false)
         } else if let Some(kb) = s.strip_suffix("KB").or_else(|| s.strip_suffix('K')) {
-            kb.trim()
-                .parse::<u64>()
-                .ok()
-                .map(|v| if v == 0 { 0 } else { v.div_ceil(1024) })
+            parse_num(kb, 1.0, true)
         } else {
-            s.parse::<u64>().ok()
+            parse_num(&s, 1.0, false)
         }
     };
 
@@ -99,13 +129,16 @@ where
 
     let shard_count = match shard_count_override {
         Some(n) => n,
-        None => env_get("SLURM_ARRAY_TASK_COUNT")
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(1),
+        None => match env_get("SLURM_ARRAY_TASK_COUNT").filter(|s| !s.trim().is_empty()) {
+            Some(raw) => raw.trim().parse::<usize>().map_err(|_| {
+                CliError::UsageOrSchema(format!("Invalid SLURM_ARRAY_TASK_COUNT '{raw}'"))
+            })?,
+            None => 1,
+        },
     };
     if shard_count == 0 {
         return Err(CliError::UsageOrSchema(
-            "--shard-count must be >= 1".to_string(),
+            "--shard-count / SLURM_ARRAY_TASK_COUNT must be >= 1".to_string(),
         ));
     }
 

@@ -31,14 +31,16 @@
 //!      computing $\hat{N} = Q^- / (\text{ssf} \cdot \text{asf} \cdot \text{hsf})$ with
 //!      Schmitz–Hof and Gundersen ($m=0, m=1$) CE.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, EngineResult};
-use crate::histology::{deconvolve_rgb_od, segment_ihc_nuclei, StainPreset};
+use crate::histology::{
+    deconvolve_rgb_od, fill_holes_2d, od_channel_floor, segment_ihc_nuclei, StainPreset,
+};
 use crate::math::{
-    det_atan2, det_fabs, det_floor, det_log10, det_sqrt, deterministic_rng, median_f64,
+    det_atan2, det_fabs, det_floor, det_log10, det_round, det_sqrt, deterministic_rng, median_f64,
     next_f64_unit, percentile_f64, NeumaierSum, PI, TAU,
 };
 use crate::microbio::crofton_perimeter_mask;
@@ -125,7 +127,7 @@ fn sanitize_rgb_channel(src: &[f32]) -> Vec<f64> {
         .map(|&v| f64::from(v))
         .filter(|x| x.is_finite())
         .collect();
-    let fallback = median_f64(&finite).unwrap_or(255.0).max(1e-3);
+    let fallback = median_f64(&finite).unwrap_or(255.0).max(1e-6);
     src.iter()
         .map(|&v| {
             let x = f64::from(v);
@@ -153,93 +155,6 @@ fn cross_vec3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     ]
-}
-
-fn watershed_segment_od(
-    signal: &[f64],
-    tissue_mask: &[bool],
-    width: usize,
-    height: usize,
-    min_od_floor: f64,
-    h_maxima_h: f64,
-    min_area_px: usize,
-) -> (Vec<u32>, usize) {
-    let n = width * height;
-    let mut vals = Vec::new();
-    for i in 0..n {
-        if tissue_mask[i] {
-            vals.push(signal[i]);
-        }
-    }
-    if vals.is_empty() {
-        return (vec![0u32; n], 0);
-    }
-    let max_v = vals.iter().copied().fold(0.0_f64, f64::max);
-    if max_v <= min_od_floor {
-        return (vec![0u32; n], 0);
-    }
-    let thresh = threshold_otsu(&vals)
-        .unwrap_or(min_od_floor)
-        .max(min_od_floor);
-    let fg: Vec<bool> = (0..n)
-        .map(|i| tissue_mask[i] && signal[i] > thresh)
-        .collect();
-    if !fg.iter().any(|&v| v) {
-        return (vec![0u32; n], 0);
-    }
-
-    let dist = euclidean_distance_transform_2d(&fg, width, height);
-    let h_val = if h_maxima_h.is_finite() && h_maxima_h > 0.0 {
-        h_maxima_h
-    } else {
-        0.8
-    };
-    let seeds = h_maxima_2d(&dist, width, height, h_val);
-    let (mut markers, seed_cnt) = connected_components_2d(&seeds, width, height);
-    let (cc_labels, cc_count) = connected_components_2d(&fg, width, height);
-    let mut cc_has_seed = vec![false; (cc_count as usize) + 1];
-    for i in 0..n {
-        if markers[i] > 0 && cc_labels[i] > 0 {
-            cc_has_seed[cc_labels[i] as usize] = true;
-        }
-    }
-    let mut cc_peak: Vec<(usize, f64)> = vec![(usize::MAX, -1.0); (cc_count as usize) + 1];
-    for i in 0..n {
-        let c = cc_labels[i] as usize;
-        if c > 0 && !cc_has_seed[c] && dist[i] > cc_peak[c].1 {
-            cc_peak[c] = (i, dist[i]);
-        }
-    }
-    let mut next_m = seed_cnt;
-    for &(idx, _) in cc_peak.iter().skip(1) {
-        if idx != usize::MAX {
-            next_m += 1;
-            markers[idx] = next_m;
-        }
-    }
-    let neg_dist: Vec<f64> = dist.iter().map(|&d| -d).collect();
-    let raw_labels = watershed_2d(&neg_dist, &markers, &fg, width, height);
-
-    let mut areas: BTreeMap<u32, usize> = BTreeMap::new();
-    for &l in &raw_labels {
-        if l > 0 {
-            *areas.entry(l).or_insert(0) += 1;
-        }
-    }
-    let min_a = min_area_px.max(1);
-    let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut next_id = 0u32;
-    for (id, area) in areas {
-        if area >= min_a {
-            next_id += 1;
-            remap.insert(id, next_id);
-        }
-    }
-    let mut out = vec![0u32; n];
-    for i in 0..n {
-        out[i] = remap.get(&raw_labels[i]).copied().unwrap_or(0);
-    }
-    (out, next_id as usize)
 }
 
 // ===========================================================================
@@ -659,50 +574,143 @@ pub fn analyze_ihc_scoring(
     )?;
     let wp = dec.white_point_rgb;
 
-    // 1. Tissue mask (||OD||_2 >= tau_tissue_od)
+    let valid_um_per_px = params.um_per_px.filter(|v| v.is_finite() && *v > 0.0);
+
+    // 1. Tissue mask (||OD||_2 >= tau_tissue_od) with scale-invariant physical sensor floor
+    let floor_r = od_channel_floor(wp[0]);
+    let floor_g = od_channel_floor(wp[1]);
+    let floor_b = od_channel_floor(wp[2]);
     let mut tissue_mask = vec![false; n];
     let mut tissue_area_px = 0usize;
     let mut h_od = vec![0.0_f64; n];
     let mut dab_od = vec![0.0_f64; n];
+    let mut od_norm_buf = vec![0.0_f64; n];
+    let mut od_norm_tiss = Vec::new();
+    let is_hdab = matches!(params.stain_preset, StainPreset::HDab);
+    let check_pdl1_brown = matches!(params.mode, IhcAssayMode::PdL1) && is_hdab;
+    let mut brown_nuc_ok = if check_pdl1_brown {
+        vec![false; n]
+    } else {
+        Vec::new()
+    };
+    let mut brown_mem_ok = if check_pdl1_brown {
+        vec![false; n]
+    } else {
+        Vec::new()
+    };
 
     for i in 0..n {
-        let od_r = (-det_log10((rf[i].max(1e-3) / wp[0]).clamp(1e-6, 10.0))).max(0.0);
-        let od_g = (-det_log10((gf[i].max(1e-3) / wp[1]).clamp(1e-6, 10.0))).max(0.0);
-        let od_b = (-det_log10((bf[i].max(1e-3) / wp[2]).clamp(1e-6, 10.0))).max(0.0);
+        let od_r = (-det_log10((rf[i].max(floor_r) / wp[0]).clamp(1e-6, 10.0))).max(0.0);
+        let od_g = (-det_log10((gf[i].max(floor_g) / wp[1]).clamp(1e-6, 10.0))).max(0.0);
+        let od_b = (-det_log10((bf[i].max(floor_b) / wp[2]).clamp(1e-6, 10.0))).max(0.0);
         let od_norm = det_sqrt(od_r * od_r + od_g * od_g + od_b * od_b);
+        od_norm_buf[i] = od_norm;
         h_od[i] = f64::from(dec.stain1_od[i]);
         dab_od[i] = f64::from(dec.stain2_od[i]);
+        if check_pdl1_brown {
+            // Physical Beer-Lambert H-DAB chromaticity guard: both Hematoxylin and DAB absorb more
+            // green than red (od_g > od_r) with low orthogonal green-cast residual (`stain3_od`),
+            // whereas cyan/mint-green microscope illumination casts have od_g <= od_r or high
+            // positive residual along `H x DAB`.
+            let is_sat_dark = rf[i] < 0.05 * wp[0] && gf[i] < 0.05 * wp[1];
+            let res_od = f64::from(dec.stain3_od[i]);
+            let low_res = res_od < 0.20 * dab_od[i].max(0.05);
+            let g_gt_r = od_g > od_r + 0.015;
+            brown_nuc_ok[i] = (g_gt_r && low_res) || is_sat_dark;
+            brown_mem_ok[i] = (g_gt_r && low_res) || is_sat_dark;
+        }
         if od_norm >= params.tau_tissue_od {
             tissue_mask[i] = true;
             tissue_area_px += 1;
+            od_norm_tiss.push(od_norm);
+        }
+    }
+
+    // Diffuse stroma DAB color-cast baseline subtraction (auto white-point H-DAB on dense tissue):
+    // subtracts uniform warm/yellow illumination bleed from the brightest 25% of tissue pixels
+    // without touching clean slides (where bg_dab <= 0.015).
+    let tissue_fraction = (tissue_area_px as f64) / (n as f64);
+    if is_hdab
+        && params.white_point_rgb.is_none()
+        && tissue_fraction > 0.50
+        && !od_norm_tiss.is_empty()
+    {
+        if let Some(q25) = percentile_f64(&od_norm_tiss, 25.0) {
+            let mut bright_dab = Vec::new();
+            for i in 0..n {
+                if tissue_mask[i] && od_norm_buf[i] <= q25 {
+                    bright_dab.push(dab_od[i]);
+                }
+            }
+            if let Some(bg_dab) = median_f64(&bright_dab) {
+                if bg_dab > 0.015 {
+                    let sub = bg_dab.min(0.09);
+                    for v in &mut dab_od {
+                        *v = (*v - sub).max(0.0);
+                    }
+                }
+            }
         }
     }
 
     let is_membranous = matches!(params.mode, IhcAssayMode::Her2 | IhcAssayMode::PdL1);
 
-    // 2. Nuclear segmentation (explicit mask OR compartment-aware Beer-Lambert watershed)
-    let (nuclei_labels, nuclei_count) = if let Some(lbl) = nuclei_labels_opt {
-        let mut unique: BTreeMap<u32, u32> = BTreeMap::new();
-        let mut next = 0u32;
+    // Physical magnification scaling for PD-L1 nuclear area & immune cutoff (relative to 0.50 um/px)
+    let eff_min_nuc_area = if matches!(params.mode, IhcAssayMode::PdL1)
+        && params.min_nucleus_area_px == default_ihc_min_nuc_area()
+    {
+        if let Some(um) = valid_um_per_px {
+            let s = 0.50 / um;
+            det_round(((params.min_nucleus_area_px as f64) * s * s).clamp(3.0, 64.0)) as usize
+        } else {
+            params.min_nucleus_area_px
+        }
+    } else {
+        params.min_nucleus_area_px
+    };
+    let eff_pdl1_immune_max_area = if matches!(params.mode, IhcAssayMode::PdL1)
+        && params.pdl1_immune_max_area_px == default_ihc_immune_max_area()
+    {
+        if let Some(um) = valid_um_per_px {
+            let s = 0.50 / um;
+            det_round(((params.pdl1_immune_max_area_px as f64) * s * s).clamp(6.0, 400.0)) as usize
+        } else {
+            params.pdl1_immune_max_area_px
+        }
+    } else {
+        params.pdl1_immune_max_area_px
+    };
+
+    // 2. Nuclear segmentation (explicit mask preserving original cell_ids OR Beer-Lambert watershed)
+    let (nuclei_labels, nuclei_count, orig_cell_ids) = if let Some(lbl) = nuclei_labels_opt {
+        let mut unique_ids: BTreeSet<u32> = BTreeSet::new();
         for &l in lbl {
-            if l > 0 && !unique.contains_key(&l) {
-                next += 1;
-                unique.insert(l, next);
+            if l > 0 {
+                unique_ids.insert(l);
             }
+        }
+        let mut to_dense: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut orig_ids: Vec<u32> = Vec::with_capacity(unique_ids.len() + 1);
+        orig_ids.push(0);
+        for orig_id in unique_ids {
+            let dense_id = orig_ids.len() as u32;
+            to_dense.insert(orig_id, dense_id);
+            orig_ids.push(orig_id);
         }
         let remapped: Vec<u32> = lbl
             .iter()
-            .map(|l| unique.get(l).copied().unwrap_or(0))
+            .map(|l| to_dense.get(l).copied().unwrap_or(0))
             .collect();
-        (remapped, next as usize)
+        let cnt = orig_ids.len() - 1;
+        (remapped, cnt, orig_ids)
     } else if tissue_area_px == 0 {
-        (vec![0u32; n], 0)
+        (vec![0u32; n], 0, vec![0u32])
     } else {
         // Nuclear IHC (Ki-67, ER/PR): independent dual-channel Hematoxylin + DAB thresholding so
         // intense brown DAB+ nuclei never suppress blue Hematoxylin-only negative nuclei.
-        // Membranous IHC (HER2, PD-L1): segment strictly from Hematoxylin (`nuclear_channel_only`)
-        // so membranous DAB rings stay outside nuclear labels.
-        segment_ihc_nuclei(
+        // Membranous IHC (HER2, PD-L1): segment from Hematoxylin (`nuclear_channel_only`) while
+        // preserving blue tumor nuclei with mild cytoplasmic DAB blush.
+        let (seg_lbl, seg_cnt) = segment_ihc_nuclei(
             &rf,
             &gf,
             &bf,
@@ -716,30 +724,14 @@ pub fn analyze_ihc_scoring(
             params.tier_1_od,
             is_membranous,
             params.nuclei_h_maxima_h,
-            params.min_nucleus_area_px,
-        )
+            eff_min_nuc_area,
+        );
+        let orig_ids: Vec<u32> = (0..=(seg_cnt as u32)).collect();
+        (seg_lbl, seg_cnt, orig_ids)
     };
 
-    // 3. Voronoi membrane ring expansion (for HER2 & PD-L1)
-    let ring_px = params.membrane_ring_px.max(1);
-    let membrane_ring_labels: Vec<u32> = if nuclei_count > 0 && is_membranous {
-        match voronoi_cytoplasmic_rings(
-            &nuclei_labels,
-            width,
-            height,
-            1.0,
-            0.0,
-            ring_px as f64,
-            Some(&tissue_mask),
-        ) {
-            Ok((_whole, ring)) => ring,
-            Err(_) => vec![0u32; n],
-        }
-    } else {
-        vec![0u32; n]
-    };
-
-    // 4. Per-cell nuclear & angular-sector membrane quantification
+    // 3. Per-cell nuclear geometry & DAB statistics (computed before ring expansion so
+    //    default membrane_ring_px can adapt to nuclear characteristic radius / um_per_px)
     let mut nuc_area = vec![0usize; nuclei_count + 1];
     let mut nuc_sx = vec![NeumaierSum::new(); nuclei_count + 1];
     let mut nuc_sy = vec![NeumaierSum::new(); nuclei_count + 1];
@@ -755,7 +747,12 @@ pub fn analyze_ihc_scoring(
                 nuc_area[cid] += 1;
                 nuc_sx[cid].add(x as f64);
                 nuc_sy[cid].add(y as f64);
-                nuc_dab[cid].add(dab_od[idx]);
+                let d_val = if check_pdl1_brown && !brown_nuc_ok[idx] {
+                    0.0
+                } else {
+                    dab_od[idx]
+                };
+                nuc_dab[cid].add(d_val);
                 if let Some(cm) = cell_class_mask_opt {
                     let c = (cm[idx] as usize).min(2);
                     class_votes[cid][c] += 1;
@@ -776,6 +773,55 @@ pub fn analyze_ihc_scoring(
             }
         })
         .collect();
+
+    // 4. Scale-adaptive Voronoi membrane ring expansion (for HER2 & PD-L1)
+    let ring_px = if params.membrane_ring_px == default_ihc_mem_ring_px() && is_membranous {
+        let areas_f64: Vec<f64> = nuc_area
+            .iter()
+            .skip(1)
+            .filter(|&&a| a > 0)
+            .map(|&a| a as f64)
+            .collect();
+        let med_area = median_f64(&areas_f64).unwrap_or(50.0);
+        let char_r = det_sqrt(med_area / PI);
+        match params.mode {
+            IhcAssayMode::Her2 => {
+                let r_char = det_round((0.75 * char_r).max(4.0)).clamp(4.0, 20.0) as usize;
+                if let Some(um) = valid_um_per_px {
+                    let r_um = det_round(5.0 / um).clamp(3.0, 20.0) as usize;
+                    r_char.max(r_um)
+                } else {
+                    r_char
+                }
+            }
+            IhcAssayMode::PdL1 => {
+                if let Some(um) = valid_um_per_px {
+                    det_round(2.0 / um).clamp(2.0, 16.0) as usize
+                } else {
+                    4
+                }
+            }
+            _ => params.membrane_ring_px.max(1),
+        }
+    } else {
+        params.membrane_ring_px.max(1)
+    };
+    let membrane_ring_labels: Vec<u32> = if nuclei_count > 0 && is_membranous {
+        match voronoi_cytoplasmic_rings(
+            &nuclei_labels,
+            width,
+            height,
+            1.0,
+            0.0,
+            ring_px as f64,
+            Some(&tissue_mask),
+        ) {
+            Ok((_whole, ring)) => ring,
+            Err(_) => vec![0u32; n],
+        }
+    } else {
+        vec![0u32; n]
+    };
 
     let n_sectors = params.membrane_sectors.clamp(4, 36);
     let mut mem_area = vec![0usize; nuclei_count + 1];
@@ -800,7 +846,12 @@ pub fn analyze_ihc_scoring(
                     let norm_ang = if ang < 0.0 { ang + TAU } else { ang };
                     let sec = (det_floor((norm_ang / TAU) * (n_sectors as f64)) as usize)
                         .min(n_sectors - 1);
-                    mem_sector_vals[cid][sec].push(dab_od[idx]);
+                    let d_val = if check_pdl1_brown && !brown_mem_ok[idx] {
+                        0.0
+                    } else {
+                        dab_od[idx]
+                    };
+                    mem_sector_vals[cid][sec].push(d_val);
                 }
             }
         }
@@ -808,12 +859,35 @@ pub fn analyze_ihc_scoring(
 
     let mut cells = Vec::with_capacity(nuclei_count);
     let mut tier_counts = [0usize; 4];
+    let mut tumor_tier_counts = [0usize; 4];
     let mut tumor_total = 0usize;
     let mut tumor_pos = 0usize;
     let mut immune_total = 0usize;
     let mut immune_pos = 0usize;
     let mut sum_completeness = NeumaierSum::new();
     let mut sum_mem_od = NeumaierSum::new();
+    let mut tumor_sum_completeness = NeumaierSum::new();
+    let mut tumor_sum_mem_od = NeumaierSum::new();
+
+    // On intense-DAB Ki-67 slides (auto white-point, default tier_1_od = 0.10, p99.5 DAB >= 1.15),
+    // faint 0.10-0.20 cytoplasmic/adjacent DAB spillover bleeds onto neighboring blue nuclei;
+    // scaling the nuclear positivity floor modestly (`0.14 * p99.5`, capped at 0.21) suppresses
+    // halo false positives while leaving light/moderate DAB slides (`p99.5 < 1.15`) and explicit
+    // caller thresholds untouched.
+    let eff_nuc_tier_1 = if matches!(params.mode, IhcAssayMode::Ki67)
+        && is_hdab
+        && params.white_point_rgb.is_none()
+        && det_fabs(params.tier_1_od - default_ihc_t1()) < 1e-9
+    {
+        let d_p995 = percentile_f64(&dab_od, 99.5).unwrap_or(0.0);
+        if d_p995 >= 1.15 {
+            params.tier_1_od.max((0.14 * d_p995).min(0.21))
+        } else {
+            params.tier_1_od
+        }
+    } else {
+        params.tier_1_od
+    };
 
     for cid in 1..=nuclei_count {
         if nuc_area[cid] == 0 {
@@ -829,7 +903,7 @@ pub fn analyze_ihc_scoring(
                 IhcCellClass::Tumor
             }
         } else if matches!(params.mode, IhcAssayMode::PdL1)
-            && nuc_area[cid] <= params.pdl1_immune_max_area_px
+            && nuc_area[cid] <= eff_pdl1_immune_max_area
         {
             IhcCellClass::Immune
         } else {
@@ -848,8 +922,16 @@ pub fn analyze_ihc_scoring(
                     continue;
                 }
                 populated += 1;
-                // Upper-quartile (p75) inside each angular wedge prevents outer stroma dilution
-                let sec_od = if sec_vals.len() <= 3 {
+                // In HER2, 90th percentile inside each angular wedge captures thin 1-2px plasma
+                // membrane ridges inside wider rings without stroma dilution; in PD-L1, 75th
+                // percentile suppresses 1-2px isolated color-cast noise specks.
+                let sec_od = if matches!(params.mode, IhcAssayMode::Her2) {
+                    if sec_vals.len() <= 4 {
+                        sec_vals.iter().copied().fold(0.0_f64, f64::max)
+                    } else {
+                        percentile_f64(sec_vals, 90.0).unwrap_or(0.0)
+                    }
+                } else if sec_vals.len() <= 3 {
                     sec_vals.iter().copied().fold(0.0_f64, f64::max)
                 } else {
                     percentile_f64(sec_vals, 75.0).unwrap_or(0.0)
@@ -866,13 +948,22 @@ pub fn analyze_ihc_scoring(
                     strong_cnt += 1;
                 }
             }
-            // Measure circumferential completeness against all angular sectors around the nucleus
-            // so edge-clipped or sparsely observed membranes cannot be called complete 2+/3+.
+            // Measure circumferential coverage against all angular sectors around the nucleus so
+            // edge-clipped / sparsely observed membranes (`obs_frac < complete_fraction`) cannot
+            // be called complete 2+/3+. When coverage is sufficient, evaluate stained completeness
+            // over observed sectors (`populated`) to avoid 12-sector discretization bias.
             let total_sectors = n_sectors as f64;
             let obs_frac = (populated as f64) / total_sectors;
             let comp_weak = (weak_cnt as f64) / total_sectors;
-            let comp_mod = (mod_cnt as f64) / total_sectors;
-            let comp_strong = (strong_cnt as f64) / total_sectors;
+            let sufficient_coverage = obs_frac >= params.membrane_complete_fraction;
+            let eff_denom = if sufficient_coverage && populated > 0 {
+                populated as f64
+            } else {
+                total_sectors
+            };
+            let comp_weak_eff = (weak_cnt as f64) / eff_denom;
+            let comp_mod_eff = (mod_cnt as f64) / eff_denom;
+            let comp_strong_eff = (strong_cnt as f64) / eff_denom;
             let mean_sec_od = if populated > 0 {
                 sec_od_sum.total() / (populated as f64)
             } else {
@@ -884,17 +975,22 @@ pub fn analyze_ihc_scoring(
                 0.0
             };
 
-            let sufficient_coverage = obs_frac >= params.membrane_complete_fraction;
             let cell_tier: u8 = if sufficient_coverage
-                && comp_strong >= params.membrane_complete_fraction
                 && mean_sec_od >= params.membrane_strong_od
+                && (comp_strong_eff >= params.membrane_complete_fraction
+                    || (comp_mod_eff >= params.membrane_complete_fraction
+                        && comp_strong_eff >= 0.50))
             {
                 3
             } else if sufficient_coverage
-                && (comp_mod >= params.membrane_complete_fraction
-                    || (comp_weak >= params.membrane_complete_fraction
-                        && mean_sec_od >= params.membrane_moderate_od))
+                && (comp_mod_eff >= params.membrane_complete_fraction
+                    || (comp_weak_eff >= params.membrane_complete_fraction
+                        && mean_sec_od >= params.membrane_moderate_od)
+                    || (comp_strong_eff >= params.membrane_incomplete_fraction
+                        && mean_pos_sec_od >= params.membrane_strong_od))
             {
+                // Includes ASCO/CAP intense-but-incomplete basolateral / micropapillary 2+ staining
+                // (when circumferential coverage is observed, preventing edge-clipped escalation).
                 2
             } else if comp_weak >= params.membrane_incomplete_fraction
                 && mean_pos_sec_od >= params.membrane_weak_od
@@ -919,13 +1015,18 @@ pub fn analyze_ihc_scoring(
                 },
                 _ => cell_tier >= 1,
             };
-            (mean_sec_od, comp_weak, obs_frac, cell_tier, pos)
+            let reported_comp = if sufficient_coverage {
+                comp_weak_eff
+            } else {
+                comp_weak
+            };
+            (mean_sec_od, reported_comp, obs_frac, cell_tier, pos)
         } else {
             let t = classify_od_tier(
                 mean_nuc_dab,
-                params.tier_1_od,
-                params.tier_2_od,
-                params.tier_3_od,
+                eff_nuc_tier_1,
+                params.tier_2_od.max(eff_nuc_tier_1),
+                params.tier_3_od.max(eff_nuc_tier_1),
             );
             (0.0, 0.0, 0.0, t, t >= 1)
         };
@@ -937,6 +1038,9 @@ pub fn analyze_ihc_scoring(
         match cell_class {
             IhcCellClass::Tumor => {
                 tumor_total += 1;
+                tumor_tier_counts[tier as usize] += 1;
+                tumor_sum_completeness.add(completeness);
+                tumor_sum_mem_od.add(mem_od);
                 if is_pos {
                     tumor_pos += 1;
                 }
@@ -950,7 +1054,7 @@ pub fn analyze_ihc_scoring(
         }
 
         cells.push(IhcCellRecord {
-            cell_id: cid as u32,
+            cell_id: orig_cell_ids[cid],
             cell_class,
             centroid_x: cx,
             centroid_y: cy,
@@ -966,22 +1070,81 @@ pub fn analyze_ihc_scoring(
     }
 
     let total_cells = cells.len();
-    let positive_cell_count = cells.iter().filter(|c| c.is_positive).count();
-    let positive_cell_pct = if total_cells > 0 {
-        Some(100.0 * (positive_cell_count as f64) / (total_cells as f64))
+    // When an explicit `cell_class_mask` is supplied for Ki-67, HER2, or ER/PR Allred,
+    // restrict biomarker scoring denominators to `IhcCellClass::Tumor` per ASCO/CAP guidelines.
+    let restrict_to_tumor =
+        cell_class_mask_opt.is_some() && !matches!(params.mode, IhcAssayMode::PdL1);
+    let scored_denom = if restrict_to_tumor {
+        tumor_total
+    } else {
+        total_cells
+    };
+    let scored_tier_counts = if restrict_to_tumor {
+        tumor_tier_counts
+    } else {
+        tier_counts
+    };
+    let positive_cell_count = if restrict_to_tumor {
+        tumor_pos
+    } else {
+        cells.iter().filter(|c| c.is_positive).count()
+    };
+    let positive_cell_pct = if scored_denom > 0 {
+        Some(100.0 * (positive_cell_count as f64) / (scored_denom as f64))
     } else {
         None
     };
-    let h_score = if total_cells > 0 {
+    let h_score = if scored_denom > 0 {
         Some(
             100.0
-                * ((tier_counts[1] as f64)
-                    + 2.0 * (tier_counts[2] as f64)
-                    + 3.0 * (tier_counts[3] as f64))
-                / (total_cells as f64),
+                * ((scored_tier_counts[1] as f64)
+                    + 2.0 * (scored_tier_counts[2] as f64)
+                    + 3.0 * (scored_tier_counts[3] as f64))
+                / (scored_denom as f64),
         )
     } else {
         None
+    };
+
+    // Detect low-magnification whole-slide macro biopsy sections for HER2 (framed by white slide
+    // glass with uncalibrated / coarse >= 2 um/px resolution where tumor nests are partial-volume
+    // solid brown regions rather than individually resolved membrane rings).
+    let is_macro_her2_biopsy = if matches!(params.mode, IhcAssayMode::Her2)
+        && nuclei_labels_opt.is_none()
+        && cell_class_mask_opt.is_none()
+        && valid_um_per_px.map(|u| u >= 2.0).unwrap_or(true)
+        && width.max(height) >= 350
+        && tissue_area_px > 0
+        && tissue_fraction < 0.65
+    {
+        let mut border_glass = 0usize;
+        let mut border_tot = 0usize;
+        for x in 0..width {
+            border_tot += 2;
+            if !tissue_mask[x] {
+                border_glass += 1;
+            }
+            if !tissue_mask[(height - 1) * width + x] {
+                border_glass += 1;
+            }
+        }
+        for y in 1..height.saturating_sub(1) {
+            border_tot += 2;
+            if !tissue_mask[y * width] {
+                border_glass += 1;
+            }
+            if !tissue_mask[y * width + (width - 1)] {
+                border_glass += 1;
+            }
+        }
+        let border_glass_frac = if border_tot > 0 {
+            (border_glass as f64) / (border_tot as f64)
+        } else {
+            0.0
+        };
+        border_glass_frac >= 0.40
+    } else {
+        false
     };
 
     let (evaluable, evaluation_status) = match params.mode {
@@ -994,9 +1157,22 @@ pub fn analyze_ihc_scoring(
                 (true, "evaluable".to_string())
             }
         }
+        IhcAssayMode::Her2 => {
+            if is_macro_her2_biopsy {
+                (true, "evaluable".to_string())
+            } else if total_cells == 0 {
+                (false, "non_evaluable_no_cells".to_string())
+            } else if restrict_to_tumor && tumor_total == 0 {
+                (false, "non_evaluable_no_tumor_cells".to_string())
+            } else {
+                (true, "evaluable".to_string())
+            }
+        }
         _ => {
             if total_cells == 0 {
                 (false, "non_evaluable_no_cells".to_string())
+            } else if restrict_to_tumor && tumor_total == 0 {
+                (false, "non_evaluable_no_tumor_cells".to_string())
             } else {
                 (true, "evaluable".to_string())
             }
@@ -1010,13 +1186,75 @@ pub fn analyze_ihc_scoring(
 
     let her2 = match params.mode {
         IhcAssayMode::Her2 => {
-            if total_cells == 0 {
+            if is_macro_her2_biopsy {
+                // Macro whole-biopsy partial-volume Beer-Lambert tissue assessment:
+                // scales membrane thresholds for low-mag spatial averaging across thin plasma
+                // membranes + nuclei + lumen, evaluating the top-cutoff tissue fraction (>10% default).
+                let macro_w = params.membrane_weak_od * 0.70;
+                let macro_m = params.membrane_moderate_od * 0.52;
+                let macro_s = params.membrane_strong_od * 0.64;
+                let mut cnt_w = 0usize;
+                let mut cnt_m = 0usize;
+                let mut cnt_s = 0usize;
+                let mut sum_tiss_dab = NeumaierSum::new();
+                for i in 0..n {
+                    if tissue_mask[i] {
+                        let d = dab_od[i];
+                        sum_tiss_dab.add(d);
+                        if d >= macro_w {
+                            cnt_w += 1;
+                            if d >= macro_m {
+                                cnt_m += 1;
+                                if d >= macro_s {
+                                    cnt_s += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                let denom = tissue_area_px as f64;
+                let pct_3 = 100.0 * (cnt_s as f64) / denom;
+                let pct_2p = 100.0 * (cnt_m as f64) / denom;
+                let pct_1p = 100.0 * (cnt_w as f64) / denom;
+                let cutoff = params.her2_positive_cutoff_pct;
+                let score = if pct_3 > cutoff {
+                    Her2Score::ThreePlus
+                } else if pct_2p > cutoff {
+                    Her2Score::TwoPlus
+                } else if pct_1p > cutoff {
+                    Her2Score::OnePlus
+                } else {
+                    Her2Score::Zero
+                };
+                let mean_comp = if scored_denom > 0 {
+                    let sc = if restrict_to_tumor {
+                        tumor_sum_completeness.total()
+                    } else {
+                        sum_completeness.total()
+                    };
+                    100.0 * sc / (scored_denom as f64)
+                } else {
+                    pct_1p.min(100.0)
+                };
+                Some(Her2Summary {
+                    ruo_notice: RUO_NOTICE.to_string(),
+                    evaluable: true,
+                    score,
+                    score_label: score.as_str().to_string(),
+                    tier_counts: scored_tier_counts,
+                    pct_3plus_complete_intense: Some(pct_3),
+                    pct_2plus_or_higher_complete: Some(pct_2p),
+                    pct_1plus_or_higher: Some(pct_1p),
+                    mean_membrane_completeness_pct: Some(mean_comp),
+                    mean_membrane_od: Some(sum_tiss_dab.total() / denom),
+                })
+            } else if scored_denom == 0 {
                 Some(Her2Summary {
                     ruo_notice: RUO_NOTICE.to_string(),
                     evaluable: false,
                     score: Her2Score::NonEvaluable,
                     score_label: Her2Score::NonEvaluable.as_str().to_string(),
-                    tier_counts,
+                    tier_counts: scored_tier_counts,
                     pct_3plus_complete_intense: None,
                     pct_2plus_or_higher_complete: None,
                     pct_1plus_or_higher: None,
@@ -1024,32 +1262,46 @@ pub fn analyze_ihc_scoring(
                     mean_membrane_od: None,
                 })
             } else {
-                let denom = total_cells as f64;
-                let pct_3 = 100.0 * (tier_counts[3] as f64) / denom;
-                let pct_2p = 100.0 * ((tier_counts[2] + tier_counts[3]) as f64) / denom;
-                let pct_1p =
-                    100.0 * ((tier_counts[1] + tier_counts[2] + tier_counts[3]) as f64) / denom;
+                let denom = scored_denom as f64;
+                let pct_3 = 100.0 * (scored_tier_counts[3] as f64) / denom;
+                let pct_2p =
+                    100.0 * ((scored_tier_counts[2] + scored_tier_counts[3]) as f64) / denom;
+                let pct_1p = 100.0
+                    * ((scored_tier_counts[1] + scored_tier_counts[2] + scored_tier_counts[3])
+                        as f64)
+                    / denom;
                 let cutoff = params.her2_positive_cutoff_pct;
-                let score = if pct_3 >= cutoff {
+                // Strict ASCO/CAP `> 10%` positivity threshold
+                let score = if pct_3 > cutoff {
                     Her2Score::ThreePlus
-                } else if pct_2p >= cutoff {
+                } else if pct_2p > cutoff {
                     Her2Score::TwoPlus
-                } else if pct_1p >= cutoff {
+                } else if pct_1p > cutoff {
                     Her2Score::OnePlus
                 } else {
                     Her2Score::Zero
+                };
+                let sc_tot = if restrict_to_tumor {
+                    tumor_sum_completeness.total()
+                } else {
+                    sum_completeness.total()
+                };
+                let sm_tot = if restrict_to_tumor {
+                    tumor_sum_mem_od.total()
+                } else {
+                    sum_mem_od.total()
                 };
                 Some(Her2Summary {
                     ruo_notice: RUO_NOTICE.to_string(),
                     evaluable: true,
                     score,
                     score_label: score.as_str().to_string(),
-                    tier_counts,
+                    tier_counts: scored_tier_counts,
                     pct_3plus_complete_intense: Some(pct_3),
                     pct_2plus_or_higher_complete: Some(pct_2p),
                     pct_1plus_or_higher: Some(pct_1p),
-                    mean_membrane_completeness_pct: Some(100.0 * sum_completeness.total() / denom),
-                    mean_membrane_od: Some(sum_mem_od.total() / denom),
+                    mean_membrane_completeness_pct: Some(100.0 * sc_tot / denom),
+                    mean_membrane_od: Some(sm_tot / denom),
                 })
             }
         }
@@ -1059,7 +1311,7 @@ pub fn analyze_ihc_scoring(
     let allred = match params.mode {
         IhcAssayMode::ErPrAllred => {
             if let Some(pos_pct) = positive_cell_pct {
-                let (ps, is_s, tot) = compute_allred_scores(pos_pct, tier_counts);
+                let (ps, is_s, tot) = compute_allred_scores(pos_pct, scored_tier_counts);
                 Some(AllredSummary {
                     ruo_notice: RUO_NOTICE.to_string(),
                     evaluable: true,
@@ -1067,7 +1319,8 @@ pub fn analyze_ihc_scoring(
                     intensity_score: Some(is_s),
                     total_score: Some(tot),
                     positive_nuclear_pct: Some(pos_pct),
-                    positive_research_flag: Some(tot >= 3),
+                    // ASCO/CAP ER/PR positivity requires both Allred >= 3 and >= 1% positive nuclei
+                    positive_research_flag: Some(tot >= 3 && pos_pct >= 1.0),
                 })
             } else {
                 Some(AllredSummary {
@@ -1131,8 +1384,18 @@ pub fn analyze_ihc_scoring(
     dig.push_usize(positive_cell_count);
     dig.push_f64(positive_cell_pct.unwrap_or(-1.0));
     dig.push_f64(h_score.unwrap_or(-1.0));
-    for &tc in &tier_counts {
+    for &tc in &scored_tier_counts {
         dig.push_usize(tc);
+    }
+    dig.push_u8(u8::from(valid_um_per_px.is_some()));
+    dig.push_f64(valid_um_per_px.unwrap_or(-1.0));
+    for &w_c in &wp {
+        dig.push_f64(w_c);
+    }
+    for col in &dec.stain_matrix {
+        for &m_v in col {
+            dig.push_f64(m_v);
+        }
     }
     if let Some(h) = &her2 {
         dig.push_str(&h.score_label);
@@ -1146,7 +1409,6 @@ pub fn analyze_ihc_scoring(
         dig.push_f64(p.cps.unwrap_or(-1.0));
     }
 
-    let valid_um_per_px = params.um_per_px.filter(|v| v.is_finite() && *v > 0.0);
     let px_area_mm2 = valid_um_per_px.map(|u| (u * u) / 1_000_000.0);
     let tissue_area_mm2 = px_area_mm2.map(|a| (tissue_area_px as f64) * a);
     let cells_per_mm2 = tissue_area_mm2
@@ -1172,13 +1434,13 @@ pub fn analyze_ihc_scoring(
         condition_number: dec.condition_number,
         reconstruction_rmse: dec.reconstruction_rmse,
         tissue_area_px,
-        tissue_fraction: (tissue_area_px as f64) / (n as f64),
+        tissue_fraction,
         total_cells,
         tumor_cell_count: tumor_total,
         immune_cell_count: immune_total,
         positive_cell_count,
         positive_cell_pct,
-        tier_counts,
+        tier_counts: scored_tier_counts,
         h_score,
         ki67_positive_pct,
         her2,
@@ -1302,26 +1564,61 @@ fn default_bf_h_max() -> f64 {
 }
 
 /// Parameters for calibrated brightfield special-stain OD quantification (RUO).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BrightfieldStainParams {
-    #[serde(default)]
     pub preset: BrightfieldStainPreset,
-    #[serde(default)]
     pub area_denominator: StainAreaDenominator,
     /// Optional physical pixel calibration (`um/px`). `None` leaves physical areas/densities as `None`.
-    #[serde(default, alias = "um_per_px")]
     pub pixel_size_um: Option<f64>,
-    #[serde(default)]
     pub white_point_rgb: Option<[f64; 3]>,
-    #[serde(default = "default_bf_tau_tissue")]
     pub tau_tissue_od: f64,
     /// Target stain OD threshold for positive area & droplet/nodule segmentation (default `0.18`).
-    #[serde(default = "default_bf_target_od")]
     pub target_od_threshold: f64,
-    #[serde(default = "default_bf_min_obj_area")]
     pub min_object_area_px: usize,
-    #[serde(default = "default_bf_h_max")]
     pub h_maxima_h: f64,
+}
+
+#[derive(Deserialize)]
+struct BrightfieldStainParamsRaw {
+    #[serde(default)]
+    preset: BrightfieldStainPreset,
+    #[serde(default)]
+    area_denominator: Option<StainAreaDenominator>,
+    #[serde(default, alias = "um_per_px")]
+    pixel_size_um: Option<f64>,
+    #[serde(default)]
+    white_point_rgb: Option<[f64; 3]>,
+    #[serde(default = "default_bf_tau_tissue")]
+    tau_tissue_od: f64,
+    #[serde(default = "default_bf_target_od")]
+    target_od_threshold: f64,
+    #[serde(default = "default_bf_min_obj_area")]
+    min_object_area_px: usize,
+    #[serde(default = "default_bf_h_max")]
+    h_maxima_h: f64,
+}
+
+impl<'de> Deserialize<'de> for BrightfieldStainParams {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = BrightfieldStainParamsRaw::deserialize(deserializer)?;
+        let area_denominator = raw.area_denominator.unwrap_or(match raw.preset {
+            BrightfieldStainPreset::AlizarinRed => StainAreaDenominator::TotalImage,
+            _ => StainAreaDenominator::Tissue,
+        });
+        Ok(Self {
+            preset: raw.preset,
+            area_denominator,
+            pixel_size_um: raw.pixel_size_um,
+            white_point_rgb: raw.white_point_rgb,
+            tau_tissue_od: raw.tau_tissue_od,
+            target_od_threshold: raw.target_od_threshold,
+            min_object_area_px: raw.min_object_area_px,
+            h_maxima_h: raw.h_maxima_h,
+        })
+    }
 }
 
 impl Default for BrightfieldStainParams {
@@ -1439,6 +1736,20 @@ pub fn analyze_brightfield_stain(
     )?;
     let wp = dec.white_point_rgb;
 
+    // Picrosirius Red uses pale yellow Picric Acid parenchyma (||OD||_2 ~ 0.05-0.075), which
+    // falls below the generic 0.08 tissue threshold; lower the default threshold to 0.04 while
+    // respecting any explicit caller override.
+    let eff_tau_tissue = if matches!(params.preset, BrightfieldStainPreset::PicrosiriusRed)
+        && det_fabs(params.tau_tissue_od - default_bf_tau_tissue()) < 1e-9
+    {
+        0.04
+    } else {
+        params.tau_tissue_od
+    };
+
+    let floor_r = od_channel_floor(wp[0]);
+    let floor_g = od_channel_floor(wp[1]);
+    let floor_b = od_channel_floor(wp[2]);
     let mut tissue_mask = vec![false; n];
     let mut pos_mask = vec![false; n];
     let mut target_od = vec![0.0_f64; n];
@@ -1450,21 +1761,34 @@ pub fn analyze_brightfield_stain(
     let mut sum_counter_tissue = NeumaierSum::new();
 
     for i in 0..n {
-        let od_r = (-det_log10((rf[i].max(1e-3) / wp[0]).clamp(1e-6, 10.0))).max(0.0);
-        let od_g = (-det_log10((gf[i].max(1e-3) / wp[1]).clamp(1e-6, 10.0))).max(0.0);
-        let od_b = (-det_log10((bf[i].max(1e-3) / wp[2]).clamp(1e-6, 10.0))).max(0.0);
+        let od_r = (-det_log10((rf[i].max(floor_r) / wp[0]).clamp(1e-6, 10.0))).max(0.0);
+        let od_g = (-det_log10((gf[i].max(floor_g) / wp[1]).clamp(1e-6, 10.0))).max(0.0);
+        let od_b = (-det_log10((bf[i].max(floor_b) / wp[2]).clamp(1e-6, 10.0))).max(0.0);
         let od_norm = det_sqrt(od_r * od_r + od_g * od_g + od_b * od_b);
         let t_od = f64::from(dec.stain1_od[i]);
         let c_od = f64::from(dec.stain2_od[i]);
         target_od[i] = t_od;
         counter_od[i] = c_od;
 
-        if od_norm >= params.tau_tissue_od {
+        if od_norm >= eff_tau_tissue {
             tissue_mask[i] = true;
             tissue_area_px += 1;
             sum_target_tissue.add(t_od);
             sum_counter_tissue.add(c_od);
-            if t_od >= params.target_od_threshold {
+            // Masson's Trichrome: Aniline Blue collagen absorbs red strongly relative to blue
+            // (`od_r > od_b`) and dominates Biebrich Scarlet (`t_od > 1.8 * c_od`, `od_r > 0.84 * od_g`),
+            // rejecting purple/iron-black Weigert Hematoxylin nuclei while accepting collagen
+            // mixed with counterstain.
+            let is_positive_px =
+                if matches!(params.preset, BrightfieldStainPreset::MassonsTrichrome) {
+                    t_od >= params.target_od_threshold
+                        && od_r > od_b
+                        && od_r > 0.84 * od_g
+                        && t_od > 1.8 * c_od
+                } else {
+                    t_od >= params.target_od_threshold
+                };
+            if is_positive_px {
                 pos_mask[i] = true;
                 positive_area_px += 1;
                 sum_target_pos.add(t_od);
@@ -1472,9 +1796,12 @@ pub fn analyze_brightfield_stain(
         }
     }
 
-    // Segment discrete positive objects (Oil Red O droplets, Alizarin nodules, SA-beta-gal cells)
-    let (pos_labels, pos_obj_count) = if positive_area_px > 0 {
-        let dist = euclidean_distance_transform_2d(&pos_mask, width, height);
+    // Helper: H-maxima EDT watershed on a binary foreground mask with min-area filtering.
+    let segment_binary_mask = |fg_mask: &[bool], min_area: usize| -> (Vec<u32>, usize) {
+        if !fg_mask.iter().any(|&v| v) {
+            return (vec![0u32; n], 0);
+        }
+        let dist = euclidean_distance_transform_2d(fg_mask, width, height);
         let h_val = if params.h_maxima_h.is_finite() && params.h_maxima_h > 0.0 {
             params.h_maxima_h
         } else {
@@ -1482,7 +1809,7 @@ pub fn analyze_brightfield_stain(
         };
         let seeds = h_maxima_2d(&dist, width, height, h_val);
         let (mut markers, seed_cnt) = connected_components_2d(&seeds, width, height);
-        let (cc, cc_cnt) = connected_components_2d(&pos_mask, width, height);
+        let (cc, cc_cnt) = connected_components_2d(fg_mask, width, height);
         let mut cc_has = vec![false; (cc_cnt as usize) + 1];
         for i in 0..n {
             if markers[i] > 0 && cc[i] > 0 {
@@ -1504,7 +1831,7 @@ pub fn analyze_brightfield_stain(
             }
         }
         let neg_dist: Vec<f64> = dist.iter().map(|&d| -d).collect();
-        let raw = watershed_2d(&neg_dist, &markers, &pos_mask, width, height);
+        let raw = watershed_2d(&neg_dist, &markers, fg_mask, width, height);
 
         let mut areas: BTreeMap<u32, usize> = BTreeMap::new();
         for &l in &raw {
@@ -1512,7 +1839,7 @@ pub fn analyze_brightfield_stain(
                 *areas.entry(l).or_insert(0) += 1;
             }
         }
-        let min_a = params.min_object_area_px.max(1);
+        let min_a = min_area.max(1);
         let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
         let mut next_id = 0u32;
         for (id, area) in areas {
@@ -1526,6 +1853,18 @@ pub fn analyze_brightfield_stain(
             compacted[i] = remap.get(&raw[i]).copied().unwrap_or(0);
         }
         (compacted, next_id as usize)
+    };
+
+    // Segment discrete positive objects (for Oil Red O, fill interior specular highlight holes so
+    // hollow-appearing refractile droplets remain intact rather than shattering into ring arcs).
+    let pos_seg_mask: Vec<bool> =
+        if matches!(params.preset, BrightfieldStainPreset::OilRedO) && positive_area_px > 0 {
+            fill_holes_2d(&pos_mask, width, height)
+        } else {
+            pos_mask.clone()
+        };
+    let (pos_labels, pos_obj_count) = if positive_area_px > 0 {
+        segment_binary_mask(&pos_seg_mask, params.min_object_area_px)
     } else {
         (vec![0u32; n], 0)
     };
@@ -1574,20 +1913,56 @@ pub fn analyze_brightfield_stain(
         });
     }
 
-    // For SA-beta-gal (senescent blue cells vs counterstained non-senescent cells), also segment
-    // total cells across union(target_od, counter_od) to provide % positive cells directly!
+    // Counterstained total-cell segmentation for cellular special stains:
+    // - SA-beta-gal: independent dual-channel X-Gal + Nuclear Fast Red thresholding so intense
+    //   X-Gal cytoplasm never swamps pale non-senescent counterstained nuclei.
+    // - Oil Red O: segment discrete Hematoxylin nuclei when nuclear contrast is present above
+    //   background, counting lipid-positive cells within each cell's Voronoi cytoplasmic ring.
     let (total_object_count, positive_object_pct) =
         if matches!(params.preset, BrightfieldStainPreset::SaBetaGal) && tissue_area_px > 0 {
-            let union_od: Vec<f64> = (0..n).map(|i| target_od[i].max(counter_od[i])).collect();
-            let (all_labels, all_cnt) = watershed_segment_od(
-                &union_od,
-                &tissue_mask,
-                width,
-                height,
-                params.target_od_threshold.min(0.16),
-                params.h_maxima_h,
-                params.min_object_area_px,
-            );
+            let mut c_non_t_all = Vec::with_capacity(n);
+            let mut c_non_t_tiss = Vec::new();
+            let mut c_max_tiss = 0.0_f64;
+            for i in 0..n {
+                if !pos_mask[i] {
+                    let v = counter_od[i];
+                    c_non_t_all.push(v);
+                    if tissue_mask[i] {
+                        c_non_t_tiss.push(v);
+                        if v > c_max_tiss {
+                            c_max_tiss = v;
+                        }
+                    }
+                }
+            }
+            let mut fg_counter = vec![false; n];
+            if !c_non_t_tiss.is_empty() {
+                let non_t_frac = (c_non_t_tiss.len() as f64) / (n as f64);
+                let c_base = if non_t_frac >= 0.40 {
+                    percentile_f64(&c_non_t_tiss, 15.0).unwrap_or(0.0)
+                } else {
+                    percentile_f64(&c_non_t_all, 15.0).unwrap_or(0.0)
+                };
+                let c_floor = 0.12_f64.max(c_base + 0.05);
+                if c_max_tiss >= c_floor {
+                    let src = if non_t_frac >= 0.40 {
+                        &c_non_t_tiss
+                    } else {
+                        &c_non_t_all
+                    };
+                    let p99 = percentile_f64(src, 99.0).unwrap_or(c_max_tiss);
+                    let c_cap = p99.max(c_floor).min(1.5);
+                    let clamped: Vec<f64> = src.iter().map(|&v| v.min(c_cap)).collect();
+                    let t_c = threshold_otsu(&clamped).unwrap_or(c_floor).max(c_floor);
+                    for i in 0..n {
+                        if tissue_mask[i] && !pos_mask[i] && counter_od[i] > t_c {
+                            fg_counter[i] = true;
+                        }
+                    }
+                }
+            }
+            let fg_all: Vec<bool> = (0..n).map(|i| pos_mask[i] || fg_counter[i]).collect();
+            let (all_labels, all_cnt) = segment_binary_mask(&fg_all, params.min_object_area_px);
             let mut cell_t_sum = vec![NeumaierSum::new(); all_cnt + 1];
             let mut cell_cnt = vec![0usize; all_cnt + 1];
             for i in 0..n {
@@ -1612,6 +1987,74 @@ pub fn analyze_brightfield_stain(
                 0.0
             };
             (all_cnt, pct)
+        } else if matches!(params.preset, BrightfieldStainPreset::OilRedO) && tissue_area_px > 0 {
+            let mut c_non_l_tiss = Vec::new();
+            let mut c_max_tiss = 0.0_f64;
+            for i in 0..n {
+                if tissue_mask[i] && !pos_seg_mask[i] {
+                    let v = counter_od[i];
+                    c_non_l_tiss.push(v);
+                    if v > c_max_tiss {
+                        c_max_tiss = v;
+                    }
+                }
+            }
+            let c_p15 = percentile_f64(&c_non_l_tiss, 15.0).unwrap_or(0.0);
+            let c_p95 = percentile_f64(&c_non_l_tiss, 95.0).unwrap_or(0.0);
+            // Only count counterstained nuclei when discrete nuclear staining rises clearly above
+            // the background cytoplasm/stroma (uniform counterstain falls back to droplet count).
+            if !c_non_l_tiss.is_empty() && (c_max_tiss - c_p15) >= 0.12 && (c_p95 - c_p15) >= 0.05 {
+                let c_floor = 0.12_f64.max(c_p15 + 0.06);
+                let p99 = percentile_f64(&c_non_l_tiss, 99.0).unwrap_or(c_max_tiss);
+                let c_cap = p99.max(c_floor).min(1.5);
+                let clamped: Vec<f64> = c_non_l_tiss.iter().map(|&v| v.min(c_cap)).collect();
+                let t_c = threshold_otsu(&clamped).unwrap_or(c_floor).max(c_floor);
+                let fg_nuc: Vec<bool> = (0..n)
+                    .map(|i| tissue_mask[i] && !pos_seg_mask[i] && counter_od[i] > t_c)
+                    .collect();
+                let (nuc_labels, nuc_cnt) =
+                    segment_binary_mask(&fg_nuc, params.min_object_area_px.max(12));
+                if nuc_cnt > 0 {
+                    let whole_cell = match voronoi_cytoplasmic_rings(
+                        &nuc_labels,
+                        width,
+                        height,
+                        1.0,
+                        0.0,
+                        16.0,
+                        Some(&tissue_mask),
+                    ) {
+                        Ok((whole, _ring)) => whole,
+                        Err(_) => nuc_labels,
+                    };
+                    let mut cell_has_lipid = vec![false; nuc_cnt + 1];
+                    // Assign each segmented lipid droplet to the cell owning the majority of its
+                    // footprint (preventing a large refractile droplet from marking adjacent cells).
+                    let mut drop_cell_votes: Vec<BTreeMap<usize, usize>> =
+                        vec![BTreeMap::new(); pos_obj_count + 1];
+                    for i in 0..n {
+                        let oid = pos_labels[i] as usize;
+                        if oid > 0 && oid <= pos_obj_count {
+                            let cid = whole_cell[i] as usize;
+                            if cid > 0 && cid <= nuc_cnt {
+                                *drop_cell_votes[oid].entry(cid).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    for votes in drop_cell_votes.iter().skip(1) {
+                        if let Some((&best_cid, _)) = votes.iter().max_by_key(|&(_, &cnt)| cnt) {
+                            cell_has_lipid[best_cid] = true;
+                        }
+                    }
+                    let pos_cells = cell_has_lipid.iter().skip(1).filter(|&&v| v).count();
+                    let pct = 100.0 * (pos_cells as f64) / (nuc_cnt as f64);
+                    (nuc_cnt, pct)
+                } else {
+                    (objects.len(), if objects.is_empty() { 0.0 } else { 100.0 })
+                }
+            } else {
+                (objects.len(), if objects.is_empty() { 0.0 } else { 100.0 })
+            }
         } else {
             (objects.len(), if objects.is_empty() { 0.0 } else { 100.0 })
         };

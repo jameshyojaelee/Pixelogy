@@ -55,6 +55,7 @@ pub fn run_analyze_emsa_json(
     height: usize,
     params_json: &str,
 ) -> Result<String, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 1, 1).map_err(to_js_err)?;
     let params: EmsaParams = parse_partial_params(Some(params_json.to_string()))?;
     let report = analyze_emsa(image, width, height, &params).map_err(to_js_err)?;
     serde_json::to_string(&report).map_err(to_js_err)
@@ -85,6 +86,8 @@ pub fn run_analyze_2d_page_dige_json(
     cy2_test: Option<Vec<f64>>,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    let planes = 2 + usize::from(cy2_ref.is_some()) + usize::from(cy2_test.is_some());
+    crate::check_wasm_buffer_budget(width, height, planes, 1).map_err(to_js_err)?;
     let params: DigeParams = parse_partial_params(params_json)?;
     let report = analyze_2d_page_dige(
         ref_gel,
@@ -109,6 +112,8 @@ pub fn run_analyze_cytokine_array_json(
     control_membrane: Option<Vec<f64>>,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    let planes = 1 + usize::from(control_membrane.is_some());
+    crate::check_wasm_buffer_budget(width, height, planes, 1).map_err(to_js_err)?;
     let params: CytokineArrayParams = parse_partial_params(params_json)?;
     let report = analyze_cytokine_array(
         membrane,
@@ -129,6 +134,7 @@ pub fn run_analyze_tlc_plate_json(
     height: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 1, 1).map_err(to_js_err)?;
     let params: TlcParams = parse_partial_params(params_json)?;
     let report = analyze_tlc_plate(image, width, height, &params).map_err(to_js_err)?;
     serde_json::to_string(&report).map_err(to_js_err)

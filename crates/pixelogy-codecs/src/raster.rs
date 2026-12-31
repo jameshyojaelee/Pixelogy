@@ -51,8 +51,13 @@ pub(crate) fn decode_png_with_alpha(
     display_alpha: Option<&mut Vec<u8>>,
 ) -> Result<DecodedImage, CodecError> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
-    // Expand palette/sub-byte pixels while preserving 16-bit depth faithfully
+    // Expand palette/sub-byte pixels while preserving 16-bit depth faithfully, and align PNG
+    // internal allocation limit with MAX_DECODED_IMAGE_BYTES (512 MiB) so large valid PNGs (>64 MiB)
+    // decode cleanly while oversized payloads are still strictly rejected.
     decoder.set_transformations(png::Transformations::EXPAND);
+    decoder.set_limits(png::Limits {
+        bytes: MAX_DECODED_IMAGE_BYTES,
+    });
     let mut reader = decoder
         .read_info()
         .map_err(|e| CodecError::MalformedHeader(format!("PNG header error: {e}")))?;
@@ -224,7 +229,10 @@ pub(crate) fn decode_png_with_alpha(
 /// Decode a standalone JPEG file via pure-Rust `zune-jpeg`, preserving single-channel grayscale
 /// JPEGs as 1-channel `u8` and color JPEGs as 3-channel RGB `u8`.
 pub fn decode_jpeg(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> {
-    let mut probe = zune_jpeg::JpegDecoder::new(Cursor::new(bytes));
+    let probe_options = zune_jpeg::zune_core::options::DecoderOptions::default()
+        .set_max_width(65_536)
+        .set_max_height(65_536);
+    let mut probe = zune_jpeg::JpegDecoder::new_with_options(Cursor::new(bytes), probe_options);
     probe
         .decode_headers()
         .map_err(|e| CodecError::MalformedHeader(format!("JPEG header error: {e}")))?;

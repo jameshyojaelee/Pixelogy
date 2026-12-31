@@ -9,6 +9,7 @@ import {
   type ManuscriptScanParams,
 } from '@pixelogy/data';
 import { EXIT_CODES, type ExitCode } from './exit-codes.js';
+import { CLI_VERSION } from './version.js';
 import { loadMcpServerModule } from './mcp-loader.js';
 
 export const V2_CLI_RUO_NOTICE =
@@ -160,7 +161,7 @@ export const BUILTIN_FALLBACK_PLUGINS: readonly PluginManifestRecord[] = [
   {
     id: 'pixelogy.builtin.intensity-profile',
     name: 'Built-in Radial & Line Intensity Profiler',
-    version: '0.2.0',
+    version: CLI_VERSION,
     license: 'MIT',
     spdxId: 'MIT',
     description:
@@ -176,7 +177,7 @@ export const BUILTIN_FALLBACK_PLUGINS: readonly PluginManifestRecord[] = [
   {
     id: 'pixelogy.builtin.hotspot-detector',
     name: 'Built-in Local Maxima Hotspot Overlay',
-    version: '0.2.0',
+    version: CLI_VERSION,
     license: 'MIT',
     spdxId: 'MIT',
     description:
@@ -1805,7 +1806,7 @@ export async function runPluginCli(options: {
           data: {
             provider: '@pixelogy/plugin-sdk',
             pluginId: meta?.id ?? options.targetArg,
-            version: meta?.version ?? '0.2.0',
+            version: meta?.version ?? CLI_VERSION,
             license: meta?.spdxLicense ?? meta?.license ?? 'MIT',
             input: inputLabel,
             inputSha256,

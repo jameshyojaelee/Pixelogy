@@ -58,7 +58,7 @@ export interface InstallAgentOptions {
   explicitPrivacy?: boolean;
   /** Explicit workspace/vault root passed as `--workspace-root` to Pixelogy MCP (defaults safely to `~/OSI-Vault` or project `cwd`). */
   workspaceRoot?: string;
-  /** Opt-in to follow symlinks strictly inside `allowedRootDir` (disabled by default, P0-PX-1 / P0-XS-1). */
+  /** Opt-in to follow symlinks strictly inside `allowedRootDir` (disabled by default). */
   allowFollowSymlinks?: boolean;
   command?: string;
   homeDir?: string;
@@ -378,7 +378,7 @@ function validateEnvConfigDirOverride(
 
 /**
  * Strip JSONC `//` line comments, `/* ... * /` block comments, and trailing commas outside
- * string literals so VS Code / Cursor / Windsurf / Claude JSONC config files merge cleanly (P1-XS-2).
+ * string literals so VS Code / Cursor / Windsurf / Claude JSONC config files merge cleanly.
  */
 export function stripJsoncCommentsAndTrailingCommas(input: string): string {
   let noComments = '';
@@ -454,7 +454,7 @@ export function stripJsoncCommentsAndTrailingCommas(input: string): string {
 }
 
 /**
- * Validates a workspace/vault root for MCP registration and server startup (P0-XS-2):
+ * Validates a workspace/vault root for MCP registration and server startup:
  * refuses empty roots, filesystem root (`/` or `C:\`), `$HOME`, bare `/tmp`/`os.tmpdir()`,
  * and sensitive system/credential directories (`/etc`, `~/.ssh`, `~/.aws`, `~/.gnupg`).
  */
@@ -610,7 +610,7 @@ export function initAgentProject(options: InitAgentOptions): InitAgentResult {
   const files: InitAgentFileAction[] = [];
   for (const item of candidates) {
     const fullPath = path.join(targetDir, item.file);
-    // Reject any symlinks inside targetDir before reading or writing (P0-PX-1)
+    // Reject any symlinks inside targetDir before reading or writing
     assertPathContainedInRoot(fullPath, targetDir);
     let existed = false;
     try {

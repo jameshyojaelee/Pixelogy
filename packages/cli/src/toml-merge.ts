@@ -304,7 +304,7 @@ function advanceValueState(fragment: string, state: ValueScanState): ValueScanSt
       if (fragment.startsWith(multilineQuote, i)) {
         // TOML v1.0 allows 1 or 2 quotes immediately inside a closing `"""` / `'''`
         // (i.e. 4 or 5 consecutive quotes total). Consume up to 2 extra quotes so they
-        // do not reopen a spurious single-line string literal (P0-XS-3).
+        // do not reopen a spurious single-line string literal.
         const qChar = multilineQuote[0]!;
         let extra = 0;
         while (extra < 2 && i + 3 + extra < fragment.length && fragment[i + 3 + extra] === qChar) {
@@ -526,7 +526,7 @@ export function mergeCodexTomlMcpServer(
     return `${blocks.join(eol)}${eol}`;
   }
 
-  // Validate existing TOML before modifying so malformed / unclosed-string configs fail cleanly before .bak (P0-XS-3).
+  // Validate existing TOML before modifying so malformed / unclosed-string configs fail cleanly before .bak.
   validateTomlStructure(existingToml);
 
   const rawLines = existingToml.replace(/\r\n/g, '\n').split('\n');
@@ -590,7 +590,7 @@ export function mergeCodexTomlMcpServer(
     const block = blocks[bIdx]!;
     if (block.header === null) {
       // Remove dotted root keys `mcp_servers.<serverKey>` / `mcp_servers.<serverKey>.*` that would
-      // conflict with `[mcp_servers.<serverKey>]` (P0-XS-3).
+      // conflict with `[mcp_servers.<serverKey>]`.
       if (block.lines.length > 0) {
         const synthetic = ['', ...block.lines];
         const cleaned = updateSectionLines(
@@ -603,7 +603,7 @@ export function mergeCodexTomlMcpServer(
       }
     } else if (block.header.kind === 'table' && block.header.normalizedPath === 'mcp_servers') {
       // Remove inline `<serverKey> = { ... }` or `<serverKey>.*` inside `[mcp_servers]` before
-      // writing `[mcp_servers.<serverKey>]` (P0-XS-3).
+      // writing `[mcp_servers.<serverKey>]`.
       block.lines = updateSectionLines(
         block.lines,
         [],

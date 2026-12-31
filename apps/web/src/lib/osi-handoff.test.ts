@@ -32,7 +32,7 @@ function makeSession(overrides?: Partial<Dataset>, wasmSnap?: Session['wasmSnap'
   } as unknown as Session
 }
 
-describe('osi-handoff (P0-PX-6 & OSI v2 contracts)', () => {
+describe('osi-handoff (scale bars & OSI v2 contracts)', () => {
   it('neutralizes CSV formula injection while preserving signed numeric literals', () => {
     expect(csvEscape('=SUM(A1:A5)')).toBe("'=SUM(A1:A5)")
     expect(csvEscape('+cmd|/c calc')).toBe("'+cmd|/c calc")
@@ -165,7 +165,7 @@ describe('osi-handoff (P0-PX-6 & OSI v2 contracts)', () => {
     expect(mm2Row?.Status).toBe('refused')
   })
 
-  it('Loop 11 P0-PX-11-3: selectCalibratedScaleBar handles super-res nm through macro cm without clamping lies', () => {
+  it('selectCalibratedScaleBar handles super-res nm through macro cm without clamping lies', () => {
     // Super-res: 0.001 um/px across 512 px -> 0.512 um FOV; exact 100 nm = 100 px (NEVER 230.4 px labeled 0.5 um!)
     const superRes = selectCalibratedScaleBar(512, 0.001)
     expect(superRes).not.toBeNull()
@@ -186,7 +186,7 @@ describe('osi-handoff (P0-PX-6 & OSI v2 contracts)', () => {
     expect(selectCalibratedScaleBar(512, Number.NaN)).toBeNull()
   })
 
-  it('Loop 11 P0-PX-11-3: handoffCsvToSigCurve emits top-level osi-handoff-v2 osi.table/1 contract fields', async () => {
+  it('handoffCsvToSigCurve emits top-level osi-handoff-v2 osi.table/1 contract fields', async () => {
     const invoke = vi.fn(async (cmd: string) => {
       if (cmd === 'plugin:osi-platform|create_handoff') {
         return {

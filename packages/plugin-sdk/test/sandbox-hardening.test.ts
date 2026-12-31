@@ -28,10 +28,10 @@ function makePlane(width = 8, height = 8): RawPlaneView {
 }
 
 const VALID_MANIFEST = {
-  id: 'wave1-sandbox-test',
-  name: 'Wave 1 Sandbox Test',
+  id: 'sandbox-hardening-test',
+  name: 'Sandbox Hardening Test',
   version: '1.0.0',
-  description: 'Regression test plugin for Wave 1 sandbox hardening.',
+  description: 'Regression test plugin for sandbox hardening.',
   author: 'Pixelogy Test',
   spdxLicense: 'MIT' as const,
   permissions: ['read_raw_plane', 'read_metadata'] as const,
@@ -43,8 +43,8 @@ const VALID_MANIFEST = {
   parametersSchema: {},
 };
 
-describe('Wave 1 Plugin Sandbox Hardening (D4B-02 & D4B-04)', () => {
-  it('D4B-02: handles postfix ++/-- followed by / division and blocks regex-desync dynamic import() bypass', async () => {
+describe('Plugin Sandbox Hardening', () => {
+  it('handles postfix ++/-- followed by / division and blocks regex-desync dynamic import() bypass', async () => {
     const plane = makePlane();
 
     // Legitimate postfix ++ and -- before / division must succeed
@@ -87,7 +87,7 @@ describe('Wave 1 Plugin Sandbox Hardening (D4B-02 & D4B-04)', () => {
     ).rejects.toThrow(PluginSandboxError);
   });
 
-  it('D4B-04: hides __pixelogy_runtime from untrusted Node plugin source and defers pixel transfer until after manifest validation', async () => {
+  it('hides __pixelogy_runtime from untrusted Node plugin source and defers pixel transfer until after manifest validation', async () => {
     const plane = makePlane();
 
     // 1. __pixelogy_runtime must NOT exist in global or lexical scope of untrusted plugin source
@@ -136,7 +136,7 @@ describe('Wave 1 Plugin Sandbox Hardening (D4B-02 & D4B-04)', () => {
     );
   });
 
-  it('D4B-02: keeps __sendToHost out of browser worker user scope and enforces maxMemoryMb ArrayBuffer/TypedArray cap', () => {
+  it('keeps __sendToHost out of browser worker user scope and enforces maxMemoryMb ArrayBuffer/TypedArray cap', () => {
     const plane = makePlane();
     const metaJson = JSON.stringify({
       width: plane.width,

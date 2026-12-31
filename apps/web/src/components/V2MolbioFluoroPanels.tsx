@@ -35,7 +35,13 @@ import {
 import { Download, Play, RotateCcw, Upload } from 'lucide-react'
 import type { Session } from '../studio'
 import { openSource } from '../lib/data'
-import { clamp, download, effectivePixelSize, type Samples } from '../lib/model'
+import {
+  clamp,
+  download,
+  effectivePixelSize,
+  effectivePixelSizeZ,
+  type Samples,
+} from '../lib/model'
 import {
   activePlaneF32,
   activePlaneF64,
@@ -46,6 +52,7 @@ import {
   buildEmsaSigCurveHandoff,
   buildFrapSigCurveHandoff,
   rasterizeRoiMask,
+  scaleMinVoxelCountForStack,
 } from '../lib/v2-assays'
 import { Slider } from './Range'
 import { DemoInputBadge, MetricGrid, MiniSvgCurve, RuoBanner } from './V2AssayChrome'
@@ -503,16 +510,19 @@ export function DeconvPanel({ v }: { v: Session }) {
     const runCh = ch
     try {
       const effPx = effectivePixelSize(d, s)
+      const effPz = effectivePixelSizeZ(d)
       let res: DeconvWasmResult
       let downsampleNote: string | undefined
       if (is3d && psfKind !== 'gaussian2d') {
-        const stack = activeZStackF64(d, runCh, 128)
+        const stack = activeZStackF64(d, runCh)
         if (stack.downsampled) {
-          downsampleNote = `Downsampled ${stack.scaleX.toFixed(2)}x${stack.scaleY.toFixed(2)} (${stack.width}x${stack.height}); XY spacing scaled`
+          downsampleNote = `Box-filtered ${stack.scaleX.toFixed(2)}x${stack.scaleY.toFixed(2)} (${stack.width}x${stack.height}); XY spacing scaled`
         }
-        if (psfKind === 'gibson_lanni3d' && effPx == null) {
+        if (psfKind === 'gibson_lanni3d' && (effPx == null || effPz == null)) {
           throw Error(
-            'Gibson-Lanni 3D PSF requires calibrated pixel size (set scale via Line ROI) or switch to Gaussian PSF.',
+            effPx == null
+              ? 'Gibson-Lanni 3D PSF requires calibrated XY pixel size and Z-step spacing, or switch to Gaussian PSF.'
+              : 'Gibson-Lanni 3D PSF requires real Z-step calibration (calibration.size_z missing in metadata); switch to Gaussian 3D PSF.',
           )
         }
         const psf: PsfSpec =
@@ -528,7 +538,7 @@ export function DeconvPanel({ v }: { v: Session }) {
                 ns: 1.33,
                 dx_um: effPx! * stack.scaleX,
                 dy_um: effPx! * stack.scaleY,
-                dz_um: effPx! * 2.5,
+                dz_um: effPz!,
               }
             : {
                 kind: 'gaussian3d',
@@ -668,9 +678,11 @@ export function Objects3dPanel({ v }: { v: Session }) {
   const reqRef = useRef(0)
 
   const effPx = effectivePixelSize(d, s)
-  const volUnit = effPx != null ? 'µm³' : 'px³'
-  const areaUnit = effPx != null ? 'µm²' : 'px²'
-  const colUnit = effPx != null ? 'um' : 'px'
+  const effPz = effectivePixelSizeZ(d)
+  const has3dCal = effPx != null && effPz != null
+  const volUnit = has3dCal ? 'µm³' : 'px³'
+  const areaUnit = has3dCal ? 'µm²' : 'px²'
+  const colUnit = has3dCal ? 'um' : 'px'
 
   useEffect(() => {
     reqRef.current++
@@ -678,26 +690,33 @@ export function Objects3dPanel({ v }: { v: Session }) {
     setDownsampleNote(null)
     setError('')
     setBusy(false)
-  }, [d, s.z, s.t, ch, effPx])
+  }, [d, s.z, s.t, ch, effPx, effPz])
 
   async function run() {
     const ticket = ++reqRef.current
     setError('')
     setBusy(true)
     try {
-      const stack = activeZStackF64(d, ch, 128)
-      const basePx = effPx ?? 1.0
-      const dz = effPx != null ? effPx * 2.0 : 1.0
+      const stack = activeZStackF64(d, ch)
+      const voxelSizeUm: [number, number, number] = has3dCal
+        ? [effPx! * stack.scaleX, effPx! * stack.scaleY, effPz!]
+        : [stack.scaleX, stack.scaleY, 1.0]
+      const scaledMinVoxels = scaleMinVoxelCountForStack(
+        minVoxels,
+        stack.scaleX,
+        stack.scaleY,
+        stack.downsampled,
+      )
       const res = await runSegmentObjects3dWasm(stack.volume, stack.width, stack.height, stack.depth, {
-        voxel_size_um: [basePx * stack.scaleX, basePx * stack.scaleY, dz],
+        voxel_size_um: voxelSizeUm,
         threshold_method: method,
         use_watershed: watershed,
-        min_voxel_count: minVoxels,
+        min_voxel_count: scaledMinVoxels,
       })
       if (reqRef.current !== ticket) return
       setDownsampleNote(
         stack.downsampled
-          ? `Downsampled ${stack.scaleX.toFixed(2)}x${stack.scaleY.toFixed(2)} (${stack.width}x${stack.height}); XY voxel spacing scaled`
+          ? `Box-filtered ${stack.scaleX.toFixed(2)}x${stack.scaleY.toFixed(2)} (${stack.width}x${stack.height}); XY spacing & min voxels (${scaledMinVoxels}) scaled`
           : null,
       )
       setResult(res)
@@ -728,8 +747,12 @@ export function Objects3dPanel({ v }: { v: Session }) {
         3D Watershed split
         <input type="checkbox" checked={watershed} onChange={(e) => setWatershed(e.target.checked)} />
       </label>
-      {effPx == null && (
-        <small className="amber">Uncalibrated stack: volumes and areas are reported in pixel/voxel units (set scale via Line ROI for µm³).</small>
+      {!has3dCal && (
+        <small className="amber">
+          {effPx == null
+            ? 'Uncalibrated stack: volumes and areas are reported in pixel/voxel units (set scale via Line ROI and load Z-calibrated metadata for µm³).'
+            : 'Missing Z-step calibration (calibration.size_z): reporting voxel units (px³) rather than fabricating isotropic/anisotropic dz.'}
+        </small>
       )}
       <button type="button" className="primary" disabled={busy} onClick={() => void run()}>
         <Play size={13} /> {busy ? 'Segmenting 3D Volume…' : 'Segment 3D Objects (WASM)'}

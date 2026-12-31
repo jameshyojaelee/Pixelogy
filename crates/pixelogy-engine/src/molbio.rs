@@ -448,6 +448,29 @@ fn fit_elliptical_gaussian_2d(
     })
 }
 
+/// Estimate high-frequency 2D Gaussian noise $\sigma_{\text{HF}}$ via the discrete 5-point
+/// Laplacian (`[0,1,0; 1,-4,1; 0,1,0]`, variance = $20 \sigma^2$) so low-frequency gel shading
+/// and bright protein spots do not inflate background noise by 10x-50x.
+fn estimate_hf_noise_2d(signal: &[f64], width: usize, height: usize) -> f64 {
+    if width < 3 || height < 3 || width.checked_mul(height) != Some(signal.len()) {
+        return mad_sigma_f64(signal).unwrap_or(0.0);
+    }
+    let mut lap = Vec::with_capacity((width - 2) * (height - 2));
+    for y in 1..(height - 1) {
+        let row = y * width;
+        for x in 1..(width - 1) {
+            let c = signal[row + x];
+            let v = signal[row + x - 1]
+                + signal[row + x + 1]
+                + signal[row - width + x]
+                + signal[row + width + x]
+                - 4.0 * c;
+            lap.push(v);
+        }
+    }
+    mad_sigma_f64(&lap).unwrap_or(0.0) / det_sqrt(20.0)
+}
+
 /// Multi-scale scale-normalized LoG spot detection + elliptical 2D Gaussian integration.
 #[allow(clippy::too_many_arguments)]
 fn detect_spots_log_2d(
@@ -501,7 +524,7 @@ fn detect_spots_log_2d(
         return Vec::new();
     }
 
-    let bg_noise = mad_sigma_f64(signal).unwrap_or(0.0);
+    let bg_noise = estimate_hf_noise_2d(signal, width, height);
     let min_resp = (0.25 * min_snr * bg_noise).max(min_relative_amp * 0.5 * max_resp);
 
     let r_nms = nms_radius_px.clamp(1, 20) as isize;
@@ -1115,6 +1138,10 @@ pub struct HillFitResult {
     pub constrained_bounds: bool,
     pub converged: bool,
     pub iterations: usize,
+    /// `true` when observed bound fractions span sufficient binding dynamic range (`>= 0.08`)
+    /// across `>= 2` distinct positive concentrations to identify $K_d$.
+    #[serde(default)]
+    pub kd_identifiable: bool,
     /// Per-lane fit residuals (`fitted - observed`) in input lane order.
     pub residuals: Vec<f64>,
 }
@@ -1232,40 +1259,33 @@ pub fn fit_hill_binding_isotherm(
         .copied()
         .fold(f64::NEG_INFINITY, f64::max);
 
-    // Degenerate case: fewer than 2 positive concentrations or flat response
+    // Degenerate / unidentifiable case: fewer than 2 distinct positive concentrations or
+    // flat/near-flat binding response (< 0.08 fraction span). Never fabricate a spurious `Kd = 1.0 nM`
+    // or force `[0, 1]` bounds on non-binding negative controls!
+    let mean_y = bound_fractions.iter().copied().sum::<f64>() / (n_pts as f64);
+    let flat_y = mean_y.clamp(0.0, 1.0);
     if pos_concs.len() < 2
         || (pos_concs.last().unwrap() - pos_concs[0]) <= 1e-15
-        || (y_max_obs - y_min_obs) <= 1e-12
+        || (y_max_obs - y_min_obs) < 0.08
     {
-        let b_min = if constrain_bounds {
-            0.0
-        } else {
-            y_min_obs.clamp(0.0, 1.0)
-        };
-        let b_max = if constrain_bounds {
-            1.0
-        } else {
-            y_max_obs.clamp(b_min, 1.0)
-        };
-        let kd = pos_concs.first().copied().unwrap_or(1.0);
         let mut residuals = Vec::with_capacity(n_pts);
         let mut rss = NeumaierSum::new();
-        for i in 0..n_pts {
-            let pred = eval_hill_isotherm(concentrations_nm[i], kd, 1.0, b_min, b_max);
-            let r = pred - bound_fractions[i];
+        for &obs in bound_fractions {
+            let r = flat_y - obs;
             residuals.push(r);
             rss.add(r * r);
         }
         return Ok(HillFitResult {
-            kd,
-            hill_n: 1.0,
-            b_min,
-            b_max,
+            kd: 0.0,
+            hill_n: 0.0,
+            b_min: flat_y,
+            b_max: flat_y,
             r_squared: 0.0,
             rmse: det_sqrt(rss.total() / (n_pts as f64)),
             constrained_bounds: constrain_bounds,
             converged: false,
             iterations: 0,
+            kd_identifiable: false,
             residuals,
         });
     }
@@ -1489,6 +1509,7 @@ pub fn fit_hill_binding_isotherm(
         constrained_bounds: constrain_bounds,
         converged: best_conv,
         iterations: best_iters,
+        kd_identifiable: true,
         residuals,
     })
 }
@@ -2402,11 +2423,14 @@ pub fn analyze_2d_page_dige(
         || !params.fold_change_threshold.is_finite()
         || params.sigma_min <= 0.0
         || params.sigma_min > params.sigma_max
+        || params.sigma_max > 128.0
         || params.min_snr < 0.0
         || params.max_match_dist_px <= 0.0
         || params.fold_change_threshold < 1.0
     {
-        return Err(EngineError::InvalidInput("invalid DigeParams".into()));
+        return Err(EngineError::InvalidInput(
+            "invalid DigeParams (0 < sigma_min <= sigma_max <= 128.0 required)".into(),
+        ));
     }
 
     if cy2_ref.is_none() && cy2_test.is_some() {
@@ -2434,26 +2458,46 @@ pub fn analyze_2d_page_dige(
         ));
     }
 
-    let (sig_ref, light_bg) = orient_positive_signal(&san_ref, width, height, params.polarity)?;
+    let (mut sig_ref, light_bg) = orient_positive_signal(&san_ref, width, height, params.polarity)?;
     let test_pol = if light_bg {
         PolarityMode::DarkOnLight
     } else {
         PolarityMode::LightOnDark
     };
-    let (sig_test, _) = orient_positive_signal(&san_test, width, height, test_pol)?;
+    let (mut sig_test, _) = orient_positive_signal(&san_test, width, height, test_pol)?;
+
+    // Subtract uneven 2D gel stain / illumination background via 2D rolling ball whenever the
+    // background plane is non-flat (preserving exact 0-bit parity on flat algebraic phantoms).
+    let rb_radius = (6.0 * params.sigma_max).clamp(24.0, 96.0);
+    let subtract_nonflat_2d = |plane: &[f64]| -> Vec<f64> {
+        let p05 = percentile_f64(plane, 5.0).unwrap_or(0.0);
+        let p75 = percentile_f64(plane, 75.0).unwrap_or(0.0);
+        if (p75 - p05) > 1e-6 && width >= 16 && height >= 16 {
+            if let Ok((corr, _)) =
+                crate::blot::rolling_ball_background(plane, width, height, rb_radius, false, false)
+            {
+                return corr.into_iter().map(|v| v.max(0.0)).collect();
+            }
+        }
+        plane.to_vec()
+    };
+    sig_ref = subtract_nonflat_2d(&sig_ref);
+    sig_test = subtract_nonflat_2d(&sig_test);
 
     // Optional Cy2 planes (if only cy2_ref is given, use it as shared Cy2 for same-gel DIGE)
     let cy2_ref_sig = match cy2_ref {
         Some(raw) => {
             let (s, _) = sanitize_plane(raw);
-            Some(orient_positive_signal(&s, width, height, test_pol)?.0)
+            let oriented = orient_positive_signal(&s, width, height, test_pol)?.0;
+            Some(subtract_nonflat_2d(&oriented))
         }
         None => None,
     };
     let cy2_test_sig = match cy2_test {
         Some(raw) => {
             let (s, _) = sanitize_plane(raw);
-            Some(orient_positive_signal(&s, width, height, test_pol)?.0)
+            let oriented = orient_positive_signal(&s, width, height, test_pol)?.0;
+            Some(subtract_nonflat_2d(&oriented))
         }
         None => cy2_ref_sig.clone(),
     };
@@ -3181,26 +3225,65 @@ fn auto_register_cytokine_grid(
 
     let c_span = (cols.saturating_sub(1)).max(1) as f64;
     let r_span = (rows.saturating_sub(1)).max(1) as f64;
-    let u_step = if cols > 1 && (u_max - u_min) > spot_radius_px {
-        (u_max - u_min) / c_span
+    let pitch_floor = d_med.max(2.0 * spot_radius_px);
+
+    // Guard against missing/unexpressed edge columns or rows: if `(u_max - u_min) / c_span` is
+    // clearly narrower than the observed nearest-neighbor pitch `d_med`, infer the integer span
+    // `k_u < cols - 1` of occupied columns and center/anchor `u_origin` using `d_med`.
+    let (u_origin, u_step) = if cols > 1 && (u_max - u_min) > spot_radius_px {
+        let naive_step = (u_max - u_min) / c_span;
+        if d_med > 1.5 * spot_radius_px && naive_step < 0.78 * d_med {
+            let k_u = (det_round((u_max - u_min) / d_med) as usize).clamp(1, cols - 1);
+            let step = (u_max - u_min) / (k_u as f64);
+            let u_center_img = 0.5 * ((width - 1) as f64) * ct + 0.5 * ((height - 1) as f64) * st;
+            let expected_u0 = u_center_img - 0.5 * c_span * step;
+            let c0 = det_round((u_min - expected_u0) / step).clamp(0.0, (cols - 1 - k_u) as f64);
+            (u_min - c0 * step, step)
+        } else {
+            (u_min, naive_step)
+        }
     } else {
-        d_med.max(2.0 * spot_radius_px)
-    };
-    let v_step = if rows > 1 && (v_max - v_min) > spot_radius_px {
-        (v_max - v_min) / r_span
-    } else {
-        d_med.max(2.0 * spot_radius_px)
+        let u_center_img = 0.5 * ((width - 1) as f64) * ct + 0.5 * ((height - 1) as f64) * st;
+        let expected_u0 = u_center_img - 0.5 * c_span * pitch_floor;
+        let c0 = if cols > 1 && u_min.is_finite() {
+            det_round((u_min - expected_u0) / pitch_floor).clamp(0.0, c_span)
+        } else {
+            0.0
+        };
+        (u_min - c0 * pitch_floor, pitch_floor)
     };
 
-    // Initial rigid affine guess from (u_min, v_min, u_step, v_step, theta)
-    // Since x = u*ct - v*st and y = u*st + v*ct, with u = u_min + c*u_step, v = v_min + r*v_step:
+    let (v_origin, v_step) = if rows > 1 && (v_max - v_min) > spot_radius_px {
+        let naive_step = (v_max - v_min) / r_span;
+        if d_med > 1.5 * spot_radius_px && naive_step < 0.78 * d_med {
+            let k_v = (det_round((v_max - v_min) / d_med) as usize).clamp(1, rows - 1);
+            let step = (v_max - v_min) / (k_v as f64);
+            let v_center_img = -0.5 * ((width - 1) as f64) * st + 0.5 * ((height - 1) as f64) * ct;
+            let expected_v0 = v_center_img - 0.5 * r_span * step;
+            let r0 = det_round((v_min - expected_v0) / step).clamp(0.0, (rows - 1 - k_v) as f64);
+            (v_min - r0 * step, step)
+        } else {
+            (v_min, naive_step)
+        }
+    } else {
+        let v_center_img = -0.5 * ((width - 1) as f64) * st + 0.5 * ((height - 1) as f64) * ct;
+        let expected_v0 = v_center_img - 0.5 * r_span * pitch_floor;
+        let r0 = if rows > 1 && v_min.is_finite() {
+            det_round((v_min - expected_v0) / pitch_floor).clamp(0.0, r_span)
+        } else {
+            0.0
+        };
+        (v_min - r0 * pitch_floor, pitch_floor)
+    };
+
+    // Initial rigid affine guess from (u_origin, v_origin, u_step, v_step, theta)
     let mut tf = AffineTransform2D {
         a00: u_step * ct,
         a01: -v_step * st,
-        tx: u_min * ct - v_min * st,
+        tx: u_origin * ct - v_origin * st,
         a10: u_step * st,
         a11: v_step * ct,
-        ty: u_min * st + v_min * ct,
+        ty: u_origin * st + v_origin * ct,
     };
 
     // Step 3: Iteratively snap detected spots to unique integer (c, r) nodes and refine full 2D affine via IRLS
@@ -3555,12 +3638,22 @@ pub fn analyze_cytokine_array(
                 } else {
                     0.0
                 };
-                let fc = if cn > 1e-12 {
-                    Some(normalized_signal / cn)
+                // Exact ratio when both control & treated are detected (> 1e-4); regularized
+                // detection-floor pseudocount (`1e-3`) for de-novo induced (`0 -> S`) or completely
+                // silenced (`C -> 0`) non-reference cytokines so neither is dropped from `rankings`.
+                let pseudo = 1e-3_f64;
+                let (fc, l2) = if normalized_signal > 1e-4 && cn > 1e-4 {
+                    let ratio = normalized_signal / cn;
+                    (Some(ratio), Some(det_log2(ratio)))
+                } else if !is_ref && (normalized_signal > 1e-4 || cn > 1e-4) {
+                    let ratio = (normalized_signal + pseudo) / (cn + pseudo);
+                    (Some(ratio), Some(det_log2(ratio)))
+                } else if cn > 1e-12 && normalized_signal > 1e-12 {
+                    let ratio = normalized_signal / cn;
+                    (Some(ratio), Some(det_log2(ratio)))
                 } else {
-                    None
+                    (None, None)
                 };
-                let l2 = fc.filter(|&v| v > 1e-12).map(det_log2);
                 (Some(cm), Some(cn), fc, l2)
             }
             _ => (None, None, None, None),

@@ -79,9 +79,9 @@ function rawHttpRequest(params: {
   });
 }
 
-describe('Wave 1 Security & Privacy Hardening (D4B-01, D4B-06, D4B-08..D4B-12)', () => {
-  it('D4B-01: desktop-runtime.json acts strictly as a monotonic upward floor and never downgrades default MCP privacy', () => {
-    const homeDir = makeTempDir('px-w1-priv-');
+describe('MCP Security & Privacy Hardening', () => {
+  it('desktop-runtime.json acts strictly as a monotonic upward floor and never downgrades default MCP privacy', () => {
+    const homeDir = makeTempDir('px-sec-priv-');
 
     // Desktop writing open_local_default MUST NOT downgrade default MCP from metrics_only_redaction
     writeDesktopRuntimeFile({
@@ -125,8 +125,8 @@ describe('Wave 1 Security & Privacy Hardening (D4B-01, D4B-06, D4B-08..D4B-12)',
     expect(escalated.tier).toBe('airgapped_local_only');
   });
 
-  it('D4B-06: recursively redacts secrets and scrubs paths from AI CLI text, stdout, stderr, and parsedJson', async () => {
-    const homeDir = makeTempDir('px-w1-aicli-');
+  it('recursively redacts secrets and scrubs paths from AI CLI text, stdout, stderr, and parsedJson', async () => {
+    const homeDir = makeTempDir('px-sec-aicli-');
     const policy = loadEffectivePrivacyPolicy({ pixelogyHomeDir: homeDir, env: {} });
     const audit = new McpAuditLogger(homeDir);
 
@@ -182,7 +182,7 @@ describe('Wave 1 Security & Privacy Hardening (D4B-01, D4B-06, D4B-08..D4B-12)',
     expect(parsed.nested.extra[1]).not.toContain('Dr Alice');
   });
 
-  it('D4B-08: configures HTTP timeouts/maxConnections, destroys socket on 413, gates Vite CORS to dev mode, and preserves foreign runtime token', async () => {
+  it('configures HTTP timeouts/maxConnections, destroys socket on 413, gates Vite CORS to dev mode, and preserves foreign runtime token', async () => {
     // 1. Vite :5173/:4173 CORS gated behind dev mode
     expect(isAllowedOriginHeader('http://localhost:5173', 47851, { env: {} })).toBe(false);
     expect(isAllowedOriginHeader('http://127.0.0.1:4173', 47851, { env: {} })).toBe(false);
@@ -197,7 +197,7 @@ describe('Wave 1 Security & Privacy Hardening (D4B-01, D4B-06, D4B-08..D4B-12)',
     expect(isAllowedOriginHeader('tauri://localhost', 47851, { env: {} })).toBe(true);
 
     // 2. HTTP server timeouts, maxConnections, and 413 Connection: close
-    const homeDir = makeTempDir('px-w1-http-');
+    const homeDir = makeTempDir('px-sec-http-');
     const h = await startMcpHttpServer({
       pixelogyHomeDir: homeDir,
       port: 0,
@@ -256,16 +256,16 @@ describe('Wave 1 Security & Privacy Hardening (D4B-01, D4B-06, D4B-08..D4B-12)',
     }
 
     // 5. ensureMcpToken rejects symlinked ancestor directory
-    const symParentBase = makeTempDir('px-w1-symtok-');
-    const realTargetDir = makeTempDir('px-w1-symtok-dst-');
+    const symParentBase = makeTempDir('px-sec-symtok-');
+    const realTargetDir = makeTempDir('px-sec-symtok-dst-');
     const symlinkedHome = path.join(symParentBase, 'linked-home');
     fs.symlinkSync(realTargetDir, symlinkedHome);
     expect(() => ensureMcpToken(symlinkedHome)).toThrow(/SYMLINK_REFUSED/);
   });
 
-  it('D4B-09 & D4B-10: scrubs + audits all bioimg:// resources, caps STDIO line size, handles spaces in paths, and enforces audit log caps/symlinks', async () => {
-    const homeDir = makeTempDir('px-w1-res-');
-    const wsDir = makeTempDir('px-w1-ws-');
+  it('scrubs + audits all bioimg:// resources, caps STDIO line size, handles spaces in paths, and enforces audit log caps/symlinks', async () => {
+    const homeDir = makeTempDir('px-sec-res-');
+    const wsDir = makeTempDir('px-sec-ws-');
     const server = new PixelogyMcpServer({
       pixelogyHomeDir: homeDir,
       workspaceRoot: wsDir,
@@ -368,7 +368,7 @@ describe('Wave 1 Security & Privacy Hardening (D4B-01, D4B-06, D4B-08..D4B-12)',
     expect(lines[2]!.result).toBeDefined();
 
     // Audit logger size cap & symlink rejection
-    const cappedAudit = new McpAuditLogger(makeTempDir('px-w1-auditcap-'), { maxBytes: 350 });
+    const cappedAudit = new McpAuditLogger(makeTempDir('px-sec-auditcap-'), { maxBytes: 350 });
     cappedAudit.record({
       tool: 'ping',
       args: {},
@@ -387,9 +387,9 @@ describe('Wave 1 Security & Privacy Hardening (D4B-01, D4B-06, D4B-08..D4B-12)',
     ).toThrow(/AUDIT_LOG_SIZE_LIMIT/);
   });
 
-  it('D4B-12: isolates per-invocation metrologyQc across concurrent V2 tool calls', async () => {
-    const homeDir = makeTempDir('px-w1-conc-');
-    const wsDir = makeTempDir('px-w1-conc-ws-');
+  it('isolates per-invocation metrologyQc across concurrent V2 tool calls', async () => {
+    const homeDir = makeTempDir('px-sec-conc-');
+    const wsDir = makeTempDir('px-sec-conc-ws-');
     const server = new PixelogyMcpServer({
       pixelogyHomeDir: homeDir,
       workspaceRoot: wsDir,

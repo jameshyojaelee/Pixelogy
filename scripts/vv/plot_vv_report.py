@@ -15,7 +15,7 @@ Handles any missing optional pillar gracefully without crashing.
 
 Usage:
   python3 scripts/vv/plot_vv_report.py
-  python3 scripts/vv/plot_vv_report.py --master docs/benchmarks/VV_MASTER_VERDICT.json --verdicts-dir /scratch/jameslee/vv-pixelogy/verdicts
+  python3 scripts/vv/plot_vv_report.py --master docs/benchmarks/VV_MASTER_VERDICT.json --verdicts-dir ./verdicts
 """
 
 from __future__ import annotations
@@ -128,7 +128,11 @@ def plot_coverage_matrix(master: dict[str, Any] | None, out_dir: Path) -> Path |
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.0, 5.4), gridspec_kw={"width_ratios": [1.25, 1.0]})
 
     if domains:
-        items = sorted(domains.items(), key=lambda kv: (kv[1].get("passed", 0) + kv[1].get("failed", 0)), reverse=True)[:16]
+        items = sorted(
+            domains.items(),
+            key=lambda kv: (kv[1].get("passed", 0) + kv[1].get("failed", 0), kv[1].get("skipped", 0)),
+            reverse=True,
+        )[:16]
         labels = [k.replace("_", " ") for k, _ in items]
         rates = [
             float(v["pass_rate_executed_pct"]) if v.get("pass_rate_executed_pct") is not None else 0.0
@@ -140,12 +144,16 @@ def plot_coverage_matrix(master: dict[str, Any] | None, out_dir: Path) -> Path |
             for _, v in items
         ]
         y = np.arange(len(labels))
-        colors = [TEAL if r >= 99.9 else (BLUE if r >= 90.0 else VERMILION) for r in rates]
+        colors = [
+            CONTROL_GRAY if (v.get("passed", 0) + v.get("failed", 0) == 0)
+            else (TEAL if r >= 99.9 else (BLUE if r >= 90.0 else VERMILION))
+            for (_, v), r in zip(items, rates)
+        ]
         ax1.barh(y, rates, color=colors, height=0.62, zorder=3)
         ax1.set_yticks(y)
         ax1.set_yticklabels(labels)
         ax1.invert_yaxis()
-        ax1.set_xlim(0, 132)
+        ax1.set_xlim(0, 140)
         ax1.axvline(100.0, color=CONTROL_GRAY, linestyle=":", linewidth=0.9)
         ax1.set_xlabel("Executed Check Pass Rate (%)")
         ax1.set_title("A. Verification Pass Rate by Bio-Imaging Domain", loc="left", pad=9)
@@ -159,34 +167,58 @@ def plot_coverage_matrix(master: dict[str, Any] | None, out_dir: Path) -> Path |
     if codecs:
         c_items = sorted(
             codecs.items(),
-            key=lambda kv: max(kv[1].get("files_verified", 0), kv[1].get("oracles_passed", 0)),
+            key=lambda kv: (
+                int(kv[1].get("files_verified", 0)) + int(kv[1].get("oracles_passed", 0)),
+                -int(kv[1].get("oracles_failed", 0)),
+                int(kv[1].get("oracles_skipped", 0)),
+            ),
             reverse=True,
         )[:16]
         clabels = [k.upper() for k, _ in c_items]
-        cvals = [max(1, int(v.get("files_verified", 0)) + int(v.get("oracles_passed", 0))) for _, v in c_items]
+        # Exact counts with NO synthetic `max(1, ...)` floor so 0-verified codecs never draw fake bars
+        cvals = [int(v.get("files_verified", 0)) + int(v.get("oracles_passed", 0)) for _, v in c_items]
         cy = np.arange(len(clabels))
         palette = [BLUE, TEAL, SKY, ORANGE, PURPLE, VERMILION]
-        ccolors = [palette[i % len(palette)] for i in range(len(clabels))]
+        ccolors = [
+            VERMILION if (val == 0 and int(v.get("oracles_failed", 0)) > 0)
+            else (CONTROL_GRAY if val == 0 else palette[i % len(palette)])
+            for i, ((_, v), val) in enumerate(zip(c_items, cvals))
+        ]
         ax2.barh(cy, cvals, color=ccolors, height=0.60, zorder=3)
         ax2.set_yticks(cy)
         ax2.set_yticklabels(clabels)
         ax2.invert_yaxis()
-        ax2.set_xscale("log")
-        ax2.set_xlim(0.8, max(cvals) * 4.0)
-        ax2.set_xlabel("Verified Files + Codec Oracles (log scale)")
+        ax2.set_xscale("symlog", linthresh=1.0, linscale=0.6)
+        max_cval = max(cvals, default=0)
+        ax2.set_xlim(0.0, max(max_cval * 5.0, 5.0))
+        ax2.set_xlabel("Verified Files + Passing Codec Oracles (symlog, true 0 baseline)")
         ax2.set_title("B. Bio-Imaging Format & Codec Coverage", loc="left", pad=9)
         ax2.grid(axis="y", visible=False)
         _clean_axes(ax2)
-        for yi, val in zip(cy, cvals):
-            ax2.text(val * 1.15, yi, f"{val:,}", va="center", ha="left", fontsize=8.0, color=SLATE, fontweight="bold")
+        for yi, ((_, v), val) in zip(cy, zip(c_items, cvals)):
+            n_fail = int(v.get("oracles_failed", 0))
+            n_skip = int(v.get("oracles_skipped", 0))
+            parts = [f"{val:,}"]
+            extras = []
+            if n_fail > 0:
+                extras.append(f"{n_fail} fail")
+            if n_skip > 0:
+                extras.append(f"{n_skip} skip")
+            if extras:
+                parts.append(f"({', '.join(extras)})")
+            x_text = 0.08 if val == 0 else val * 1.18
+            ax2.text(x_text, yi, " ".join(parts), va="center", ha="left", fontsize=7.8, color=SLATE, fontweight="bold")
     else:
         _draw_empty_notice(ax2, "B. Codec Coverage", "No codec rollup entries present.")
 
     tot = master.get("totals", {})
+    checks_exec = tot.get("checks_executed", tot.get("checks_passed", 0) + tot.get("checks_failed", 0))
+    checks_skip = tot.get("checks_skipped", 0)
     fig.suptitle(
-        f"Pixelogy Comprehensive V&V Coverage Matrix ({tot.get('checks_passed', 0)}/{tot.get('checks_total', 0)} "
-        f"Checks Passed, {tot.get('domains_covered', 0)} Domains, {tot.get('codecs_covered', 0)} Codecs)",
-        fontsize=11.8,
+        f"Pixelogy V&V Coverage Matrix ({tot.get('checks_passed', 0)}/{checks_exec} Executed Passed, "
+        f"{tot.get('checks_failed', 0)} Failed, {checks_skip} Skipped | "
+        f"{tot.get('domains_covered', 0)} Domains, {tot.get('codecs_covered', 0)} Codecs)",
+        fontsize=11.3,
         fontweight="bold",
         color="#0F172A",
         y=0.98,
@@ -337,7 +369,7 @@ def plot_differential_oracles(p2: dict[str, Any] | None, out_dir: Path) -> Path 
     ax1.bar(x, fail_vals, bottom=passed_vals, width=0.48, color=VERMILION, label="Failed", zorder=3)
     ax1.set_xticks(x)
     ax1.set_xticklabels(cats)
-    ax1.set_ylim(0, max(exec_vals, default=1) * 1.24)
+    ax1.set_ylim(0, max(max(exec_vals, default=1), 1) * 1.24)
     ax1.set_ylabel("Number of Independent Reference Oracles")
     ax1.set_title("A. Reference Oracle Pass Summary", loc="left", pad=9)
     ax1.legend(loc="upper right")
@@ -402,9 +434,11 @@ def plot_differential_oracles(p2: dict[str, Any] | None, out_dir: Path) -> Path 
             lbl_i = f"{v['passed']}/{v['passed'] + v['failed']}" + (f" (+{v['skipped']} skip)" if v["skipped"] else "")
             ax2.text(tot_i + 0.15, yi, lbl_i, va="center", ha="left", fontsize=7.9, color=SLATE, fontweight="bold")
 
+    skip_tot = int(s.get("skipped_total", int(s.get("skipped_not_cached", 0)) + int(s.get("skipped_wasm_unbuilt", 0))))
     fig.suptitle(
-        f"Pixelogy vs Independent Python Reference Libraries ({s.get('passed', 0)}/{s.get('executed', 0)} Oracles Passed)",
-        fontsize=11.8, fontweight="bold", color="#0F172A", y=0.98,
+        f"Pixelogy vs Independent Python Reference Libraries "
+        f"({s.get('passed', 0)}/{s.get('executed', 0)} Executed Passed, {s.get('failed', 0)} Failed, {skip_tot} Skipped)",
+        fontsize=11.4, fontweight="bold", color="#0F172A", y=0.98,
     )
     fig.tight_layout(rect=[0, 0, 1, 0.93])
     out = out_dir / "vv_differential_oracles.png"
@@ -431,24 +465,34 @@ def plot_real_assay_benchmarks(p3: dict[str, Any] | None, out_dir: Path) -> Path
 
     # Panel A: Stage C outcomes stacked by domain
     if benches:
-        by_dom: dict[str, dict[str, int]] = defaultdict(lambda: {"PASS": 0, "FAIL": 0, "SKIPPED_NETWORK": 0})
+        by_dom: dict[str, dict[str, int]] = defaultdict(lambda: {"PASS": 0, "FAIL": 0, "SKIPPED": 0})
         for b in benches:
             d = str(b.get("domain", "other"))
-            st = str(b.get("status", "SKIPPED_NETWORK"))
-            by_dom[d][st if st in ("PASS", "FAIL", "SKIPPED_NETWORK") else "SKIPPED_NETWORK"] += 1
+            st = str(b.get("status", "SKIPPED")).upper()
+            bucket = "SKIPPED" if st.startswith("SKIP") else (st if st in ("PASS", "FAIL") else "FAIL")
+            by_dom[d][bucket] += 1
         d_keys = sorted(by_dom.keys())
         y = np.arange(len(d_keys))
         p_arr = np.array([by_dom[k]["PASS"] for k in d_keys])
         f_arr = np.array([by_dom[k]["FAIL"] for k in d_keys])
-        s_arr = np.array([by_dom[k]["SKIPPED_NETWORK"] for k in d_keys])
+        s_arr = np.array([by_dom[k]["SKIPPED"] for k in d_keys])
         ax1.barh(y, p_arr, color=TEAL, label="PASS", height=0.62, zorder=3)
         ax1.barh(y, f_arr, left=p_arr, color=VERMILION, label="FAIL", height=0.62, zorder=3)
-        ax1.barh(y, s_arr, left=p_arr + f_arr, color=CONTROL_GRAY, alpha=0.55, label="Skipped (uncached)", height=0.62, zorder=3)
+        ax1.barh(y, s_arr, left=p_arr + f_arr, color=CONTROL_GRAY, alpha=0.55, label="Skipped (uncached/filtered)", height=0.62, zorder=3)
         ax1.set_yticks(y)
         ax1.set_yticklabels([k.replace("_", " ") for k in d_keys])
         ax1.invert_yaxis()
         ax1.set_xlabel("Real Public Benchmark Count")
-        ax1.set_title("A. Expanded 14-Domain Real Assay Benchmarks", loc="left", pad=9)
+        sc_sum = stage_c.get("summary") if isinstance(stage_c.get("summary"), dict) else {}
+        t1a = stage_c.get("T1a_QUANTITATIVE_GT") or sc_sum.get("quantitative_gt_t1a") or {}
+        t1b = stage_c.get("T1b_SMOKE_ONLY") or sc_sum.get("smoke_only_t1b") or {}
+        tier_suffix = ""
+        if t1a or t1b:
+            tier_suffix = (
+                f" [T1a GT: {t1a.get('passed', 0)}/{t1a.get('executed', 0)}, "
+                f"T1b Smoke: {t1b.get('passed', 0)}/{t1b.get('executed', 0)}]"
+            )
+        ax1.set_title(f"A. Real Assay Benchmarks by Domain{tier_suffix}", loc="left", pad=9)
         ax1.legend(loc="upper right", fontsize=8.0)
         ax1.grid(axis="y", visible=False)
         _clean_axes(ax1)
@@ -524,10 +568,30 @@ def plot_forensics_roc(p4: dict[str, Any] | None, out_dir: Path) -> Path | None:
         ll = neg.get("lossless") or {}
         if ll.get("fpr_pct") is not None:
             spec = max(0.0, 100.0 - float(ll["fpr_pct"]))
-            labels.append(f"Neg. Control Specificity\n(n={ll.get('completed_panel_count', ll.get('panel_count', 0))} lossless)")
+            labels.append(f"Neg. Specificity\n(n={ll.get('completed_panel_count', ll.get('panel_count', 0))} lossless)")
             vals.append(spec)
             colors.append(TEAL if spec >= 98.0 else ORANGE)
             annotations.append(f"{spec:.1f}% (FPR {float(ll['fpr_pct']):.1f}%)")
+        ly = neg.get("lossy") or {}
+        if ly.get("fpr_pct") is not None:
+            spec_ly = max(0.0, 100.0 - float(ly["fpr_pct"]))
+            labels.append(f"Neg. Specificity\n(n={ly.get('completed_panel_count', ly.get('panel_count', 0))} lossy)")
+            vals.append(spec_ly)
+            colors.append(TEAL if spec_ly >= 95.0 else VERMILION)
+            annotations.append(f"{spec_ly:.1f}% (FPR {float(ly['fpr_pct']):.1f}%)")
+        cmp_b = mf.get("composite_multipanel") or {}
+        if isinstance(cmp_b, dict) and cmp_b.get("clean_fpr_pct") is not None:
+            spec_c = max(0.0, 100.0 - float(cmp_b["clean_fpr_pct"]))
+            labels.append("Composite Clean\nSpecificity")
+            vals.append(spec_c)
+            colors.append(TEAL if spec_c >= 95.0 else VERMILION)
+            annotations.append(f"{spec_c:.1f}% (FPR {float(cmp_b['clean_fpr_pct']):.1f}%)")
+        if isinstance(cmp_b, dict) and cmp_b.get("pos_dup_recall_pct") is not None:
+            rec_c = float(cmp_b["pos_dup_recall_pct"])
+            labels.append("Composite Dup\nRecall")
+            vals.append(rec_c)
+            colors.append(BLUE if rec_c >= 80.0 else VERMILION)
+            annotations.append(f"{rec_c:.0f}%")
         for cat_key, flags in sorted(by_cat.items()):
             rec = sum(flags) / max(1, len(flags)) * 100.0
             labels.append(cat_key.replace("_", " ").title())
@@ -568,12 +632,16 @@ def plot_forensics_roc(p4: dict[str, Any] | None, out_dir: Path) -> Path | None:
         _draw_empty_notice(ax1, "A. Forensics ROC", "No Pillar 4 forensics curve data present.")
 
     # Panel B: Summary metrics (Reviewer #2 rules, RUO firewall, ONNX tamper rejection)
-    passed = sum(1 for c in checks if isinstance(c, dict) and c.get("passed"))
+    passed = sum(1 for c in checks if isinstance(c, dict) and c.get("passed") and not c.get("skipped"))
     failed = sum(1 for c in checks if isinstance(c, dict) and not c.get("passed") and not c.get("skipped"))
-    ax2.bar(["Passed", "Failed"], [passed, failed], color=[TEAL, VERMILION], width=0.45, zorder=3)
+    skipped = sum(1 for c in checks if isinstance(c, dict) and c.get("skipped"))
+    bar_labels = ["Passed", "Failed"] + (["Skipped"] if skipped > 0 else [])
+    bar_vals = [passed, failed] + ([skipped] if skipped > 0 else [])
+    bar_cols = [TEAL, VERMILION] + ([CONTROL_GRAY] if skipped > 0 else [])
+    ax2.bar(bar_labels, bar_vals, color=bar_cols, width=0.45, zorder=3)
     ax2.set_ylabel("Number of Forensics & Integrity Checks")
     ax2.set_title("B. Reviewer #2, Splice & Tamper Audit Summary", loc="left", pad=9)
-    for i, v in enumerate([passed, failed]):
+    for i, v in enumerate(bar_vals):
         ax2.text(i, v + 0.2, str(v), ha="center", va="bottom", fontsize=9.5, fontweight="bold", color=SLATE)
     _clean_axes(ax2)
 
@@ -639,31 +707,49 @@ def plot_scaling_and_memory(p6: dict[str, Any] | None, out_dir: Path) -> Path | 
     if isinstance(mem_rows, list) and mem_rows:
         labels = [str(r.get("workload", r.get("label", r.get("size", f"case_{i}")))) for i, r in enumerate(mem_rows)]
         rss_mb = [
-            float(r.get("peak_rss_mb", r.get("unconstrained_peak_rss_mb", r.get("rss_mb", 0.0))))
+            float(
+                r.get(
+                    "capped_512mb_peak_rss_mb",
+                    r.get("peak_rss_mb", r.get("unconstrained_peak_rss_mb", r.get("rss_mb", 0.0))),
+                )
+                or 0.0
+            )
             for r in mem_rows
         ]
+        bar_cols = [VERMILION if r.get("rss_exceeded_cap") else ORANGE for r in mem_rows]
         x2 = np.arange(len(labels))
-        ax2.bar(x2, rss_mb, color=ORANGE, width=0.52, zorder=3)
+        ax2.bar(x2, rss_mb, color=bar_cols, width=0.52, zorder=3)
+        if any("cap_budget_mb" in r for r in mem_rows):
+            ax2.axhline(512.0, color=VERMILION, linestyle="--", linewidth=1.0, label="512 MB cap")
+            ax2.legend(loc="upper right", fontsize=8.0)
         ax2.set_xticks(x2)
         ax2.set_xticklabels([lbl.replace("_", "\n") for lbl in labels], fontsize=8.2)
-        ax2.set_ylim(0, max(rss_mb) * 1.18 if max(rss_mb) > 0 else 100.0)
+        ax2.set_ylim(0, max(max(rss_mb) * 1.18, 560.0) if max(rss_mb) > 0 else 100.0)
         ax2.set_ylabel("Peak Resident Set Size (MB)")
         ax2.set_title("B. Peak Memory Footprint Across Workload Sizes", loc="left", pad=9)
         for xi, mb in zip(x2, rss_mb):
-            ax2.text(xi, mb + max(rss_mb) * 0.025, f"{mb:.0f} MB", ha="center", va="bottom", fontsize=8.2, color=SLATE, fontweight="bold")
+            ax2.text(xi, mb + max(max(rss_mb), 100.0) * 0.025, f"{mb:.0f} MB", ha="center", va="bottom", fontsize=8.2, color=SLATE, fontweight="bold")
         _clean_axes(ax2)
     else:
         checks = p6.get("checks") or []
-        passed = sum(1 for c in checks if isinstance(c, dict) and c.get("passed"))
+        passed = sum(1 for c in checks if isinstance(c, dict) and c.get("passed") and not c.get("skipped"))
         failed = sum(1 for c in checks if isinstance(c, dict) and not c.get("passed") and not c.get("skipped"))
-        ax2.bar(["Passed", "Failed"], [passed, failed], color=[TEAL, VERMILION], width=0.45, zorder=3)
+        skipped = sum(1 for c in checks if isinstance(c, dict) and c.get("skipped"))
+        b_lbls = ["Passed", "Failed"] + (["Skipped"] if skipped > 0 else [])
+        b_vals = [passed, failed] + ([skipped] if skipped > 0 else [])
+        b_cols = [TEAL, VERMILION] + ([CONTROL_GRAY] if skipped > 0 else [])
+        ax2.bar(b_lbls, b_vals, color=b_cols, width=0.45, zorder=3)
         ax2.set_ylabel("Checks Count")
         ax2.set_title("B. Robustness, Memory & Fuzzing Summary", loc="left", pad=9)
         _clean_axes(ax2)
 
+    p6_sum = p6.get("summary") or {}
+    p6_exec = p6_sum.get("executed", p6_sum.get("passed", 0) + p6_sum.get("failed", 0))
+    p6_skip = p6_sum.get("skipped", 0)
     fig.suptitle(
-        "Pixelogy Performance Scaling, Memory Bounds & Fuzzing Robustness",
-        fontsize=11.8, fontweight="bold", color="#0F172A", y=0.98,
+        f"Pixelogy Performance Scaling & Memory Bounds ({p6_sum.get('passed', 0)}/{p6_exec} Executed Passed, "
+        f"{p6_sum.get('failed', 0)} Failed, {p6_skip} Skipped)",
+        fontsize=11.4, fontweight="bold", color="#0F172A", y=0.98,
     )
     fig.tight_layout(rect=[0, 0, 1, 0.93])
     out = out_dir / "vv_scaling_and_memory.png"

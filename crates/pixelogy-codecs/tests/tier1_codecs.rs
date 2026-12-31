@@ -2664,10 +2664,18 @@ fn test_single_strip_planar_config_2_little_and_big_endian() {
     let dec_mm = decode_bytes(&mm, Some("Composite_be.tif")).unwrap();
     assert_eq!(dec_mm.format, DetectedFormat::ImageJTiff);
     assert_eq!((dec_mm.size_x, dec_mm.size_y, dec_mm.size_c), (3, 2, 3));
-    assert_eq!(
-        dec_mm.planes[0].pixels,
-        PixelBuffer::U16(expected_interleaved)
-    );
+    assert_eq!(dec_mm.planes.len(), 3);
+    for (ch, expected) in [p0.as_slice(), p1.as_slice(), p2.as_slice()]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(dec_mm.planes[ch].c, ch);
+        assert_eq!(dec_mm.planes[ch].samples_per_pixel, 1);
+        assert_eq!(
+            dec_mm.planes[ch].pixels,
+            PixelBuffer::U16(expected.to_vec())
+        );
+    }
 }
 
 #[test]
@@ -2800,18 +2808,19 @@ fn test_public_benchmark_five_real_world_edge_cases() {
         let dec = decode_path(&comp_path).unwrap();
         assert_eq!(dec.format, DetectedFormat::ImageJTiff);
         assert_eq!((dec.size_x, dec.size_y, dec.size_c), (171, 140, 3));
-        assert_eq!(dec.planes.len(), 1);
-        assert_eq!(dec.planes[0].samples_per_pixel, 3);
-        let PixelBuffer::U16(vals) = &dec.planes[0].pixels else {
-            panic!("Expected U16 buffer for Composite.tif");
-        };
-        assert_eq!(vals.len(), 171 * 140 * 3);
+        assert_eq!(dec.planes.len(), 3);
         for (ch, (exp_min, exp_max)) in [(37u16, 3833u16), (34, 3696), (33, 3931)]
             .into_iter()
             .enumerate()
         {
-            let ch_min = vals.iter().skip(ch).step_by(3).copied().min().unwrap();
-            let ch_max = vals.iter().skip(ch).step_by(3).copied().max().unwrap();
+            assert_eq!(dec.planes[ch].c, ch);
+            assert_eq!(dec.planes[ch].samples_per_pixel, 1);
+            let PixelBuffer::U16(vals) = &dec.planes[ch].pixels else {
+                panic!("Expected U16 buffer for Composite.tif channel {ch}");
+            };
+            assert_eq!(vals.len(), 171 * 140);
+            let ch_min = *vals.iter().min().unwrap();
+            let ch_max = *vals.iter().max().unwrap();
             assert_eq!(
                 (ch_min, ch_max),
                 (exp_min, exp_max),

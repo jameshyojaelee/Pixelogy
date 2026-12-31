@@ -256,16 +256,14 @@ pub fn analyze_dna_cell_cycle(
     }
 
     // Light binomial smoothing [0.25, 0.5, 0.25] x2 for robust G1 / G2 mode detection
+    // (zero-padded outside [0..BINS) so piled-up right-tail bins at BINS-1 are not artificially
+    // amplified 1.67x relative to interior modes).
     let mut smooth: Vec<f64> = hist_counts.iter().map(|&c| c as f64).collect();
     for _ in 0..2 {
         let prev = smooth.clone();
         for i in 0..BINS {
-            let l = if i > 0 { prev[i - 1] } else { prev[0] };
-            let r = if i + 1 < BINS {
-                prev[i + 1]
-            } else {
-                prev[BINS - 1]
-            };
+            let l = if i > 0 { prev[i - 1] } else { 0.0 };
+            let r = if i + 1 < BINS { prev[i + 1] } else { 0.0 };
             smooth[i] = 0.25 * l + 0.5 * prev[i] + 0.25 * r;
         }
     }
@@ -284,6 +282,9 @@ pub fn analyze_dna_cell_cycle(
         }
     }
 
+    let median_area_prelim = median_f64(areas_px).unwrap_or(0.0);
+    let mn_thresh_prelim = 0.25 * median_area_prelim;
+
     let global_intensity = ((global_bin as f64) + 0.5) * bin_w;
     let count_around = |center: f64| -> usize {
         let lo_v = 0.80 * center;
@@ -293,10 +294,44 @@ pub fn analyze_dna_cell_cycle(
             .filter(|&&v| v >= lo_v && v <= hi_v)
             .count()
     };
+    let non_mn_count_around = |center: f64| -> usize {
+        let lo_v = 0.80 * center;
+        let hi_v = 1.20 * center;
+        integrated_dapi
+            .iter()
+            .zip(areas_px.iter())
+            .filter(|(&v, &a)| {
+                v >= lo_v && v <= hi_v && (mn_thresh_prelim <= 0.0 || a >= mn_thresh_prelim)
+            })
+            .count()
+    };
+    let local_cv_around = |center: f64| -> f64 {
+        let lo_v = 0.80 * center;
+        let hi_v = 1.20 * center;
+        let vals: Vec<f64> = integrated_dapi
+            .iter()
+            .zip(areas_px.iter())
+            .filter(|(&v, &a)| {
+                v >= lo_v && v <= hi_v && (mn_thresh_prelim <= 0.0 || a >= mn_thresh_prelim)
+            })
+            .map(|(&v, _)| v)
+            .collect();
+        if vals.len() < 2 {
+            return 0.0;
+        }
+        let (m, sd) = mean_std_f64(&vals).unwrap_or((0.0, 0.0));
+        if m > 1e-12 {
+            sd / m
+        } else {
+            1.0
+        }
+    };
     let global_mass = count_around(global_intensity);
+    let global_cv = local_cv_around(global_intensity);
 
-    // Check whether an upper ~2x G2/M harmonic peak already exists above global_bin
+    // Check whether an upper ~2x harmonic peak exists above global_bin
     let mut has_upper_2x_peak = false;
+    let mut upper_2x_modal_ratio = 0.0_f64;
     if global_intensity > 0.0 {
         let lo_u = det_floor((1.65 * global_intensity) / bin_w) as usize;
         let hi_u = (det_floor((2.35 * global_intensity) / bin_w) as usize).min(BINS - 1);
@@ -314,16 +349,21 @@ pub fn analyze_dna_cell_cycle(
                 let upper_mass = count_around(upper_intensity);
                 if upper_best_val >= 0.08 * global_val && upper_mass * 20 >= global_mass.max(1) {
                     has_upper_2x_peak = true;
+                    upper_2x_modal_ratio = upper_intensity / global_intensity;
                 }
             }
         }
     }
 
     let mut g1_bin = global_bin;
-    if !has_upper_2x_peak && global_bin >= 4 && global_val > 0.0 {
+    if global_bin >= 4 && global_val > 0.0 {
         let lo_h = (det_floor(0.44 * (global_bin as f64)) as usize).max(1);
         let hi_h = (crate::math::det_ceil(0.56 * (global_bin as f64)) as usize).min(global_bin - 2);
-        let min_lower_val = 0.30 * global_val;
+        let min_lower_val = if has_upper_2x_peak {
+            0.08 * global_val
+        } else {
+            0.12 * global_val
+        };
         let mut best_lower_bin = None;
         let mut best_lower_val = 0.0_f64;
         for b in lo_h..=hi_h {
@@ -333,10 +373,39 @@ pub fn analyze_dna_cell_cycle(
             if left_ok && right_ok && v >= min_lower_val && v > best_lower_val {
                 let cand_intensity = ((b as f64) + 0.5) * bin_w;
                 let modal_ratio = global_intensity / cand_intensity.max(1e-12);
-                let cand_mass = count_around(cand_intensity);
-                // Require tight ~2x G1/G2 modal ratio AND >= 30% integrated mass relative to global mode
-                // (prevents 25 apoptotic Sub-G1 nuclei at 500 from hijacking 100 G1 nuclei at 1000).
-                if (1.80..=2.22).contains(&modal_ratio) && cand_mass * 10 >= global_mass * 3 {
+                if !(1.80..=2.22).contains(&modal_ratio) {
+                    continue;
+                }
+                let cand_mass = non_mn_count_around(cand_intensity);
+                let cand_cv = local_cv_around(cand_intensity);
+                let s_lo = 1.22 * cand_intensity;
+                let s_hi = 1.65 * cand_intensity;
+                let s_bridge = integrated_dapi
+                    .iter()
+                    .filter(|&&val| val > s_lo && val < s_hi)
+                    .count();
+
+                let accept = if has_upper_2x_peak {
+                    // 3-rung 1 : 2 : 4 ploidy ladder (e.g. endoreduplication / Aurora-B arrest:
+                    // 2N @ 1000, dominant 4N @ 2000, 8N @ 4000): require crisp ~2x upper harmonic,
+                    // >= 15% intact (non-micronucleus) diploid mass relative to 4N mode, and tight
+                    // diploid peak CV so minor Sub-G1/micronucleus debris never shifts G1.
+                    (1.80..=2.22).contains(&upper_2x_modal_ratio)
+                        && cand_mass * 20 >= global_mass * 3
+                        && (cand_cv <= 0.022 || cand_cv <= 1.35 * global_cv)
+                } else {
+                    // 2-rung G2/M mitotic arrest (e.g. nocodazole/taxol: 15-40% 2N G1, 60-85% 4N G2/M):
+                    // accept when intact lower mode has >= 30% mass of 4N mode OR has >= 10% mass
+                    // with crisp diploid peak sharpness / S-phase bridge (distinguishing true 2N G1
+                    // from broad heterogeneous apoptotic Sub-G1 DNA fragmentation).
+                    cand_mass * 10 >= global_mass * 3
+                        || (cand_mass * 10 >= global_mass
+                            && (cand_cv <= 0.022
+                                || cand_cv <= 1.45 * global_cv
+                                || s_bridge * 40 >= n))
+                };
+
+                if accept {
                     best_lower_val = v;
                     best_lower_bin = Some(b);
                 }

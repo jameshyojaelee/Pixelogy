@@ -9,14 +9,14 @@
 //!   across all 8 dihedral rotations & flips (`INT-009`)
 //! - Deterministic Methods prose compilation (Nature Reporting Summary / Cell STAR / QUAREP-LiMi)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
 use crate::histogram::{detect_saturation, SaturationSeverity};
 use crate::math::{
     det_atan2, det_cbrt, det_cos, det_exp, det_fabs, det_floor, det_pow, det_sin, det_sqrt,
-    NeumaierSum, PI,
+    median_f64, NeumaierSum, PI,
 };
 use pixelogy_codecs::types::PixelBuffer;
 
@@ -449,6 +449,106 @@ fn is_red_primary(rgb: [f64; 3]) -> bool {
 
 fn is_green_primary(rgb: [f64; 3]) -> bool {
     rgb[1] >= 0.65 && rgb[0] <= 0.25 && rgb[2] <= 0.25
+}
+
+fn infer_chromatic_lut_rgb(lut_name: &str) -> Option<[f64; 3]> {
+    match lut_name.trim().to_ascii_lowercase().as_str() {
+        "red" | "reds" | "pure_red" => Some([1.0, 0.0, 0.0]),
+        "green" | "greens" | "pure_green" => Some([0.0, 1.0, 0.0]),
+        "blue" | "blues" | "pure_blue" => Some([0.0, 0.0, 1.0]),
+        "cyan" | "cyans" => Some([0.0, 1.0, 1.0]),
+        "magenta" | "magentas" => Some([1.0, 0.0, 1.0]),
+        "yellow" | "yellows" => Some([1.0, 1.0, 0.0]),
+        _ => None,
+    }
+}
+
+fn is_nonlinear_lut_name(lut_name: &str) -> bool {
+    let lower = lut_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.contains("hist_eq")
+        || lower.contains("hist-eq")
+        || lower.contains("histeq")
+        || lower.contains("histogram_eq")
+        || lower.contains("equaliz")
+        || lower.contains("logscale")
+        || lower.contains("log_scale")
+        || lower.contains("log-scale")
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            matches!(
+                tok,
+                "log"
+                    | "log2"
+                    | "log10"
+                    | "ln"
+                    | "logarithmic"
+                    | "sqrt"
+                    | "asinh"
+                    | "arcsinh"
+                    | "clahe"
+            )
+        })
+}
+
+fn largest_4connected_true_component(mask: &[bool], width: usize, height: usize) -> usize {
+    if width == 0 || height == 0 || width.checked_mul(height) != Some(mask.len()) {
+        return 0;
+    }
+    let mut visited = vec![false; mask.len()];
+    let mut queue = VecDeque::new();
+    let mut best = 0usize;
+    for idx in 0..mask.len() {
+        if !mask[idx] || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        queue.push_back(idx);
+        let mut size = 0usize;
+        while let Some(cur) = queue.pop_front() {
+            size += 1;
+            let x = cur % width;
+            let y = cur / width;
+            if x > 0 {
+                let n = cur - 1;
+                if mask[n] && !visited[n] {
+                    visited[n] = true;
+                    queue.push_back(n);
+                }
+            }
+            if x + 1 < width {
+                let n = cur + 1;
+                if mask[n] && !visited[n] {
+                    visited[n] = true;
+                    queue.push_back(n);
+                }
+            }
+            if y > 0 {
+                let n = cur - width;
+                if mask[n] && !visited[n] {
+                    visited[n] = true;
+                    queue.push_back(n);
+                }
+            }
+            if y + 1 < height {
+                let n = cur + width;
+                if mask[n] && !visited[n] {
+                    visited[n] = true;
+                    queue.push_back(n);
+                }
+            }
+        }
+        if size > best {
+            best = size;
+        }
+    }
+    best
 }
 
 // ---------------------------------------------------------------------------
@@ -923,8 +1023,10 @@ fn compare_patches_dihedral_detailed(
     if w_a <= 160 && h_a <= 160 && w_b <= 160 && h_b <= 160 {
         let (tb_nat, tw, th) = transform_rect(patch_b, w_b, h_b, best_op);
         if tw == w_a && th == h_a {
-            let est_dx = ((best_dx as f64) * (w_a as f64) / (DUP_GRID as f64)).round() as isize;
-            let est_dy = ((best_dy as f64) * (h_a as f64) / (DUP_GRID as f64)).round() as isize;
+            let est_dx = crate::math::det_round((best_dx as f64) * (w_a as f64) / (DUP_GRID as f64))
+                as isize;
+            let est_dy = crate::math::det_round((best_dy as f64) * (h_a as f64) / (DUP_GRID as f64))
+                as isize;
             let max_nat_dx = (w_a / 6).min(12) as isize;
             let max_nat_dy = (h_a / 6).min(12) as isize;
             let mut nat_best_abs = -1.0_f64;
@@ -993,6 +1095,95 @@ fn compare_patches_dihedral_detailed(
                 let fb = resample_patch_area(&fb_raw, sw, sh, sw, sh);
                 if nat_best_abs >= best_abs_ncc - 0.02 {
                     final_ncc = nat_best_ncc;
+                }
+                eval_a = fa;
+                eval_b = fb;
+                eval_w = sw;
+                eval_h = sh;
+            }
+        }
+    } else if best_abs_ncc > 0.85 {
+        // High-resolution native verification on large panels (>160 px): prevents 32x32
+        // downsampling blur from producing false INT-009 positives on biological replicate
+        // blots or adjacent confocal Z-slices whose pixel-level shot noise is independent.
+        let (tb_nat, tw, th) = transform_rect(patch_b, w_b, h_b, best_op);
+        if tw == w_a && th == h_a {
+            let est_dx = crate::math::det_round((best_dx as f64) * (w_a as f64) / (DUP_GRID as f64))
+                as isize;
+            let est_dy = crate::math::det_round((best_dy as f64) * (h_a as f64) / (DUP_GRID as f64))
+                as isize;
+            let cw = w_a.min(256);
+            let ch = h_a.min(256);
+            let base_ax = (w_a - cw) / 2;
+            let base_ay = (h_a - ch) / 2;
+            let mut nat_best_abs = -1.0_f64;
+            let mut nat_best_ncc = 0.0_f64;
+            let mut nat_best_ab: Option<(Vec<f64>, Vec<f64>)> = None;
+            for oy in -2isize..=2 {
+                let ndy = est_dy + oy;
+                let by0_i = (base_ay as isize) - ndy;
+                if by0_i < 0 || (by0_i as usize) + ch > h_a {
+                    continue;
+                }
+                let by0 = by0_i as usize;
+                for ox in -2isize..=2 {
+                    let ndx = est_dx + ox;
+                    let bx0_i = (base_ax as isize) - ndx;
+                    if bx0_i < 0 || (bx0_i as usize) + cw > w_a {
+                        continue;
+                    }
+                    let bx0 = bx0_i as usize;
+                    let mut fa = Vec::with_capacity(cw * ch);
+                    let mut fb = Vec::with_capacity(cw * ch);
+                    for y in 0..ch {
+                        let ra = (base_ay + y) * w_a + base_ax;
+                        let rb = (by0 + y) * w_a + bx0;
+                        fa.extend_from_slice(&patch_a[ra..ra + cw]);
+                        fb.extend_from_slice(&tb_nat[rb..rb + cw]);
+                    }
+                    if let Some(ncc) = normalized_cross_correlation(&fa, &fb) {
+                        let abs_n = det_fabs(ncc);
+                        if abs_n > nat_best_abs {
+                            nat_best_abs = abs_n;
+                            nat_best_ncc = ncc;
+                            nat_best_ab = Some((fa, fb));
+                        }
+                    }
+                }
+            }
+            if let Some((fa_raw, fb_raw)) = nat_best_ab {
+                let fa = resample_patch_area(&fa_raw, cw, ch, cw, ch);
+                let fb = resample_patch_area(&fb_raw, cw, ch, cw, ch);
+                if nat_best_abs >= best_abs_ncc - 0.05 {
+                    final_ncc = nat_best_ncc;
+                }
+                eval_a = fa;
+                eval_b = fb;
+                eval_w = cw;
+                eval_h = ch;
+            }
+        } else {
+            // Different native dimensions (e.g., independent biological replicate blots):
+            // evaluate high-pass detail at 128x128 rather than blurred 32x32.
+            const HI_GRID: usize = 128;
+            let hi_a = resample_patch_area(patch_a, w_a, h_a, HI_GRID, HI_GRID);
+            let hi_b = resample_patch_area(&tb_nat, tw, th, HI_GRID, HI_GRID);
+            let dx_hi = best_dx * ((HI_GRID / DUP_GRID) as isize);
+            let dy_hi = best_dy * ((HI_GRID / DUP_GRID) as isize);
+            let ax0 = dx_hi.max(0) as usize;
+            let bx0 = (-dx_hi).max(0) as usize;
+            let ay0 = dy_hi.max(0) as usize;
+            let by0 = (-dy_hi).max(0) as usize;
+            let sw = HI_GRID.saturating_sub(dx_hi.unsigned_abs());
+            let sh = HI_GRID.saturating_sub(dy_hi.unsigned_abs());
+            if sw >= 16 && sh >= 16 {
+                let mut fa = Vec::with_capacity(sw * sh);
+                let mut fb = Vec::with_capacity(sw * sh);
+                for y in 0..sh {
+                    let ra = (ay0 + y) * HI_GRID + ax0;
+                    let rb = (by0 + y) * HI_GRID + bx0;
+                    fa.extend_from_slice(&hi_a[ra..ra + sw]);
+                    fb.extend_from_slice(&hi_b[rb..rb + sw]);
                 }
                 eval_a = fa;
                 eval_b = fb;
@@ -1123,22 +1314,58 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                 (&p.patch_pixels, p.patch_width, p.patch_height)
             {
                 if w.checked_mul(h) == Some(f64_pix.len()) {
-                    let bits = p.quant.declared_bit_depth.unwrap_or(16);
                     let all_u16_int = !f64_pix.is_empty()
                         && f64_pix.iter().all(|&v| {
                             v.is_finite()
                                 && (0.0..=65535.0).contains(&v)
                                 && det_fabs(v - crate::math::det_round(v)) <= 1e-6
                         });
-                    let buf = if all_u16_int {
-                        PixelBuffer::U16(
-                            f64_pix
-                                .iter()
-                                .map(|&v| crate::math::det_round(v) as u16)
-                                .collect(),
+                    let max_val = f64_pix
+                        .iter()
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let all_u8_int = all_u16_int && max_val <= 255.0;
+                    let ch_suggests_8bit = p.channels.is_empty()
+                        || p.channels.iter().any(|c| {
+                            c.display_max.is_finite()
+                                && c.display_max > 0.0
+                                && c.display_max <= 255.0
+                        });
+                    let infer_8bit = p.quant.declared_bit_depth == Some(8)
+                        || (p.quant.declared_bit_depth.is_none()
+                            && all_u8_int
+                            && (ch_suggests_8bit
+                                || (max_val >= 255.0 - 1e-6 && {
+                                    let mask: Vec<bool> =
+                                        f64_pix.iter().map(|&v| v >= 255.0 - 1e-6).collect();
+                                    largest_4connected_true_component(&mask, w, h) >= 4
+                                })));
+                    let (buf, bits) = if infer_8bit && all_u8_int {
+                        (
+                            PixelBuffer::U8(
+                                f64_pix
+                                    .iter()
+                                    .map(|&v| crate::math::det_round(v) as u8)
+                                    .collect(),
+                            ),
+                            8u8,
+                        )
+                    } else if all_u16_int {
+                        (
+                            PixelBuffer::U16(
+                                f64_pix
+                                    .iter()
+                                    .map(|&v| crate::math::det_round(v) as u16)
+                                    .collect(),
+                            ),
+                            p.quant.declared_bit_depth.unwrap_or(16),
                         )
                     } else {
-                        PixelBuffer::F32(f64_pix.iter().map(|&v| v as f32).collect())
+                        (
+                            PixelBuffer::F32(f64_pix.iter().map(|&v| v as f32).collect()),
+                            p.quant.declared_bit_depth.unwrap_or(16),
+                        )
                     };
                     let rep = detect_saturation(&buf, w, h, bits);
                     if rep.severity == SaturationSeverity::Saturated {
@@ -1149,6 +1376,54 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                             rep.detector_ceiling,
                             rep.max_contiguous_plateau
                         );
+                    }
+                }
+            }
+            // Inverted Western blot / DNA gel dark-band saturation (floor clipping at 0 on bright membrane)
+            let is_inverted_blot = matches!(
+                p.modality,
+                PanelModality::WesternBlot | PanelModality::DnaGel
+            ) && p.channels.iter().any(|c| c.invert);
+            if is_inverted_blot && sat_pixels == 0 {
+                if let (Some(w), Some(h)) = (p.patch_width, p.patch_height) {
+                    let fpix: Option<Vec<f64>> = p.patch_pixels.clone().or_else(|| {
+                        p.patch_u16_pixels
+                            .as_ref()
+                            .map(|v| v.iter().map(|&x| x as f64).collect())
+                    });
+                    if let Some(pix) = fpix {
+                        if w.checked_mul(h) == Some(pix.len()) && !pix.is_empty() {
+                            let min_v = pix
+                                .iter()
+                                .copied()
+                                .filter(|v| v.is_finite())
+                                .fold(f64::INFINITY, f64::min);
+                            let max_v = pix
+                                .iter()
+                                .copied()
+                                .filter(|v| v.is_finite())
+                                .fold(f64::NEG_INFINITY, f64::max);
+                            let med_v = median_f64(&pix).unwrap_or(0.0);
+                            if min_v <= 1e-6
+                                && max_v > min_v + 1e-6
+                                && med_v > min_v + 0.5 * (max_v - min_v)
+                            {
+                                let zero_mask: Vec<bool> =
+                                    pix.iter().map(|&v| v.is_finite() && v <= 1e-6).collect();
+                                let zero_cnt = zero_mask.iter().filter(|&&b| b).count();
+                                if zero_cnt >= 4 && zero_cnt * 2 < pix.len() {
+                                    let plateau =
+                                        largest_4connected_true_component(&zero_mask, w, h);
+                                    if plateau >= 4 {
+                                        sat_pixels = zero_cnt as u64;
+                                        sat_detail = format!(
+                                            " (inverted dark-band floor clipping at 0, plateau={})",
+                                            plateau
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1172,9 +1447,11 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
             );
         }
 
-        // INT-002: Non-linear gamma distortion
+        // INT-002: Non-linear gamma or non-linear LUT distortion (log/sqrt/asinh/CLAHE/hist_eq)
         for ch in &p.channels {
-            if !ch.gamma.is_finite() || det_fabs(ch.gamma - 1.0) > 1e-4 {
+            let bad_gamma = !ch.gamma.is_finite() || det_fabs(ch.gamma - 1.0) > 1e-4;
+            let nonlin_lut = is_nonlinear_lut_name(&ch.lut_name);
+            if bad_gamma || nonlin_lut {
                 let is_blot_or_quant = p.quant.is_quantitative
                     || matches!(
                         p.modality,
@@ -1187,26 +1464,59 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                 } else {
                     AuditSeverity::Warning
                 };
+                let msg = if bad_gamma && nonlin_lut {
+                    format!(
+                        "Panel '{}' channel '{}' uses non-linear gamma = {:.3} and non-linear LUT '{}'.",
+                        p.panel_id, ch.channel_name, ch.gamma, ch.lut_name
+                    )
+                } else if bad_gamma {
+                    format!(
+                        "Panel '{}' channel '{}' uses non-linear gamma = {:.3}.",
+                        p.panel_id, ch.channel_name, ch.gamma
+                    )
+                } else {
+                    format!(
+                        "Panel '{}' channel '{}' uses non-linear intensity LUT '{}'.",
+                        p.panel_id, ch.channel_name, ch.lut_name
+                    )
+                };
                 push_finding(
                     &mut findings,
                     AuditRuleId::Int002NonLinearGamma,
                     sev,
                     vec![p.panel_id.clone()],
+                    msg,
+                    "Reset gamma to 1.000 and use a linear LUT for quantitative/blot panels, or explicitly disclose qualitative non-linear scaling in legend.".into(),
+                );
+            }
+            // INT-003 (per-panel): Reject degenerate or non-finite display bounds (display_min >= display_max)
+            if !ch.display_min.is_finite()
+                || !ch.display_max.is_finite()
+                || ch.display_min >= ch.display_max
+            {
+                push_finding(
+                    &mut findings,
+                    AuditRuleId::Int003MismatchedContrast,
+                    AuditSeverity::Error,
+                    vec![p.panel_id.clone()],
                     format!(
-                        "Panel '{}' channel '{}' uses non-linear gamma = {:.3}.",
-                        p.panel_id, ch.channel_name, ch.gamma
+                        "Panel '{}' channel '{}' has degenerate display bounds [min={:.3}, max={:.3}] (must satisfy finite display_min < display_max).",
+                        p.panel_id, ch.channel_name, ch.display_min, ch.display_max
                     ),
-                    "Reset gamma to 1.000 for quantitative/blot panels, or explicitly disclose qualitative gamma in legend.".into(),
+                    "Set strictly increasing finite display bounds (display_min < display_max).".into(),
                 );
             }
         }
 
         // INT-004 & INT-005 & INT-010 (Blot-specific checks)
+        let mut int004_flagged = false;
+        let mut blot_splice_disclosed = false;
         if let Some(blot) = &p.blot {
             // INT-004: Unannotated lane splicing or cross-gel juxtaposition
             let lane_sources_mismatched = !blot.lane_source_assets.is_empty()
                 && blot.lane_source_assets.len() != blot.included_lanes.len();
             if lane_sources_mismatched {
+                int004_flagged = true;
                 push_finding(
                     &mut findings,
                     AuditRuleId::Int004UnannotatedSplice,
@@ -1238,8 +1548,11 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                     || (blot.lane_source_assets.len() == blot.included_lanes.len()
                         && blot.lane_source_assets[idx + 1] != blot.lane_source_assets[idx])
             });
+            blot_splice_disclosed =
+                blot.splice_disclosed_in_legend && !blot.splice_divider_after_positions.is_empty();
             if !missing_dividers.is_empty() || (has_any_splice && !blot.splice_disclosed_in_legend)
             {
+                int004_flagged = true;
                 push_finding(
                     &mut findings,
                     AuditRuleId::Int004UnannotatedSplice,
@@ -1253,8 +1566,53 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                 );
             }
 
-            // INT-005: Excessive tight blot cropping (< 2.5 BW Error, < 5.0 BW Warning)
-            if !blot.clipped_by_membrane_edge {
+            // INT-005: Excessive tight blot cropping (< 2.5 BW Error, < 5.0 BW Warning).
+            // A single `clipped_by_membrane_edge` can excuse at most ONE side (top OR bottom),
+            // never BOTH top and bottom critically tight (< 2.5 BW) margins simultaneously!
+            if blot.clipped_by_membrane_edge {
+                match (blot.margin_above_bw, blot.margin_below_bw) {
+                    (Some(above), Some(below)) => {
+                        if !above.is_finite() || !below.is_finite() || (above < 2.5 && below < 2.5)
+                        {
+                            push_finding(
+                                &mut findings,
+                                AuditRuleId::Int005TightBlotCrop,
+                                AuditSeverity::Error,
+                                vec![p.panel_id.clone()],
+                                format!(
+                                    "Panel '{}' blot crop margins ({:.2} BW above, {:.2} BW below) are BOTH critically tight (< 2.5 BW); a single membrane edge cannot waive both sides.",
+                                    p.panel_id, above, below
+                                ),
+                                "Expand the non-membrane-edge vertical crop margin to >= 5.0 band widths.".into(),
+                            );
+                        } else if above.max(below) < 5.0 {
+                            push_finding(
+                                &mut findings,
+                                AuditRuleId::Int005TightBlotCrop,
+                                AuditSeverity::Warning,
+                                vec![p.panel_id.clone()],
+                                format!(
+                                    "Panel '{}' unclipped blot crop margin ({:.2} BW) is below Nature/JBC best practice (5.0 BW).",
+                                    p.panel_id,
+                                    above.max(below)
+                                ),
+                                "Expand the non-membrane-edge vertical crop margin to >= 5.0 band widths.".into(),
+                            );
+                        }
+                    }
+                    (Some(m), None) | (None, Some(m)) if !m.is_finite() => {
+                        push_finding(
+                            &mut findings,
+                            AuditRuleId::Int005TightBlotCrop,
+                            AuditSeverity::Error,
+                            vec![p.panel_id.clone()],
+                            format!("Panel '{}' blot crop margin is non-finite.", p.panel_id),
+                            "Provide valid finite blot crop margins in band widths.".into(),
+                        );
+                    }
+                    _ => {}
+                }
+            } else {
                 let min_bw = match (blot.margin_above_bw, blot.margin_below_bw) {
                     (Some(above), Some(below)) => {
                         if !above.is_finite() || !below.is_finite() {
@@ -1296,7 +1654,7 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                 }
             }
 
-            // INT-010: MW ladder & HKP invariance audit
+            // INT-010: MW ladder & HKP invariance / normalizer audit
             if !blot.has_mw_ladder_calibration {
                 push_finding(
                     &mut findings,
@@ -1307,21 +1665,46 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                     "Attach and calibrate at least one molecular-weight marker ladder on the same gel.".into(),
                 );
             }
-            if blot
+            let norm_l = blot
                 .normalizer_kind
                 .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .as_deref()
-                == Some("hkp")
-            {
-                let cv_bad = blot
-                    .hkp_cv
-                    .map(|c| !c.is_finite() || c > 0.20)
-                    .unwrap_or(false);
-                let p_bad = blot
-                    .hkp_anova_p
-                    .map(|pv| !pv.is_finite() || pv < 0.05)
-                    .unwrap_or(false);
+                .map(|s| s.trim().to_ascii_lowercase());
+            if p.quant.is_quantitative && norm_l.as_deref() == Some("none") {
+                push_finding(
+                    &mut findings,
+                    AuditRuleId::Int010HkpAndSourceData,
+                    AuditSeverity::Warning,
+                    vec![p.panel_id.clone()],
+                    format!(
+                        "Quantitative blot panel '{}' declares normalizer_kind = 'none' (missing loading/normalization control).",
+                        p.panel_id
+                    ),
+                    "Normalize quantitative blot densitometry using Total Protein Normalization (TPN) or a validated Housekeeping Protein (HKP).".into(),
+                );
+            }
+            let cv_invalid = blot
+                .hkp_cv
+                .map(|c| !c.is_finite() || c < 0.0)
+                .unwrap_or(false);
+            let p_invalid = blot
+                .hkp_anova_p
+                .map(|pv| !pv.is_finite() || !(0.0..=1.0).contains(&pv))
+                .unwrap_or(false);
+            if cv_invalid || p_invalid {
+                push_finding(
+                    &mut findings,
+                    AuditRuleId::Int010HkpAndSourceData,
+                    AuditSeverity::Error,
+                    vec![p.panel_id.clone()],
+                    format!(
+                        "Panel '{}' has invalid HKP statistics (hkp_cv={:?}, hkp_anova_p={:?}; expected hkp_cv >= 0 and hkp_anova_p in [0, 1]).",
+                        p.panel_id, blot.hkp_cv, blot.hkp_anova_p
+                    ),
+                    "Provide valid finite non-negative HKP CV and one-way ANOVA p-value in [0, 1].".into(),
+                );
+            } else if norm_l.as_deref() == Some("hkp") {
+                let cv_bad = blot.hkp_cv.map(|c| c > 0.20).unwrap_or(false);
+                let p_bad = blot.hkp_anova_p.map(|pv| pv < 0.05).unwrap_or(false);
                 if !blot.hkp_invariance_validated || cv_bad || p_bad {
                     push_finding(
                         &mut findings,
@@ -1334,6 +1717,54 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                         ),
                         "Switch to Total Protein Normalization (TPN) or verify HKP invariance across experimental groups.".into(),
                     );
+                }
+            }
+        }
+        // INT-004 pixel-level blot splice check when pixel patch is supplied and splice is undisclosed
+        if !int004_flagged
+            && !blot_splice_disclosed
+            && matches!(
+                p.modality,
+                PanelModality::WesternBlot | PanelModality::DnaGel
+            )
+        {
+            if let (Some(w), Some(h)) = (p.patch_width, p.patch_height) {
+                let fpix: Option<Vec<f64>> = p.patch_pixels.clone().or_else(|| {
+                    p.patch_u16_pixels
+                        .as_ref()
+                        .map(|v| v.iter().map(|&x| x as f64).collect())
+                });
+                if let Some(pix) = fpix {
+                    if w.checked_mul(h) == Some(pix.len()) {
+                        if let Ok(seams) = detect_blot_splice_seams(
+                            &pix,
+                            w,
+                            h,
+                            &p.panel_id,
+                            &SpliceSeamParams::default(),
+                        ) {
+                            if !seams.is_empty() {
+                                let coords: Vec<String> = seams
+                                    .iter()
+                                    .take(4)
+                                    .map(|s| format!("{:?}@{}", s.orientation, s.coordinate))
+                                    .collect();
+                                push_finding(
+                                    &mut findings,
+                                    AuditRuleId::Int004UnannotatedSplice,
+                                    AuditSeverity::Error,
+                                    vec![p.panel_id.clone()],
+                                    format!(
+                                        "Panel '{}' contains {} pixel-level blot splice seam(s) ({}) without splice divider and legend disclosure.",
+                                        p.panel_id,
+                                        seams.len(),
+                                        coords.join(", ")
+                                    ),
+                                    "Insert mandatory splice dividers at juxtaposed lane boundaries and disclose splicing in the figure legend.".into(),
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1353,14 +1784,14 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
             );
         }
 
-        // INT-006: Scale bar presence, physical units, isotropic aspect, zoomed inset bar
-        let needs_scale_bar = matches!(
+        // INT-006: Scale bar presence, physical units, isotropic aspect, zoomed inset bar.
+        // Exempt WesternBlot/DnaGel (including zoomed blot insets) and non-spatial Assay panels
+        // from mandatory um scale bars when omitted, while still validating any explicitly provided scale bar.
+        let requires_scale_bar = matches!(
             p.modality,
-            PanelModality::FluorescenceMicroscopy
-                | PanelModality::BrightfieldHistology
-                | PanelModality::Assay
-        ) || p.inset_parent_id.is_some();
-        if needs_scale_bar {
+            PanelModality::FluorescenceMicroscopy | PanelModality::BrightfieldHistology
+        );
+        if requires_scale_bar || p.scale_bar.is_some() {
             match &p.scale_bar {
                 None => {
                     push_finding(
@@ -1373,10 +1804,20 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                     );
                 }
                 Some(sb) => {
-                    let unit_l = sb.unit.trim().to_ascii_lowercase();
+                    let unit_l = sb.unit.trim().to_lowercase();
                     let valid_unit = matches!(
                         unit_l.as_str(),
-                        "nm" | "um" | "µm" | "μm" | "mm" | "cm" | "m"
+                        "å" | "Å"
+                            | "angstrom"
+                            | "angstroms"
+                            | "pm"
+                            | "nm"
+                            | "um"
+                            | "µm"
+                            | "μm"
+                            | "mm"
+                            | "cm"
+                            | "m"
                     );
                     let valid_phys = match (sb.physical_size_x, sb.physical_size_y) {
                         (Some(sx), Some(sy)) => {
@@ -1393,7 +1834,7 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                         (Some(sx), Some(sy))
                             if sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0 =>
                         {
-                            det_fabs(sx - sy) / sx.max(sy) > 1e-4
+                            det_fabs(sx - sy) / sx.max(sy) > 1e-2
                         }
                         _ => false,
                     };
@@ -1407,7 +1848,7 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                                 "Panel '{}' scale bar check failed (present={}, unit='{}', aspect_distorted={}).",
                                 p.panel_id, sb.present, sb.unit, distorted
                             ),
-                            "Calibrate physical pixel size (nm/um/mm), lock 1:1 aspect ratio, and display an embedded scale bar.".into(),
+                            "Calibrate physical pixel size (Å/nm/um/mm), lock 1:1 aspect ratio (<= 1% tolerance), and display an embedded scale bar.".into(),
                         );
                     }
                 }
@@ -1423,7 +1864,13 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
         let mut parsed_colors: Vec<(&str, [f64; 3])> = Vec::new();
         for ch in &p.channels {
             let lut_l = ch.lut_name.to_ascii_lowercase();
-            if lut_l.contains("jet") || lut_l.contains("rainbow") {
+            let non_uniform_lut = lut_l.contains("jet")
+                || lut_l.contains("rainbow")
+                || lut_l.contains("spectrum")
+                || lut_l
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|tok| tok == "hsv");
+            if non_uniform_lut {
                 push_finding(
                     &mut findings,
                     AuditRuleId::Int007CvdAccessibility,
@@ -1433,16 +1880,20 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                         "Panel '{}' channel '{}' uses perceptually non-uniform '{}' LUT.",
                         p.panel_id, ch.channel_name, ch.lut_name
                     ),
-                    "Replace Jet/Rainbow with Viridis, Cividis, Magma, or Grayscale.".into(),
+                    "Replace Jet/Rainbow/HSV with Viridis, Cividis, Magma, or Grayscale.".into(),
                 );
             }
             if let Some(hex) = &ch.color_hex {
                 if let Some(rgb) = parse_hex_rgb(hex) {
                     parsed_colors.push((ch.channel_name.as_str(), rgb));
                 }
+            } else if let Some(rgb) = infer_chromatic_lut_rgb(&ch.lut_name) {
+                parsed_colors.push((ch.channel_name.as_str(), rgb));
             }
         }
-        // Pairwise check on multi-channel merge colors (Red+Green detection + Viénot/Brettel CVD deltaE2000 < 15).
+        // Pairwise check on multi-channel merge colors (Red+Green detection + calibrated Viénot/Brettel
+        // CVD CIEDE2000 thresholds: < 11.0 prot/deut and < 7.0 trit so all 28 Okabe-Ito pairs pass
+        // while true CVD collisions such as Red+Green, Yellow+Green, and PaleYellow+White are caught).
         // Exempt true-color brightfield histology RGB channels (H&E, H-DAB) from fluorescence merge CVD alerts.
         if !panel_is_brightfield {
             for i in 0..parsed_colors.len() {
@@ -1467,9 +1918,9 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                         || !de_prot.is_finite()
                         || !de_deut.is_finite()
                         || !de_trit.is_finite()
-                        || de_prot < 15.0
-                        || de_deut < 15.0
-                        || de_trit < 15.0
+                        || de_prot < 11.0
+                        || de_deut < 11.0
+                        || de_trit < 7.0
                     {
                         push_finding(
                             &mut findings,
@@ -1480,7 +1931,7 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                                 "Panel '{}' channels '{}' & '{}' fail CVD separability (red_green={}, dE2000_prot={:.1}, dE2000_deut={:.1}, dE2000_trit={:.1}).",
                                 p.panel_id, name_a, name_b, red_green, de_prot, de_deut, de_trit
                             ),
-                            "Remap channels to Cyan (#00FFFF) + Magenta (#FF00FF) or Magenta + Green, and include grayscale split panels.".into(),
+                            "Remap channels to Cyan (#00FFFF) + Magenta (#FF00FF), Okabe-Ito, or Magenta + Green, and include grayscale split panels.".into(),
                         );
                     }
                 }
@@ -1503,24 +1954,42 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
         }
         for ch in &p.channels {
             if let (Some(bg_med), Some(bg_mad)) = (ch.bg_median, ch.bg_mad) {
-                if !ch.display_min.is_finite()
+                let floor_margin = (3.0 * bg_mad).max(if bg_mad < 1.0 { 1.5 } else { 0.0 });
+                let low_washout = !ch.display_min.is_finite()
                     || !bg_med.is_finite()
                     || !bg_mad.is_finite()
-                    || ch.display_min > bg_med + 3.0 * bg_mad
-                {
-                    push_finding(
-                        &mut findings,
-                        AuditRuleId::Int008BackgroundBias,
-                        AuditSeverity::Warning,
-                        vec![p.panel_id.clone()],
+                    || ch.display_min > bg_med + floor_margin;
+                let inv_high_washout = ch.invert
+                    && bg_med.is_finite()
+                    && bg_mad.is_finite()
+                    && ch.display_min.is_finite()
+                    && bg_med > ch.display_min
+                    && (!ch.display_max.is_finite() || ch.display_max < bg_med - floor_margin);
+                if low_washout || inv_high_washout {
+                    let msg = if inv_high_washout && !low_washout {
+                        format!(
+                            "Panel '{}' inverted channel '{}' display_max ({:.1}) falls below bg_median - 3*MAD ({:.1}), risking forensic membrane washout.",
+                            p.panel_id,
+                            ch.channel_name,
+                            ch.display_max,
+                            bg_med - 3.0 * bg_mad
+                        )
+                    } else {
                         format!(
                             "Panel '{}' channel '{}' display_min ({:.1}) exceeds bg_median + 3*MAD ({:.1}), risking forensic background washout.",
                             p.panel_id,
                             ch.channel_name,
                             ch.display_min,
                             bg_med + 3.0 * bg_mad
-                        ),
-                        "Lower display_min below the natural membrane/camera noise floor (<= bg_median - 1*MAD).".into(),
+                        )
+                    };
+                    push_finding(
+                        &mut findings,
+                        AuditRuleId::Int008BackgroundBias,
+                        AuditSeverity::Warning,
+                        vec![p.panel_id.clone()],
+                        msg,
+                        "Preserve natural membrane/camera noise floor inside [display_min, display_max] (avoid clipping background median ± 3*MAD).".into(),
                     );
                 }
             }
@@ -1571,7 +2040,7 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                         || det_fabs(ch.display_max - rc.display_max) > 1e-6
                         || det_fabs(ch.gamma - rc.gamma) > 1e-6
                         || ch.invert != rc.invert
-                        || ch.lut_name != rc.lut_name
+                        || !ch.lut_name.trim().eq_ignore_ascii_case(rc.lut_name.trim())
                         || color_diff
                     {
                         contrast_mismatch = true;
@@ -1633,7 +2102,9 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
         }
     }
 
-    // INT-009: Pre-Proofig local accidental duplication screening (crop overlap + 8-orientation pHash & NCC > 0.92)
+    // INT-009: Pre-Proofig local accidental duplication screening (crop overlap + 8-orientation pHash & NCC > 0.92 + large-panel partial crop)
+    let mut flagged_dup_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut skip_dup_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
     for i in 0..input.panels.len() {
         for j in (i + 1)..input.panels.len() {
             let pa = &input.panels[i];
@@ -1642,6 +2113,7 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
             if pa.inset_parent_id.as_deref() == Some(pb.panel_id.as_str())
                 || pb.inset_parent_id.as_deref() == Some(pa.panel_id.as_str())
             {
+                skip_dup_pairs.insert((i, j));
                 continue;
             }
 
@@ -1649,6 +2121,17 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
             let ch_a: BTreeSet<usize> = pa.channels.iter().map(|c| c.channel_index).collect();
             let ch_b: BTreeSet<usize> = pb.channels.iter().map(|c| c.channel_index).collect();
             let disjoint_channels = !ch_a.is_empty() && !ch_b.is_empty() && ch_a.is_disjoint(&ch_b);
+            let same_source_asset = matches!(
+                (&pa.source_asset_id, &pb.source_asset_id),
+                (Some(sa), Some(sb)) if sa == sb
+            );
+
+            // Co-localized distinct fluorescence channels from the same source FOV are legitimate
+            // multi-channel splits (e.g., DAPI + H2B-GFP) and must not be flagged as duplicates.
+            if same_source_asset && disjoint_channels {
+                skip_dup_pairs.insert((i, j));
+                continue;
+            }
 
             if !disjoint_channels {
                 if let (Some(sa), Some(sb), Some(ca), Some(cb)) = (
@@ -1661,6 +2144,7 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                         let ov = crop_overlap_fraction(ca, cb);
                         if ov > 0.25 {
                             flagged = true;
+                            flagged_dup_pairs.insert((i, j));
                             dup_matches.push(DuplicationMatch {
                                 panel_a: pa.panel_id.clone(),
                                 panel_b: pb.panel_id.clone(),
@@ -1713,6 +2197,7 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                             m.detrended_ncc <= -0.80 && m.high_pass_ncc <= -0.50
                         };
                         if det_fabs(m.ncc) > 0.92 && m.dhash_hamming <= 16 && sign_consistent {
+                            flagged_dup_pairs.insert((i, j));
                             dup_matches.push(DuplicationMatch {
                                 panel_a: pa.panel_id.clone(),
                                 panel_b: pb.panel_id.clone(),
@@ -1738,6 +2223,99 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
         }
     }
 
+    // Large-panel partial-crop screening via manuscript_scanner for panels >= 128x128
+    // that were not already matched by full-frame alignment or excluded as insets/split channels.
+    let mut large_panel_inputs: Vec<(usize, ManuscriptPanelInput)> = Vec::new();
+    for (idx, p) in input.panels.iter().enumerate() {
+        if let (Some(w), Some(h)) = (p.patch_width, p.patch_height) {
+            if w >= 128 && h >= 128 {
+                let pix: Option<Vec<f64>> = p.patch_pixels.clone().or_else(|| {
+                    p.patch_u16_pixels
+                        .as_ref()
+                        .map(|v| v.iter().map(|&x| x as f64).collect())
+                });
+                if let Some(px) = pix {
+                    if w.checked_mul(h) == Some(px.len()) {
+                        large_panel_inputs.push((
+                            idx,
+                            ManuscriptPanelInput::new(p.panel_id.clone(), w, h, px)
+                                .with_splice_check(false),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if large_panel_inputs.len() >= 2 {
+        let mut known_links = Vec::new();
+        let mut has_unchecked_pair = false;
+        for a in 0..large_panel_inputs.len() {
+            for b in (a + 1)..large_panel_inputs.len() {
+                let ia = large_panel_inputs[a].0;
+                let ib = large_panel_inputs[b].0;
+                let key = if ia <= ib { (ia, ib) } else { (ib, ia) };
+                if skip_dup_pairs.contains(&key) || flagged_dup_pairs.contains(&key) {
+                    known_links.push((
+                        large_panel_inputs[a].1.panel_id.clone(),
+                        large_panel_inputs[b].1.panel_id.clone(),
+                    ));
+                } else {
+                    has_unchecked_pair = true;
+                }
+            }
+        }
+        if has_unchecked_pair {
+            let scan_inputs: Vec<ManuscriptPanelInput> =
+                large_panel_inputs.into_iter().map(|(_, p)| p).collect();
+            let scan_params = ManuscriptScanParams {
+                detect_intra_panel: false,
+                detect_splice_seams: false,
+                known_inset_links: known_links,
+                ..ManuscriptScanParams::default()
+            };
+            if let Ok(scan_rep) = scan_manuscript_panels(&scan_inputs, &scan_params) {
+                let mut seen_pair_ids: BTreeSet<(String, String)> = BTreeSet::new();
+                for m in scan_rep.matches {
+                    if m.source_panel_id == m.target_panel_id {
+                        continue;
+                    }
+                    let pair_key = if m.source_panel_id <= m.target_panel_id {
+                        (m.source_panel_id.clone(), m.target_panel_id.clone())
+                    } else {
+                        (m.target_panel_id.clone(), m.source_panel_id.clone())
+                    };
+                    if !seen_pair_ids.insert(pair_key) {
+                        continue;
+                    }
+                    dup_matches.push(DuplicationMatch {
+                        panel_a: m.source_panel_id.clone(),
+                        panel_b: m.target_panel_id.clone(),
+                        transform: m.transform.as_str().into(),
+                        ncc: m.ncc,
+                        phash_hamming: m.phash_hamming,
+                    });
+                    push_finding(
+                        &mut findings,
+                        AuditRuleId::Int009AccidentalDuplication,
+                        AuditSeverity::Error,
+                        vec![m.source_panel_id.clone(), m.target_panel_id.clone()],
+                        format!(
+                            "Potential accidental partial-crop duplication between '{}' and '{}': NCC = {:.4}, detrended = {:.4}, hp = {:.4} (transform={}, pHash_hamming={}).",
+                            m.source_panel_id,
+                            m.target_panel_id,
+                            m.ncc,
+                            m.detrended_ncc,
+                            m.high_pass_ncc,
+                            m.transform.as_str(),
+                            m.phash_hamming
+                        ),
+                        "Inspect both panels side-by-side and verify independent raw source images prior to journal screening.".into(),
+                    );
+                }
+            }
+        }
+    }
+
     // INT-011: Journal technical preflight
     if let Some(spec) = &input.technical_spec {
         if !spec.width_mm.is_finite()
@@ -1746,6 +2324,8 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
             || !spec.min_font_size_pt.is_finite()
             || spec.width_mm <= 0.0
             || spec.height_mm <= 0.0
+            || spec.effective_dpi <= 0.0
+            || spec.min_font_size_pt <= 0.0
         {
             push_finding(
                 &mut findings,
@@ -1890,14 +2470,16 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                         "Switch panel labels to bold uppercase.".into(),
                     );
                 }
-                if input.journal_profile == JournalProfile::CellPress && !spec.editable_vector_text
-                {
+                if !spec.editable_vector_text {
                     push_finding(
                         &mut findings,
                         AuditRuleId::Int011JournalTechnicalPreflight,
                         AuditSeverity::Error,
                         vec!["figure".into()],
-                        "Cell Press requires editable vector text (do not outline fonts).".into(),
+                        format!(
+                            "{:?} requires editable vector text (do not outline fonts).",
+                            input.journal_profile
+                        ),
                         "Enable embedded editable TrueType/OpenType fonts in PDF/SVG export."
                             .into(),
                     );
@@ -1967,20 +2549,17 @@ pub fn run_integrity_audit(input: &IntegrityAuditInput) -> IntegrityAuditReport 
                             .into(),
                     );
                 }
-                if spec
-                    .tiff_compression
-                    .as_deref()
-                    .map(|s| s.to_ascii_lowercase())
-                    != Some("lzw".into())
-                {
-                    push_finding(
-                        &mut findings,
-                        AuditRuleId::Int011JournalTechnicalPreflight,
-                        AuditSeverity::Error,
-                        vec!["figure".into()],
-                        "PLOS PACE requires LZW lossless TIFF compression.".into(),
-                        "Set TIFF compression to LZW (Predictor=2).".into(),
-                    );
+                if let Some(comp) = spec.tiff_compression.as_deref() {
+                    if !comp.trim().eq_ignore_ascii_case("lzw") {
+                        push_finding(
+                            &mut findings,
+                            AuditRuleId::Int011JournalTechnicalPreflight,
+                            AuditSeverity::Error,
+                            vec!["figure".into()],
+                            "PLOS PACE requires LZW lossless TIFF compression.".into(),
+                            "Set TIFF compression to LZW (Predictor=2).".into(),
+                        );
+                    }
                 }
                 let plos_font_ok = font_l.contains("arial")
                     || font_l.contains("times")

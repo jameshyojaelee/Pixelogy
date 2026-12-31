@@ -153,6 +153,7 @@ def _record(
     metrics: dict[str, Any],
     *,
     skipped: bool = False,
+    skip_status: str | None = None,
     data_origin: str = "real_public_unmodified",
     tolerance: str = "oracle_parity",
     latency_ms: float | None = None,
@@ -160,6 +161,11 @@ def _record(
     note: str = "",
 ) -> dict[str, Any]:
     """Create a normalized Pillar 2 check dictionary compatible with common.make_check."""
+    eff_status = (
+        (skip_status or "SKIPPED_NOT_CACHED")
+        if skipped
+        else ("PASS" if bool(passed) else "FAIL")
+    )
     item = make_check(
         check_id=check_id,
         domain="pillar2_oracles",
@@ -171,17 +177,171 @@ def _record(
         latency_ms=latency_ms,
         dataset=dataset or metrics.get("file"),
         note=note or f"oracle={oracle_lib}",
+        skipped=skipped,
+        status=eff_status,
     )
     item.update(
         {
             "id": check_id,
             "category": category,
             "oracle_lib": oracle_lib,
-            "skipped": skipped,
+            "skipped": bool(skipped),
+            "status": eff_status,
             "data_origin": data_origin,
         }
     )
     return item
+
+
+def _calibration_parity_ok(
+    ref_um: float | None,
+    pix_um: Any,
+    tol: float = 0.01,
+) -> tuple[bool, float | None]:
+    """Strict non-null calibration parity: if reference has calibration, Pixelogy MUST match it (no None bypass)."""
+    if ref_um is None or not math.isfinite(float(ref_um)) or float(ref_um) <= 0.0:
+        return True, None
+    if not isinstance(pix_um, (int, float)) or not math.isfinite(float(pix_um)) or float(pix_um) <= 0.0:
+        return False, None
+    err = _rel_err(float(pix_um), float(ref_um))
+    return (err < tol), err
+
+
+def _pixel_mean_parity_ok(
+    ref_mean: float,
+    pix_mean: Any,
+    tol: float = 1e-4,
+) -> tuple[bool, float | None]:
+    """Strict plane-0 pixel mean parity (rel_err <= tol, or abs_err <= tol near zero)."""
+    if not isinstance(pix_mean, (int, float)) or not math.isfinite(float(pix_mean)):
+        return False, None
+    if abs(ref_mean) < 1e-9:
+        err = abs(float(pix_mean) - float(ref_mean))
+        return (err <= tol), err
+    err = _rel_err(float(pix_mean), float(ref_mean))
+    return (err <= tol), err
+
+
+def _extract_czi_plane0(arr: np.ndarray, axes: str) -> np.ndarray:
+    """Slice CZI array explicitly by axes down to 2D (Y, X) or RGB (Y, X, C>1), never collapsing Y."""
+    idx: list[Any] = []
+    for ax_ch, dim in zip(axes, arr.shape):
+        if ax_ch in ("Y", "X"):
+            idx.append(slice(None))
+        elif ax_ch == "0" and dim in (3, 4):
+            idx.append(slice(None))
+        else:
+            idx.append(0)
+    return np.asarray(arr[tuple(idx)])
+
+
+def _resolve_ome_zarr_level0(zpath: Path) -> dict[str, Any] | None:
+    """Read OME-Zarr v0.4 (zarr v2) or v0.5 (zarr v3) level-0 array, including HCS plate->well->image stores."""
+    try:
+        root_grp = zarr.open_group(str(zpath), mode="r")
+    except Exception:
+        return None
+
+    def _get_ome_attrs(attrs_obj: Any) -> dict[str, Any]:
+        d = dict(attrs_obj)
+        if isinstance(d.get("ome"), dict):
+            merged = dict(d)
+            merged.update(d["ome"])
+            return merged
+        return d
+
+    grp = root_grp
+    subpath_parts: list[str] = []
+
+    # Navigate HCS plate -> well -> image if present
+    top_a = _get_ome_attrs(grp.attrs)
+    if isinstance(top_a.get("plate"), dict):
+        wells = top_a["plate"].get("wells") or []
+        if wells and isinstance(wells[0], dict) and wells[0].get("path"):
+            wpath = str(wells[0]["path"])
+            grp = grp[wpath]
+            subpath_parts.append(wpath)
+            wa = _get_ome_attrs(grp.attrs)
+            if isinstance(wa.get("well"), dict):
+                imgs = wa["well"].get("images") or []
+                if imgs and isinstance(imgs[0], dict) and imgs[0].get("path") is not None:
+                    ipath = str(imgs[0]["path"])
+                    grp = grp[ipath]
+                    subpath_parts.append(ipath)
+
+    img_a = _get_ome_attrs(grp.attrs)
+    ms_list = img_a.get("multiscales") or []
+    arr_node = None
+    axes_names: list[str] = []
+    scale_um_x: float | None = None
+    level_path = "0"
+
+    if isinstance(ms_list, list) and ms_list and isinstance(ms_list[0], dict):
+        ms0 = ms_list[0]
+        raw_axes = ms0.get("axes") or []
+        for ax in raw_axes:
+            if isinstance(ax, dict):
+                axes_names.append(str(ax.get("name", "")).lower())
+            elif isinstance(ax, str):
+                axes_names.append(ax.lower())
+        datasets = ms0.get("datasets") or []
+        if datasets and isinstance(datasets[0], dict):
+            level_path = str(datasets[0].get("path", "0"))
+            for tf in datasets[0].get("coordinateTransformations") or []:
+                if isinstance(tf, dict) and tf.get("type") == "scale":
+                    scales = tf.get("scale") or []
+                    if "x" in axes_names and axes_names.index("x") < len(scales):
+                        x_idx = axes_names.index("x")
+                        val = float(scales[x_idx])
+                        unit = ""
+                        if isinstance(raw_axes[x_idx], dict):
+                            unit = str(raw_axes[x_idx].get("unit", "micrometer")).lower()
+                        if unit in ("nanometer", "nm"):
+                            val *= 1e-3
+                        elif unit in ("millimeter", "mm"):
+                            val *= 1e3
+                        if val > 0:
+                            scale_um_x = val
+                    elif scales:
+                        val = float(scales[-1])
+                        if val > 0:
+                            scale_um_x = val
+        if level_path in grp:
+            arr_node = grp[level_path]
+            subpath_parts.append(level_path)
+
+    if arr_node is None:
+        # Fallback: locate first zarr Array node
+        if "0" in grp and hasattr(grp["0"], "shape"):
+            arr_node = grp["0"]
+            subpath_parts.append("0")
+        else:
+            return None
+
+    shape = [int(x) for x in arr_node.shape]
+    if len(shape) < 2:
+        return None
+    # Extract plane 0 via leading 0 indices down to (Y, X)
+    sl = (0,) * (len(shape) - 2) + (slice(None), slice(None))
+    plane0 = np.asarray(arr_node[sl], dtype=np.float64)
+    # Determine X, Y, Z, C, T from axes_names if present, else trailing Y, X
+    dim_map = {ax: shape[i] for i, ax in enumerate(axes_names) if i < len(shape)}
+    sx = dim_map.get("x", shape[-1])
+    sy = dim_map.get("y", shape[-2])
+    sz = dim_map.get("z", 1)
+    sc = dim_map.get("c", 1)
+    st = dim_map.get("t", 1)
+    return {
+        "array_path": "/".join(subpath_parts) if subpath_parts else level_path,
+        "shape": shape,
+        "dtype": str(arr_node.dtype),
+        "axes": axes_names,
+        "xyztc": [sx, sy, sz, sc, st],
+        "um_per_px": scale_um_x,
+        "plane0_mean": float(np.mean(plane0)),
+        "plane0_min": float(np.min(plane0)),
+        "plane0_max": float(np.max(plane0)),
+    }
 
 
 _SKIP_CACHE_DIRS = {"uv", "uv-python", "npm", "pip", "_zips", "v2_derived", "v2_manuscript_stress"}
@@ -250,7 +410,11 @@ def _run_node_wasm(script_body: str, stdin_payload: dict[str, Any] | None = None
     """Execute a small ESM Node snippet with Pixelogy WASM loaded."""
     node = shutil.which("node")
     if not node or not WASM_JS.exists() or not WASM_BIN.exists():
-        return {"ok": False, "error": "node or pixelogy_wasm artifacts unavailable"}
+        return {
+            "ok": False,
+            "wasm_unbuilt": True,
+            "error": "node or pixelogy_wasm artifacts unavailable (packages/pixelogy-data/wasm not built)",
+        }
     header = (
         "import fs from 'fs';\n"
         f"import init, * as wasm from {json.dumps(str(WASM_JS))};\n"
@@ -265,11 +429,11 @@ def _run_node_wasm(script_body: str, stdin_payload: dict[str, Any] | None = None
         timeout=timeout_s,
     )
     if proc.returncode != 0:
-        return {"ok": False, "error": (proc.stderr or proc.stdout).strip()[:400]}
+        return {"ok": False, "wasm_unbuilt": False, "error": (proc.stderr or proc.stdout).strip()[:400]}
     try:
-        return {"ok": True, "data": json.loads(proc.stdout)}
+        return {"ok": True, "wasm_unbuilt": False, "data": json.loads(proc.stdout)}
     except Exception as exc:
-        return {"ok": False, "error": f"JSON parse error: {exc}; stdout={proc.stdout[:200]}"}
+        return {"ok": False, "wasm_unbuilt": False, "error": f"JSON parse error: {exc}; stdout={proc.stdout[:200]}"}
 
 
 def _rel_err(a: float, b: float) -> float:
@@ -439,11 +603,7 @@ def _run_codec_tifffile_oracles(cli: Path, cache: Path, work_dir: Path) -> list[
     q = run_cli(cli, ["quantify", str(ome_p), "--mode", "segment", "--json"], timeout_s=60)
     qj = q["json"] or {}
     sj = qj.get("summary", {})
-    cal_ok = True
-    cal_rel = None
-    if ometa.get("um_per_px") and qj.get("um_per_px"):
-        cal_rel = _rel_err(float(qj["um_per_px"]), float(ometa["um_per_px"]))
-        cal_ok = cal_rel < 1e-3
+    cal_ok, cal_rel = _calibration_parity_ok(ometa.get("um_per_px"), qj.get("um_per_px"), tol=1e-3)
     ok = (
         sn["exit"] == 0
         and q["exit"] == 0
@@ -530,7 +690,7 @@ def _run_codec_tifffile_oracles(cli: Path, cache: Path, work_dir: Path) -> list[
         pyr = sj.get("pyramid_levels", [])
         lvl0_w = pyr[0].get("width") if pyr else sj.get("size_x")
         lvl0_h = pyr[0].get("height") if pyr else sj.get("size_y")
-        mpp_rel = _rel_err(float(qj["um_per_px"]), float(smeta["um_per_px"])) if (qj.get("um_per_px") and smeta.get("um_per_px")) else None
+        mpp_ok, mpp_rel = _calibration_parity_ok(smeta.get("um_per_px"), qj.get("um_per_px"), tol=1e-3)
         ok = (
             sn["exit"] == 0
             and (sn["json"] or {}).get("format") == "aperio_svs"
@@ -538,7 +698,7 @@ def _run_codec_tifffile_oracles(cli: Path, cache: Path, work_dir: Path) -> list[
             and not q["nan_or_inf"]
             and lvl0_w == sx
             and lvl0_h == sy
-            and (mpp_rel is None or mpp_rel < 1e-3)
+            and mpp_ok
         )
         checks.append(
             _record(
@@ -631,7 +791,7 @@ def _run_codec_openslide_oracles(cli: Path, cache: Path, work_dir: Path) -> list
             pyr = sj.get("pyramid_levels", [])
             pix_lvl0 = [pyr[0].get("width"), pyr[0].get("height")] if pyr else [sj.get("size_x"), sj.get("size_y")]
             pix_mpp = qj.get("um_per_px")
-            mpp_rel = _rel_err(float(pix_mpp), os_mpp) if (os_mpp and isinstance(pix_mpp, (int, float))) else None
+            mpp_ok, mpp_rel = _calibration_parity_ok(os_mpp, pix_mpp, tol=0.001)
             dims_match = (pix_lvl0 == os_dims) or (
                 [sj.get("size_x"), sj.get("size_y")] in os_levels
             )
@@ -641,7 +801,7 @@ def _run_codec_openslide_oracles(cli: Path, cache: Path, work_dir: Path) -> list
                 and q["exit"] == 0
                 and not q["nan_or_inf"]
                 and dims_match
-                and (mpp_rel is None or mpp_rel < 0.001)
+                and mpp_ok
             )
             checks.append(
                 _record(
@@ -748,9 +908,7 @@ def _run_codec_vendor_oracles(cli: Path, cache: Path) -> list[dict[str, Any]]:
                             if val is not None and val.text:
                                 ref_um_x = float(val.text) * 1e6  # meters -> um
                                 break
-                plane = arr
-                while plane.ndim > 2 and not (plane.ndim == 3 and plane.shape[-1] in (3, 4)):
-                    plane = plane[0]
+                plane = _extract_czi_plane0(arr, axes)
                 ref_mean = float(np.mean(plane, dtype=np.float64))
             except Exception as exc:
                 checks.append(
@@ -768,8 +926,9 @@ def _run_codec_vendor_oracles(cli: Path, cache: Path) -> list[dict[str, Any]]:
             q = run_cli(cli, ["quantify", str(cp), "--mode", "segment", "--json"], timeout_s=90)
             qj = q["json"] or {}
             sj = qj.get("summary", {})
-            cal_rel = _rel_err(float(qj["um_per_px"]), ref_um_x) if (ref_um_x and qj.get("um_per_px")) else None
+            cal_ok, cal_rel = _calibration_parity_ok(ref_um_x, qj.get("um_per_px"), tol=0.01)
             pix_mean = (qj.get("plane0_histogram") or {}).get("mean")
+            mean_ok, mean_rel = _pixel_mean_parity_ok(ref_mean, pix_mean, tol=1e-4)
             ok = (
                 sn["exit"] == 0
                 and (sn["json"] or {}).get("format") == "zeiss_czi"
@@ -777,7 +936,8 @@ def _run_codec_vendor_oracles(cli: Path, cache: Path) -> list[dict[str, Any]]:
                 and not q["nan_or_inf"]
                 and sj.get("size_x") == sx
                 and sj.get("size_y") == sy
-                and (cal_rel is None or cal_rel < 0.01)
+                and cal_ok
+                and mean_ok
             )
             checks.append(
                 _record(
@@ -793,9 +953,13 @@ def _run_codec_vendor_oracles(cli: Path, cache: Path) -> list[dict[str, Any]]:
                         "czi_um_x": round(ref_um_x, 6) if ref_um_x else None,
                         "pixelogy_um_x": qj.get("um_per_px"),
                         "cal_rel_err": round(cal_rel, 6) if cal_rel is not None else None,
+                        "cal_parity_ok": cal_ok,
                         "czi_plane0_mean": round(ref_mean, 4),
                         "pixelogy_plane0_mean": round(float(pix_mean), 4) if isinstance(pix_mean, (int, float)) else None,
+                        "mean_rel_err": round(mean_rel, 8) if mean_rel is not None else None,
+                        "mean_parity_ok": mean_ok,
                     },
+                    tolerance="exact XY dims, plane0 pixel mean rel_err <= 1e-4, non-null calibration rel_err < 1%",
                 )
             )
 
@@ -824,9 +988,18 @@ def _run_codec_vendor_oracles(cli: Path, cache: Path) -> list[dict[str, Any]]:
                 sx = int(sizes.get("X", arr.shape[-1]))
                 sy = int(sizes.get("Y", arr.shape[-2]))
                 sc = int(sizes.get("C", 1))
-                plane = arr
-                while plane.ndim > 2:
-                    plane = plane[0]
+                # Slice explicitly by axis names so trailing S/RGB or size-1 axes never collapse Y
+                nd2_axes = list(sizes.keys())
+                if len(nd2_axes) == arr.ndim:
+                    idx_nd2: list[Any] = [
+                        slice(None) if ax in ("Y", "X") or (ax == "S" and sizes[ax] in (3, 4)) else 0
+                        for ax in nd2_axes
+                    ]
+                    plane = np.asarray(arr[tuple(idx_nd2)])
+                else:
+                    plane = arr
+                    while plane.ndim > 2:
+                        plane = plane[0]
                 ref_mean = float(np.mean(plane, dtype=np.float64))
             except Exception as exc:
                 checks.append(
@@ -844,8 +1017,9 @@ def _run_codec_vendor_oracles(cli: Path, cache: Path) -> list[dict[str, Any]]:
             q = run_cli(cli, ["quantify", str(npth), "--mode", "segment", "--json"], timeout_s=90)
             qj = q["json"] or {}
             sj = qj.get("summary", {})
-            cal_rel = _rel_err(float(qj["um_per_px"]), ref_um_x) if (ref_um_x and qj.get("um_per_px")) else None
+            cal_ok, cal_rel = _calibration_parity_ok(ref_um_x, qj.get("um_per_px"), tol=0.01)
             pix_mean = (qj.get("plane0_histogram") or {}).get("mean")
+            mean_ok, mean_rel = _pixel_mean_parity_ok(ref_mean, pix_mean, tol=1e-4)
             ok = (
                 sn["exit"] == 0
                 and (sn["json"] or {}).get("format") == "nikon_nd2"
@@ -853,7 +1027,8 @@ def _run_codec_vendor_oracles(cli: Path, cache: Path) -> list[dict[str, Any]]:
                 and not q["nan_or_inf"]
                 and sj.get("size_x") == sx
                 and sj.get("size_y") == sy
-                and (cal_rel is None or cal_rel < 0.01)
+                and cal_ok
+                and mean_ok
             )
             checks.append(
                 _record(
@@ -868,9 +1043,13 @@ def _run_codec_vendor_oracles(cli: Path, cache: Path) -> list[dict[str, Any]]:
                         "nd2_um_x": round(ref_um_x, 6) if ref_um_x else None,
                         "pixelogy_um_x": qj.get("um_per_px"),
                         "cal_rel_err": round(cal_rel, 6) if cal_rel is not None else None,
+                        "cal_parity_ok": cal_ok,
                         "nd2_plane0_mean": round(ref_mean, 4),
                         "pixelogy_plane0_mean": round(float(pix_mean), 4) if isinstance(pix_mean, (int, float)) else None,
+                        "mean_rel_err": round(mean_rel, 8) if mean_rel is not None else None,
+                        "mean_parity_ok": mean_ok,
                     },
+                    tolerance="exact XY dims, plane0 pixel mean rel_err <= 1e-4, non-null calibration rel_err < 1%",
                 )
             )
 
@@ -915,8 +1094,9 @@ def _run_codec_vendor_oracles(cli: Path, cache: Path) -> list[dict[str, Any]]:
             q = run_cli(cli, ["quantify", str(lp), "--mode", "segment", "--json"], timeout_s=90)
             qj = q["json"] or {}
             sj = qj.get("summary", {})
-            cal_rel = _rel_err(float(qj["um_per_px"]), ref_um_x) if (ref_um_x and qj.get("um_per_px")) else None
+            cal_ok, cal_rel = _calibration_parity_ok(ref_um_x, qj.get("um_per_px"), tol=0.01)
             pix_mean = (qj.get("plane0_histogram") or {}).get("mean")
+            mean_ok, mean_rel = _pixel_mean_parity_ok(ref_mean, pix_mean, tol=1e-4)
             ok = (
                 sn["exit"] == 0
                 and (sn["json"] or {}).get("format") == "leica_lif"
@@ -924,7 +1104,8 @@ def _run_codec_vendor_oracles(cli: Path, cache: Path) -> list[dict[str, Any]]:
                 and not q["nan_or_inf"]
                 and sj.get("size_x") == sx
                 and sj.get("size_y") == sy
-                and (cal_rel is None or cal_rel < 0.01)
+                and cal_ok
+                and mean_ok
             )
             checks.append(
                 _record(
@@ -939,9 +1120,13 @@ def _run_codec_vendor_oracles(cli: Path, cache: Path) -> list[dict[str, Any]]:
                         "readlif_um_x": round(ref_um_x, 6) if ref_um_x else None,
                         "pixelogy_um_x": qj.get("um_per_px"),
                         "cal_rel_err": round(cal_rel, 6) if cal_rel is not None else None,
+                        "cal_parity_ok": cal_ok,
                         "readlif_plane0_mean": round(ref_mean, 4),
                         "pixelogy_plane0_mean": round(float(pix_mean), 4) if isinstance(pix_mean, (int, float)) else None,
+                        "mean_rel_err": round(mean_rel, 8) if mean_rel is not None else None,
+                        "mean_parity_ok": mean_ok,
                     },
+                    tolerance="exact XY dims, plane0 pixel mean rel_err <= 1e-4, non-null calibration rel_err < 1%",
                 )
             )
 
@@ -968,7 +1153,7 @@ def _run_codec_medical_oracles(cli: Path, cache: Path, work_dir: Path) -> list[d
         q = run_cli(cli, ["quantify", str(dp), "--mode", "segment", "--json"], timeout_s=60)
         qj = q["json"] or {}
         sj = qj.get("summary", {})
-        cal_rel = _rel_err(float(qj["um_per_px"]), ref_um) if (ref_um and qj.get("um_per_px")) else None
+        cal_ok, cal_rel = _calibration_parity_ok(ref_um, qj.get("um_per_px"), tol=1e-3)
         ok = (
             sn["exit"] == 0
             and (sn["json"] or {}).get("format") == "dicom"
@@ -976,7 +1161,7 @@ def _run_codec_medical_oracles(cli: Path, cache: Path, work_dir: Path) -> list[d
             and not q["nan_or_inf"]
             and sj.get("size_x") == cols
             and sj.get("size_y") == rows
-            and (cal_rel is None or cal_rel < 1e-3)
+            and cal_ok
         )
         checks.append(
             _record(
@@ -1025,7 +1210,7 @@ def _run_codec_medical_oracles(cli: Path, cache: Path, work_dir: Path) -> list[d
         q = run_cli(cli, ["quantify", str(npth), "--mode", "segment", "--json"], timeout_s=60)
         qj = q["json"] or {}
         sj = qj.get("summary", {})
-        cal_rel = _rel_err(float(qj["um_per_px"]), ref_um) if (ref_um and qj.get("um_per_px")) else None
+        cal_ok, cal_rel = _calibration_parity_ok(ref_um, qj.get("um_per_px"), tol=1e-3)
         dims_ok = (
             sj.get("size_x") == shape[0]
             and sj.get("size_y") == shape[1]
@@ -1037,7 +1222,7 @@ def _run_codec_medical_oracles(cli: Path, cache: Path, work_dir: Path) -> list[d
             and q["exit"] == 0
             and not q["nan_or_inf"]
             and dims_ok
-            and (cal_rel is None or cal_rel < 1e-3)
+            and cal_ok
         )
         checks.append(
             _record(
@@ -1199,27 +1384,61 @@ def _run_codec_zarr_oracles(cli: Path, cache: Path, work_dir: Path) -> list[dict
             )
         )
 
-    # 2. Real cached Zenodo OME-Zarr store if present
+    # 2. Real cached Zenodo OME-Zarr stores (HCS plate / multiscale v2 & v3 pixel-by-pixel parity)
     cached_zarrs = _find_zarr_stores(cache, limit=2)
     for idx, zpath in enumerate(cached_zarrs):
         sn = run_cli(cli, ["sniff", str(zpath), "--json"], timeout_s=30)
         q = run_cli(cli, ["quantify", str(zpath), "--mode", "segment", "--json"], timeout_s=120)
         qj = q["json"] or {}
         sj = qj.get("summary", {})
-        z_shape = None
-        try:
-            zg = zarr.open_group(str(zpath), mode="r")
-            if "0" in zg:
-                z_shape = list(zg["0"].shape)
-        except Exception:
-            pass
+        hist = qj.get("plane0_histogram") or {}
+        z_ref = _resolve_ome_zarr_level0(zpath)
+        if z_ref is None:
+            checks.append(
+                _record(
+                    f"oracle_codec_zarr_real_cached_{idx}",
+                    "codec_oracle",
+                    "zarr",
+                    False,
+                    {
+                        "store": zpath.name,
+                        "error": "Python zarr oracle failed to resolve level-0 array in store",
+                    },
+                    data_origin="real_public_unmodified",
+                )
+            )
+            continue
+
+        z_shape = z_ref["shape"]
+        ref_sx, ref_sy, ref_sz, ref_sc, ref_st = z_ref["xyztc"]
+        pix_dims = [sj.get("size_x"), sj.get("size_y"), sj.get("size_z"), sj.get("size_c"), sj.get("size_t")]
+        dims_match = (
+            sj.get("size_x") == ref_sx
+            and sj.get("size_y") == ref_sy
+            and sj.get("size_z") == ref_sz
+            and sj.get("size_c") == ref_sc
+        )
+        cal_ok, cal_rel = _calibration_parity_ok(z_ref["um_per_px"], qj.get("um_per_px"), tol=1e-3)
+        pix_mean = hist.get("mean")
+        mean_ok, mean_rel = _pixel_mean_parity_ok(z_ref["plane0_mean"], pix_mean, tol=1e-4)
+        pix_min = hist.get("min")
+        pix_max = hist.get("max")
+        minmax_ok = (
+            isinstance(pix_min, (int, float))
+            and isinstance(pix_max, (int, float))
+            and abs(float(pix_min) - z_ref["plane0_min"]) <= 1e-3
+            and abs(float(pix_max) - z_ref["plane0_max"]) <= 1e-3
+        )
         ok = (
             sn["exit"] == 0
             and (sn["json"] or {}).get("format") in ("ome_zarr_v04", "ome_zarr_v05")
             and q["exit"] == 0
             and not q["nan_or_inf"]
-            and int(sj.get("size_x", 0)) > 0
-            and int(sj.get("size_y", 0)) > 0
+            and z_shape is not None
+            and dims_match
+            and cal_ok
+            and mean_ok
+            and minmax_ok
         )
         checks.append(
             _record(
@@ -1229,11 +1448,21 @@ def _run_codec_zarr_oracles(cli: Path, cache: Path, work_dir: Path) -> list[dict
                 ok,
                 {
                     "store": zpath.name,
+                    "resolved_array_path": z_ref["array_path"],
                     "sniff_format": (sn["json"] or {}).get("format") if isinstance(sn["json"], dict) else None,
                     "zarr_level0_shape": z_shape,
-                    "pixelogy_dims": [sj.get("size_x"), sj.get("size_y"), sj.get("size_z"), sj.get("size_c"), sj.get("size_t")],
+                    "zarr_xyztc": z_ref["xyztc"],
+                    "pixelogy_dims": pix_dims,
+                    "zarr_um_per_px": z_ref["um_per_px"],
                     "pixelogy_um_per_px": qj.get("um_per_px"),
+                    "cal_rel_err": round(cal_rel, 8) if cal_rel is not None else None,
+                    "zarr_plane0_mean": round(z_ref["plane0_mean"], 4),
+                    "pixelogy_plane0_mean": round(float(pix_mean), 4) if isinstance(pix_mean, (int, float)) else None,
+                    "mean_rel_err": round(mean_rel, 8) if mean_rel is not None else None,
+                    "zarr_plane0_minmax": [z_ref["plane0_min"], z_ref["plane0_max"]],
+                    "pixelogy_plane0_minmax": [pix_min, pix_max],
                 },
+                tolerance="non-null Zarr v2/v3 level-0 array shape, exact X/Y/Z/C dims, plane0 mean rel_err <= 1e-4, exact min/max, non-null calibration parity",
                 data_origin="real_public_unmodified",
             )
         )
@@ -1323,14 +1552,18 @@ def _run_codec_roi_interop_oracles(cli: Path, work_dir: Path) -> list[dict[str, 
             )
         )
     else:
+        is_unbuilt = bool(wasm_res.get("wasm_unbuilt"))
         checks.append(
             _record(
                 "oracle_codec_roifile_fiji_subpixel_gt32767",
                 "codec_oracle",
                 "roifile",
                 False,
-                {"error": wasm_res["error"]},
+                {"error": wasm_res["error"], "wasm_unbuilt": is_unbuilt},
+                skipped=is_unbuilt,
+                skip_status="SKIPPED_WASM_UNBUILT" if is_unbuilt else None,
                 data_origin="generated_format_fixture",
+                note="Skipped: WASM artifacts not built" if is_unbuilt else "WASM ROI check failed",
             )
         )
 
@@ -1509,8 +1742,10 @@ def _run_oracle_histology(cli: Path, cache: Path, work_dir: Path) -> list[dict[s
         wp = np.asarray(m["white_point_rgb"], dtype=np.float64)
         # Ruifrok-Johnston canonical stain vectors (rows = stains, cols = RGB OD)
         if stain == "hdab":
+            h_vec = np.array([0.650, 0.704, 0.286], dtype=np.float64)
+            dab_vec = np.array([0.268, 0.570, 0.776], dtype=np.float64)
             rj = np.array(
-                [[0.650, 0.704, 0.286], [0.268, 0.570, 0.776], [0.711, 0.423, 0.561]],
+                [h_vec, dab_vec, np.cross(h_vec, dab_vec)],
                 dtype=np.float64,
             )
         else:
@@ -1524,7 +1759,9 @@ def _run_oracle_histology(cli: Path, cache: Path, work_dir: Path) -> list[dict[s
         # where `log(rgb) / log(1e-6) = -log10(rgb) / 6.0`. Multiplying inv(rj_unit) by 6.0
         # yields exact base-10 Optical Density Beer-Lambert stain concentrations.
         conv_matrix = np.linalg.inv(rj_unit) * 6.0
-        rgb_norm = np.clip(rgb / np.maximum(wp, 1.0), 1e-6, 1.0)
+        wp_safe = np.maximum(wp, 1.0)
+        od_floor = np.maximum(wp_safe * 0.004, 1e-6)
+        rgb_norm = np.clip(np.maximum(rgb, od_floor) / wp_safe, 1e-6, 1.0)
         stains_sk = separate_stains(rgb_norm, conv_matrix)
         od_rgb = -np.log10(rgb_norm)
         od_norm = np.linalg.norm(od_rgb, axis=-1)
@@ -1533,12 +1770,12 @@ def _run_oracle_histology(cli: Path, cache: Path, work_dir: Path) -> list[dict[s
         s2_sk = float(np.mean(np.maximum(stains_sk[..., 1][tissue_mask], 0.0))) if np.any(tissue_mask) else 0.0
         s1_pix = float(m.get("mean_stain1_od_tissue", 0.0))
         s2_pix = float(m.get("mean_stain2_od_tissue", 0.0))
-        # Compare matrix agreement + mean stain OD agreement
+        # Compare matrix agreement across all 3 rows + mean stain OD agreement
         pix_mat = np.asarray(m["stain_matrix"], dtype=np.float64)
         # Pixelogy may store stain_matrix as rows or cols; compare both orientations
         mat_err = min(
-            float(np.max(np.abs(pix_mat[:2] - rj_unit[:2]))),
-            float(np.max(np.abs(pix_mat.T[:2] - rj_unit[:2]))),
+            float(np.max(np.abs(pix_mat - rj_unit))),
+            float(np.max(np.abs(pix_mat.T - rj_unit))),
         )
         s1_rel = _rel_err(s1_pix, s1_sk)
         s2_rel = _rel_err(s2_pix, s2_sk)
@@ -1842,7 +2079,7 @@ def _run_oracle_edt_margin_and_microct(cli: Path, cache: Path, work_dir: Path) -
         )
     )
 
-    # Also cross-check on real NIfTI volume if cached
+    # Also cross-check on real NIfTI volume if cached using an INDEPENDENT skimage Otsu oracle (zero circularity!)
     anat_nii = _find_first(cache, ["anatomical.nii"])
     if anat_nii is not None:
         res_nii = run_cli(
@@ -1851,31 +2088,53 @@ def _run_oracle_edt_margin_and_microct(cli: Path, cache: Path, work_dir: Path) -
             timeout_s=90,
         )
         rnii = (res_nii["json"] or {}).get("result", {}) if isinstance(res_nii["json"], dict) else {}
-        thr_used = rnii.get("threshold_used_hu")
+        thr_pix = rnii.get("threshold_used_hu")
         vol_real = np.asarray(nib.load(str(anat_nii)).get_fdata(), dtype=np.float64)
-        bv_ref_real = float((vol_real >= float(thr_used)).mean() * 100.0) if thr_used is not None else -1.0
-        bv_err_real = abs(float(rnii.get("bv_tv_pct", -99.0)) - bv_ref_real)
+        # Independent scikit-image Otsu threshold (NEVER plug Pixelogy's own threshold back into the oracle!)
+        thr_sk = float(threshold_otsu(vol_real))
+        bone_sk = vol_real >= thr_sk
+        bv_ref_sk = float(bone_sk.mean() * 100.0)
+        vol_range = max(float(vol_real.max() - vol_real.min()), 1e-9)
+        thr_diff_frac = (
+            abs(float(thr_pix) - thr_sk) / vol_range
+            if isinstance(thr_pix, (int, float)) and math.isfinite(float(thr_pix))
+            else 1.0
+        )
+        pix_bv = float(rnii.get("bv_tv_pct", -99.0))
+        bv_err_sk = abs(pix_bv - bv_ref_sk)
+        # Independent SciPy 3D EDT mean maximal-sphere proxy on central subvolume
+        edt_bone_sk = ndimage.distance_transform_edt(bone_sk)
+        edt_marrow_sk = ndimage.distance_transform_edt(~bone_sk)
+        sk_has_both = bool(np.any(bone_sk) and np.any(~bone_sk) and float(edt_bone_sk.max()) > 0.0 and float(edt_marrow_sk.max()) > 0.0)
         ok_real = (
             res_nii["exit"] == 0
             and not res_nii["nan_or_inf"]
             and check_ruo_notice(res_nii["json"])
-            and bv_err_real < 0.1
+            and isinstance(thr_pix, (int, float))
+            and thr_diff_frac <= 0.05
+            and bv_err_sk <= 2.5
+            and sk_has_both
             and float(rnii.get("tb_th_um", 0.0)) > 0.0
+            and float(rnii.get("tb_sp_um", 0.0)) > 0.0
         )
         checks.append(
             _record(
                 "algo_edt_micro_ct_real_nifti",
                 "algorithm_oracle",
-                "scipy.ndimage.distance_transform_edt + nibabel",
+                "skimage.filters.threshold_otsu + scipy.ndimage.distance_transform_edt + nibabel",
                 ok_real,
                 {
                     "file": anat_nii.name,
-                    "threshold_used": thr_used,
-                    "scipy_bv_tv_pct": round(bv_ref_real, 4),
-                    "pixelogy_bv_tv_pct": round(float(rnii.get("bv_tv_pct", 0.0)), 4),
+                    "skimage_otsu_threshold": round(thr_sk, 4),
+                    "pixelogy_threshold_used": thr_pix,
+                    "threshold_diff_pct_of_range": round(thr_diff_frac * 100.0, 4),
+                    "skimage_otsu_bv_tv_pct": round(bv_ref_sk, 4),
+                    "pixelogy_bv_tv_pct": round(pix_bv, 4),
+                    "bv_tv_abs_err_pp": round(bv_err_sk, 4),
                     "tb_th_um": round(float(rnii.get("tb_th_um", 0.0)), 3),
                     "tb_sp_um": round(float(rnii.get("tb_sp_um", 0.0)), 3),
                 },
+                tolerance="Independent skimage Otsu threshold within 5% of range, |BV/TV - skimage| <= 2.5 pp, positive Tb.Th & Tb.Sp",
                 data_origin="real_public_unmodified",
             )
         )
@@ -2078,12 +2337,31 @@ def _run_oracle_vesselness(cli: Path, work_dir: Path) -> dict[str, Any]:
     )
     r_val = None
     rho_val = None
+    wasm_unbuilt = bool(wasm_v.get("wasm_unbuilt"))
     if wasm_v["ok"]:
         pix_map = np.asarray(wasm_v["data"]["vals"], dtype=np.float64).reshape(h, w)
         # Exclude 4px border where Gaussian boundary handling can differ slightly
         sl = (slice(4, h - 4), slice(4, w - 4))
         r_val = pearson_r(pix_map[sl].ravel().tolist(), sk_v[sl].ravel().tolist())
         rho_val = spearman_rho(pix_map[sl].ravel().tolist(), sk_v[sl].ravel().tolist())
+
+    if wasm_unbuilt:
+        return _record(
+            "algo_vesselness_skimage_frangi",
+            "algorithm_oracle",
+            "skimage.filters.frangi",
+            False,
+            {
+                "pixelogy_max_response": round(float(rv.get("max_response", 0.0)), 5),
+                "skimage_max_response": round(float(sk_v.max()), 5),
+                "wasm_unbuilt": True,
+                "reason": wasm_v.get("error"),
+            },
+            skipped=True,
+            skip_status="SKIPPED_WASM_UNBUILT",
+            data_origin="synthetic_analytical_oracle",
+            note="Skipped: WASM unbuilt (cannot extract full per-pixel vesselness map)",
+        )
 
     ok = (
         res["exit"] == 0
@@ -2491,6 +2769,7 @@ def _run_oracle_smlm_dbscan(cli: Path, work_dir: Path) -> dict[str, Any]:
     )
 
     ari = None
+    wasm_unbuilt = bool(wasm_db.get("wasm_unbuilt"))
     if wasm_db["ok"]:
         labels_pix = np.asarray(wasm_db["data"]["labels"], dtype=np.int32)
         # Pixelogy uses 0 for noise, sklearn uses -1 for noise; ARI is permutation-invariant over label IDs
@@ -2498,6 +2777,25 @@ def _run_oracle_smlm_dbscan(cli: Path, work_dir: Path) -> dict[str, Any]:
 
     sk_n_clusters = len(set(labels_sk) - {-1})
     sk_n_noise = int(np.sum(labels_sk == -1))
+    if wasm_unbuilt:
+        return _record(
+            "algo_dbscan_sklearn_smlm",
+            "algorithm_oracle",
+            "sklearn.cluster.DBSCAN",
+            False,
+            {
+                "sklearn_cluster_count": sk_n_clusters,
+                "pixelogy_cli_cluster_count": rc.get("cluster_count"),
+                "sklearn_noise_count": sk_n_noise,
+                "pixelogy_cli_noise_count": rc.get("noise_localizations"),
+                "wasm_unbuilt": True,
+                "reason": wasm_db.get("error"),
+            },
+            skipped=True,
+            skip_status="SKIPPED_WASM_UNBUILT",
+            data_origin="synthetic_analytical_oracle",
+            note="Skipped: WASM unbuilt (cannot extract per-point cluster labels for exact ARI)",
+        )
     ok = (
         res_cli["exit"] == 0
         and not res_cli["nan_or_inf"]
@@ -2749,10 +3047,12 @@ def run_pillar2(cli: Path, cache: Path, out_path: Path, quick: bool = False) -> 
     passed = [c for c in executed if c.get("passed")]
     failed = [c for c in executed if not c.get("passed")]
     skipped = [c for c in checks if c.get("skipped")]
+    skipped_wasm = [c for c in skipped if c.get("status") == "SKIPPED_WASM_UNBUILT"]
+    skipped_not_cached = [c for c in skipped if c.get("status") != "SKIPPED_WASM_UNBUILT"]
 
     for c in checks:
-        tag = "SKIP" if c["skipped"] else ("PASS" if c["passed"] else "FAIL")
-        print(f"  [{tag}] {c['id']:44s} ({c['oracle_lib']})", flush=True)
+        tag = c.get("status", "SKIP") if c["skipped"] else ("PASS" if c["passed"] else "FAIL")
+        print(f"  [{tag:20s}] {c['id']:44s} ({c['oracle_lib']})", flush=True)
 
     verdict: dict[str, Any] = {
         "pillar": "pillar2_oracles",
@@ -2761,24 +3061,29 @@ def run_pillar2(cli: Path, cache: Path, out_path: Path, quick: bool = False) -> 
         "cache_dir": str(cache),
         "quick_mode": quick,
         "wall_seconds": wall_s,
+        "status": "PASS" if (len(failed) == 0 and len(executed) > 0) else "FAIL",
         "summary": {
             "total_checks": len(checks),
             "executed": len(executed),
             "passed": len(passed),
             "failed": len(failed),
-            "skipped_not_cached": len(skipped),
+            "skipped_total": len(skipped),
+            "skipped_not_cached": len(skipped_not_cached),
+            "skipped_wasm_unbuilt": len(skipped_wasm),
             "pass_rate_executed_pct": round(len(passed) / max(len(executed), 1) * 100.0, 2),
             "oracle_codec_oracles_passed": sum(1 for c in passed if c["category"] == "codec_oracle"),
             "oracle_codec_oracles_executed": sum(1 for c in executed if c["category"] == "codec_oracle"),
+            "oracle_codec_oracles_skipped": sum(1 for c in skipped if c["category"] == "codec_oracle"),
             "algorithm_oracles_passed": sum(1 for c in passed if c["category"] == "algorithm_oracle"),
             "algorithm_oracles_executed": sum(1 for c in executed if c["category"] == "algorithm_oracle"),
+            "algorithm_oracles_skipped": sum(1 for c in skipped if c["category"] == "algorithm_oracle"),
         },
         "checks": checks,
     }
     write_verdict(out_path, verdict)
     print(
         f"[Pillar 2] Done in {wall_s}s: {len(passed)}/{len(executed)} executed passed "
-        f"({len(skipped)} skipped not cached) -> {out_path}",
+        f"({len(failed)} failed, {len(skipped_not_cached)} skipped not cached, {len(skipped_wasm)} skipped WASM unbuilt) -> {out_path}",
         flush=True,
     )
     return verdict

@@ -3,6 +3,7 @@ import { BookOpen, CheckCircle2, Copy, Download, ExternalLink, FileJson, ShieldA
 import { JOURNAL_PRESETS, type JournalPresetId, type Reviewer2AuditReport } from '@pixelogy/data'
 import {
   FigureComposer,
+  PIXELOGY_VERSION,
   buildUncroppedSourceDataPackage,
   computeOptimalScaleBar,
   computeStructuralSpliceMarkers,
@@ -20,7 +21,9 @@ function viewerMethods({ d, ch, s }: Session) {
   const c = s.channels[ch]
   const effPx = effectivePixelSize(d, s)
   return (
-    'This image was viewed in Pixelogy 0.2.0 (' +
+    'This image was viewed in Pixelogy ' +
+    PIXELOGY_VERSION +
+    ' (' +
     (d.fixture != null ? 'synthetic fixture, ' : '') +
     d.engine +
     '). The selected raw plane was ' +

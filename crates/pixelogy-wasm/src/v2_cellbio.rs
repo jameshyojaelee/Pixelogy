@@ -63,6 +63,8 @@ pub fn run_fish_dots_json(
     height: usize,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    let planes = 2 + usize::from(secondary_probe.is_some());
+    crate::check_wasm_buffer_budget(width, height, planes, 1).map_err(to_js_err)?;
     let params: FishDotsParams = parse_partial_params(params_json)?;
     let report = analyze_fish_dots(
         label_mask,
@@ -151,6 +153,7 @@ pub fn run_comet_assay_wasm(
     height: usize,
     params_json: Option<String>,
 ) -> Result<WasmCometAssayResult, JsValue> {
+    crate::check_wasm_buffer_budget(width, height, 1, 1).map_err(to_js_err)?;
     let params: CometAssayParams = parse_partial_params(params_json)?;
     let inner = analyze_comet_assay(image, width, height, &params).map_err(to_js_err)?;
     Ok(WasmCometAssayResult { inner })
@@ -195,6 +198,8 @@ pub fn run_frap_stack_json(
     background_mask: Option<Vec<u8>>,
     params_json: Option<String>,
 ) -> Result<String, JsValue> {
+    let bps = if frames > 1 { 4 } else { 1 };
+    crate::check_wasm_buffer_budget(width, height, frames.max(1), bps).map_err(to_js_err)?;
     let params: FrapParams = parse_partial_params(params_json)?;
     let bleach_b: Vec<bool> = bleach_mask.iter().map(|&v| v != 0).collect();
     let ref_b: Option<Vec<bool>> = reference_mask.map(|m| m.into_iter().map(|v| v != 0).collect());

@@ -122,10 +122,13 @@ function classify(name: string, n: number, rgb: boolean, luminance = 0) {
                 : rgb
                   ? luminance < 0.25
                     ? modes[1]
-                    : luminance >= 0.45 || /histology|pathology|ihc|trichrome|picrosirius|stereology|\.svs/i.test(name)
+                    : luminance >= 0.45 ||
+                        /histology|pathology|ihc|trichrome|picrosirius|stereology|\.(?:svs|ndpi|mrxs)/i.test(
+                          name,
+                        )
                       ? modes[3]
                       : modes[1]
-                  : /histology|pathology|stereology|\.svs/i.test(name)
+                  : /histology|pathology|stereology|\.(?:svs|ndpi|mrxs)/i.test(name)
                     ? modes[3]
                     : modes[1]
   return { mode, dna }
@@ -243,9 +246,16 @@ function decodedToDataset(decoded: DecodedImageResult, name: string): Dataset {
   const cal = metadata.calibration
   // Common TIFF print resolutions describe the page, not a microscope calibration.
   const printDpi = cal?.source === 'tiff_resolution_inch' && [72,96,150,300,600].some(dpi => Math.abs(25400/dpi - (cal.size_x ?? 0)) < 1e-5)
+  const isMicronUnit =
+    cal?.unit != null &&
+    /^(um|µm|μm|micron|microns|micrometer|micrometers)$/i.test(cal.unit.trim())
   const pixelSize =
-    !printDpi && cal?.size_x && cal.size_x > 0 && cal.size_x === cal.size_y && /^(um|µm|μm)$/i.test(cal.unit)
+    !printDpi && cal?.size_x && cal.size_x > 0 && cal.size_x === cal.size_y && isMicronUnit
       ? cal.size_x
+      : undefined
+  const pixelSizeZ =
+    !printDpi && cal?.size_z != null && Number.isFinite(cal.size_z) && cal.size_z > 0 && isMicronUnit
+      ? cal.size_z
       : undefined
   const ceiling = planes[0][0] instanceof Float32Array ? Infinity : 2 ** metadata.effective_bit_depth - 1
   const [r, g, b] = planes[0]
@@ -291,6 +301,7 @@ function decodedToDataset(decoded: DecodedImageResult, name: string): Dataset {
     names,
     ceiling,
     pixelSize,
+    ...(pixelSizeZ !== undefined ? { pixelSizeZ } : {}),
     width,
     height,
     displayMins,
@@ -404,6 +415,8 @@ export async function openFixture(n: number): Promise<Dataset> {
     const ladderRaw = (gt['ladder_bands_kda_y'] ?? gt['ladder_bands_bp_y']) as number[][] | undefined
     const cal = generated.summary.calibration
     const pixelSize = cal?.size_x && cal.size_x > 0 ? cal.size_x : undefined
+    const pixelSizeZ =
+      cal?.size_z != null && Number.isFinite(cal.size_z) && cal.size_z > 0 ? cal.size_z : undefined
 
     const ds: Dataset = {
       name: meta.name,
@@ -416,6 +429,7 @@ export async function openFixture(n: number): Promise<Dataset> {
       planes,
       ceiling,
       pixelSize,
+      ...(pixelSizeZ !== undefined ? { pixelSizeZ } : {}),
       fixture: n,
       fixtureId,
       seed: generated.descriptor.seed,
@@ -742,7 +756,10 @@ export interface WasmAnalysisSnapshot {
 
 const lanesCache = new WeakMap<Dataset['planes'], Map<string, Roi[]>>()
 
-function stainPresetFor(stain: Stage['stain'], customMatrix?: Stage['customStainMatrix']): StainPreset {
+export function stainPresetFor(
+  stain: Stage['stain'],
+  customMatrix?: Stage['customStainMatrix'],
+): StainPreset {
   if (customMatrix) return { preset: 'custom', matrix: customMatrix }
   if (stain === 'H-DAB') return { preset: 'hdab' }
   if (stain === 'H-AEC') return { preset: 'haec' }
@@ -964,7 +981,8 @@ export async function analyzeDocumentWasm(
             tier_1_od: stage.tiers[0],
             tier_2_od: stage.tiers[1],
             tier_3_od: stage.tiers[2],
-            segment_nuclei: stage.scoring === 'Nuclear' || stage.subMode === 'stereology',
+            segment_nuclei: true,
+            um_per_px: effectivePixelSize(dataset, stage) ?? null,
           },
         })
       } catch {

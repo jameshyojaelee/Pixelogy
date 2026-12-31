@@ -3,7 +3,8 @@
 //! Guarantees:
 //! - Strictly lossless raster image streams (`/FlateDecode` via PNG decoding — ZERO `/DCTDecode` JPEG!)
 //! - Exact physical millimeter -> PostScript point page dimensions (`72 / 25.4`)
-//! - Subsetted embedded editable TrueType/OpenType text (Nature/eLife/PLOS compliant)
+//! - Subsetted embedded editable TrueType/OpenType text (Nature/Cell/Science/eLife/PLOS compliant)
+//! - Exact UTF-8 / SFNT `cmap` + `hmtx` horizontal glyph advance measurement for centered & right-aligned labels
 //! - Non-removable blot splice markers, calibrated `kDa`/`bp` ticks, vector scale bars,
 //!   Okabe-Ito crop boxes, and PLOS bold `"X"` excluded-lane markers
 //! - Multi-page PDF support for Supplementary Uncropped Source Data (`S1_raw_images.pdf`)
@@ -24,15 +25,22 @@ use pixelogy_engine::math::det_hypot;
 
 use crate::error::{ExportError, ExportResult};
 use crate::scene::{
-    compute_scale_bar_layout, format_panel_label, journal_preset_spec, load_default_system_font,
-    mm_to_pt, parse_hex_rgba, validate_scene, ExportAssets, ExportOptions, FigureAnnotation,
-    FigureSceneIR, InterpolationMode, PanelLabelCase, SpliceMarkerStyle,
+    compute_scale_bar_layout, format_kda_tick_label, format_panel_label, journal_preset_spec,
+    load_default_system_font, mm_to_pt, parse_hex_rgba, validate_journal_preflight, validate_scene,
+    ExportAssets, ExportOptions, FigureAnnotation, FigureSceneIR, InterpolationMode,
+    PanelLabelCase, SpliceMarkerStyle,
 };
-use crate::vector_font::{stroke_text_polylines, TextAnchor};
+use crate::vector_font::{stroke_text_polylines, text_advance_width, TextAnchor};
+
+#[derive(Clone)]
+struct FontEntry {
+    font: Font,
+    bytes: Arc<[u8]>,
+}
 
 struct LoadedFonts {
-    regular: Option<Font>,
-    bold: Option<Font>,
+    regular: Option<FontEntry>,
+    bold: Option<FontEntry>,
 }
 
 impl LoadedFonts {
@@ -47,8 +55,20 @@ impl LoadedFonts {
             .or_else(|| load_default_system_font(true))
             .or_else(|| reg_bytes.clone());
 
-        let regular = reg_bytes.and_then(|b| Font::new(Arc::new(b).into(), 0));
-        let bold = bold_bytes.and_then(|b| Font::new(Arc::new(b).into(), 0));
+        let regular = reg_bytes.and_then(|b| {
+            let font = Font::new(Arc::new(b.clone()).into(), 0)?;
+            Some(FontEntry {
+                font,
+                bytes: Arc::from(b.into_boxed_slice()),
+            })
+        });
+        let bold = bold_bytes.and_then(|b| {
+            let font = Font::new(Arc::new(b.clone()).into(), 0)?;
+            Some(FontEntry {
+                font,
+                bytes: Arc::from(b.into_boxed_slice()),
+            })
+        });
         Self { regular, bold }
     }
 
@@ -56,13 +76,246 @@ impl LoadedFonts {
         self.regular.is_some() || self.bold.is_some()
     }
 
-    fn pick(&self, bold: bool) -> Option<Font> {
+    fn pick(&self, bold: bool) -> Option<&FontEntry> {
         if bold {
-            self.bold.clone().or_else(|| self.regular.clone())
+            self.bold.as_ref().or(self.regular.as_ref())
         } else {
-            self.regular.clone().or_else(|| self.bold.clone())
+            self.regular.as_ref().or(self.bold.as_ref())
         }
     }
+
+    fn measure_text_pt(&self, text: &str, size_pt: f32, bold: bool, editable_text: bool) -> f32 {
+        let fs = size_pt.max(1.0);
+        if editable_text {
+            if let Some(entry) = self.pick(bold) {
+                return measure_ttf_text_width_pt(&entry.bytes, text, fs);
+            }
+        }
+        text_advance_width(text, fs)
+    }
+}
+
+#[inline]
+fn read_u16_be(bytes: &[u8], off: usize) -> Option<u16> {
+    let s = bytes.get(off..off.checked_add(2)?)?;
+    Some(u16::from_be_bytes([s[0], s[1]]))
+}
+
+#[inline]
+fn read_i16_be(bytes: &[u8], off: usize) -> Option<i16> {
+    let s = bytes.get(off..off.checked_add(2)?)?;
+    Some(i16::from_be_bytes([s[0], s[1]]))
+}
+
+#[inline]
+fn read_u32_be(bytes: &[u8], off: usize) -> Option<u32> {
+    let s = bytes.get(off..off.checked_add(4)?)?;
+    Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+/// Proportional character-class em-width fallback (strictly `char`-based, never UTF-8 byte length).
+fn char_fallback_em_width(ch: char) -> f32 {
+    match ch {
+        ' ' | '\t' => 0.30,
+        'i' | 'l' | 'I' | '.' | ',' | ':' | ';' | '!' | '\'' | '|' | '`' => 0.28,
+        'j' | 'f' | 't' | 'r' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '-' => 0.36,
+        'm' | 'w' => 0.84,
+        'M' | 'W' => 0.90,
+        'A'..='Z' => 0.68,
+        '\u{2E80}'..='\u{9FFF}'
+        | '\u{AC00}'..='\u{D7AF}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{FF01}'..='\u{FF60}'
+        | '\u{1F000}'..='\u{1FAFF}' => 1.00,
+        _ => 0.56,
+    }
+}
+
+fn lookup_cmap_format4(bytes: &[u8], sub_off: usize, cp: u32) -> Option<u16> {
+    if cp > 0xFFFF {
+        return None;
+    }
+    let code = cp as u16;
+    let seg_count_x2 = read_u16_be(bytes, sub_off.checked_add(6)?)? as usize;
+    if seg_count_x2 == 0 || seg_count_x2 % 2 != 0 {
+        return None;
+    }
+    let seg_count = seg_count_x2 / 2;
+    let end_counts = sub_off.checked_add(14)?;
+    let start_counts = end_counts.checked_add(seg_count_x2)?.checked_add(2)?;
+    let id_deltas = start_counts.checked_add(seg_count_x2)?;
+    let id_range_offsets = id_deltas.checked_add(seg_count_x2)?;
+
+    for i in 0..seg_count {
+        let off2 = i.checked_mul(2)?;
+        let end_c = read_u16_be(bytes, end_counts.checked_add(off2)?)?;
+        if code > end_c {
+            continue;
+        }
+        let start_c = read_u16_be(bytes, start_counts.checked_add(off2)?)?;
+        if code < start_c {
+            return None;
+        }
+        let delta = read_i16_be(bytes, id_deltas.checked_add(off2)?)?;
+        let range_off_pos = id_range_offsets.checked_add(off2)?;
+        let range_off = read_u16_be(bytes, range_off_pos)? as usize;
+        if range_off == 0 {
+            let gid = code.wrapping_add(delta as u16);
+            return if gid == 0 { None } else { Some(gid) };
+        }
+        let glyph_idx_pos = range_off_pos
+            .checked_add(range_off)?
+            .checked_add(((code - start_c) as usize).checked_mul(2)?)?;
+        let raw_gid = read_u16_be(bytes, glyph_idx_pos)?;
+        if raw_gid == 0 {
+            return None;
+        }
+        let gid = raw_gid.wrapping_add(delta as u16);
+        return if gid == 0 { None } else { Some(gid) };
+    }
+    None
+}
+
+fn lookup_cmap_format12(bytes: &[u8], sub_off: usize, cp: u32) -> Option<u16> {
+    let num_groups = read_u32_be(bytes, sub_off.checked_add(12)?)? as usize;
+    let groups_off = sub_off.checked_add(16)?;
+    let mut lo = 0usize;
+    let mut hi = num_groups;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let g_off = groups_off.checked_add(mid.checked_mul(12)?)?;
+        let start_c = read_u32_be(bytes, g_off)?;
+        let end_c = read_u32_be(bytes, g_off.checked_add(4)?)?;
+        if cp < start_c {
+            hi = mid;
+        } else if cp > end_c {
+            lo = mid + 1;
+        } else {
+            let start_gid = read_u32_be(bytes, g_off.checked_add(8)?)?;
+            let gid = start_gid.checked_add(cp - start_c)?;
+            return u16::try_from(gid).ok().filter(|&g| g != 0);
+        }
+    }
+    None
+}
+
+/// Measure horizontal advance width of `text` at `size_pt` directly from TrueType/OpenType
+/// `head`, `hhea`, `cmap`, and `hmtx` SFNT tables, falling back per-`char` to proportional
+/// character-class widths when a glyph is unmapped.
+fn measure_ttf_text_width_pt(bytes: &[u8], text: &str, size_pt: f32) -> f32 {
+    let fs = size_pt.max(0.5);
+    let fallback_total = || -> f32 { text.chars().map(char_fallback_em_width).sum::<f32>() * fs };
+
+    if bytes.len() < 16 {
+        return fallback_total();
+    }
+    let dir_off = if bytes.get(0..4) == Some(b"ttcf") {
+        let Some(off) = read_u32_be(bytes, 12) else {
+            return fallback_total();
+        };
+        off as usize
+    } else {
+        0usize
+    };
+
+    let Some(num_tables) = read_u16_be(bytes, dir_off.saturating_add(4)).map(usize::from) else {
+        return fallback_total();
+    };
+    let records_off = match dir_off.checked_add(12) {
+        Some(v) => v,
+        None => return fallback_total(),
+    };
+
+    let mut head_off = None;
+    let mut hhea_off = None;
+    let mut cmap_off = None;
+    let mut hmtx_off = None;
+
+    for i in 0..num_tables {
+        let Some(rec) = records_off.checked_add(i.saturating_mul(16)) else {
+            break;
+        };
+        let Some(tag) = bytes.get(rec..rec.saturating_add(4)) else {
+            break;
+        };
+        let Some(t_off) = read_u32_be(bytes, rec + 8).map(|v| v as usize) else {
+            break;
+        };
+        match tag {
+            b"head" => head_off = Some(t_off),
+            b"hhea" => hhea_off = Some(t_off),
+            b"cmap" => cmap_off = Some(t_off),
+            b"hmtx" => hmtx_off = Some(t_off),
+            _ => {}
+        }
+    }
+
+    let (Some(head), Some(hhea), Some(cmap), Some(hmtx)) = (head_off, hhea_off, cmap_off, hmtx_off)
+    else {
+        return fallback_total();
+    };
+    let Some(upem) = read_u16_be(bytes, head.saturating_add(18)).filter(|&u| u > 0) else {
+        return fallback_total();
+    };
+    let Some(num_h_metrics) = read_u16_be(bytes, hhea.saturating_add(34)).filter(|&n| n > 0) else {
+        return fallback_total();
+    };
+    let Some(cmap_num) = read_u16_be(bytes, cmap.saturating_add(2)).map(usize::from) else {
+        return fallback_total();
+    };
+
+    let mut fmt12_off = None;
+    let mut fmt4_off = None;
+    for i in 0..cmap_num {
+        let Some(rec) = cmap.checked_add(4 + i * 8) else {
+            break;
+        };
+        let Some(platform) = read_u16_be(bytes, rec) else {
+            break;
+        };
+        let Some(encoding) = read_u16_be(bytes, rec + 2) else {
+            break;
+        };
+        let Some(rel_off) = read_u32_be(bytes, rec + 4).map(|v| v as usize) else {
+            break;
+        };
+        let Some(sub) = cmap.checked_add(rel_off) else {
+            continue;
+        };
+        let is_unicode = platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10));
+        if !is_unicode {
+            continue;
+        }
+        match read_u16_be(bytes, sub) {
+            Some(12) if fmt12_off.is_none() => fmt12_off = Some(sub),
+            Some(4) if fmt4_off.is_none() => fmt4_off = Some(sub),
+            _ => {}
+        }
+    }
+
+    let upem_f = f32::from(upem);
+    let nhm = usize::from(num_h_metrics);
+    let mut total_pt = 0.0_f32;
+
+    for ch in text.chars() {
+        let cp = ch as u32;
+        let gid = fmt12_off
+            .and_then(|sub| lookup_cmap_format12(bytes, sub, cp))
+            .or_else(|| fmt4_off.and_then(|sub| lookup_cmap_format4(bytes, sub, cp)));
+        if let Some(g) = gid {
+            let metric_idx = usize::from(g).min(nhm - 1);
+            if let Some(adv) = hmtx
+                .checked_add(metric_idx.saturating_mul(4))
+                .and_then(|pos| read_u16_be(bytes, pos))
+            {
+                total_pt += (f32::from(adv) / upem_f) * fs;
+                continue;
+            }
+        }
+        total_pt += char_fallback_em_width(ch) * fs;
+    }
+
+    total_pt
 }
 
 fn fill_solid(rgba: [u8; 4]) -> Fill {
@@ -131,7 +384,8 @@ fn draw_line(
 }
 
 /// Crisp fallback vector-stroke ASCII + µ renderer when no TrueType font file is available
-/// (e.g., bare WASM or fontless Linux containers) so no labels/annotations are silently lost.
+/// or when outlined text (`editable_text == false`) is requested.
+#[allow(clippy::too_many_arguments)]
 fn draw_vector_text_fallback(
     surface: &mut Surface,
     x_pt: f32,
@@ -140,8 +394,9 @@ fn draw_vector_text_fallback(
     text: &str,
     bold: bool,
     rgba: [u8; 4],
+    anchor: TextAnchor,
 ) {
-    let polys = stroke_text_polylines(text, x_pt, y_pt, size_pt.max(1.0), TextAnchor::Start);
+    let polys = stroke_text_polylines(text, x_pt, y_pt, size_pt.max(1.0), anchor);
     let sw = (size_pt * if bold { 0.14 } else { 0.10 }).max(0.45);
     let st = stroke_solid(rgba, sw, false);
     for poly in polys {
@@ -159,7 +414,7 @@ fn draw_vector_text_fallback(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_label_text(
+fn draw_label_text_anchored(
     surface: &mut Surface,
     fonts: &LoadedFonts,
     x_pt: f32,
@@ -168,21 +423,36 @@ fn draw_label_text(
     text: &str,
     bold: bool,
     rgba: [u8; 4],
+    anchor: TextAnchor,
+    editable_text: bool,
 ) {
-    if let Some(font) = fonts.pick(bold) {
-        surface.set_fill(Some(fill_solid(rgba)));
-        surface.set_stroke(None);
-        surface.draw_text(
-            Point::from_xy(x_pt, y_pt),
-            font,
-            size_pt.max(1.0),
-            text,
-            false,
-            TextDirection::Auto,
-        );
-    } else if !text.is_empty() {
-        draw_vector_text_fallback(surface, x_pt, y_pt, size_pt, text, bold, rgba);
+    if text.is_empty() {
+        return;
     }
+    let fs = size_pt.max(1.0);
+    if editable_text {
+        if let Some(entry) = fonts.pick(bold) {
+            let aligned_x = match anchor {
+                TextAnchor::Start => x_pt,
+                TextAnchor::Middle => {
+                    x_pt - measure_ttf_text_width_pt(&entry.bytes, text, fs) * 0.5
+                }
+                TextAnchor::End => x_pt - measure_ttf_text_width_pt(&entry.bytes, text, fs),
+            };
+            surface.set_fill(Some(fill_solid(rgba)));
+            surface.set_stroke(None);
+            surface.draw_text(
+                Point::from_xy(aligned_x, y_pt),
+                entry.font.clone(),
+                fs,
+                text,
+                false,
+                TextDirection::Auto,
+            );
+            return;
+        }
+    }
+    draw_vector_text_fallback(surface, x_pt, y_pt, fs, text, bold, rgba, anchor);
 }
 
 fn render_scene_page(
@@ -195,6 +465,7 @@ fn render_scene_page(
     let spec = journal_preset_spec(scene.journal_preset);
     let w_pt = mm_to_pt(scene.width_mm) as f32;
     let h_pt = mm_to_pt(scene.height_mm) as f32;
+    let editable = scene.editable_text;
 
     let page_settings = PageSettings::from_wh(w_pt, h_pt).ok_or_else(|| {
         ExportError::PdfError(format!("invalid PDF page size {}x{} pt", w_pt, h_pt))
@@ -222,8 +493,8 @@ fn render_scene_page(
         let pw = mm_to_pt(b.width_mm) as f32;
         let ph = mm_to_pt(b.height_mm) as f32;
 
-        let resolved_raster = assets.resolve_for_panel(panel);
-        let raster_width_px = resolved_raster.as_ref().map(|r| r.dimensions().0);
+        let resolved_raster = assets.resolve_for_panel_checked(panel)?;
+        let raster_dims_px = resolved_raster.as_ref().map(|r| r.dimensions());
         if let Some(raster) = &resolved_raster {
             let png_bytes = raster.to_lossless_png()?;
             let interpolate = !matches!(panel.interpolation, InterpolationMode::Nearest);
@@ -321,27 +592,27 @@ fn render_scene_page(
                 ty,
                 stroke_solid([0, 0, 0, 255], 0.7, false),
             );
-            let lbl = if (tick.value - tick.value.round()).abs() < 1e-6 {
-                format!("{} {}", tick.value.round() as i64, tick.unit.as_str())
-            } else {
-                format!("{:.1} {}", tick.value, tick.unit.as_str())
-            };
+            let lbl = format_kda_tick_label(tick);
             let fs = spec.min_font_pt.max(6.0) as f32;
-            draw_label_text(
+            let lbl_w = fonts.measure_text_pt(&lbl, fs, false, editable);
+            let lx = (tx_left - 1.7 - lbl_w).max(1.5);
+            draw_label_text_anchored(
                 &mut surface,
                 fonts,
-                (tx_left - (lbl.len() as f32) * fs * 0.52).max(2.0),
+                lx,
                 ty + fs * 0.32,
                 fs,
                 &lbl,
                 false,
                 [0, 0, 0, 255],
+                TextAnchor::Start,
+                editable,
             );
         }
 
         // Calibrated vector scale bar
         if let Some(sb) = &panel.scale_bar {
-            let layout = compute_scale_bar_layout(panel, sb, raster_width_px)?;
+            let layout = compute_scale_bar_layout(panel, sb, raster_dims_px)?;
             let bx = mm_to_pt(layout.bar_x_mm) as f32;
             let by = mm_to_pt(layout.bar_y_mm) as f32;
             let bw = mm_to_pt(layout.bar_w_mm) as f32;
@@ -385,9 +656,20 @@ fn render_scene_page(
             if sb.show_label {
                 let lbl = layout.format_label();
                 let fs = sb.font_pt as f32;
-                let lx = (mm_to_pt(layout.label_x_mm) as f32) - (lbl.len() as f32) * fs * 0.27;
+                let lx = mm_to_pt(layout.label_x_mm) as f32;
                 let ly = mm_to_pt(layout.label_y_mm) as f32;
-                draw_label_text(&mut surface, fonts, lx, ly, fs, &lbl, true, bar_rgba);
+                draw_label_text_anchored(
+                    &mut surface,
+                    fonts,
+                    lx,
+                    ly,
+                    fs,
+                    &lbl,
+                    true,
+                    bar_rgba,
+                    TextAnchor::Middle,
+                    editable,
+                );
             }
         }
     }
@@ -410,20 +692,22 @@ fn render_scene_page(
                     has_panel_labels = true;
                 }
                 let fs = *font_pt as f32;
-                let tx = if layer_group == "source_data_lanes" {
-                    (mm_to_pt(*x_mm) as f32) - (text.chars().count() as f32) * fs * 0.27
+                let anchor = if layer_group == "source_data_lanes" {
+                    TextAnchor::Middle
                 } else {
-                    mm_to_pt(*x_mm) as f32
+                    TextAnchor::Start
                 };
-                draw_label_text(
+                draw_label_text_anchored(
                     &mut surface,
                     fonts,
-                    tx,
+                    mm_to_pt(*x_mm) as f32,
                     mm_to_pt(*y_mm) as f32,
                     fs,
                     text,
                     *bold,
                     parse_hex_rgba(color_hex),
+                    anchor,
+                    editable,
                 );
             }
             FigureAnnotation::Line {
@@ -515,8 +799,18 @@ fn render_scene_page(
                 let cx = mm_to_pt(*x_mm) as f32;
                 let cy = mm_to_pt(*y_mm) as f32;
                 let rgba = parse_hex_rgba(color_hex);
-                // Render editable bold "X" text (or crisp vector "X" if font unavailable)
-                draw_label_text(&mut surface, fonts, cx - fs * 0.32, cy, fs, "X", true, rgba);
+                draw_label_text_anchored(
+                    &mut surface,
+                    fonts,
+                    cx,
+                    cy,
+                    fs,
+                    "X",
+                    true,
+                    rgba,
+                    TextAnchor::Middle,
+                    editable,
+                );
             }
         }
     }
@@ -535,7 +829,18 @@ fn render_scene_page(
             };
             let lx = mm_to_pt((panel.bounds_mm.x_mm - 3.5).max(0.5)) as f32;
             let ly = mm_to_pt((panel.bounds_mm.y_mm + 2.5).max(2.0)) as f32;
-            draw_label_text(&mut surface, fonts, lx, ly, fs, &lbl, true, [0, 0, 0, 255]);
+            draw_label_text_anchored(
+                &mut surface,
+                fonts,
+                lx,
+                ly,
+                fs,
+                &lbl,
+                true,
+                [0, 0, 0, 255],
+                TextAnchor::Start,
+                editable,
+            );
         }
     }
 
@@ -565,13 +870,19 @@ pub fn export_multipage_pdf(
             "cannot build PDF from zero pages".into(),
         ));
     }
+    for scene in scenes {
+        validate_scene(scene)?;
+        validate_journal_preflight(scene, options, false)?;
+    }
     let fonts = LoadedFonts::resolve(options);
     if options.enforce_journal_preflight
-        && scenes.iter().any(|s| s.editable_text)
+        && scenes.iter().any(|s| {
+            s.editable_text || journal_preset_spec(s.journal_preset).requires_editable_vector_text
+        })
         && !fonts.has_any()
     {
         return Err(ExportError::PreflightError(
-            "editable vector text required by journal preflight, but no TrueType/OpenType font bytes were provided or found on the system".into(),
+            "editable vector text required by journal preflight, but no TrueType/OpenType font bytes were provided or found".into(),
         ));
     }
     let mut document = Document::new();

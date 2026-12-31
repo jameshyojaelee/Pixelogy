@@ -312,8 +312,11 @@ pub struct MilTrainingReport {
 
 fn l2_normalize_f32(vec: &mut [f32]) {
     let mut sum = NeumaierSum::new();
-    for &v in vec.iter() {
-        let vf = f64::from(v);
+    for v in vec.iter_mut() {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+        let vf = f64::from(*v);
         sum.add(vf * vf);
     }
     let norm = det_sqrt(sum.total());
@@ -323,6 +326,89 @@ fn l2_normalize_f32(vec: &mut [f32]) {
             *v *= inv;
         }
     }
+}
+
+/// Exact inverse of the L2-normalized Ruifrok & Johnston (2001) H&E stain matrix
+/// `M = [Hematoxylin, Eosin, Residual]` (columns in optical-density RGB space), so
+/// `c = M^{-1} * OD` yields true Beer–Lambert deconvolved stain concentrations without
+/// forward-projection cross-bleed.
+fn ruifrok_he_inverse_matrix() -> [[f64; 3]; 3] {
+    let raw_cols: [[f64; 3]; 3] = [
+        [0.650, 0.704, 0.286], // Hematoxylin
+        [0.072, 0.990, 0.105], // Eosin
+        [0.268, 0.570, 0.776], // Residual
+    ];
+    let mut m = [[0.0_f64; 3]; 3]; // m[rgb_row][stain_col]
+    for col in 0..3 {
+        let v = raw_cols[col];
+        let n = det_sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        for row in 0..3 {
+            m[row][col] = v[row] / n;
+        }
+    }
+    let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+    let c01 = -(m[1][0] * m[2][2] - m[1][2] * m[2][0]);
+    let c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+    let c10 = -(m[0][1] * m[2][2] - m[0][2] * m[2][1]);
+    let c11 = m[0][0] * m[2][2] - m[0][2] * m[2][0];
+    let c12 = -(m[0][0] * m[2][1] - m[0][1] * m[2][0]);
+    let c20 = m[0][1] * m[1][2] - m[0][2] * m[1][1];
+    let c21 = -(m[0][0] * m[1][2] - m[0][2] * m[1][0]);
+    let c22 = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    let det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
+    let inv_det = 1.0 / det;
+    // Transpose of cofactor matrix divided by det
+    [
+        [c00 * inv_det, c10 * inv_det, c20 * inv_det],
+        [c01 * inv_det, c11 * inv_det, c21 * inv_det],
+        [c02 * inv_det, c12 * inv_det, c22 * inv_det],
+    ]
+}
+
+fn robust_channel_scale(plane: &[f64]) -> (f64, f64, f64) {
+    let mut raw_lo = f64::INFINITY;
+    let mut raw_hi = f64::NEG_INFINITY;
+    let stride = (plane.len() / 65_536).max(1);
+    let mut sample = Vec::with_capacity((plane.len() / stride).min(65_536) + 1);
+    for (idx, &v) in plane.iter().enumerate() {
+        if v.is_finite() {
+            if v < raw_lo {
+                raw_lo = v;
+            }
+            if v > raw_hi {
+                raw_hi = v;
+            }
+            if idx % stride == 0 {
+                sample.push(v);
+            }
+        }
+    }
+    if !raw_lo.is_finite() || !raw_hi.is_finite() {
+        return (0.0, 1.0, 0.0);
+    }
+    // Use robust [p0.5, p99.5] quantiles so a single hot camera pixel cannot crush
+    // fluorescence dynamic range or wipe out the tissue mask.
+    let p_lo = percentile_f64(&sample, 0.5).unwrap_or(raw_lo);
+    let p_hi = percentile_f64(&sample, 99.5).unwrap_or(raw_hi);
+    if p_hi > p_lo + 1e-12 {
+        (p_lo, p_hi - p_lo, p_hi)
+    } else if raw_hi > raw_lo + 1e-12 {
+        (raw_lo, raw_hi - raw_lo, raw_hi)
+    } else {
+        (0.0, 1.0, raw_hi)
+    }
+}
+
+#[inline]
+fn sample_finite_norm(plane: &[f64], idx: usize, lo: f64, inv_span: f64) -> Option<f64> {
+    let v = plane[idx];
+    if v.is_finite() {
+        let n = (v - lo) * inv_span;
+        if n.is_finite() {
+            return Some(n.clamp(0.0, 1.0));
+        }
+    }
+    None
 }
 
 fn cosine_f32(a: &[f32], b: &[f32]) -> f64 {
@@ -386,41 +472,29 @@ pub fn extract_patch_embeddings(
     }
 
     let c_count = channel_planes.len();
-    // Robust per-channel normalization to [0, 1] and actual raw maximum per channel
+    // Robust per-channel percentile normalization to [0, 1] and robust white ceiling per channel
     let mut ch_scales = Vec::with_capacity(c_count);
-    let mut ch_raw_max = Vec::with_capacity(c_count);
+    let mut ch_robust_hi = Vec::with_capacity(c_count);
     for plane in channel_planes {
-        let mut lo = f64::INFINITY;
-        let mut hi = f64::NEG_INFINITY;
-        for &v in *plane {
-            if v.is_finite() {
-                if v < lo {
-                    lo = v;
-                }
-                if v > hi {
-                    hi = v;
-                }
-            }
-        }
-        if !lo.is_finite() || !hi.is_finite() {
-            ch_scales.push((0.0, 1.0));
-            ch_raw_max.push(0.0);
-        } else if hi <= lo {
-            ch_scales.push((0.0, 1.0));
-            ch_raw_max.push(hi);
-        } else {
-            ch_scales.push((lo, hi - lo));
-            ch_raw_max.push(hi);
-        }
+        let (lo, span, hi_ref) = robust_channel_scale(plane);
+        ch_scales.push((lo, span));
+        ch_robust_hi.push(hi_ref);
     }
 
     let grid_cols = width.div_ceil(patch_size);
     let grid_rows = height.div_ceil(patch_size);
     let include_he_od = is_brightfield && c_count >= 3;
+    let he_inv = if include_he_od {
+        ruifrok_he_inverse_matrix()
+    } else {
+        [[0.0; 3]; 3]
+    };
     // Per channel: 8 features (mean, std, p10, p50, p90, grad_mean, grad_std, lap_energy)
-    // Plus 4 brightfield H&E optical-density/saturation features when RGB brightfield
+    // Plus 4 brightfield H&E Beer-Lambert deconvolved stain/OD/saturation features when RGB brightfield
     let embedding_dim = c_count * 8 + if include_he_od { 4 } else { 0 };
-    let mut patches = Vec::with_capacity(grid_cols * grid_rows);
+    let total_patches = grid_cols * grid_rows;
+    let mut raw_feats: Vec<Vec<f64>> = Vec::with_capacity(total_patches);
+    let mut patches = Vec::with_capacity(total_patches);
     let mut tissue_patch_count = 0usize;
 
     for gy in 0..grid_rows {
@@ -457,6 +531,7 @@ pub fn extract_patch_embeddings(
                 let mut gsum = NeumaierSum::new();
                 let mut g2sum = NeumaierSum::new();
                 let mut lap_sum = NeumaierSum::new();
+                let mut grad_count = 0usize;
 
                 for y in y0..y1 {
                     let ym = y.saturating_sub(1);
@@ -464,43 +539,53 @@ pub fn extract_patch_embeddings(
                     for x in x0..x1 {
                         let xm = x.saturating_sub(1);
                         let xp = (x + 1).min(width - 1);
-                        let v = ((plane[y * width + x] - lo) * inv_span).clamp(0.0, 1.0);
-                        vals.push(v);
-                        sum.add(v);
+                        let Some(vc) = sample_finite_norm(plane, y * width + x, lo, inv_span)
+                        else {
+                            continue;
+                        };
+                        vals.push(vc);
+                        sum.add(vc);
 
-                        let gx_val =
-                            ((plane[y * width + xp] - plane[y * width + xm]) * inv_span) * 0.5;
-                        let gy_val =
-                            ((plane[yp * width + x] - plane[ym * width + x]) * inv_span) * 0.5;
+                        let vl =
+                            sample_finite_norm(plane, y * width + xm, lo, inv_span).unwrap_or(vc);
+                        let vr =
+                            sample_finite_norm(plane, y * width + xp, lo, inv_span).unwrap_or(vc);
+                        let vu =
+                            sample_finite_norm(plane, ym * width + x, lo, inv_span).unwrap_or(vc);
+                        let vd =
+                            sample_finite_norm(plane, yp * width + x, lo, inv_span).unwrap_or(vc);
+                        let gx_val = (vr - vl) * 0.5;
+                        let gy_val = (vd - vu) * 0.5;
                         let gmag = det_sqrt(gx_val * gx_val + gy_val * gy_val);
                         gsum.add(gmag);
                         g2sum.add(gmag * gmag);
-
-                        let vc = v;
-                        let vl = ((plane[y * width + xm] - lo) * inv_span).clamp(0.0, 1.0);
-                        let vr = ((plane[y * width + xp] - lo) * inv_span).clamp(0.0, 1.0);
-                        let vu = ((plane[ym * width + x] - lo) * inv_span).clamp(0.0, 1.0);
-                        let vd = ((plane[yp * width + x] - lo) * inv_span).clamp(0.0, 1.0);
                         let lap = (vl + vr + vu + vd - 4.0 * vc).abs();
                         lap_sum.add(lap);
+                        grad_count += 1;
                     }
                 }
 
-                let n_f = area as f64;
-                let mean = sum.total() / n_f;
-                let mut var_sum = NeumaierSum::new();
-                for &v in &vals {
-                    let d = v - mean;
-                    var_sum.add(d * d);
-                }
-                let sd = det_sqrt((var_sum.total() / n_f).max(0.0));
-                let p10 = percentile_f64(&vals, 10.0).unwrap_or(mean);
-                let p50 = percentile_f64(&vals, 50.0).unwrap_or(mean);
-                let p90 = percentile_f64(&vals, 90.0).unwrap_or(mean);
-                let gmean = gsum.total() / n_f;
-                let gvar = (g2sum.total() / n_f - gmean * gmean).max(0.0);
-                let gsd = det_sqrt(gvar);
-                let lap_e = lap_sum.total() / n_f;
+                let (mean, sd, p10, p50, p90, gmean, gsd, lap_e) = if vals.is_empty() {
+                    (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                } else {
+                    let n_f = vals.len() as f64;
+                    let mean = sum.total() / n_f;
+                    let mut var_sum = NeumaierSum::new();
+                    for &v in &vals {
+                        let d = v - mean;
+                        var_sum.add(d * d);
+                    }
+                    let sd = det_sqrt((var_sum.total() / n_f).max(0.0));
+                    let p10 = percentile_f64(&vals, 10.0).unwrap_or(mean);
+                    let p50 = percentile_f64(&vals, 50.0).unwrap_or(mean);
+                    let p90 = percentile_f64(&vals, 90.0).unwrap_or(mean);
+                    let gn_f = grad_count.max(1) as f64;
+                    let gmean = gsum.total() / gn_f;
+                    let gvar = (g2sum.total() / gn_f - gmean * gmean).max(0.0);
+                    let gsd = det_sqrt(gvar);
+                    let lap_e = lap_sum.total() / gn_f;
+                    (mean, sd, p10, p50, p90, gmean, gsd, lap_e)
+                };
 
                 if sd > max_channel_std {
                     max_channel_std = sd;
@@ -509,23 +594,26 @@ pub fn extract_patch_embeddings(
                     max_channel_mean = mean;
                 }
 
-                feat.push(mean as f32);
-                feat.push(sd as f32);
-                feat.push(p10 as f32);
-                feat.push(p50 as f32);
-                feat.push(p90 as f32);
-                feat.push((gmean * 3.0) as f32);
-                feat.push((gsd * 3.0) as f32);
-                feat.push((lap_e * 2.5) as f32);
+                feat.push(mean);
+                feat.push(sd);
+                feat.push(p10);
+                feat.push(p50);
+                feat.push(p90);
+                feat.push(gmean * 3.0);
+                feat.push(gsd * 3.0);
+                feat.push(lap_e * 2.5);
             }
 
             let mut mean_sat = 0.0_f64;
             let mut mean_od = 0.0_f64;
             if include_he_od {
-                // Use a shared brightfield white ceiling derived from actual raw RGB maxima
-                // (never from degenerate constant-channel fallback spans) so uniform stained fields
+                // Use a shared brightfield white ceiling derived from robust p99.5 RGB maxima
+                // so a single hot pixel cannot distort optical density and uniform stained fields
                 // retain their true optical density instead of collapsing to white.
-                let shared_white = ch_raw_max[0].max(ch_raw_max[1]).max(ch_raw_max[2]);
+                let shared_white = ch_robust_hi[0]
+                    .max(ch_robust_hi[1])
+                    .max(ch_robust_hi[2])
+                    .max(0.0);
                 let white_ceil = if shared_white <= 1.0 {
                     1.0
                 } else if shared_white <= 255.0 {
@@ -539,12 +627,19 @@ pub fn extract_patch_embeddings(
                 let mut od_g_sum = NeumaierSum::new();
                 let mut od_b_sum = NeumaierSum::new();
                 let mut sat_sum = NeumaierSum::new();
+                let mut valid_od_px = 0usize;
                 for y in y0..y1 {
                     for x in x0..x1 {
                         let idx = y * width + x;
-                        let r = (channel_planes[0][idx] / white_ceil).clamp(0.01, 1.0);
-                        let g = (channel_planes[1][idx] / white_ceil).clamp(0.01, 1.0);
-                        let b = (channel_planes[2][idx] / white_ceil).clamp(0.01, 1.0);
+                        let r_raw = channel_planes[0][idx];
+                        let g_raw = channel_planes[1][idx];
+                        let b_raw = channel_planes[2][idx];
+                        if !r_raw.is_finite() || !g_raw.is_finite() || !b_raw.is_finite() {
+                            continue;
+                        }
+                        let r = (r_raw / white_ceil).clamp(0.01, 1.0);
+                        let g = (g_raw / white_ceil).clamp(0.01, 1.0);
+                        let b = (b_raw / white_ceil).clamp(0.01, 1.0);
                         let od_r = -det_ln(r);
                         let od_g = -det_ln(g);
                         let od_b = -det_ln(b);
@@ -554,21 +649,29 @@ pub fn extract_patch_embeddings(
                         let mx = r.max(g).max(b);
                         let mn = r.min(g).min(b);
                         sat_sum.add(if mx > 1e-6 { (mx - mn) / mx } else { 0.0 });
+                        valid_od_px += 1;
                     }
                 }
-                let nf = area as f64;
-                let or = od_r_sum.total() / nf;
-                let og = od_g_sum.total() / nf;
-                let ob = od_b_sum.total() / nf;
-                mean_sat = sat_sum.total() / nf;
-                mean_od = (or + og + ob) / 3.0;
-                // Hematoxylin-like vs Eosin-like OD projections + saturation
-                let hema_proxy = (0.65 * or + 0.70 * og + 0.29 * ob) / 2.5;
-                let eosin_proxy = (0.07 * or + 0.99 * og + 0.11 * ob) / 2.5;
-                feat.push(hema_proxy as f32);
-                feat.push(eosin_proxy as f32);
-                feat.push((mean_od / 2.5) as f32);
-                feat.push(mean_sat as f32);
+                let (hema_conc, eosin_conc) = if valid_od_px > 0 {
+                    let nf = valid_od_px as f64;
+                    let or = od_r_sum.total() / nf;
+                    let og = od_g_sum.total() / nf;
+                    let ob = od_b_sum.total() / nf;
+                    mean_sat = sat_sum.total() / nf;
+                    mean_od = (or + og + ob) / 3.0;
+                    // True Beer-Lambert color deconvolution via M^{-1} * OD (Ruifrok & Johnston 2001)
+                    let c_hema =
+                        (he_inv[0][0] * or + he_inv[0][1] * og + he_inv[0][2] * ob).max(0.0);
+                    let c_eosin =
+                        (he_inv[1][0] * or + he_inv[1][1] * og + he_inv[1][2] * ob).max(0.0);
+                    (c_hema / 2.5, c_eosin / 2.5)
+                } else {
+                    (0.0, 0.0)
+                };
+                feat.push(hema_conc);
+                feat.push(eosin_conc);
+                feat.push(mean_od / 2.5);
+                feat.push(mean_sat);
             }
 
             let is_tissue = if tissue_mask.is_some() {
@@ -584,7 +687,7 @@ pub fn extract_patch_embeddings(
             if is_tissue {
                 tissue_patch_count += 1;
             }
-            l2_normalize_f32(&mut feat);
+            raw_feats.push(feat);
 
             patches.push(PatchEmbeddingRecord {
                 patch_index: gy * grid_cols + gx,
@@ -595,9 +698,68 @@ pub fn extract_patch_embeddings(
                 width_px: pw,
                 height_px: ph,
                 is_tissue,
-                embedding: feat,
+                embedding: Vec::new(),
             });
         }
+    }
+
+    // Standardize (mean-center and z-score) tissue patch features across the slide before
+    // L2-normalization when tissue patches exhibit non-zero variance, preventing positive-orthant
+    // cosine saturation (~0.99 across all patches). Uniform constant tissue fields retain their
+    // raw L2-normalized features so identical patches keep cosine similarity 1.0.
+    let mut use_zscore = false;
+    let mut dim_mean = vec![0.0_f64; embedding_dim];
+    let mut dim_std = vec![0.0_f64; embedding_dim];
+    if tissue_patch_count >= 2 {
+        let inv_n = 1.0 / (tissue_patch_count as f64);
+        for (idx, p) in patches.iter().enumerate() {
+            if p.is_tissue {
+                let rf = &raw_feats[idx];
+                for d in 0..embedding_dim {
+                    dim_mean[d] += rf[d];
+                }
+            }
+        }
+        for m in &mut dim_mean {
+            *m *= inv_n;
+        }
+        let mut dim_var = vec![0.0_f64; embedding_dim];
+        for (idx, p) in patches.iter().enumerate() {
+            if p.is_tissue {
+                let rf = &raw_feats[idx];
+                for d in 0..embedding_dim {
+                    let delta = rf[d] - dim_mean[d];
+                    dim_var[d] += delta * delta;
+                }
+            }
+        }
+        for d in 0..embedding_dim {
+            dim_std[d] = det_sqrt((dim_var[d] * inv_n).max(0.0));
+            if dim_std[d] > 1e-6 {
+                use_zscore = true;
+            }
+        }
+    }
+
+    for (idx, p) in patches.iter_mut().enumerate() {
+        let rf = &raw_feats[idx];
+        let mut emb = Vec::with_capacity(embedding_dim);
+        if use_zscore {
+            for d in 0..embedding_dim {
+                let z = if dim_std[d] > 1e-6 {
+                    (rf[d] - dim_mean[d]) / dim_std[d]
+                } else {
+                    0.0
+                };
+                emb.push(if z.is_finite() { z as f32 } else { 0.0 });
+            }
+        } else {
+            for &v in rf {
+                emb.push(if v.is_finite() { v as f32 } else { 0.0 });
+            }
+        }
+        l2_normalize_f32(&mut emb);
+        p.embedding = emb;
     }
 
     Ok(PatchEmbeddingGrid {
@@ -634,54 +796,123 @@ pub fn find_similar_tissue(
     }
     grid.validate()?;
 
-    let locate = |x: f64, y: f64| -> Option<usize> {
-        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
-            return None;
+    let max_x = grid.image_width as f64;
+    let max_y = grid.image_height as f64;
+    let locate = |kind: &str, i: usize, x: f64, y: f64| -> EngineResult<usize> {
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x >= max_x || y >= max_y {
+            return Err(EngineError::InvalidInput(format!(
+                "find_similar_tissue: {kind} point {i} ({x}, {y}) is outside image bounds [0, {}) x [0, {})",
+                grid.image_width, grid.image_height
+            )));
         }
         let gx = ((x as usize) / grid.patch_size).min(grid.grid_cols.saturating_sub(1));
         let gy = ((y as usize) / grid.patch_size).min(grid.grid_rows.saturating_sub(1));
         let idx = gy * grid.grid_cols + gx;
-        (idx < grid.patches.len()).then_some(idx)
+        if idx >= grid.patches.len() {
+            return Err(EngineError::InvalidInput(format!(
+                "find_similar_tissue: {kind} point {i} ({x}, {y}) maps outside patch grid"
+            )));
+        }
+        Ok(idx)
     };
 
     let mut pos_indices = Vec::new();
-    for &(x, y) in positive_points_px {
-        if let Some(idx) = locate(x, y) {
-            if !pos_indices.contains(&idx) {
-                pos_indices.push(idx);
-            }
+    for (i, &(x, y)) in positive_points_px.iter().enumerate() {
+        let idx = locate("positive", i, x, y)?;
+        if !pos_indices.contains(&idx) {
+            pos_indices.push(idx);
         }
-    }
-    if pos_indices.is_empty() {
-        return Err(EngineError::InvalidInput(
-            "find_similar_tissue: no positive points fell within image bounds".to_string(),
-        ));
     }
 
     let mut neg_indices = Vec::new();
-    for &(x, y) in negative_points_px {
-        if let Some(idx) = locate(x, y) {
-            if !neg_indices.contains(&idx) && !pos_indices.contains(&idx) {
-                neg_indices.push(idx);
-            }
+    for (i, &(x, y)) in negative_points_px.iter().enumerate() {
+        let idx = locate("negative", i, x, y)?;
+        if !neg_indices.contains(&idx) && !pos_indices.contains(&idx) {
+            neg_indices.push(idx);
         }
     }
 
     let dim = grid.embedding_dim;
-    let mut proto = vec![0.0_f32; dim];
-    for &pi in &pos_indices {
-        for d in 0..dim {
-            proto[d] += grid.patches[pi].embedding[d] / (pos_indices.len() as f32);
-        }
-    }
-    if !neg_indices.is_empty() {
-        for &ni in &neg_indices {
+    let tissue_indices: Vec<usize> = grid
+        .patches
+        .iter()
+        .filter(|p| p.is_tissue)
+        .map(|p| p.patch_index)
+        .collect();
+
+    // Mean-center tissue embeddings across the slide before L2-normalization when non-degenerate
+    // so both built-in and externally supplied (e.g. positive-orthant / anisotropic ONNX)
+    // embeddings yield discriminative cosine similarity instead of saturating near 1.0.
+    let mut is_centered = false;
+    let mut tissue_mean = vec![0.0_f64; dim];
+    if tissue_indices.len() >= 2 {
+        let inv_n = 1.0 / (tissue_indices.len() as f64);
+        for &idx in &tissue_indices {
+            let emb = &grid.patches[idx].embedding;
             for d in 0..dim {
-                proto[d] -= 0.45 * grid.patches[ni].embedding[d] / (neg_indices.len() as f32);
+                tissue_mean[d] += f64::from(emb[d]);
             }
         }
+        for m in &mut tissue_mean {
+            *m *= inv_n;
+        }
+        let mut dev_sum = NeumaierSum::new();
+        for &idx in &tissue_indices {
+            let emb = &grid.patches[idx].embedding;
+            for d in 0..dim {
+                let delta = f64::from(emb[d]) - tissue_mean[d];
+                dev_sum.add(delta * delta);
+            }
+        }
+        if dev_sum.total() * inv_n > 1e-10 {
+            is_centered = true;
+        }
     }
-    l2_normalize_f32(&mut proto);
+
+    let centered_vecs: Vec<Vec<f32>> = if is_centered {
+        grid.patches
+            .iter()
+            .map(|p| {
+                let mut v = Vec::with_capacity(dim);
+                for d in 0..dim {
+                    v.push((f64::from(p.embedding[d]) - tissue_mean[d]) as f32);
+                }
+                l2_normalize_f32(&mut v);
+                v
+            })
+            .collect()
+    } else {
+        grid.patches.iter().map(|p| p.embedding.clone()).collect()
+    };
+
+    let mut pos_proto = vec![0.0_f32; dim];
+    for &pi in &pos_indices {
+        for d in 0..dim {
+            pos_proto[d] += centered_vecs[pi][d] / (pos_indices.len() as f32);
+        }
+    }
+    l2_normalize_f32(&mut pos_proto);
+
+    let neg_proto = if !neg_indices.is_empty() {
+        let mut np = vec![0.0_f32; dim];
+        for &ni in &neg_indices {
+            for d in 0..dim {
+                np[d] += centered_vecs[ni][d] / (neg_indices.len() as f32);
+            }
+        }
+        l2_normalize_f32(&mut np);
+        Some(np)
+    } else {
+        None
+    };
+
+    let mut proto = pos_proto.clone();
+    if let Some(ref np) = neg_proto {
+        for d in 0..dim {
+            proto[d] -= 0.5 * np[d];
+        }
+        l2_normalize_f32(&mut proto);
+    }
 
     let mut cosine_scores = Vec::with_capacity(grid.patches.len());
     let mut tissue_scores = Vec::new();
@@ -689,7 +920,7 @@ pub fn find_similar_tissue(
     let mut max_s = f64::NEG_INFINITY;
 
     for p in &grid.patches {
-        let s = cosine_f32(&proto, &p.embedding);
+        let s = cosine_f32(&proto, &centered_vecs[p.patch_index]);
         cosine_scores.push(s as f32);
         if p.is_tissue {
             tissue_scores.push((p.patch_index, s));
@@ -709,7 +940,8 @@ pub fn find_similar_tissue(
     let mut sim_sum = NeumaierSum::new();
     let mut high_count = 0usize;
     for p in &grid.patches {
-        let s = f64::from(cosine_scores[p.patch_index]);
+        let idx = p.patch_index;
+        let s = f64::from(cosine_scores[idx]);
         if p.is_tissue {
             let norm = if has_score_span {
                 ((s - min_s) / span).clamp(0.0, 1.0)
@@ -717,9 +949,18 @@ pub fn find_similar_tissue(
                 // Constant-score field: preserve absolute positive cosine similarity instead of zeroing.
                 s.clamp(0.0, 1.0)
             };
-            heatmap[p.patch_index] = norm as f32;
+            heatmap[idx] = norm as f32;
             sim_sum.add(s);
-            if s >= 0.85 {
+            let is_high = if !is_centered {
+                s >= 0.85
+            } else if let Some(ref np) = neg_proto {
+                let s_pos = cosine_f32(&pos_proto, &centered_vecs[idx]);
+                let s_neg = cosine_f32(np, &centered_vecs[idx]);
+                s >= 0.5 && (s_pos - s_neg) >= 0.2
+            } else {
+                s >= 0.6
+            };
+            if is_high {
                 high_count += 1;
             }
         }
@@ -869,28 +1110,54 @@ pub fn compute_embedding_pca_rgb(
             }
         }
 
-        explained[comp_idx] = (lambda / total_var_val).clamp(0.0, 1.0);
-        // Deflate covariance matrix
-        for i in 0..dim {
-            for j in 0..dim {
-                cov[i * dim + j] -= lambda * v[i] * v[j];
+        let ratio = (lambda / total_var_val).clamp(0.0, 1.0);
+        if lambda <= 1e-10 * total_var_val || ratio < 1e-6 {
+            // Rank-deficient / degenerate component: emit zero axis instead of keeping a random
+            // vector that would stretch floating-point rounding noise across [0, 255] RGB.
+            explained[comp_idx] = 0.0;
+            comps.push(vec![0.0_f64; dim]);
+        } else {
+            // Canonicalize eigenvector sign for deterministic color polarity.
+            let mut max_abs = 0.0_f64;
+            let mut max_idx = 0usize;
+            for (d, &val) in v.iter().enumerate() {
+                if val.abs() > max_abs {
+                    max_abs = val.abs();
+                    max_idx = d;
+                }
             }
+            if v[max_idx] < 0.0 {
+                for val in &mut v {
+                    *val = -*val;
+                }
+            }
+            explained[comp_idx] = ratio;
+            // Deflate covariance matrix
+            for i in 0..dim {
+                for j in 0..dim {
+                    cov[i * dim + j] -= lambda * v[i] * v[j];
+                }
+            }
+            comps.push(v);
         }
-        comps.push(v);
     }
 
-    // Project tissue patches onto the 3 PCs and normalize each axis to [0, 255]
+    // Project tissue patches onto the 3 PCs and normalize non-degenerate axes to [0, 255]
     let mut scores = vec![[0.0_f64; 3]; n];
     let mut mins = [f64::INFINITY; 3];
     let mut maxs = [f64::NEG_INFINITY; 3];
     for row in 0..n {
         let r = &x_mat[row * dim..(row + 1) * dim];
         for c in 0..3 {
-            let mut dot = NeumaierSum::new();
-            for d in 0..dim {
-                dot.add(r[d] * comps[c][d]);
-            }
-            let val = dot.total();
+            let val = if explained[c] > 0.0 {
+                let mut dot = NeumaierSum::new();
+                for d in 0..dim {
+                    dot.add(r[d] * comps[c][d]);
+                }
+                dot.total()
+            } else {
+                0.0
+            };
             scores[row][c] = val;
             if val < mins[c] {
                 mins[c] = val;
@@ -901,12 +1168,19 @@ pub fn compute_embedding_pca_rgb(
         }
     }
 
+    let rms_scale = det_sqrt(total_var_val / (n.max(1) as f64));
+    let min_meaningful_span = (1e-6 * rms_scale).max(1e-7);
     let mut rgb_bytes = vec![0u8; grid.patches.len() * 3];
     for (row, &idx) in tissue_idx.iter().enumerate() {
         for c in 0..3 {
-            let span = (maxs[c] - mins[c]).max(1e-12);
-            let norm = ((scores[row][c] - mins[c]) / span).clamp(0.0, 1.0);
-            rgb_bytes[idx * 3 + c] = (norm * 255.0 + 0.5) as u8;
+            let span = maxs[c] - mins[c];
+            if explained[c] <= 0.0 || !span.is_finite() || span <= min_meaningful_span {
+                // Constant neutral mid-gray for rank-deficient PCs (never stretches roundoff noise).
+                rgb_bytes[idx * 3 + c] = 128u8;
+            } else {
+                let norm = ((scores[row][c] - mins[c]) / span).clamp(0.0, 1.0);
+                rgb_bytes[idx * 3 + c] = (norm * 255.0 + 0.5) as u8;
+            }
         }
     }
 
@@ -1367,6 +1641,18 @@ pub fn train_attention_mil(
     bags: &[SlideEmbeddingBag],
     config: &AttentionMilConfig,
 ) -> EngineResult<MilTrainingReport> {
+    if !config.learning_rate.is_finite() || config.learning_rate <= 0.0 {
+        return Err(EngineError::InvalidInput(format!(
+            "train_attention_mil: learning_rate must be finite and > 0, got {}",
+            config.learning_rate
+        )));
+    }
+    if !config.l2_reg.is_finite() || config.l2_reg < 0.0 {
+        return Err(EngineError::InvalidInput(format!(
+            "train_attention_mil: l2_reg must be finite and >= 0, got {}",
+            config.l2_reg
+        )));
+    }
     if bags.len() < 2 {
         return Err(EngineError::InvalidInput(
             "train_attention_mil: at least 2 labeled slides are required".to_string(),
@@ -1449,14 +1735,9 @@ pub fn train_attention_mil(
     }
     let train_accuracy = (train_correct as f64) / (bags.len() as f64);
 
-    // Slide-grouped cross-validation: assign folds strictly by unique slide_id so duplicate
-    // bags/regions from the same slide never leak across train and validation.
-    let mut slide_to_group: std::collections::BTreeMap<&str, usize> =
-        std::collections::BTreeMap::new();
-    for (s_idx, &sid) in unique_slides.iter().enumerate() {
-        slide_to_group.insert(sid, s_idx);
-    }
-
+    // Slide-grouped stratified cross-validation: assign folds strictly by unique slide_id so
+    // duplicate bags/regions from the same slide never leak across train and validation, and
+    // stratify k-fold assignments across classes so every fold retains class balance.
     let mut cv_confusion = vec![vec![0usize; num_classes]; num_classes];
     let n_unique_slides = unique_slides.len();
     let (cv_accuracy, cv_balanced_accuracy) = if n_unique_slides >= 4 {
@@ -1465,6 +1746,27 @@ pub fn train_attention_mil(
         } else {
             5
         };
+        let mut slide_to_fold: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        if folds == n_unique_slides {
+            for (s_idx, &sid) in unique_slides.iter().enumerate() {
+                slide_to_fold.insert(sid, s_idx);
+            }
+        } else {
+            let mut slides_by_class: std::collections::BTreeMap<usize, Vec<&str>> =
+                std::collections::BTreeMap::new();
+            for &sid in &unique_slides {
+                let cls_idx = label_to_idx[&slide_label_map[sid]];
+                slides_by_class.entry(cls_idx).or_default().push(sid);
+            }
+            let mut fold_cursor = 0usize;
+            for sids in slides_by_class.values() {
+                for &sid in sids {
+                    slide_to_fold.insert(sid, fold_cursor % folds);
+                    fold_cursor += 1;
+                }
+            }
+        }
         let mut total_eval = 0usize;
         let mut total_hit = 0usize;
         for f in 0..folds {
@@ -1472,8 +1774,7 @@ pub fn train_attention_mil(
             let mut val_sub = Vec::new();
             let mut train_classes = std::collections::BTreeSet::new();
             for &(b, cls_idx) in &indexed_bags {
-                let s_group = slide_to_group[b.slide_id.as_str()];
-                if s_group % folds == f {
+                if slide_to_fold[b.slide_id.as_str()] == f {
                     val_sub.push((b, cls_idx));
                 } else {
                     train_classes.insert(cls_idx);

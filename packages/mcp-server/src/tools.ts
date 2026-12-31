@@ -24,6 +24,7 @@ import {
   computeSpatialRipleyMetrics,
   detectBlotLanesWasm,
   detectPunctaInPlaneWasm,
+  extractWsiDownsampleInfo,
   matchPStashGelDigest,
   normalizeBlotSignals,
   quantifyBioAssay,
@@ -55,11 +56,12 @@ import {
   assertWorkspacePathAllowed,
   writeAtomicPrivate0600,
 } from './security.js';
-import type {
-  McpContentBlock,
-  McpToolCallResult,
-  McpToolDescriptor,
-  ToolExecutionContext,
+import {
+  MCP_SERVER_VERSION,
+  type McpContentBlock,
+  type McpToolCallResult,
+  type McpToolDescriptor,
+  type ToolExecutionContext,
 } from './types.js';
 import { createV2Tools } from './v2-tools.js';
 
@@ -234,7 +236,7 @@ function writeLargeTableArtifact(
   const safeName = tableId.replace(/[^A-Za-z0-9._-]/g, '_');
   const outDir = path.join(ctx.workspaceRoot, '.pixelogy-artifacts');
   const artifactPath = path.join(outDir, `${safeName}.json`);
-  // Propagate symlink refusals explicitly (`P0-PX-1`: never silently swallow symlink escape attempts).
+  // Propagate symlink refusals explicitly (never silently swallow symlink escape attempts).
   assertWorkspacePathAllowed(artifactPath, ctx.workspaceRoot);
   assertNoSymlinkComponentsMcp(artifactPath, ctx.workspaceRoot);
   writeAtomicPrivate0600(artifactPath, JSON.stringify(payload, null, 2), {
@@ -292,7 +294,12 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           recognized: { type: 'boolean' },
           tier: { type: 'string' },
           requiresExternalBridge: { type: 'boolean' },
+          bridgeHint: { type: 'string' },
+          byteLength: { type: 'number' },
           sha256: { type: 'string' },
+          dimensions: { type: 'object' },
+          details: { type: 'object' },
+          filePath: { type: 'string' },
         }),
         annotations: {
           readOnlyHint: true,
@@ -341,10 +348,20 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         }),
         outputSchema: objSchema({
           assetId: { type: 'string' },
+          uri: { type: 'string' },
           format: { type: 'string' },
           modality: { type: 'string' },
           sha256: { type: 'string' },
           dimensions: { type: 'object' },
+          bitDepth: { type: 'number' },
+          dtype: { type: 'string' },
+          detectorCeiling: { type: 'number' },
+          um_per_px: { type: ['number', 'null'] },
+          pixelSizeUm: { type: ['number', 'null'] },
+          calibrationSource: { type: 'string' },
+          metrologyQc: { type: 'object' },
+          channels: { type: 'array' },
+          metadata: { type: 'object' },
           histograms: { type: 'array' },
         }),
         annotations: {
@@ -435,7 +452,9 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           fixtureId: { type: 'string' },
           sha256: { type: 'string' },
           modality: { type: 'string' },
+          dimensions: { type: 'object' },
           channels: { type: 'array' },
+          groundTruth: { type: 'object' },
         }),
         annotations: {
           readOnlyHint: false,
@@ -482,9 +501,18 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         }),
         outputSchema: objSchema({
           assetId: { type: 'string' },
+          uri: { type: 'string' },
           sha256: { type: 'string' },
+          bitDepth: { type: 'number' },
+          dtype: { type: 'string' },
+          detectorCeiling: { type: 'number' },
+          um_per_px: { type: ['number', 'null'] },
+          pixelSizeUm: { type: ['number', 'null'] },
+          calibrationSource: { type: 'string' },
           rawPixelsImmutable: { type: 'boolean' },
           privacyTier: { type: 'string' },
+          auditEntriesCount: { type: 'number' },
+          metadata: { type: 'object' },
         }),
         annotations: {
           readOnlyHint: true,
@@ -528,6 +556,8 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           scrubPhiMetadata: { type: 'boolean' },
           allowPixelBlocksToCloud: { type: 'boolean' },
           allowExternalHandoffUrls: { type: 'boolean' },
+          localVisionEndpoint: { type: 'string' },
+          auditLogPath: { type: 'string' },
         }),
         annotations: {
           readOnlyHint: true,
@@ -610,8 +640,23 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         outputSchema: objSchema({
           redacted: { type: 'boolean' },
           code: { type: 'string' },
+          privacyTier: { type: 'string' },
+          reason: { type: 'string' },
+          assetId: { type: 'string' },
+          channelIndex: { type: 'number' },
+          channelName: { type: 'string' },
           width: { type: 'number' },
           height: { type: 'number' },
+          scaleFactor: { type: 'number' },
+          um_per_px: { type: ['number', 'null'] },
+          umPerExportedPx: { type: ['number', 'null'] },
+          calibrationSource: { type: 'string' },
+          contentRect: { type: 'object' },
+          scaleBar: { type: ['object', 'null'] },
+          lut: { type: 'string' },
+          hiloEnabled: { type: 'boolean' },
+          cvdMode: { type: 'string' },
+          estimatedVisionTokens: { type: 'number' },
           histogramSummary: { type: 'object' },
         }),
         annotations: {
@@ -728,8 +773,12 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         outputSchema: objSchema({
           status: { type: 'string' },
           requiresHumanSignOff: { type: 'boolean' },
+          proposalId: { type: 'string' },
           displayGroupId: { type: 'string' },
+          lockedContrastPreserved: { type: 'boolean' },
           lut: { type: 'string' },
+          reason: { type: 'string' },
+          rawPixelsUntouched: { type: 'boolean' },
         }),
         annotations: {
           readOnlyHint: false,
@@ -897,8 +946,11 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         }),
         outputSchema: objSchema({
           assetId: { type: 'string' },
+          engine: { type: 'string' },
+          channel: { type: 'string' },
           laneCount: { type: 'number' },
           lanes: { type: 'array' },
+          metrologyQc: { type: 'object' },
         }),
         annotations: {
           readOnlyHint: true,
@@ -975,14 +1027,23 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         }),
         outputSchema: objSchema({
           assetId: { type: 'string' },
+          engine: { type: 'string' },
+          tableId: { type: 'string' },
           bandCount: { type: 'number' },
           anySaturated: { type: 'boolean' },
+          backgroundMethod: { type: 'string' },
+          minSnrThreshold: { type: 'number' },
           anyLowSnr: { type: 'boolean' },
           lowSnrBandCount: { type: 'number' },
+          backgroundClippedPixels: { type: 'number' },
           backgroundClippedFraction: { type: 'number' },
+          maxBandBackgroundClippedFraction: { type: 'number' },
           anyBackgroundOversubtracted: { type: 'boolean' },
           qcFlags: { type: 'array' },
+          warnings: { type: 'array' },
+          lanes: { type: 'array' },
           bands: { type: 'array' },
+          metrologyQc: { type: 'object' },
         }),
         annotations: {
           readOnlyHint: true,
@@ -1086,6 +1147,9 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         ),
         outputSchema: objSchema({
           unit: { type: 'string' },
+          method: { type: 'string' },
+          slope: { type: 'number' },
+          intercept: { type: 'number' },
           rSquared: { type: 'number' },
           predictions: { type: 'array' },
         }),
@@ -1126,7 +1190,10 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         ),
         outputSchema: objSchema({
           method: { type: 'string' },
+          referenceLaneIndex: { type: 'number' },
           normalizerCvPct: { type: 'number' },
+          jbcRecommendation: { type: 'string' },
+          warning: { type: 'string' },
           normalizedLanes: { type: 'array' },
         }),
         annotations: {
@@ -1166,11 +1233,20 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           allowDownsampledWsi: { type: 'boolean' },
         }),
         outputSchema: objSchema({
+          assetId: { type: 'string' },
+          channelA: { type: 'string' },
+          channelB: { type: 'string' },
           pearsonR: { type: 'number' },
           mandersM1: { type: 'number' },
           mandersM2: { type: 'number' },
+          costesThresholdA: { type: 'number' },
+          costesThresholdB: { type: 'number' },
           costesPValue: { type: 'number' },
+          costesStatus: { type: 'string' },
           liIcq: { type: 'number' },
+          pixelCount: { type: 'number' },
+          engine: { type: 'string' },
+          metrologyQc: { type: 'object' },
         }),
         annotations: {
           readOnlyHint: true,
@@ -1214,8 +1290,20 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           allowDownsampledWsi: { type: 'boolean' },
         }),
         outputSchema: objSchema({
+          assetId: { type: 'string' },
+          tableId: { type: 'string' },
+          channel: { type: 'string' },
+          um_per_px: { type: ['number', 'null'] },
+          calibrationSource: { type: 'string' },
           punctaCount: { type: 'number' },
+          backgroundMean: { type: 'number' },
+          backgroundStd: { type: 'number' },
+          physicalMetrics: { type: 'object' },
           puncta: { type: 'array' },
+          engine: { type: 'string' },
+          truncated: { type: 'boolean' },
+          metrologyQc: { type: 'object' },
+          artifactPath: { type: 'string' },
         }),
         annotations: {
           readOnlyHint: true,
@@ -1266,9 +1354,20 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           minAreaPx: { type: 'integer', minimum: 1, default: 8 },
         }),
         outputSchema: objSchema({
-          cellCount: { type: 'number' },
+          assetId: { type: 'string' },
+          tableId: { type: 'string' },
+          method: { type: 'string' },
+          engine: { type: 'string' },
+          um_per_px: { type: ['number', 'null'] },
+          calibrationSource: { type: 'string' },
           thresholdValue: { type: 'number' },
+          cellCount: { type: 'number' },
+          labelsSha256: { type: 'string' },
+          physicalMetrics: { type: 'object' },
           cells: { type: 'array' },
+          truncated: { type: 'boolean' },
+          metrologyQc: { type: 'object' },
+          artifactPath: { type: 'string' },
         }),
         annotations: {
           readOnlyHint: true,
@@ -1315,10 +1414,16 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           phenotypeFilter: { type: 'string' },
         }),
         outputSchema: objSchema({
+          assetId: { type: 'string' },
+          um_per_px: { type: ['number', 'null'] },
+          calibrationSource: { type: 'string' },
           cellCount: { type: 'number' },
-          meanNearestNeighborUm: { type: 'number' },
+          areaUm2: { type: 'number' },
+          physicalMetrics: { type: 'object' },
+          meanNearestNeighborUm: { type: ['number', 'null'] },
           spatialPattern: { type: 'string' },
           ripleySeries: { type: 'array' },
+          metrologyQc: { type: 'object' },
         }),
         annotations: {
           readOnlyHint: true,
@@ -1391,7 +1496,44 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           ['assayType'],
         ),
         outputSchema: objSchema({
+          assetId: { type: 'string' },
           assayType: { type: 'string' },
+          status: { type: 'string' },
+          code: { type: 'string' },
+          executed: { type: 'boolean' },
+          reason: { type: 'string' },
+          timepointsT: { type: 'number' },
+          um_per_px: { type: ['number', 'null'] },
+          calibrationSource: { type: 'string' },
+          physicalMetrics: { type: 'object' },
+          colonyCount: { type: 'number' },
+          seededCells: { type: ['number', 'null'] },
+          platingEfficiencyPct: { type: ['number', 'null'] },
+          survivingFractionVsUntreated: { type: ['number', 'null'] },
+          survivingFractionStatus: { type: 'string' },
+          survivingFractionRefusalReason: { type: 'string' },
+          meanColonyAreaPx: { type: 'number' },
+          meanColonyAreaUm2: { type: ['number', 'null'] },
+          areaCoveragePct: { type: 'number' },
+          spheroidCount: { type: 'number' },
+          largestSpheroidAreaPx: { type: 'number' },
+          equivalentDiameterPx: { type: 'number' },
+          largestSpheroidAreaUm2: { type: ['number', 'null'] },
+          equivalentDiameterUm: { type: ['number', 'null'] },
+          circularity: { type: 'number' },
+          necroticCoreRatio: { type: 'number' },
+          frameCount: { type: 'number' },
+          timepointsHr: { type: 'array' },
+          woundClosurePct: { type: 'array' },
+          woundAreaPx: { type: 'number' },
+          woundAreaUm2: { type: ['number', 'null'] },
+          meanWoundWidthPx: { type: 'number' },
+          meanWoundWidthUm: { type: ['number', 'null'] },
+          cellCoveredPct: { type: 'number' },
+          migrationVelocityUmPerHr: { type: ['number', 'null'] },
+          rSquaredLinear: { type: 'number' },
+          frames: { type: 'array' },
+          metrologyQc: { type: 'object' },
         }),
         annotations: {
           readOnlyHint: true,
@@ -1454,10 +1596,18 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         }),
         outputSchema: objSchema({
           runId: { type: 'string' },
+          auditor_version: { type: 'string' },
+          journal_profile: { type: 'string' },
           passed: { type: 'boolean' },
           errors: { type: 'number' },
           warnings: { type: 'number' },
+          infos: { type: 'number' },
           findings: { type: 'array' },
+          checked_utc: { type: 'string' },
+          error: { type: 'string' },
+          status: { type: 'string' },
+          message: { type: 'string' },
+          rejectedWaiverRuleIds: { type: 'array' },
         }),
         annotations: {
           readOnlyHint: true,
@@ -1514,9 +1664,15 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         }),
         outputSchema: objSchema({
           journalProfile: { type: 'string' },
+          figureId: { type: 'string' },
           methodsText: { type: 'string' },
           assetHashes: { type: 'array' },
+          executedOperationsCount: { type: 'number' },
+          executedTools: { type: 'array' },
           reviewer2AuditExecuted: { type: 'boolean' },
+          reviewer2AuditStale: { type: 'boolean' },
+          activeAuditRunId: { type: ['string', 'null'] },
+          auditRunCount: { type: 'number' },
         }),
         annotations: {
           readOnlyHint: true,
@@ -1555,7 +1711,7 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         const sentences: string[] = [];
         if (assets.length === 0 && figureCount === 0) {
           sentences.push(
-            `No bio-imaging assets have been loaded and no quantitative operations have been executed in this Pixelogy v0.2.0 session (${preset.displayName} target preset, privacy tier: ${policy.tier}).`,
+            `No bio-imaging assets have been loaded and no quantitative operations have been executed in this Pixelogy v${MCP_SERVER_VERSION} session (${preset.displayName} target preset, privacy tier: ${policy.tier}).`,
           );
           sentences.push(
             `No Reviewer #2 integrity audit has been executed on active image data in this session.`,
@@ -1566,10 +1722,11 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         } else {
           const modalities = Array.from(new Set(assets.map((a) => a.modality))).join(', ');
           sentences.push(
-            `Quantitative bio-image analysis was performed in Pixelogy v0.2.0 (${preset.displayName} preset, privacy tier: ${policy.tier}) on ${assets.length} loaded asset(s) (${modalities || 'unspecified modality'}).`,
+            `Quantitative bio-image analysis was performed in Pixelogy v${MCP_SERVER_VERSION} (${preset.displayName} preset, privacy tier: ${policy.tier}) on ${assets.length} loaded asset(s) (${modalities || 'unspecified modality'}).`,
           );
           const hasLossyOrDownsampled = assets.some(
-            (a) => a.format === 'jpeg' || a.metadata['svs.downsampled_fallback'] === true,
+            (a) =>
+              a.format === 'jpeg' || extractWsiDownsampleInfo(a.metadata, a.format).isDownsampled,
           );
           sentences.push(
             hasLossyOrDownsampled
@@ -1649,11 +1806,20 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           ['title'],
         ),
         outputSchema: objSchema({
+          schemaVersion: { type: 'string' },
           figureId: { type: 'string' },
+          title: { type: 'string' },
           journalPreset: { type: 'string' },
           widthMm: { type: 'number' },
           heightMm: { type: 'number' },
+          targetDpi: { type: 'number' },
+          backgroundColorHex: { type: 'string' },
+          colorProfile: { type: 'string' },
+          editableText: { type: 'boolean' },
+          losslessOnly: { type: 'boolean' },
           panels: { type: 'array' },
+          annotations: { type: 'array' },
+          legendDraft: { type: 'string' },
         }),
         annotations: {
           readOnlyHint: false,
@@ -1720,7 +1886,9 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           figureId: { type: 'string' },
           journalPreset: { type: 'string' },
           losslessOnly: { type: 'boolean' },
+          editableText: { type: 'boolean' },
           packageFiles: { type: 'array' },
+          osiHandoffV2: { type: 'object' },
         }),
         annotations: {
           readOnlyHint: false,
@@ -1886,8 +2054,11 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         ),
         outputSchema: objSchema({
           recipeId: { type: 'string' },
+          assetId: { type: 'string' },
+          seed: { type: 'number' },
           stepCount: { type: 'number' },
           executedSteps: { type: 'array' },
+          metrologyQc: { type: 'object' },
         }),
         annotations: {
           readOnlyHint: false,
@@ -2103,6 +2274,7 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
           proposalId: { type: 'string' },
           status: { type: 'string', enum: ['proposed'] },
           requiresHumanSignOff: { type: 'boolean' },
+          overlay: { type: 'object' },
         }),
         annotations: {
           readOnlyHint: false,
@@ -2176,6 +2348,7 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         outputSchema: objSchema({
           handoff: { type: 'object' },
           transportPlan: { type: 'array' },
+          z1UrlHash: { type: 'string' },
           airgappedUrlBlocked: { type: 'boolean' },
         }),
         annotations: {
@@ -2213,6 +2386,7 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
         outputSchema: objSchema({
           handoff: { type: 'object' },
           fcsParameters: { type: 'array' },
+          okabeItoPalette: { type: ['object', 'array'] },
         }),
         annotations: {
           readOnlyHint: false,
@@ -2443,7 +2617,7 @@ function validateValueAgainstPropSchema(
       ? (prop.properties as Record<string, Record<string, unknown>>)
       : {};
 
-    // Recursive closed-schema unknown-key check (P0-PX-2): enforce whenever `additionalProperties === false`
+    // Recursive closed-schema unknown-key check: enforce whenever `additionalProperties === false`
     // OR whenever `properties` is declared and `additionalProperties !== true` and not a map schema.
     const isClosedObject =
       prop.additionalProperties === false ||
@@ -2547,7 +2721,7 @@ function validateValueAgainstPropSchema(
     if (prop.items && typeof prop.items === 'object' && !Array.isArray(prop.items)) {
       const itemSchema = prop.items as Record<string, unknown>;
       // Fast-path typed primitive arrays (so large image/volume arrays validate every element without
-      // allocating millions of keyPath strings), while NEVER truncating at 64 items (P0-PX-2)!
+      // allocating millions of keyPath strings), while NEVER truncating at 64 items!
       if (
         (itemSchema.type === 'number' || itemSchema.type === 'integer') &&
         itemSchema.enum === undefined
@@ -2700,6 +2874,24 @@ function validateToolArguments(
     }
   }
   return { errors, unknownKeys, suggestions };
+}
+
+export function validateStructuredOutputAgainstSchema(
+  structuredContent: unknown,
+  outputSchema: Record<string, unknown>,
+): string[] {
+  const errors: string[] = [];
+  const unknownKeys: string[] = [];
+  const suggestions: Array<{ key: string; did_you_mean?: string }> = [];
+  validateValueAgainstPropSchema(
+    'structuredContent',
+    structuredContent,
+    outputSchema,
+    errors,
+    unknownKeys,
+    suggestions,
+  );
+  return errors;
 }
 
 export async function executeRegisteredTool(

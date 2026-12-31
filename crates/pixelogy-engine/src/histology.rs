@@ -17,10 +17,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::{EngineError, EngineResult};
 use crate::math::{
     det_atan2, det_ceil, det_cos, det_exp, det_fabs, det_log10, det_round, det_sin, det_sqrt,
-    percentile_f64, NeumaierSum, PI,
+    median_f64, percentile_f64, NeumaierSum, PI,
 };
 use crate::microscopy::{
-    connected_components_2d, euclidean_distance_transform_2d, threshold_otsu,
+    connected_components_2d, euclidean_distance_transform_2d, h_maxima_2d, threshold_otsu,
     voronoi_cytoplasmic_rings, watershed_2d,
 };
 
@@ -134,13 +134,28 @@ pub fn estimate_stain_vectors_from_rgb(
     stain2_rgb: [f64; 3],
     white_point: Option<[f64; 3]>,
 ) -> EngineResult<[[f64; 3]; 3]> {
-    let wp = white_point.unwrap_or([255.0, 255.0, 255.0]);
     for c in 0..3 {
-        if !wp[c].is_finite()
-            || wp[c] <= 0.0
-            || !stain1_rgb[c].is_finite()
-            || !stain2_rgb[c].is_finite()
-        {
+        if !stain1_rgb[c].is_finite() || !stain2_rgb[c].is_finite() {
+            return Err(EngineError::InvalidInput(
+                "stain RGB samples and white_point must be finite and positive".into(),
+            ));
+        }
+    }
+    let max_sample = stain1_rgb
+        .iter()
+        .chain(stain2_rgb.iter())
+        .copied()
+        .fold(0.0_f64, f64::max);
+    let default_wp = if max_sample > 255.0 {
+        [65535.0, 65535.0, 65535.0]
+    } else if max_sample <= 1.05 {
+        [1.0, 1.0, 1.0]
+    } else {
+        [255.0, 255.0, 255.0]
+    };
+    let wp = white_point.unwrap_or(default_wp);
+    for &w_c in &wp {
+        if !w_c.is_finite() || w_c <= 0.0 {
             return Err(EngineError::InvalidInput(
                 "stain RGB samples and white_point must be finite and positive".into(),
             ));
@@ -150,7 +165,7 @@ pub fn estimate_stain_vectors_from_rgb(
     let to_unit_od = |rgb: [f64; 3]| -> EngineResult<[f64; 3]> {
         let mut od = [0.0_f64; 3];
         for c in 0..3 {
-            let floor = 1e-3_f64.min(wp[c] * 1e-3);
+            let floor = (wp[c] * 1e-3).max(1e-9);
             let ratio = ((rgb[c].clamp(floor, wp[c])) / wp[c]).max(1e-12);
             od[c] = (-det_log10(ratio)).max(0.0);
         }
@@ -201,6 +216,8 @@ pub struct StainDeconvolutionOutput {
 /// Quantitative brightfield IHC / histology report (JSON-serializable).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistologyReport {
+    /// Mandatory Research Use Only (RUO) notice.
+    pub ruo_notice: String,
     pub preset: StainPreset,
     pub width: usize,
     pub height: usize,
@@ -288,18 +305,19 @@ pub fn stain_vectors(preset: StainPreset) -> ([[f64; 3]; 3], [String; 3]) {
                 "Residual".to_string(),
             ],
         ),
-        StainPreset::HDab => (
-            [
-                [0.650, 0.704, 0.286],
-                [0.268, 0.570, 0.776],
-                [0.711, 0.423, 0.562],
-            ],
-            [
-                "Hematoxylin".to_string(),
-                "DAB".to_string(),
-                "Residual".to_string(),
-            ],
-        ),
+        StainPreset::HDab => {
+            let h = [0.650, 0.704, 0.286];
+            let dab = [0.268, 0.570, 0.776];
+            let res = cross_vec3(h, dab);
+            (
+                [h, dab, res],
+                [
+                    "Hematoxylin".to_string(),
+                    "DAB".to_string(),
+                    "Residual".to_string(),
+                ],
+            )
+        }
         StainPreset::HAec => {
             let h = [0.650, 0.704, 0.286];
             let aec = [0.2743, 0.6796, 0.6803];
@@ -447,6 +465,16 @@ fn condition_number_3x3(cols: [[f64; 3]; 3]) -> f64 {
     }
 }
 
+/// Scale-invariant physical sensor floor (`0.4%` of channel white point, clamped `>= 1e-6`).
+///
+/// Caps maximum single-channel optical density at `~2.40` (matching 8-bit `max(I, 1)` when
+/// `wp ~ 250`) identically across 8-bit `[0, 255]`, 16-bit `[0, 65535]`, and float32 `[0, 1]`
+/// RGB inputs, preventing black-clipped `R=0/G=0` dark-DAB cores from inverting to `0.0`.
+#[inline]
+pub(crate) fn od_channel_floor(wp_c: f64) -> f64 {
+    (wp_c * 0.004).max(1e-6)
+}
+
 fn validate_and_resolve_white_point(
     r: &[f64],
     g: &[f64],
@@ -461,9 +489,40 @@ fn validate_and_resolve_white_point(
         }
         return Ok(wp);
     }
-    let i0_r = percentile_f64(r, 99.0).unwrap_or(255.0).max(1.0);
-    let i0_g = percentile_f64(g, 99.0).unwrap_or(255.0).max(1.0);
-    let i0_b = percentile_f64(b, 99.0).unwrap_or(255.0).max(1.0);
+    // Joint top-2% luminance median white point preserves per-pixel color balance across
+    // warm/cool microscope illumination casts while staying exact on unstained white slide glass
+    // and strictly scale-invariant across 8-bit, 16-bit, and [0, 1] float32 RGB inputs.
+    let n = r.len();
+    let mut lum = Vec::with_capacity(n);
+    for i in 0..n {
+        if r[i].is_finite() && g[i].is_finite() && b[i].is_finite() {
+            lum.push(0.299 * r[i] + 0.587 * g[i] + 0.114 * b[i]);
+        }
+    }
+    if let Some(q98) = percentile_f64(&lum, 98.0) {
+        let mut top_r = Vec::new();
+        let mut top_g = Vec::new();
+        let mut top_b = Vec::new();
+        for i in 0..n {
+            if r[i].is_finite() && g[i].is_finite() && b[i].is_finite() {
+                let l = 0.299 * r[i] + 0.587 * g[i] + 0.114 * b[i];
+                if l >= q98 - 1e-12 {
+                    top_r.push(r[i]);
+                    top_g.push(g[i]);
+                    top_b.push(b[i]);
+                }
+            }
+        }
+        if !top_r.is_empty() {
+            let i0_r = median_f64(&top_r).unwrap_or(255.0).max(1e-4);
+            let i0_g = median_f64(&top_g).unwrap_or(255.0).max(1e-4);
+            let i0_b = median_f64(&top_b).unwrap_or(255.0).max(1e-4);
+            return Ok([i0_r, i0_g, i0_b]);
+        }
+    }
+    let i0_r = percentile_f64(r, 99.0).unwrap_or(255.0).max(1e-4);
+    let i0_g = percentile_f64(g, 99.0).unwrap_or(255.0).max(1e-4);
+    let i0_b = percentile_f64(b, 99.0).unwrap_or(255.0).max(1e-4);
     Ok([i0_r, i0_g, i0_b])
 }
 
@@ -513,6 +572,9 @@ pub fn deconvolve_rgb_od(
     }
 
     let wp = validate_and_resolve_white_point(r, g, b, white_point_rgb)?;
+    let floor_r = od_channel_floor(wp[0]);
+    let floor_g = od_channel_floor(wp[1]);
+    let floor_b = od_channel_floor(wp[2]);
     let mut stain1 = vec![0.0_f32; n];
     let mut stain2 = vec![0.0_f32; n];
     let mut stain3 = vec![0.0_f32; n];
@@ -523,9 +585,9 @@ pub fn deconvolve_rgb_od(
         let gv = if g[i].is_finite() { g[i] } else { wp[1] };
         let bv = if b[i].is_finite() { b[i] } else { wp[2] };
 
-        let od_r = (-det_log10((rv.max(1e-3) / wp[0]).clamp(1e-6, 10.0))).max(0.0);
-        let od_g = (-det_log10((gv.max(1e-3) / wp[1]).clamp(1e-6, 10.0))).max(0.0);
-        let od_b = (-det_log10((bv.max(1e-3) / wp[2]).clamp(1e-6, 10.0))).max(0.0);
+        let od_r = (-det_log10((rv.max(floor_r) / wp[0]).clamp(1e-6, 10.0))).max(0.0);
+        let od_g = (-det_log10((gv.max(floor_g) / wp[1]).clamp(1e-6, 10.0))).max(0.0);
+        let od_b = (-det_log10((bv.max(floor_b) / wp[2]).clamp(1e-6, 10.0))).max(0.0);
 
         let c0 = (inv_rows[0][0] * od_r + inv_rows[0][1] * od_g + inv_rows[0][2] * od_b).max(0.0);
         let c1 = (inv_rows[1][0] * od_r + inv_rows[1][1] * od_g + inv_rows[1][2] * od_b).max(0.0);
@@ -699,7 +761,7 @@ fn smooth_background_box_3pass(
 }
 
 /// 4-connected interior binary hole-filling via border flood-fill (`O(W * H)`).
-fn fill_holes_2d(mask: &[bool], width: usize, height: usize) -> Vec<bool> {
+pub(crate) fn fill_holes_2d(mask: &[bool], width: usize, height: usize) -> Vec<bool> {
     let n = width * height;
     if width < 3 || height < 3 || mask.len() != n {
         return mask.to_vec();
@@ -928,7 +990,7 @@ pub(crate) fn segment_brightfield_foreground_watershed(
     height: usize,
     h_maxima_h: f64,
     min_nucleus_area_px: usize,
-    adaptive_min_area: bool,
+    adaptive_min_area_frac: f64,
 ) -> (Vec<u32>, usize) {
     let n = width * height;
     if n == 0 || !fg_raw.iter().any(|&v| v) {
@@ -968,8 +1030,8 @@ pub(crate) fn segment_brightfield_foreground_watershed(
         0.8
     };
     let h_scale = (h_eff / 0.8).clamp(0.4, 4.0);
-    let peak_rad = (det_round(0.40 * char_r * h_scale).clamp(2.0, 24.0)) as usize;
-    let min_peak = (0.18 * char_r * h_scale).max(1.2).max(h_eff * 0.8);
+    let peak_rad = (det_round(0.32 * char_r * h_scale).clamp(2.0, 24.0)) as usize;
+    let min_peak = (0.16 * char_r * h_scale).max(1.2).max(h_eff * 0.8);
 
     let seeds_mask = local_maxima_2d(&dist_s, &fg, width, height, peak_rad, min_peak);
     let (mut markers, seed_cnt) = connected_components_2d(&seeds_mask, width, height);
@@ -1011,8 +1073,8 @@ pub(crate) fn segment_brightfield_foreground_watershed(
         }
     }
     let mut eff_min_area = min_a;
-    if adaptive_min_area && char_r > 6.5 {
-        let rel = det_round(0.06 * PI * char_r * char_r) as usize;
+    if adaptive_min_area_frac > 0.0 && char_r > 6.5 {
+        let rel = det_round(adaptive_min_area_frac * PI * char_r * char_r) as usize;
         eff_min_area = eff_min_area.max(rel);
     }
 
@@ -1054,14 +1116,20 @@ fn orthogonal_hematoxylin_od(
     };
     let row0 = inv_rows[0];
     let n = r.len();
+    // Scale-invariant physical sensor floor (0.4% of white point -> OD <= 2.40, matching
+    // 8-bit max(I, 1) when wp ~ 250) so black-clipped R=0/G=0 pixels never jump by +3 OD
+    // to 5.35 and hijack Hematoxylin Otsu calibration on dark-DAB IHC slides.
+    let floor_r = od_channel_floor(wp[0]);
+    let floor_g = od_channel_floor(wp[1]);
+    let floor_b = od_channel_floor(wp[2]);
     let mut out = vec![0.0_f64; n];
     for i in 0..n {
         let rv = if r[i].is_finite() { r[i] } else { wp[0] };
         let gv = if g[i].is_finite() { g[i] } else { wp[1] };
         let bv = if b[i].is_finite() { b[i] } else { wp[2] };
-        let od_r = (-det_log10((rv.max(1e-3) / wp[0]).clamp(1e-6, 10.0))).max(0.0);
-        let od_g = (-det_log10((gv.max(1e-3) / wp[1]).clamp(1e-6, 10.0))).max(0.0);
-        let od_b = (-det_log10((bv.max(1e-3) / wp[2]).clamp(1e-6, 10.0))).max(0.0);
+        let od_r = (-det_log10((rv.max(floor_r) / wp[0]).clamp(1e-6, 10.0))).max(0.0);
+        let od_g = (-det_log10((gv.max(floor_g) / wp[1]).clamp(1e-6, 10.0))).max(0.0);
+        let od_b = (-det_log10((bv.max(floor_b) / wp[2]).clamp(1e-6, 10.0))).max(0.0);
         out[i] = (row0[0] * od_r + row0[1] * od_g + row0[2] * od_b).max(0.0);
     }
     out
@@ -1099,13 +1167,26 @@ pub(crate) fn segment_ihc_nuclei(
     let dab_gate = tier_1_od.max(0.05);
     let min_a = min_nucleus_area_px.max(1);
 
-    // 1. Hematoxylin nuclear foreground (`fg_h`): calibrate Otsu strictly on non-DAB pixels
-    // (`dab_od < dab_gate`) so brown DAB nuclei and halos never inflate the blue-nucleus threshold.
+    // 1. Hematoxylin nuclear foreground (`fg_h`): calibrate Otsu strictly on non-DAB,
+    // non-saturated-black pixels so dark brown DAB cores (where 8-bit R=0/G=0 clipping makes
+    // Ruifrok DAB <= 0 while orthogonal H spikes) never hijack the blue-nucleus threshold.
     let mut h_non_dab_all = Vec::with_capacity(n);
     let mut h_non_dab_tiss = Vec::new();
     let mut h_max_tiss = 0.0_f64;
+    let dark_r = 0.08 * wp[0];
+    let dark_g = 0.08 * wp[1];
+    let dark_b = 0.12 * wp[2];
     for i in 0..n {
-        if dab_od[i] < dab_gate {
+        let rv = if r[i].is_finite() { r[i] } else { wp[0] };
+        let gv = if g[i].is_finite() { g[i] } else { wp[1] };
+        let bv = if b[i].is_finite() { b[i] } else { wp[2] };
+        let is_saturated_dark = rv < dark_r && gv < dark_g && bv < dark_b;
+        let is_h_candidate = if nuclear_channel_only {
+            dab_od[i] < h_seg[i] * 1.2 + 0.15
+        } else {
+            dab_od[i] < dab_gate
+        };
+        if is_h_candidate && !is_saturated_dark {
             let v = h_seg[i];
             h_non_dab_all.push(v);
             if tissue_mask[i] {
@@ -1132,18 +1213,23 @@ pub(crate) fn segment_ihc_nuclei(
         };
         let h_floor = 0.06_f64.max(h_stroma_base + 0.035);
         if h_max_tiss >= h_floor {
-            let h_p995 = percentile_f64(&h_non_dab_all, 99.5).unwrap_or(h_max_tiss);
-            let h_cap = if h_p995 >= h_floor {
-                h_p995.min(2.2)
+            let h_otsu_src: &[f64] = if non_dab_tiss_frac >= 0.50 {
+                &h_non_dab_tiss
             } else {
-                h_max_tiss.min(2.2)
+                &h_non_dab_all
             };
-            let h_clamped: Vec<f64> = h_non_dab_all.iter().map(|&v| v.min(h_cap)).collect();
+            let h_p990 = percentile_f64(h_otsu_src, 99.0).unwrap_or(h_max_tiss);
+            let h_cap = if h_p990 >= h_floor {
+                h_p990.min(1.2)
+            } else {
+                h_max_tiss.min(1.2)
+            };
+            let h_clamped: Vec<f64> = h_otsu_src.iter().map(|&v| v.min(h_cap)).collect();
             let t_h = threshold_otsu(&h_clamped).unwrap_or(h_floor).max(h_floor);
             for i in 0..n {
                 if tissue_mask[i]
                     && h_seg[i] > t_h
-                    && (!nuclear_channel_only || dab_od[i] < dab_gate)
+                    && (!nuclear_channel_only || dab_od[i] < h_seg[i] * 1.2 + 0.15)
                 {
                     fg_h[i] = true;
                 }
@@ -1168,8 +1254,9 @@ pub(crate) fn segment_ihc_nuclei(
             }
         }
         if dab_above_cnt >= min_a && dab_max_tiss >= dab_gate {
-            // Cap Otsu input at physical 8-bit dynamic range (p99.5 <= 2.2) so pure-black `[0,0,0]`
-            // pixels (`OD ~ 5.35`) never drag the DAB threshold above dark-brown nuclei.
+            // Preserve true dark-brown dynamic range up to p99.5 <= 2.2 so cytoplasmic DAB haze
+            // is not pulled into `fg_dab` on intense slides, while mildly relaxing Otsu on weak
+            // low-contrast DAB slides (`p99.5 < 0.80`) to recover faintly stained positive nuclei.
             let dab_p995 = percentile_f64(dab_od, 99.5).unwrap_or(dab_max_tiss);
             let dab_cap = if dab_p995 >= dab_gate {
                 dab_p995.min(2.2)
@@ -1177,9 +1264,8 @@ pub(crate) fn segment_ihc_nuclei(
                 dab_max_tiss.min(2.2)
             };
             let dab_clamped: Vec<f64> = dab_od.iter().map(|&v| v.min(dab_cap)).collect();
-            let t_dab = threshold_otsu(&dab_clamped)
-                .unwrap_or(dab_gate)
-                .max(dab_gate);
+            let d_relax = if dab_p995 < 0.80 { 0.80 } else { 1.0 };
+            let t_dab = (threshold_otsu(&dab_clamped).unwrap_or(dab_gate) * d_relax).max(dab_gate);
             for i in 0..n {
                 if tissue_mask[i] && dab_od[i] > t_dab {
                     fg_dab[i] = true;
@@ -1189,25 +1275,32 @@ pub(crate) fn segment_ihc_nuclei(
     }
 
     let fg_raw: Vec<bool> = (0..n).map(|i| fg_h[i] || fg_dab[i]).collect();
+    let adaptive_frac = if nuclear_channel_only { 0.0 } else { 0.08 };
     segment_brightfield_foreground_watershed(
         &fg_raw,
         width,
         height,
         h_maxima_h,
         min_nucleus_area_px,
-        false,
+        adaptive_frac,
     )
 }
 
-/// Brightfield H&E / single-nuclear-stain segmentation (Bug B fix).
+/// Brightfield H&E / single-nuclear-stain segmentation (anti-shattering clump-splitting watershed).
 ///
-/// Handles both purple-pink H&E histopathology (with pre-threshold smoothing to bridge vesicular
-/// chromatin inside large 40x nuclei) and unevenly illuminated grayscale brightfield cultures
-/// (with smooth illumination subtraction), followed by scale-adaptive watershed segmentation.
+/// Handles both purple-pink H&E histopathology (using sharp Hematoxylin thresholding, scale-gated
+/// vesicular closing, and QuPath-style hybrid EDT + Hematoxylin H-maxima watershed to separate
+/// dense nuclear clumps without shattering large 40x vesicular nuclei) and unevenly illuminated
+/// grayscale brightfield cultures (via orthogonal luminance OD + smooth illumination subtraction).
 #[allow(clippy::too_many_arguments)]
 fn segment_he_nuclei(
+    r: &[f64],
+    g: &[f64],
+    b: &[f64],
+    wp: [f64; 3],
     h_od: &[f64],
     e_od: &[f64],
+    od_norm: &[f64],
     tissue_mask: &[bool],
     tissue_area_px: usize,
     width: usize,
@@ -1228,49 +1321,250 @@ fn segment_he_nuclei(
     }
     let e_p75 = percentile_f64(&e_tiss, 75.0).unwrap_or(0.0);
     let tissue_frac = (tissue_area_px as f64) / (n as f64);
-    let is_gray_bf = e_p75 < 0.03 && tissue_frac < 0.50 && width.min(height) >= 256;
+    // True monochrome brightfield cultures/smears have near-zero raw RGB chromaticity
+    // (scale-invariant relative to max white point), whereas pink-Eosin H&E fields without a
+    // white glass border retain strong raw RGB chroma even when white-point normalizes stroma.
+    let wp_max = wp[0].max(wp[1]).max(wp[2]).max(1e-6);
+    let step = (n / 4096).max(1);
+    let mut chroma_samples = Vec::with_capacity((n / step) + 1);
+    let mut idx_c = 0usize;
+    while idx_c < n {
+        let rv = if r[idx_c].is_finite() {
+            r[idx_c]
+        } else {
+            wp[0]
+        };
+        let gv = if g[idx_c].is_finite() {
+            g[idx_c]
+        } else {
+            wp[1]
+        };
+        let bv = if b[idx_c].is_finite() {
+            b[idx_c]
+        } else {
+            wp[2]
+        };
+        let c_max = rv.max(gv).max(bv);
+        let c_min = rv.min(gv).min(bv);
+        chroma_samples.push((c_max - c_min) / wp_max);
+        idx_c += step;
+    }
+    let med_chroma = median_f64(&chroma_samples).unwrap_or(0.0);
+    let is_gray_bf =
+        med_chroma < 0.05 && e_p75 < 0.03 && tissue_frac < 0.85 && width.min(height) >= 256;
 
-    // For unevenly illuminated grayscale brightfield cultures (near-zero Eosin chroma),
-    // subtract smooth large-scale illumination shading before thresholding.
-    let h_work: Vec<f64> = if is_gray_bf {
-        let bg = smooth_background_box_3pass(h_od, width, height, 24);
-        (0..n).map(|i| (h_od[i] - bg[i]).max(0.0)).collect()
+    // 1. Dual-threshold hysteresis foreground mask & intensity guide surface (`guide_signal`):
+    //    Right-skewed nuclear OD histograms bias Otsu ~25-35% high, shaving nuclear rims and
+    //    dropping pale nuclei. Hysteresis thresholding grows full nuclear boundaries at `0.65*Otsu`
+    //    anchored to high-confidence `1.0*Otsu` cores, while a separate `1.05*Otsu` core mask
+    //    breaks pale bridges between touching nuclei during EDT seeding.
+    let (fg_raw, fg_core_raw, guide_signal): (Vec<bool>, Vec<bool>, Vec<f64>) = if is_gray_bf {
+        // Orthogonal luminance OD eliminates H/E crosstalk on monochrome brightfield smears.
+        let inv_sqrt3 = 1.0 / det_sqrt(3.0);
+        let lum_od: Vec<f64> = od_norm.iter().map(|&v| v * inv_sqrt3).collect();
+        let bg = smooth_background_box_3pass(&lum_od, width, height, 24);
+        let h_sub: Vec<f64> = (0..n).map(|i| (lum_od[i] - bg[i]).max(0.0)).collect();
+        let h_smooth = gaussian_blur_2d(&h_sub, width, height, 1.0);
+
+        let mut elevated = Vec::new();
+        let mut max_s = 0.0_f64;
+        for &v in &h_smooth {
+            if v > max_s {
+                max_s = v;
+            }
+            if v >= 0.06 {
+                elevated.push(v);
+            }
+        }
+        if elevated.is_empty() || max_s <= 0.14 {
+            return (vec![0u32; n], 0);
+        }
+        let h_p995 = percentile_f64(&elevated, 99.5).unwrap_or(max_s);
+        let h_cap = h_p995.clamp(0.14, 1.8);
+        let clamped: Vec<f64> = elevated.iter().map(|&v| v.min(h_cap)).collect();
+        let th_otsu = threshold_otsu(&clamped).unwrap_or(0.14).max(0.14);
+        let th_lo = (th_otsu * 0.65).max(0.08);
+        let th_hi = th_otsu.max(th_lo);
+        let th_sd = (th_otsu * 1.05).max(th_lo);
+        let fg_lo: Vec<bool> = h_smooth.iter().map(|&v| v > th_lo).collect();
+        let fg_hi: Vec<bool> = h_smooth.iter().map(|&v| v > th_hi).collect();
+        let fg_sd: Vec<bool> = h_smooth.iter().map(|&v| v > th_sd).collect();
+        let (cc_lo, n_lo) = connected_components_2d(&fg_lo, width, height);
+        let mut has_hi = vec![false; (n_lo as usize) + 1];
+        for i in 0..n {
+            if fg_hi[i] && cc_lo[i] > 0 {
+                has_hi[cc_lo[i] as usize] = true;
+            }
+        }
+        let fg: Vec<bool> = (0..n).map(|i| has_hi[cc_lo[i] as usize]).collect();
+        (fg, fg_sd, h_smooth)
     } else {
-        h_od.to_vec()
+        let max_h = (0..n)
+            .filter(|&i| tissue_mask[i])
+            .map(|i| h_od[i])
+            .fold(0.0_f64, f64::max);
+        if max_h <= 0.08 {
+            return (vec![0u32; n], 0);
+        }
+        let h_p995 = percentile_f64(h_od, 99.5).unwrap_or(max_h);
+        let h_cap = h_p995.clamp(0.10, 2.2);
+        let h_clamped: Vec<f64> = h_od.iter().map(|&v| v.min(h_cap)).collect();
+        let th_otsu = threshold_otsu(&h_clamped).unwrap_or(0.12).max(0.08);
+        let th_lo = (th_otsu * 0.65).max(0.05);
+        let th_hi = th_otsu.max(th_lo);
+        let th_sd = (th_otsu * 1.05).max(th_lo);
+        let fg_lo: Vec<bool> = (0..n).map(|i| tissue_mask[i] && h_od[i] > th_lo).collect();
+        let fg_hi: Vec<bool> = (0..n).map(|i| tissue_mask[i] && h_od[i] > th_hi).collect();
+        let fg_sd: Vec<bool> = (0..n).map(|i| tissue_mask[i] && h_od[i] > th_sd).collect();
+        let (cc_lo, n_lo) = connected_components_2d(&fg_lo, width, height);
+        let mut has_hi = vec![false; (n_lo as usize) + 1];
+        for i in 0..n {
+            if fg_hi[i] && cc_lo[i] > 0 {
+                has_hi[cc_lo[i] as usize] = true;
+            }
+        }
+        let fg: Vec<bool> = (0..n).map(|i| has_hi[cc_lo[i] as usize]).collect();
+        (fg, fg_sd, h_od.to_vec())
     };
 
-    // Gentle pre-threshold Gaussian blur bridges granular/vesicular chromatin inside large nuclei.
-    let h_smooth = if width.min(height) >= 64 {
-        gaussian_blur_2d(&h_work, width, height, 1.0)
-    } else {
-        h_work
-    };
-
-    let max_h = (0..n)
-        .filter(|&i| tissue_mask[i])
-        .map(|i| h_smooth[i])
-        .fold(0.0_f64, f64::max);
-    if max_h <= 0.08 {
+    if !fg_raw.iter().any(|&v| v) {
         return (vec![0u32; n], 0);
     }
 
-    let h_p995 = percentile_f64(&h_smooth, 99.5).unwrap_or(max_h);
-    let h_cap = h_p995.clamp(0.10, 2.2);
-    let h_clamped: Vec<f64> = h_smooth.iter().map(|&v| v.min(h_cap)).collect();
-    let thresh = threshold_otsu(&h_clamped).unwrap_or(0.12).max(0.08);
+    // 2. Morphology: hole-fill, scale-gated closing (only for large vesicular 40x nuclei so small
+    //    touching clumps aren't bridged!), and gentle opening.
+    let min_a = min_nucleus_area_px.max(1);
+    let mut fg = fill_holes_2d(&fg_raw, width, height);
+    let dist0 = euclidean_distance_transform_2d(&fg, width, height);
+    let dist0_fg: Vec<f64> = (0..n).filter(|&i| fg[i]).map(|i| dist0[i]).collect();
+    if dist0_fg.is_empty() {
+        return (vec![0u32; n], 0);
+    }
+    let char_r0 = (2.0 * percentile_f64(&dist0_fg, 75.0).unwrap_or(3.0)).clamp(2.0, 40.0);
+    if char_r0 >= 11.0 {
+        let closed =
+            binary_erode_cross_2d(&binary_dilate_cross_2d(&fg, width, height), width, height);
+        fg = fill_holes_2d(&closed, width, height);
+    }
+    if min_a >= 9 {
+        let opened =
+            binary_dilate_cross_2d(&binary_erode_cross_2d(&fg, width, height), width, height);
+        if opened.iter().any(|&v| v) {
+            fg = fill_holes_2d(&opened, width, height);
+        }
+    }
 
-    let fg_raw: Vec<bool> = (0..n)
-        .map(|i| (is_gray_bf || tissue_mask[i]) && h_smooth[i] > thresh)
-        .collect();
+    let dist = euclidean_distance_transform_2d(&fg, width, height);
+    let dist_fg: Vec<f64> = (0..n).filter(|&i| fg[i]).map(|i| dist[i]).collect();
+    if dist_fg.is_empty() {
+        return (vec![0u32; n], 0);
+    }
 
-    segment_brightfield_foreground_watershed(
-        &fg_raw,
-        width,
-        height,
-        h_maxima_h,
-        min_nucleus_area_px,
-        true,
-    )
+    // 3. Hybrid core-EDT + full-EDT + Hematoxylin H-maxima watershed
+    let char_r = (2.0 * percentile_f64(&dist_fg, 75.0).unwrap_or(3.0)).clamp(2.0, 40.0);
+    let core_raw: Vec<bool> = (0..n).map(|i| fg[i] && fg_core_raw[i]).collect();
+    let dist_blend: Vec<f64> = if core_raw.iter().any(|&v| v) {
+        let core_filled = fill_holes_2d(&core_raw, width, height);
+        let dist_core = euclidean_distance_transform_2d(&core_filled, width, height);
+        (0..n)
+            .map(|i| 0.60 * dist_core[i] + 0.40 * dist[i])
+            .collect()
+    } else {
+        dist
+    };
+    let edt_sigma = (0.16 * char_r).clamp(0.7, 4.0);
+    let dist_s = gaussian_blur_2d(&dist_blend, width, height, edt_sigma);
+    let h_seed_sigma = (0.15 * char_r).clamp(0.8, 3.0);
+    let h_s = gaussian_blur_2d(&guide_signal, width, height, h_seed_sigma);
+
+    let mut d_fg_vals = Vec::with_capacity(dist_fg.len());
+    let mut h_fg_vals = Vec::with_capacity(dist_fg.len());
+    for i in 0..n {
+        if fg[i] {
+            d_fg_vals.push(dist_s[i]);
+            h_fg_vals.push(h_s[i]);
+        }
+    }
+    let d_scale = percentile_f64(&d_fg_vals, 95.0).unwrap_or(1.0).max(1e-6);
+    let h_lo = percentile_f64(&h_fg_vals, 10.0).unwrap_or(0.0);
+    let h_hi = percentile_f64(&h_fg_vals, 95.0).unwrap_or(1.0);
+    let h_span = (h_hi - h_lo).max(1e-6);
+
+    let w_h = if is_gray_bf { 0.15 } else { 0.20 };
+    let mut surf = vec![0.0_f64; n];
+    for i in 0..n {
+        if fg[i] {
+            let d_norm = (dist_s[i] / d_scale).clamp(0.0, 1.5);
+            let h_norm = ((h_s[i] - h_lo) / h_span).clamp(0.0, 1.5);
+            surf[i] = (1.0 - w_h) * d_norm + w_h * h_norm;
+        }
+    }
+
+    let h_eff = if h_maxima_h.is_finite() && h_maxima_h > 0.0 {
+        h_maxima_h
+    } else {
+        0.8
+    };
+    let h_scale = (h_eff / 0.8).clamp(0.4, 4.0);
+    let h_prom = 0.08 * h_scale;
+
+    let seeds_mask = h_maxima_2d(&surf, width, height, h_prom);
+    let seeds_fg: Vec<bool> = (0..n).map(|i| fg[i] && seeds_mask[i]).collect();
+    let (mut markers, seed_cnt) = connected_components_2d(&seeds_fg, width, height);
+
+    let (cc_labels, cc_count) = connected_components_2d(&fg, width, height);
+    let cc_n = cc_count as usize;
+    let mut cc_has_seed = vec![false; cc_n + 1];
+    let mut cc_area = vec![0usize; cc_n + 1];
+    let mut cc_peak: Vec<(usize, f64)> = vec![(usize::MAX, -1.0); cc_n + 1];
+    for i in 0..n {
+        let c = cc_labels[i] as usize;
+        if c > 0 {
+            cc_area[c] += 1;
+            if markers[i] > 0 {
+                cc_has_seed[c] = true;
+            }
+            if surf[i] > cc_peak[c].1 {
+                cc_peak[c] = (i, surf[i]);
+            }
+        }
+    }
+    let mut next_m = seed_cnt;
+    for c in 1..=cc_n {
+        if !cc_has_seed[c] && cc_area[c] >= min_a && cc_peak[c].0 != usize::MAX {
+            next_m += 1;
+            markers[cc_peak[c].0] = next_m;
+        }
+    }
+
+    let neg_surf: Vec<f64> = surf.iter().map(|&v| -v).collect();
+    let raw_labels = watershed_2d(&neg_surf, &markers, &fg, width, height);
+
+    let mut areas: BTreeMap<u32, usize> = BTreeMap::new();
+    for &l in &raw_labels {
+        if l > 0 {
+            *areas.entry(l).or_insert(0) += 1;
+        }
+    }
+    let mut eff_min_area = min_a;
+    if char_r > 6.5 {
+        let rel = det_round(0.06 * PI * char_r * char_r) as usize;
+        eff_min_area = eff_min_area.max(rel);
+    }
+
+    let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut next_id = 0u32;
+    for (id, area) in areas {
+        if area >= eff_min_area {
+            next_id += 1;
+            remap.insert(id, next_id);
+        }
+    }
+    let mut out = vec![0u32; n];
+    for i in 0..n {
+        out[i] = remap.get(&raw_labels[i]).copied().unwrap_or(0);
+    }
+    (out, next_id as usize)
 }
 
 fn allred_scores(positive_pct: f64, tier_counts: [usize; 4]) -> (u8, u8, u8) {
@@ -1343,6 +1637,9 @@ pub fn analyze_histology_rgb(
     let wp = dec.white_point_rgb;
 
     // 1. Tissue mask: ||OD||_2 >= tau_tissue_od (excludes unstained white slide glass)
+    let floor_r = od_channel_floor(wp[0]);
+    let floor_g = od_channel_floor(wp[1]);
+    let floor_b = od_channel_floor(wp[2]);
     let mut tissue_bool = vec![false; n];
     let mut tissue_mask = vec![0u8; n];
     let mut tier_mask = vec![0u8; n];
@@ -1352,15 +1649,17 @@ pub fn analyze_histology_rgb(
     let mut sum_s2 = NeumaierSum::new();
     let mut stain1_f64 = vec![0.0_f64; n];
     let mut stain2_f64 = vec![0.0_f64; n];
+    let mut od_norm_buf = vec![0.0_f64; n];
 
     for i in 0..n {
         let rv = if r[i].is_finite() { r[i] } else { wp[0] };
         let gv = if g[i].is_finite() { g[i] } else { wp[1] };
         let bv = if b[i].is_finite() { b[i] } else { wp[2] };
-        let od_r = (-det_log10((rv.max(1e-3) / wp[0]).clamp(1e-6, 10.0))).max(0.0);
-        let od_g = (-det_log10((gv.max(1e-3) / wp[1]).clamp(1e-6, 10.0))).max(0.0);
-        let od_b = (-det_log10((bv.max(1e-3) / wp[2]).clamp(1e-6, 10.0))).max(0.0);
+        let od_r = (-det_log10((rv.max(floor_r) / wp[0]).clamp(1e-6, 10.0))).max(0.0);
+        let od_g = (-det_log10((gv.max(floor_g) / wp[1]).clamp(1e-6, 10.0))).max(0.0);
+        let od_b = (-det_log10((bv.max(floor_b) / wp[2]).clamp(1e-6, 10.0))).max(0.0);
         let od_norm = det_sqrt(od_r * od_r + od_g * od_g + od_b * od_b);
+        od_norm_buf[i] = od_norm;
 
         let s1 = dec.stain1_od[i] as f64;
         let s2 = dec.stain2_od[i] as f64;
@@ -1423,8 +1722,13 @@ pub fn analyze_histology_rgb(
                 params.min_nucleus_area_px,
             ),
             _ => segment_he_nuclei(
+                r,
+                g,
+                b,
+                wp,
                 &stain1_f64,
                 &stain2_f64,
+                &od_norm_buf,
                 &tissue_bool,
                 tissue_area_px,
                 width,
@@ -1516,6 +1820,7 @@ pub fn analyze_histology_rgb(
     };
 
     let report = HistologyReport {
+        ruo_notice: "Research Use Only (RUO) - Not for Clinical Diagnosis".to_string(),
         preset: params.preset,
         width,
         height,

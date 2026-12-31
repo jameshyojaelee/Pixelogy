@@ -9,6 +9,7 @@ import {
   type SigCurveHandoffV1,
   type StereologyObject,
 } from '@pixelogy/data'
+import { PIXELOGY_VERSION } from '@pixelogy/core'
 import { clamp, extraModes, modes, type AnyMode, type Dataset, type Roi, type Samples } from './model'
 
 export const RUO_NOTICE_TEXT =
@@ -552,11 +553,34 @@ export function activeRgb255(
   return { r: gray, g: new Float32Array(gray), b: new Float32Array(gray), isNativeRgb: false }
 }
 
-/** Flatten a 3D Z-stack for a single channel into Float64Array [z * h * w + y * w + x]. */
+const DEFAULT_3D_STACK_MAX_VOXELS = 16_000_000
+
+/**
+ * Scale `min_voxel_count` proportionally when a 3D stack is downsampled in XY so physical object
+ * volume thresholds are preserved rather than silently filtering out real 3D structures.
+ */
+export function scaleMinVoxelCountForStack(
+  minVoxels: number,
+  scaleX: number,
+  scaleY: number,
+  downsampled: boolean,
+): number {
+  const safeMin = Math.max(1, Math.round(minVoxels))
+  if (!downsampled) return safeMin
+  const xyFactor = Math.max(1, scaleX * scaleY)
+  return Math.max(1, Math.round(safeMin / xyFactor))
+}
+
+/**
+ * Flatten a 3D Z-stack for a single channel into Float64Array `[z * h * w + y * w + x]`.
+ * Preserves native XY resolution up to the 16M-voxel browser budget unless an explicit `maxDim`
+ * is passed, and uses an exact fractional area-averaging box filter (never nearest-neighbor
+ * point decimation) whenever downsampling is required.
+ */
 export function activeZStackF64(
   d: Dataset,
   ch: number,
-  maxDim = 128,
+  maxDim?: number,
 ): {
   volume: Float64Array
   width: number
@@ -567,22 +591,57 @@ export function activeZStackF64(
   downsampled: boolean
 } {
   const depth = d.planes.length
-  const scale = Math.min(1, maxDim / Math.max(d.width, d.height))
-  const width = Math.max(8, Math.round(d.width * scale))
-  const height = Math.max(8, Math.round(d.height * scale))
+  const effectiveMaxDim =
+    maxDim ??
+    Math.max(
+      256,
+      Math.min(
+        Math.max(d.width, d.height),
+        Math.floor(Math.sqrt(DEFAULT_3D_STACK_MAX_VOXELS / Math.max(1, depth))),
+      ),
+    )
+  const scale = Math.min(1, effectiveMaxDim / Math.max(1, Math.max(d.width, d.height)))
+  const width = scale >= 1 ? d.width : Math.max(8, Math.round(d.width * scale))
+  const height = scale >= 1 ? d.height : Math.max(8, Math.round(d.height * scale))
   const scaleX = d.width / width
   const scaleY = d.height / height
-  const downsampled = scaleX > 1 || scaleY > 1
+  const downsampled = width < d.width || height < d.height
   const volume = new Float64Array(depth * width * height)
   for (let z = 0; z < depth; z++) {
     const slice = d.planes[z]!
     const plane = slice[clamp(ch, 0, slice.length - 1)] ?? slice[0]!
     const base = z * width * height
+    if (!downsampled) {
+      for (let i = 0; i < width * height; i++) {
+        volume[base + i] = plane[i]!
+      }
+      continue
+    }
     for (let y = 0; y < height; y++) {
-      const sy = Math.min(d.height - 1, Math.floor((y * d.height) / height))
+      const y0 = y * scaleY
+      const y1 = Math.min(d.height, (y + 1) * scaleY)
+      const syStart = Math.floor(y0)
+      const syEnd = Math.min(d.height - 1, Math.max(syStart, Math.ceil(y1) - 1))
       for (let x = 0; x < width; x++) {
-        const sx = Math.min(d.width - 1, Math.floor((x * d.width) / width))
-        volume[base + y * width + x] = plane[sy * d.width + sx]!
+        const x0 = x * scaleX
+        const x1 = Math.min(d.width, (x + 1) * scaleX)
+        const sxStart = Math.floor(x0)
+        const sxEnd = Math.min(d.width - 1, Math.max(sxStart, Math.ceil(x1) - 1))
+        let sum = 0
+        let weightSum = 0
+        for (let sy = syStart; sy <= syEnd; sy++) {
+          const wy = Math.min(y1, sy + 1) - Math.max(y0, sy)
+          if (wy <= 0) continue
+          const rowOff = sy * d.width
+          for (let sx = sxStart; sx <= sxEnd; sx++) {
+            const wx = Math.min(x1, sx + 1) - Math.max(x0, sx)
+            if (wx <= 0) continue
+            const w = wx * wy
+            sum += plane[rowOff + sx]! * w
+            weightSum += w
+          }
+        }
+        volume[base + y * width + x] = weightSum > 0 ? sum / weightSum : 0
       }
     }
   }
@@ -1078,7 +1137,7 @@ export function buildEmsaSigCurveHandoff(
   return SigCurveHandoffV1Schema.parse({
     protocol: 'sigcurve-handoff-v1',
     sourceApp: 'Pixelogy',
-    sourceVersion: '0.2.0',
+    sourceVersion: PIXELOGY_VERSION,
     handoffId: makeHandoffId(),
     sentAt: new Date().toISOString(),
     studyTitle: studyTitle.trim() || 'Pixelogy EMSA Binding Isotherm',
@@ -1120,7 +1179,7 @@ export function buildFrapSigCurveHandoff(
   return SigCurveHandoffV1Schema.parse({
     protocol: 'sigcurve-handoff-v1',
     sourceApp: 'Pixelogy',
-    sourceVersion: '0.2.0',
+    sourceVersion: PIXELOGY_VERSION,
     handoffId: makeHandoffId(),
     sentAt: new Date().toISOString(),
     studyTitle: studyTitle.trim() || 'Pixelogy FRAP Recovery',
@@ -1164,7 +1223,7 @@ export function buildIvisSigCurveHandoff(
   return SigCurveHandoffV1Schema.parse({
     protocol: 'sigcurve-handoff-v1',
     sourceApp: 'Pixelogy',
-    sourceVersion: '0.2.0',
+    sourceVersion: PIXELOGY_VERSION,
     handoffId: makeHandoffId(),
     sentAt: new Date().toISOString(),
     studyTitle: studyTitle.trim() || 'Pixelogy IVIS Photon Flux (RUO)',

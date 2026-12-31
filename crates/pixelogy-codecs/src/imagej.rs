@@ -825,16 +825,77 @@ fn parse_ij_description(desc: &str) -> BTreeMap<String, String> {
     map
 }
 
-fn normalize_ij_unit(unit: &str) -> String {
+fn ij_unit_to_um_factor(unit: &str) -> Option<f64> {
     match unit.trim().to_ascii_lowercase().as_str() {
-        "micron" | "microns" | "um" | "µm" | "micrometer" | "micrometers" | "\\u00b5m" => {
-            "µm".to_string()
-        }
-        "nm" | "nanometer" | "nanometers" => "nm".to_string(),
-        "mm" | "millimeter" | "millimeters" => "mm".to_string(),
-        "" => "px".to_string(),
-        other => other.to_string(),
+        "micron" | "microns" | "um" | "µm" | "μm" | "µ" | "μ" | "micrometer" | "micrometers"
+        | "micrometre" | "micrometres" | "\\u00b5m" | "\\u03bcm" => Some(1.0),
+        "nm" | "nanometer" | "nanometers" | "nanometre" | "nanometres" => Some(1e-3),
+        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => Some(1e3),
+        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => Some(1e4),
+        "m" | "meter" | "meters" | "metre" | "metres" => Some(1e6),
+        "in" | "inch" | "inches" => Some(25_400.0),
+        "å" | "angstrom" | "angstroms" => Some(1e-4),
+        _ => None,
     }
+}
+
+fn split_interleaved_plane_by_channel(
+    plane: ImagePlane,
+    num_channels: usize,
+) -> Result<Vec<ImagePlane>, CodecError> {
+    let spp = usize::from(plane.samples_per_pixel);
+    if spp != num_channels || num_channels <= 1 {
+        return Ok(vec![plane]);
+    }
+    let pixel_count = (plane.width as usize)
+        .checked_mul(plane.height as usize)
+        .ok_or(CodecError::OutOfBounds)?;
+    let mut out = Vec::with_capacity(num_channels);
+    for ch in 0..num_channels {
+        let pixels = match &plane.pixels {
+            PixelBuffer::U8(v) => {
+                let mut ch_buf = Vec::with_capacity(pixel_count);
+                for px in v.chunks_exact(spp) {
+                    ch_buf.push(px[ch]);
+                }
+                PixelBuffer::U8(ch_buf)
+            }
+            PixelBuffer::U16(v) => {
+                let mut ch_buf = Vec::with_capacity(pixel_count);
+                for px in v.chunks_exact(spp) {
+                    ch_buf.push(px[ch]);
+                }
+                PixelBuffer::U16(ch_buf)
+            }
+            PixelBuffer::I16(v) => {
+                let mut ch_buf = Vec::with_capacity(pixel_count);
+                for px in v.chunks_exact(spp) {
+                    ch_buf.push(px[ch]);
+                }
+                PixelBuffer::I16(ch_buf)
+            }
+            PixelBuffer::F32(v) => {
+                let mut ch_buf = Vec::with_capacity(pixel_count);
+                for px in v.chunks_exact(spp) {
+                    ch_buf.push(px[ch]);
+                }
+                PixelBuffer::F32(ch_buf)
+            }
+        };
+        out.push(ImagePlane {
+            c: ch,
+            z: plane.z,
+            t: plane.t,
+            width: plane.width,
+            height: plane.height,
+            samples_per_pixel: 1,
+            source_pixel_type: plane.source_pixel_type,
+            effective_bit_depth: plane.effective_bit_depth,
+            pixels,
+            label: plane.label.clone(),
+        });
+    }
+    Ok(out)
 }
 
 /// Decode an ImageJ/Fiji TIFF hyperstack (supports both multi-IFD and contiguous single-IFD raw stacks).
@@ -875,8 +936,14 @@ pub fn decode_imagej_tiff(bytes: &[u8], name: &str) -> Result<DecodedImage, Code
     if size_c > MAX_CHANNELS || total_images > MAX_PLANES {
         return Err(CodecError::OutOfBounds);
     }
-    let cz = size_c.checked_mul(size_z).ok_or(CodecError::OutOfBounds)?;
-    let expected_czt = cz.checked_mul(size_t).ok_or(CodecError::OutOfBounds)?;
+    let spp0 = usize::from(ifd0.samples_per_pixel);
+    let plane_c_stride = if size_c > 1 && spp0 == 1 { size_c } else { 1 };
+    let cz_planes = plane_c_stride
+        .checked_mul(size_z)
+        .ok_or(CodecError::OutOfBounds)?;
+    let expected_plane_count = cz_planes
+        .checked_mul(size_t)
+        .ok_or(CodecError::OutOfBounds)?;
 
     let ij_counts = ifd0.tag_u32_vec(bytes, TAG_IJ_METADATA_BYTE_COUNTS);
     let ij_meta_raw = ifd0.tag_raw_bytes(bytes, TAG_IJ_METADATA).unwrap_or(&[]);
@@ -887,35 +954,69 @@ pub fn decode_imagej_tiff(bytes: &[u8], name: &str) -> Result<DecodedImage, Code
     if doc.ifds.len() == 1 && total_images > 1 && ifd0.compression == 1 && !ifd0.is_tiled() {
         // Contiguous "ImageJ big raw" hyperstack: all planes laid out sequentially from StripOffsets[0]
         let pixel_type = ifd0.pixel_type()?;
+        let bps0 = ifd0.primary_bits_per_sample();
+        let sf0 = ifd0.primary_sample_format();
         let is_signed_8bit = ifd0.is_signed_8bit();
-        let effective_bit_depth = if is_signed_8bit {
+        let is_bilevel_1bit = sf0 == 1 && bps0 == 1;
+        let is_u32 = sf0 == 1 && bps0 == 32;
+        let is_i32 = sf0 == 2 && bps0 == 32;
+        let effective_bit_depth = if is_bilevel_1bit {
+            1
+        } else if is_signed_8bit {
             8
         } else {
             pixel_type.default_effective_bit_depth()
         };
-        let spp = usize::from(ifd0.samples_per_pixel);
+        let spp = spp0;
         let plane_samples = (ifd0.width as usize)
             .checked_mul(ifd0.height as usize)
             .and_then(|px| px.checked_mul(spp))
             .ok_or(CodecError::OutOfBounds)?;
-        let bytes_per_sample = if is_signed_8bit {
-            1usize
-        } else {
-            match pixel_type {
-                PixelType::U8 => 1usize,
-                PixelType::U16 | PixelType::I16 | PixelType::F16 => 2usize,
-                PixelType::F32 => 4usize,
-                PixelType::F64 => 8usize,
-                PixelType::U12 => {
-                    return Err(CodecError::UnsupportedFormat(
-                        "Contiguous ImageJ stack unsupported for 12-bit packed".to_string(),
-                    ))
-                }
-            }
+        let out_elem_bytes = match pixel_type {
+            PixelType::U8 => 1usize,
+            PixelType::U12 | PixelType::U16 | PixelType::I16 => 2usize,
+            PixelType::F16 | PixelType::F32 | PixelType::F64 => 4usize,
         };
-        let plane_bytes = plane_samples
-            .checked_mul(bytes_per_sample)
+        let total_out_bytes = total_images
+            .checked_mul(plane_samples)
+            .and_then(|n| n.checked_mul(out_elem_bytes))
             .ok_or(CodecError::OutOfBounds)?;
+        if total_out_bytes > MAX_DECODED_IMAGE_BYTES {
+            return Err(CodecError::OutOfBounds);
+        }
+        let plane_bytes = if is_bilevel_1bit {
+            let row_bits = (ifd0.width as usize)
+                .checked_mul(spp)
+                .ok_or(CodecError::OutOfBounds)?;
+            let row_bytes = row_bits
+                .checked_add(7)
+                .map(|b| b / 8)
+                .ok_or(CodecError::OutOfBounds)?;
+            row_bytes
+                .checked_mul(ifd0.height as usize)
+                .ok_or(CodecError::OutOfBounds)?
+        } else {
+            let bytes_per_sample = if is_signed_8bit {
+                1usize
+            } else if is_u32 || is_i32 {
+                4usize
+            } else {
+                match pixel_type {
+                    PixelType::U8 => 1usize,
+                    PixelType::U16 | PixelType::I16 | PixelType::F16 => 2usize,
+                    PixelType::F32 => 4usize,
+                    PixelType::F64 => 8usize,
+                    PixelType::U12 => {
+                        return Err(CodecError::UnsupportedFormat(
+                            "Contiguous ImageJ stack unsupported for 12-bit packed".to_string(),
+                        ))
+                    }
+                }
+            };
+            plane_samples
+                .checked_mul(bytes_per_sample)
+                .ok_or(CodecError::OutOfBounds)?
+        };
         let total_raw_bytes = total_images
             .checked_mul(plane_bytes)
             .ok_or(CodecError::OutOfBounds)?;
@@ -934,6 +1035,15 @@ pub fn decode_imagej_tiff(bytes: &[u8], name: &str) -> Result<DecodedImage, Code
             return Err(CodecError::OutOfBounds);
         }
 
+        let eff_z_for_idx = if expected_plane_count == 1 && total_images > 1 {
+            total_images
+        } else {
+            size_z
+        };
+        let cz_for_idx = plane_c_stride
+            .checked_mul(eff_z_for_idx)
+            .ok_or(CodecError::OutOfBounds)?;
+
         planes.reserve(total_images);
         for idx in 0..total_images {
             let start = idx
@@ -944,77 +1054,131 @@ pub fn decode_imagej_tiff(bytes: &[u8], name: &str) -> Result<DecodedImage, Code
                 .checked_add(plane_bytes)
                 .ok_or(CodecError::OutOfBounds)?;
             let slice = bytes.get(start..end).ok_or(CodecError::OutOfBounds)?;
-            let c = idx % size_c;
-            let z = (idx / size_c) % size_z;
-            let t = idx / cz;
-            let buf = match pixel_type {
-                PixelType::U8 => PixelBuffer::U8(slice.to_vec()),
-                PixelType::U16 => PixelBuffer::U16(
-                    slice
-                        .chunks_exact(2)
-                        .map(|b| {
-                            if ifd0.little_endian {
-                                u16::from_le_bytes([b[0], b[1]])
-                            } else {
-                                u16::from_be_bytes([b[0], b[1]])
-                            }
-                        })
-                        .collect(),
-                ),
-                PixelType::I16 if is_signed_8bit => {
-                    PixelBuffer::I16(slice.iter().map(|&b| i16::from(b as i8)).collect())
+            let c = idx % plane_c_stride;
+            let z = (idx / plane_c_stride) % eff_z_for_idx;
+            let t = idx / cz_for_idx;
+            let buf = if is_bilevel_1bit {
+                let row_samples = (ifd0.width as usize)
+                    .checked_mul(spp)
+                    .ok_or(CodecError::OutOfBounds)?;
+                let row_bytes = row_samples.div_ceil(8);
+                let lsb_first = ifd0.fill_order == 2;
+                let mut out = Vec::with_capacity(plane_samples);
+                for r in 0..(ifd0.height as usize) {
+                    let row = &slice[r * row_bytes..(r + 1) * row_bytes];
+                    for s in 0..row_samples {
+                        let byte = row[s / 8];
+                        let bit = if lsb_first {
+                            (byte >> (s & 7)) & 1
+                        } else {
+                            (byte >> (7 - (s & 7))) & 1
+                        };
+                        out.push(bit);
+                    }
                 }
-                PixelType::I16 => PixelBuffer::I16(
-                    slice
-                        .chunks_exact(2)
-                        .map(|b| {
-                            if ifd0.little_endian {
-                                i16::from_le_bytes([b[0], b[1]])
-                            } else {
-                                i16::from_be_bytes([b[0], b[1]])
-                            }
-                        })
-                        .collect(),
-                ),
-                PixelType::F16 => PixelBuffer::F32(
-                    slice
-                        .chunks_exact(2)
-                        .map(|b| {
-                            let bits = if ifd0.little_endian {
-                                u16::from_le_bytes([b[0], b[1]])
-                            } else {
-                                u16::from_be_bytes([b[0], b[1]])
-                            };
-                            half::f16::from_bits(bits).to_f32()
-                        })
-                        .collect(),
-                ),
-                PixelType::F32 => PixelBuffer::F32(
+                PixelBuffer::U8(out)
+            } else if is_u32 {
+                PixelBuffer::F32(
                     slice
                         .chunks_exact(4)
                         .map(|b| {
-                            if ifd0.little_endian {
-                                f32::from_le_bytes([b[0], b[1], b[2], b[3]])
-                            } else {
-                                f32::from_be_bytes([b[0], b[1], b[2], b[3]])
-                            }
-                        })
-                        .collect(),
-                ),
-                PixelType::F64 => PixelBuffer::F32(
-                    slice
-                        .chunks_exact(8)
-                        .map(|b| {
                             let v = if ifd0.little_endian {
-                                f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+                                u32::from_le_bytes([b[0], b[1], b[2], b[3]])
                             } else {
-                                f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+                                u32::from_be_bytes([b[0], b[1], b[2], b[3]])
                             };
                             v as f32
                         })
                         .collect(),
-                ),
-                PixelType::U12 => unreachable!(),
+                )
+            } else if is_i32 {
+                PixelBuffer::F32(
+                    slice
+                        .chunks_exact(4)
+                        .map(|b| {
+                            let v = if ifd0.little_endian {
+                                i32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                            } else {
+                                i32::from_be_bytes([b[0], b[1], b[2], b[3]])
+                            };
+                            v as f32
+                        })
+                        .collect(),
+                )
+            } else {
+                match pixel_type {
+                    PixelType::U8 => PixelBuffer::U8(slice.to_vec()),
+                    PixelType::U16 => PixelBuffer::U16(
+                        slice
+                            .chunks_exact(2)
+                            .map(|b| {
+                                if ifd0.little_endian {
+                                    u16::from_le_bytes([b[0], b[1]])
+                                } else {
+                                    u16::from_be_bytes([b[0], b[1]])
+                                }
+                            })
+                            .collect(),
+                    ),
+                    PixelType::I16 if is_signed_8bit => {
+                        PixelBuffer::I16(slice.iter().map(|&b| i16::from(b as i8)).collect())
+                    }
+                    PixelType::I16 => PixelBuffer::I16(
+                        slice
+                            .chunks_exact(2)
+                            .map(|b| {
+                                if ifd0.little_endian {
+                                    i16::from_le_bytes([b[0], b[1]])
+                                } else {
+                                    i16::from_be_bytes([b[0], b[1]])
+                                }
+                            })
+                            .collect(),
+                    ),
+                    PixelType::F16 => PixelBuffer::F32(
+                        slice
+                            .chunks_exact(2)
+                            .map(|b| {
+                                let bits = if ifd0.little_endian {
+                                    u16::from_le_bytes([b[0], b[1]])
+                                } else {
+                                    u16::from_be_bytes([b[0], b[1]])
+                                };
+                                half::f16::from_bits(bits).to_f32()
+                            })
+                            .collect(),
+                    ),
+                    PixelType::F32 => PixelBuffer::F32(
+                        slice
+                            .chunks_exact(4)
+                            .map(|b| {
+                                if ifd0.little_endian {
+                                    f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                                } else {
+                                    f32::from_be_bytes([b[0], b[1], b[2], b[3]])
+                                }
+                            })
+                            .collect(),
+                    ),
+                    PixelType::F64 => PixelBuffer::F32(
+                        slice
+                            .chunks_exact(8)
+                            .map(|b| {
+                                let v = if ifd0.little_endian {
+                                    f64::from_le_bytes([
+                                        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                                    ])
+                                } else {
+                                    f64::from_be_bytes([
+                                        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                                    ])
+                                };
+                                v as f32
+                            })
+                            .collect(),
+                    ),
+                    PixelType::U12 => unreachable!(),
+                }
             };
             planes.push(ImagePlane {
                 c,
@@ -1030,26 +1194,37 @@ pub fn decode_imagej_tiff(bytes: &[u8], name: &str) -> Result<DecodedImage, Code
             });
         }
     } else {
-        // Multi-IFD ImageJ hyperstack (XYCZT order in ImageJ)
+        // Multi-IFD ImageJ hyperstack (XYCZT order in ImageJ) or single-IFD planar composite
         if doc.ifds.len() > MAX_PLANES {
             return Err(CodecError::OutOfBounds);
         }
+        let eff_z_for_idx = if expected_plane_count == 1 && doc.ifds.len() > 1 {
+            doc.ifds.len()
+        } else {
+            size_z
+        };
+        let cz_for_idx = plane_c_stride
+            .checked_mul(eff_z_for_idx)
+            .ok_or(CodecError::OutOfBounds)?;
         let mut cumulative_bytes = 0usize;
         for (idx, ifd) in doc.ifds.iter().enumerate() {
-            let c = if size_c > 1 && usize::from(ifd.samples_per_pixel) == 1 {
+            let spp = usize::from(ifd.samples_per_pixel);
+            let split_planar_composite =
+                spp == size_c && size_c > 1 && ifd.photometric != 2 && ifd.planar_config == 2;
+            let c = if size_c > 1 && spp == 1 {
                 idx % size_c
             } else {
                 0
             };
-            let z = if size_c > 1 && usize::from(ifd.samples_per_pixel) == 1 {
-                (idx / size_c) % size_z
+            let z = if size_c > 1 && spp == 1 {
+                (idx / size_c) % eff_z_for_idx
             } else {
-                idx % size_z
+                idx % eff_z_for_idx
             };
-            let t = if size_c > 1 && usize::from(ifd.samples_per_pixel) == 1 {
-                idx / cz
+            let t = if size_c > 1 && spp == 1 {
+                idx / cz_for_idx
             } else {
-                idx / size_z
+                idx / eff_z_for_idx
             };
             let label = ij_parsed.labels.get(idx).cloned();
             let plane = decode_ifd_plane(bytes, ifd, c, z, t, label)?;
@@ -1059,37 +1234,89 @@ pub fn decode_imagej_tiff(bytes: &[u8], name: &str) -> Result<DecodedImage, Code
             if cumulative_bytes > MAX_DECODED_IMAGE_BYTES {
                 return Err(CodecError::OutOfBounds);
             }
-            planes.push(plane);
+            if split_planar_composite {
+                for mut ch_plane in split_interleaved_plane_by_channel(plane, size_c)? {
+                    if let Some(ch_lbl) = ij_parsed.labels.get(ch_plane.c).cloned() {
+                        ch_plane.label = Some(ch_lbl);
+                    }
+                    planes.push(ch_plane);
+                }
+            } else {
+                planes.push(plane);
+            }
         }
     }
 
-    let eff_z = if expected_czt == 1 && planes.len() > 1 {
+    let eff_z = if expected_plane_count == 1 && planes.len() > 1 && size_c <= 1 {
         planes.len()
+    } else if expected_plane_count == 1 && doc.ifds.len() > 1 {
+        doc.ifds.len()
+    } else if expected_plane_count == 1 && total_images > 1 && doc.ifds.len() == 1 {
+        total_images
     } else {
         size_z
     };
 
-    // Calibration: ImageJ puts XResolution/YResolution as pixels-per-<unit>
-    let unit = kv
-        .get("unit")
-        .map(|u| normalize_ij_unit(u))
-        .unwrap_or_else(|| "px".to_string());
-    let x_res = ifd0
-        .tag_rational(bytes, TAG_X_RESOLUTION)
-        .and_then(|(n, d)| (n > 0 && d > 0).then_some(f64::from(d) / f64::from(n)));
-    let y_res = ifd0
-        .tag_rational(bytes, TAG_Y_RESOLUTION)
-        .and_then(|(n, d)| (n > 0 && d > 0).then_some(f64::from(d) / f64::from(n)));
-    let size_z_phys = kv.get("spacing").and_then(|s| s.parse::<f64>().ok());
-    let time_inc = kv.get("finterval").and_then(|s| s.parse::<f64>().ok());
+    // Calibration: ImageJ puts XResolution/YResolution as pixels-per-<unit>.
+    // Normalize physical length units (mm, nm, cm, m, inch, µm) to canonical `µm`,
+    // reject non-positive Z spacing, and leave non-physical units (`pixel`/`px`) uncalibrated.
+    let time_inc = kv
+        .get("finterval")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let raw_spacing = kv
+        .get("spacing")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
 
-    let calibration = PhysicalCalibration {
-        size_x: x_res,
-        size_y: y_res,
-        size_z: size_z_phys,
-        unit,
-        time_increment_s: time_inc,
-        source: "imagej_hyperstack".to_string(),
+    let calibration = if let Some(unit_raw) = kv.get("unit") {
+        if let Some(factor) = ij_unit_to_um_factor(unit_raw) {
+            let size_x = ifd0
+                .tag_rational(bytes, TAG_X_RESOLUTION)
+                .and_then(|(n, d)| {
+                    (n > 0 && d > 0).then_some((f64::from(d) / f64::from(n)) * factor)
+                })
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let size_y = ifd0
+                .tag_rational(bytes, TAG_Y_RESOLUTION)
+                .and_then(|(n, d)| {
+                    (n > 0 && d > 0).then_some((f64::from(d) / f64::from(n)) * factor)
+                })
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let size_z_phys = raw_spacing
+                .map(|sp| sp * factor)
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let is_cal = size_x.is_some() || size_y.is_some() || size_z_phys.is_some();
+            PhysicalCalibration {
+                size_x,
+                size_y,
+                size_z: size_z_phys,
+                unit: if is_cal {
+                    "µm".to_string()
+                } else {
+                    "px".to_string()
+                },
+                time_increment_s: time_inc,
+                source: if is_cal {
+                    "imagej_hyperstack".to_string()
+                } else {
+                    "uncalibrated".to_string()
+                },
+            }
+        } else {
+            PhysicalCalibration {
+                size_x: None,
+                size_y: None,
+                size_z: None,
+                unit: "px".to_string(),
+                time_increment_s: time_inc,
+                source: "uncalibrated".to_string(),
+            }
+        }
+    } else {
+        let mut cal = ifd0.calibration_from_resolution(bytes);
+        cal.time_increment_s = time_inc;
+        cal
     };
 
     let channels = (0..size_c)

@@ -31,6 +31,40 @@ import { DemoInputBadge, MetricGrid, RuoBanner } from './V2AssayChrome'
 const fmt = (v: number | null | undefined, d = 2) =>
   v != null && Number.isFinite(v) ? v.toFixed(d) : 'N/A'
 
+function resolveSegmentedCellCentroids(
+  v: Session,
+): Array<{ cell_id: number; centroid_x_px: number; centroid_y_px: number }> {
+  if (v.wasmSnap?.cellTable && v.wasmSnap.cellTable.length > 0) {
+    return v.wasmSnap.cellTable
+  }
+  const labels = v.wasmSnap?.histology?.nucleiLabels ?? v.wasmSnap?.segmentation?.nucleiLabels
+  const w = v.d.width
+  const h = v.d.height
+  if (!labels || labels.length !== w * h) return []
+  const acc = new Map<number, { sx: number; sy: number; n: number }>()
+  for (let i = 0; i < labels.length; i++) {
+    const id = labels[i]!
+    if (id === 0) continue
+    const x = i % w
+    const y = (i - x) / w
+    const cur = acc.get(id)
+    if (cur) {
+      cur.sx += x
+      cur.sy += y
+      cur.n += 1
+    } else {
+      acc.set(id, { sx: x, sy: y, n: 1 })
+    }
+  }
+  return Array.from(acc.entries())
+    .sort(([a], [b]) => a - b)
+    .map(([id, c]) => ({
+      cell_id: id,
+      centroid_x_px: c.sx / c.n,
+      centroid_y_px: c.sy / c.n,
+    }))
+}
+
 function activeChannelsF64(v: Session): {
   planes: Float64Array[]
   width: number
@@ -362,7 +396,7 @@ export function TumorMarginBandsPanel({ v }: { v: Session }) {
       const poly = roiToPolygon(activeRoi)
       const mask = await rasterizePolygonMaskWasm(poly, d.width, d.height)
       if (reqRef.current !== ticket) return
-      const segCells = v.wasmSnap?.cellTable ?? []
+      const segCells = resolveSegmentedCellCentroids(v)
       // Never auto-label Nuclear-High/Stromal from an unverified N/C heuristic.
       const cells: LabeledCellPoint[] = segCells.map((c) => ({
         x_px: c.centroid_x_px,
@@ -404,9 +438,9 @@ export function TumorMarginBandsPanel({ v }: { v: Session }) {
         {activeRoi
           ? `Active ROI: ${activeRoi.name || activeRoi.kind}.`
           : 'No closed ROI selected: draw a region ROI on the canvas first.'}{' '}
-        {(v.wasmSnap?.cellTable?.length ?? 0) === 0
+        {resolveSegmentedCellCentroids(v).length === 0
           ? 'No segmented cells loaded yet: band areas will be computed with 0 cells until you run segmentation.'
-          : `${v.wasmSnap?.cellTable?.length ?? 0} untyped segmented cells ready.`}
+          : `${resolveSegmentedCellCentroids(v).length} untyped segmented cells ready.`}
       </small>
       <label className="stack">
         <span>Band edges ({umPerPx ? 'um' : 'px'}, comma-separated)</span>
@@ -529,7 +563,7 @@ export function CellPhenotyperPanel({ v }: { v: Session }) {
 
   // Derive user-provided ground-truth labels from named area ROIs and/or imported CSV (cell_id,class).
   const userAnnotations = useMemo(() => {
-    const segCells = v.wasmSnap?.cellTable ?? []
+    const segCells = resolveSegmentedCellCentroids(v)
     const labels = new Map<number, string>()
     const namedRois = s.rois.filter((r) => r.kind !== 'Line' && r.name && r.name.trim().length > 0)
     if (namedRois.length > 0 && segCells.length > 0) {
@@ -554,7 +588,15 @@ export function CellPhenotyperPanel({ v }: { v: Session }) {
     }
     const classes = new Set(labels.values())
     return { labels, classCount: classes.size, classNames: Array.from(classes) }
-  }, [v.wasmSnap?.cellTable, s.rois, d.width, d.height, csvLabels])
+  }, [
+    v.wasmSnap?.cellTable,
+    v.wasmSnap?.histology?.nucleiLabels,
+    v.wasmSnap?.segmentation?.nucleiLabels,
+    s.rois,
+    d.width,
+    d.height,
+    csvLabels,
+  ])
 
   function importAnnotationCsv(file: File) {
     void file
@@ -587,7 +629,7 @@ export function CellPhenotyperPanel({ v }: { v: Session }) {
     setIsSyntheticDemo(false)
     setBusy(true)
     try {
-      const segCells = v.wasmSnap?.cellTable ?? []
+      const segCells = resolveSegmentedCellCentroids(v)
       if (segCells.length === 0) {
         throw new Error(
           'No segmented cells available on the active image. Run nuclear/cell segmentation first.',

@@ -16,6 +16,7 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -30,8 +31,14 @@ from scipy import stats as scipy_stats
 from scipy.optimize import linear_sum_assignment
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-DEFAULT_CACHE = Path("/scratch/jameslee/vv-pixelogy/cache")
-DEFAULT_VERDICTS = Path("/scratch/jameslee/vv-pixelogy/verdicts")
+DEFAULT_CACHE = Path(
+    os.environ.get("PIXELOLOGY_VV_CACHE", str(Path(tempfile.gettempdir()) / "pixelogy-vv-cache"))
+)
+DEFAULT_VERDICTS = Path(
+    os.environ.get(
+        "PIXELOLOGY_VV_VERDICTS", str(Path(tempfile.gettempdir()) / "pixelogy-vv-verdicts")
+    )
+)
 EXPECTED_RUO_NOTICE = "Research Use Only \u2014 Not for Clinical Diagnosis (RUO)"
 
 PERMISSIVE_LICENSES: set[str] = {
@@ -133,6 +140,126 @@ def cli_version(cli: Path) -> str:
         timeout=30,
     )
     return proc.stdout.strip() or proc.stderr.strip()
+
+
+def git_head_sha(repo_root: Path | None = None) -> str | None:
+    """Return the current git HEAD commit SHA (40-hex) or None if unavailable."""
+    root = repo_root or REPO_ROOT
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode == 0:
+            sha = proc.stdout.strip()
+            if sha:
+                return sha
+    except Exception:
+        pass
+    return None
+
+
+def cohen_kappa_quadratic(
+    y_true: list[int],
+    y_pred: list[int],
+    num_classes: int = 4,
+) -> float | None:
+    """Compute exact Quadratic Weighted Cohen's Kappa (QWK) for ordinal classes 0..num_classes-1."""
+    if len(y_true) != len(y_pred) or len(y_true) < 2 or num_classes < 2:
+        return None
+    n = len(y_true)
+    conf = np.zeros((num_classes, num_classes), dtype=np.float64)
+    for t, p in zip(y_true, y_pred):
+        if 0 <= t < num_classes and 0 <= p < num_classes:
+            conf[t, p] += 1.0
+    total = float(conf.sum())
+    if total <= 0.0:
+        return None
+    idx = np.arange(num_classes, dtype=np.float64)
+    weights = ((idx[:, None] - idx[None, :]) ** 2) / float((num_classes - 1) ** 2)
+    hist_true = conf.sum(axis=1)
+    hist_pred = conf.sum(axis=0)
+    expected = np.outer(hist_true, hist_pred) / total
+    obs_disagreement = float(np.sum(weights * conf))
+    exp_disagreement = float(np.sum(weights * expected))
+    if exp_disagreement <= 1e-12:
+        return 1.0 if obs_disagreement <= 1e-12 else 0.0
+    return float(1.0 - (obs_disagreement / exp_disagreement))
+
+
+_PHYSICAL_EXACT_KEYS: set[str] = {
+    "um_per_px",
+    "pixel_size_um",
+    "voxel_size_um",
+    "voxel_size_mm",
+    "nm_per_px",
+    "pixel_size_nm",
+    "pixel_size_mm",
+    "px_per_cm",
+    "physical_size_x",
+    "physical_size_y",
+    "physical_size_z",
+    "spacing_um",
+}
+
+_PHYSICAL_SUFFIXES: tuple[str, ...] = (
+    "_um",
+    "_um2",
+    "_um3",
+    "_mm",
+    "_mm2",
+    "_mm3",
+    "_nm",
+    "_nm2",
+    "_cm",
+    "_cm2",
+    "_per_mm2",
+    "_per_um2",
+    "_um_s",
+    "_cm_s",
+)
+
+
+def find_non_null_physical_fields(obj: Any, prefix: str = "") -> list[str]:
+    """Recursively locate any non-null physical-unit metric fields in an uncalibrated output dict."""
+    leaks: list[str] = []
+    if isinstance(obj, dict):
+        # Skip refused physical_metrics sentinel envelopes where physical values are explicitly null
+        if prefix.endswith("physical_metrics") and obj.get("status") == "refused":
+            for k, v in obj.items():
+                if k in ("status", "reason"):
+                    continue
+                if v is not None:
+                    leaks.append(f"{prefix}.{k}")
+            return leaks
+        for k, v in obj.items():
+            key_str = str(k)
+            full_path = f"{prefix}.{key_str}" if prefix else key_str
+            low = key_str.lower()
+            is_phys_key = (
+                low in _PHYSICAL_EXACT_KEYS
+                or any(low.endswith(sfx) for sfx in _PHYSICAL_SUFFIXES)
+            )
+            if is_phys_key:
+                if v is not None:
+                    if isinstance(v, (list, tuple)):
+                        if any(item is not None for item in v):
+                            leaks.append(full_path)
+                    elif isinstance(v, dict):
+                        if any(val is not None for val in v.values()):
+                            leaks.append(full_path)
+                    else:
+                        leaks.append(full_path)
+            elif isinstance(v, (dict, list)):
+                leaks.extend(find_non_null_physical_fields(v, full_path))
+    elif isinstance(obj, list):
+        # Sample up to first 25 elements for large cell/object arrays to stay fast
+        for idx, item in enumerate(obj[:25]):
+            if isinstance(item, (dict, list)):
+                leaks.extend(find_non_null_physical_fields(item, f"{prefix}[{idx}]"))
+    return leaks
 
 
 def has_nan_or_inf(obj: Any) -> bool:
@@ -721,14 +848,20 @@ def make_check(
     latency_ms: float | None = None,
     dataset: str | None = None,
     note: str | None = None,
+    skipped: bool = False,
+    status: str | None = None,
 ) -> dict[str, Any]:
-    """Construct a standardized V&V check record."""
+    """Construct a standardized V&V check record (skipped checks are NEVER passed=True)."""
+    eff_passed = bool(passed) and not bool(skipped)
+    eff_status = status or ("SKIPPED" if skipped else ("PASS" if eff_passed else "FAIL"))
     rec: dict[str, Any] = {
         "check_id": check_id,
         "domain": domain,
         "assay": assay,
         "tier": tier,
-        "passed": bool(passed),
+        "passed": eff_passed,
+        "skipped": bool(skipped),
+        "status": eff_status,
         "metrics": metrics,
         "tolerance": tolerance,
         "latency_ms": round(float(latency_ms), 2) if latency_ms is not None else None,
@@ -740,10 +873,14 @@ def make_check(
 
 
 def write_verdict(path: Path, payload: dict[str, Any]) -> None:
-    """Write a formatted JSON verdict file atomically, adding generated_at_utc if absent."""
+    """Write a formatted JSON verdict file atomically, adding generated_at_utc and git_sha if absent."""
     path.parent.mkdir(parents=True, exist_ok=True)
     out = dict(payload)
     out.setdefault("generated_at_utc", datetime.now(timezone.utc).isoformat())
+    if "git_sha" not in out:
+        sha = git_head_sha()
+        if sha is not None:
+            out["git_sha"] = sha
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)

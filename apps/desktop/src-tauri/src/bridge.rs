@@ -2380,6 +2380,7 @@ fn is_known_file_extension(token: &str) -> bool {
 
 /// Extend an embedded path across internal spaces (e.g. `/Users/alice/My Clinical Scans/patient 01.tif`
 /// or `C:\Users\Dr Alice\My Docs\blot 1.tif`) without gobbling trailing prose.
+/// All byte indices and slices are strictly aligned to valid UTF-8 character boundaries.
 fn advance_path_end(
     text: &str,
     start: usize,
@@ -2387,93 +2388,138 @@ fn advance_path_end(
     sep: u8,
     enclosing_quote: Option<u8>,
 ) -> usize {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let is_hard_delim = |b: u8| {
+    let len = text.len();
+    let floor_char_boundary = |mut idx: usize| -> usize {
+        idx = idx.min(len);
+        while idx > 0 && !text.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
+    };
+    let ceil_char_boundary = |mut idx: usize| -> usize {
+        idx = idx.min(len);
+        while idx < len && !text.is_char_boundary(idx) {
+            idx += 1;
+        }
+        idx
+    };
+    let is_hard_delim = |ch: char| {
         matches!(
-            b,
-            b'\n' | b'\r' | b'\t' | b'\'' | b'"' | b',' | b';' | b')' | b'}' | b']' | b'<' | b'>'
+            ch,
+            '\n' | '\r' | '\t' | '\'' | '"' | ',' | ';' | ')' | '}' | ']' | '<' | '>'
         )
     };
 
+    let start = floor_char_boundary(start);
+    let init_end = ceil_char_boundary(init_end).max(start);
+
     if let Some(q) = enclosing_quote {
-        let mut end = init_end;
-        while end < len && bytes[end] != q && bytes[end] != b'\n' && bytes[end] != b'\r' {
-            end += 1;
+        let q_ch = char::from(q);
+        for (rel, ch) in text[init_end..].char_indices() {
+            if ch == q_ch || ch == '\n' || ch == '\r' {
+                return init_end + rel;
+            }
         }
-        return end;
+        return len;
     }
 
-    let mut end = init_end;
-    while end < len && !is_hard_delim(bytes[end]) && bytes[end] != b' ' {
-        end += 1;
+    let mut end = len;
+    for (rel, ch) in text[init_end..].char_indices() {
+        if ch == ' ' || is_hard_delim(ch) {
+            end = init_end + rel;
+            break;
+        }
     }
 
+    let sep_ch = char::from(sep);
     // Repeatedly extend across single spaces if the current candidate does not yet end in a
     // known file extension and a bounded lookahead finds another path separator or file extension.
     loop {
-        if end >= len || bytes[end] != b' ' {
+        if end >= len || !text[end..].starts_with(' ') {
             break;
         }
         let current = &text[start..end];
         if is_known_file_extension(current) {
             break;
         }
-        // Look ahead up to 128 bytes (or hard delimiter) for another separator or known extension.
-        let look_limit = len.min(end + 128);
-        let mut scan = end + 1;
+        // Look ahead up to 128 bytes (clamped to a valid UTF-8 char boundary!) for another
+        // path separator or known file extension.
+        let look_limit = floor_char_boundary(len.min(end.saturating_add(128)));
+        if look_limit <= end + 1 {
+            break;
+        }
         let mut next_end: Option<usize> = None;
         let mut words = 0usize;
-        while scan < look_limit && !is_hard_delim(bytes[scan]) {
-            if bytes[scan] == b' ' {
-                let word_start = text[..scan].rfind(' ').map(|p| p + 1).unwrap_or(end + 1);
-                let word = &text[word_start..scan];
+        let mut scan_stop = look_limit;
+        for (rel, ch) in text[end + 1..look_limit].char_indices() {
+            let pos = end + 1 + rel;
+            if is_hard_delim(ch) {
+                scan_stop = pos;
+                break;
+            }
+            if ch == ' ' {
+                let word_start = text[..pos].rfind(' ').map(|p| p + 1).unwrap_or(end + 1);
+                let word = &text[word_start..pos];
                 if is_known_file_extension(word) {
-                    next_end = Some(scan);
+                    next_end = Some(pos);
+                    scan_stop = pos;
                     break;
                 }
                 words += 1;
                 if words >= 4 {
+                    scan_stop = pos;
                     break;
                 }
-                scan += 1;
                 continue;
             }
-            if bytes[scan] == sep {
+            if ch == sep_ch {
                 // Found another path separator after space(s): extend through this separator and its segment.
-                let mut seg_end = scan + 1;
-                while seg_end < len && !is_hard_delim(bytes[seg_end]) && bytes[seg_end] != b' ' {
-                    seg_end += 1;
+                let seg_start = pos + sep_ch.len_utf8();
+                let mut seg_end = len;
+                for (seg_rel, seg_ch) in text[seg_start..].char_indices() {
+                    if seg_ch == ' ' || is_hard_delim(seg_ch) {
+                        seg_end = seg_start + seg_rel;
+                        break;
+                    }
                 }
                 next_end = Some(seg_end);
+                scan_stop = pos;
                 break;
             }
-            scan += 1;
         }
-        if next_end.is_none() && scan > end + 1 {
-            let word_start = text[..scan].rfind(' ').map(|p| p + 1).unwrap_or(end + 1);
-            let word = &text[word_start..scan];
+        if next_end.is_none() && scan_stop > end + 1 {
+            let word_start = text[..scan_stop]
+                .rfind(' ')
+                .map(|p| p + 1)
+                .unwrap_or(end + 1);
+            let word = &text[word_start..scan_stop];
             if is_known_file_extension(word) {
-                next_end = Some(scan);
+                next_end = Some(scan_stop);
             }
         }
         match next_end {
             Some(advanced) if advanced > end => {
-                end = advanced;
+                end = floor_char_boundary(advanced);
             }
             _ => break,
         }
     }
 
     // Strip trailing sentence punctuation like `.` or `:` that follows a complete path token.
-    while end > start + 1 && matches!(bytes[end - 1], b':' | b'.') {
-        let candidate = &text[start..end];
-        if bytes[end - 1] == b'.' && is_known_file_extension(candidate) {
+    while end > start + 1 {
+        let Some(last_ch) = text[start..end].chars().next_back() else {
+            break;
+        };
+        if last_ch == ':' || last_ch == '.' {
+            if last_ch == '.' && is_known_file_extension(&text[start..end]) {
+                break;
+            }
+            end -= last_ch.len_utf8();
+        } else {
             break;
         }
-        end -= 1;
     }
-    end
+    floor_char_boundary(end)
 }
 
 /// Scrub embedded local filesystem paths (POSIX multi-segment paths, `~/...`, `file://...`,
@@ -4013,10 +4059,10 @@ mod stream_tests {
     }
 
     #[test]
-    fn wave1_privacy_defaults_secret_redaction_space_paths_and_attachments_gate() {
-        // D4B-01: load_persisted_privacy_tier fails closed to AirgappedLocalOnly on corrupt/symlinked files
+    fn privacy_defaults_secret_redaction_space_paths_and_attachments_gate() {
+        // load_persisted_privacy_tier fails closed to AirgappedLocalOnly on corrupt/symlinked files
         let dir = std::env::temp_dir().join(format!(
-            "pixelogy-w1-bridge-test-{}-{}",
+            "pixelogy-bridge-privacy-test-{}-{}",
             std::process::id(),
             generate_random_hex(6).unwrap()
         ));
@@ -4042,7 +4088,7 @@ mod stream_tests {
             );
             fs::remove_file(&policy_path).unwrap();
 
-            // D4B-07: write_atomic_0600 rejects symlinked parent directories
+            // write_atomic_0600 rejects symlinked parent directories
             let real_sub = dir.join("real_sub");
             fs::create_dir_all(&real_sub).unwrap();
             let sym_sub = dir.join("sym_sub");
@@ -4050,7 +4096,7 @@ mod stream_tests {
             assert!(write_atomic_0600(&sym_sub.join("out.json"), b"{}").is_err());
         }
 
-        // D4B-06: secret redaction covers Bearer, API keys, and token prefixes
+        // Secret redaction covers Bearer, API keys, and token prefixes
         let raw_secret = "Header Bearer abcdef123456 x-api-key: secret99 sk-ant-1234567890abcdef OPENAI_API_KEY=sk-proj-1234567890abcdef ghp_1234567890abcdef";
         let redacted = redact_cli_output_secrets(raw_secret);
         assert!(!redacted.contains("abcdef123456"));
@@ -4059,7 +4105,7 @@ mod stream_tests {
         assert!(!redacted.contains("sk-proj-"));
         assert!(!redacted.contains("ghp_"));
 
-        // D4B-10: space-containing embedded paths are scrubbed while trailing prose is preserved
+        // Space-containing embedded paths are scrubbed while trailing prose is preserved
         let spaced = "Loaded /Users/alice/My Clinical Scans/patient 01.tif cleanly.";
         let scrubbed = scrub_local_paths(spaced);
         assert_eq!(scrubbed, "Loaded [REDACTED_PATH] cleanly.");
@@ -4070,7 +4116,18 @@ mod stream_tests {
         let win_scrubbed = scrub_local_paths(win_spaced);
         assert_eq!(win_scrubbed, "Opened [REDACTED_PATH] ok");
 
-        // D4B-06: image attachments rejected with PRIVACY_PIXEL_REDACTED under metrics_only and airgapped
+        // UTF-8 multi-byte codepoints straddling the 128-byte lookahead boundary after `/path/seg `
+        // MUST NEVER panic on non-char-boundary byte indices!
+        for pad_len in 118..134 {
+            let pad = "a".repeat(pad_len);
+            for glyph in ["µm", "ΔF/F0", "—", "病理検査", "🧬"] {
+                let probe = format!("Scan /Users/alice {pad}{glyph} finished (/µm) ΔF /F0");
+                let out = scrub_local_paths(&probe);
+                assert!(out.contains("[REDACTED_PATH]") || out.contains("(/µm)"));
+            }
+        }
+
+        // Image attachments rejected with PRIVACY_PIXEL_REDACTED under metrics_only and airgapped
         let img_req = PersonalAiCliRequest {
             tool: "claude".to_string(),
             prompt: "Summarize".to_string(),

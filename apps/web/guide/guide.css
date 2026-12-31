@@ -606,7 +606,7 @@ kbd {
   margin-bottom: 18px;
 }
 
-.moat-strip {
+.pillar-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
@@ -614,21 +614,21 @@ kbd {
   border-top: 1px solid var(--line);
 }
 
-.moat-item {
+.pillar-item {
   background: var(--surface-2);
   border: 1px solid var(--line);
   border-radius: 10px;
   padding: 10px 12px;
 }
 
-.moat-item strong {
+.pillar-item strong {
   display: block;
   font-size: 13px;
   color: var(--ink);
   margin-bottom: 2px;
 }
 
-.moat-item span {
+.pillar-item span {
   font-size: 12px;
   color: var(--mute);
   line-height: 1.35;
@@ -1343,7 +1343,7 @@ td strong {
     transform: translateX(0);
   }
 
-  .moat-strip {
+  .pillar-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
@@ -1368,7 +1368,7 @@ td strong {
     padding: 20px 16px;
   }
 
-  .moat-strip {
+  .pillar-strip {
     grid-template-columns: minmax(0, 1fr);
   }
 

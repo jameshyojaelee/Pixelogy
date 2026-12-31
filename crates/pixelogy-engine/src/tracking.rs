@@ -31,10 +31,10 @@ fn default_max_gap() -> usize {
     2
 }
 fn default_dt_hours() -> f64 {
-    0.25
+    1.0
 }
 fn default_pixel_size_um() -> f64 {
-    0.65
+    1.0
 }
 fn default_min_track_len() -> usize {
     2
@@ -181,10 +181,17 @@ fn hungarian_min_cost(cost: &[f64], n: usize) -> Vec<usize> {
     row_to_col
 }
 
+/// Maximum single connected-component bipartite dimension (`|L_c| + |R_c|`) solved via exact
+/// Hungarian Kuhn–Munkres assignment. Because `solve_sparse_lap` first decomposes the sparse
+/// proximity graph into independent connected components, frames with thousands of cells whose
+/// local ambiguity clusters have `|L_c| + |R_c| <= 1024` are solved to 100% global optimality.
+const MAX_EXACT_LAP_COMPONENT_DIM: usize = 1024;
+
 /// Optimal bipartite assignment between `n_left` and `n_right` items given a list of allowed
 /// `(left_idx, right_idx, cost)` edges (with costs strictly `>= 0` and `<= cutoff`).
-/// Uses exact Hungarian LAP for `n_left + n_right <= 256`, and deterministic lowest-cost greedy
-/// matching above that ceiling to keep browser/WASM latency bounded.
+/// Decomposes the bipartite graph into independent connected components first and solves every
+/// component with `|L_c| + |R_c| <= 1024` via exact Hungarian LAP (eliminating the global
+/// `n_left + n_right > 256` accuracy cliff on dense fields of view).
 fn solve_sparse_lap(
     n_left: usize,
     n_right: usize,
@@ -194,56 +201,129 @@ fn solve_sparse_lap(
     if n_left == 0 || n_right == 0 || edges.is_empty() {
         return Vec::new();
     }
-    let dim = n_left + n_right;
-    if dim <= 256 {
-        let dummy_cost = cutoff + 1.0;
-        let forbidden = (cutoff + 1.0) * 1e4;
-        let mut mat = vec![forbidden; dim * dim];
-        // Real-to-dummy (left unmatched) and dummy-to-real (right unmatched)
-        for i in 0..n_left {
-            mat[i * dim + (n_right + i)] = dummy_cost;
+
+    let mut adj_l: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_left];
+    let mut adj_r: Vec<Vec<usize>> = vec![Vec::new(); n_right];
+    let mut has_any = false;
+    for &(i, j, c) in edges {
+        if i < n_left && j < n_right && c.is_finite() && c <= cutoff {
+            adj_l[i].push((j, c));
+            adj_r[j].push(i);
+            has_any = true;
         }
-        for j in 0..n_right {
-            mat[(n_left + j) * dim + j] = dummy_cost;
-        }
-        // Dummy-to-dummy block at zero cost
-        for i in 0..n_right {
-            for j in 0..n_left {
-                mat[(n_left + i) * dim + (n_right + j)] = 0.0;
-            }
-        }
-        for &(i, j, c) in edges {
-            if c <= cutoff && c < mat[i * dim + j] {
-                mat[i * dim + j] = c;
-            }
-        }
-        let assign = hungarian_min_cost(&mat, dim);
-        let mut matches = Vec::new();
-        for (i, &j) in assign.iter().enumerate().take(n_left) {
-            if j < n_right && mat[i * dim + j] <= cutoff {
-                matches.push((i, j));
-            }
-        }
-        matches
-    } else {
-        let mut sorted: Vec<(usize, usize, f64)> = edges
-            .iter()
-            .copied()
-            .filter(|&(_, _, c)| c <= cutoff)
-            .collect();
-        sorted.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
-        let mut used_l = vec![false; n_left];
-        let mut used_r = vec![false; n_right];
-        let mut matches = Vec::new();
-        for (i, j, _) in sorted {
-            if !used_l[i] && !used_r[j] {
-                used_l[i] = true;
-                used_r[j] = true;
-                matches.push((i, j));
-            }
-        }
-        matches
     }
+    if !has_any {
+        return Vec::new();
+    }
+
+    let mut vis_l = vec![false; n_left];
+    let mut vis_r = vec![false; n_right];
+    let mut map_l = vec![0usize; n_left];
+    let mut map_r = vec![0usize; n_right];
+    let mut matches = Vec::new();
+    let mut queue: Vec<(bool, usize)> = Vec::new();
+
+    for start_l in 0..n_left {
+        if vis_l[start_l] || adj_l[start_l].is_empty() {
+            continue;
+        }
+        let mut comp_l = Vec::new();
+        let mut comp_r = Vec::new();
+        vis_l[start_l] = true;
+        queue.clear();
+        queue.push((true, start_l));
+        let mut q_head = 0usize;
+        while q_head < queue.len() {
+            let (is_left, u) = queue[q_head];
+            q_head += 1;
+            if is_left {
+                comp_l.push(u);
+                for &(v, _) in &adj_l[u] {
+                    if !vis_r[v] {
+                        vis_r[v] = true;
+                        queue.push((false, v));
+                    }
+                }
+            } else {
+                comp_r.push(u);
+                for &v in &adj_r[u] {
+                    if !vis_l[v] {
+                        vis_l[v] = true;
+                        queue.push((true, v));
+                    }
+                }
+            }
+        }
+        comp_l.sort_unstable();
+        comp_r.sort_unstable();
+
+        // Fast path for isolated 1-to-1 edge component
+        if comp_l.len() == 1 && comp_r.len() == 1 {
+            matches.push((comp_l[0], comp_r[0]));
+            continue;
+        }
+
+        let nl = comp_l.len();
+        let nr = comp_r.len();
+        let dim = nl + nr;
+        if dim <= MAX_EXACT_LAP_COMPONENT_DIM {
+            for (li, &orig_i) in comp_l.iter().enumerate() {
+                map_l[orig_i] = li;
+            }
+            for (rj, &orig_j) in comp_r.iter().enumerate() {
+                map_r[orig_j] = rj;
+            }
+            let dummy_cost = cutoff + 1.0;
+            let forbidden = (cutoff + 1.0) * 1e4;
+            let mut mat = vec![forbidden; dim * dim];
+            for li in 0..nl {
+                mat[li * dim + (nr + li)] = dummy_cost;
+            }
+            for rj in 0..nr {
+                mat[(nl + rj) * dim + rj] = dummy_cost;
+            }
+            for rj in 0..nr {
+                for li in 0..nl {
+                    mat[(nl + rj) * dim + (nr + li)] = 0.0;
+                }
+            }
+            for (li, &orig_i) in comp_l.iter().enumerate() {
+                for &(orig_j, c) in &adj_l[orig_i] {
+                    let rj = map_r[orig_j];
+                    let slot = &mut mat[li * dim + rj];
+                    if c < *slot {
+                        *slot = c;
+                    }
+                }
+            }
+            let assign = hungarian_min_cost(&mat, dim);
+            for (li, &rj) in assign.iter().enumerate().take(nl) {
+                if rj < nr && mat[li * dim + rj] <= cutoff {
+                    matches.push((comp_l[li], comp_r[rj]));
+                }
+            }
+        } else {
+            let mut comp_edges = Vec::new();
+            for &orig_i in &comp_l {
+                for &(orig_j, c) in &adj_l[orig_i] {
+                    comp_edges.push((orig_i, orig_j, c));
+                }
+            }
+            comp_edges.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+            let mut used_l = vec![false; n_left];
+            let mut used_r = vec![false; n_right];
+            for (i, j, _) in comp_edges {
+                if !used_l[i] && !used_r[j] {
+                    used_l[i] = true;
+                    used_r[j] = true;
+                    matches.push((i, j));
+                }
+            }
+        }
+    }
+
+    matches.sort_unstable_by_key(|&(i, j)| (i, j));
+    matches
 }
 
 /// Track detected objects across frames using frame-to-frame LAP linking + gap closing.
@@ -345,13 +425,19 @@ pub fn track_objects_lap(
         prev_owners = next_prev_owners;
     }
 
-    // Stage 2: Gap closing between ended tracklets and newly started tracklets
+    // Stage 2: Gap closing between ended tracklets and newly started tracklets.
+    // Normalize displacement across a `dt`-frame gap by `dt^2` (comparing squared per-frame speed
+    // `(d / dt)^2` with a mild 5% per-skipped-frame tie-breaker penalty) so a true 2..3-frame gap
+    // along a trajectory is not penalized `dt^2`x relative to an off-axis single-frame jump.
     if params.max_gap_frames > 0 && tracklets.len() > 1 {
         let n_tr = tracklets.len();
         let max_dt = params.max_gap_frames.saturating_add(1);
         let max_gap_d = params.max_link_dist_px * (max_dt as f64);
-        let max_gap_d2 = max_gap_d * max_gap_d;
-        if !max_gap_d2.is_finite() || !((max_gap_d2 + 1.0) * 1e4).is_finite() {
+        let max_gap_cost = max_d2 * (1.0 + 0.05 * ((max_dt as f64) - 1.0).max(0.0));
+        if !max_gap_d.is_finite()
+            || !max_gap_cost.is_finite()
+            || !((max_gap_cost + 1.0) * 1e4).is_finite()
+        {
             return Err(EngineError::InvalidInput(
                 "max_link_dist_px * (max_gap_frames + 1) overflows finite LAP costs".into(),
             ));
@@ -367,17 +453,17 @@ pub fn track_objects_lap(
                 let &(t_start, x_start, y_start) = tj.first().unwrap();
                 if t_start > t_end + 1 && t_start - t_end <= max_dt {
                     let dt = (t_start - t_end) as f64;
-                    let allowed = params.max_link_dist_px * dt;
                     let dx = x_start - x_end;
                     let dy = y_start - y_end;
-                    let d2 = dx * dx + dy * dy;
-                    if d2 <= allowed * allowed {
-                        gap_edges.push((i, j, d2));
+                    let d2_per_frame = (dx * dx + dy * dy) / (dt * dt);
+                    if d2_per_frame <= max_d2 {
+                        let cost = d2_per_frame * (1.0 + 0.05 * (dt - 1.0));
+                        gap_edges.push((i, j, cost));
                     }
                 }
             }
         }
-        let gap_pairs = solve_sparse_lap(n_tr, n_tr, &gap_edges, max_gap_d2);
+        let gap_pairs = solve_sparse_lap(n_tr, n_tr, &gap_edges, max_gap_cost);
         let mut next_link: Vec<Option<usize>> = vec![None; n_tr];
         let mut has_prev = vec![false; n_tr];
         for (i, j) in gap_pairs {

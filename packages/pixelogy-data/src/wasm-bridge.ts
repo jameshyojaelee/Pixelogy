@@ -1401,7 +1401,7 @@ function toFloat32Array(input: Float32Array | Float64Array | TypedPixelArray | n
  * (`fs.readFile` on `../wasm/pixelogy_wasm_bg.wasm`).
  */
 export async function initPixelogyWasm(
-  wasmModuleOrUrl?: URL | string | BufferSource | WebAssembly.Module,
+  wasmModuleOrUrl?: URL | string | ArrayBuffer | ArrayBufferView | WebAssembly.Module,
 ): Promise<void> {
   await ensureWasm(wasmModuleOrUrl);
 }
@@ -1424,7 +1424,7 @@ async function loadFileUrlBytesInNode(url: URL): Promise<Uint8Array> {
 }
 
 async function ensureWasm(
-  wasmModuleOrUrl?: URL | string | BufferSource | WebAssembly.Module,
+  wasmModuleOrUrl?: URL | string | ArrayBuffer | ArrayBufferView | WebAssembly.Module,
 ): Promise<PixelogyWasmModule> {
   if (!wasmModulePromise) {
     wasmModulePromise = (async () => {
