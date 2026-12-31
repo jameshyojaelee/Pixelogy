@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, EngineResult};
-use crate::histology::{deconvolve_rgb_od, StainPreset};
+use crate::histology::{deconvolve_rgb_od, segment_ihc_nuclei, StainPreset};
 use crate::math::{
     det_atan2, det_fabs, det_floor, det_log10, det_sqrt, deterministic_rng, median_f64,
     next_f64_unit, percentile_f64, NeumaierSum, PI, TAU,
@@ -698,19 +698,23 @@ pub fn analyze_ihc_scoring(
     } else if tissue_area_px == 0 {
         (vec![0u32; n], 0)
     } else {
-        // Nuclear IHC (Ki-67, ER/PR): segment from max(H, DAB) so strongly DAB+ nuclei are never missed.
-        // Membranous IHC (HER2, PD-L1): segment strictly from Hematoxylin H_od so membrane rings stay outside nuclei!
-        let nuc_signal: Vec<f64> = if is_membranous {
-            h_od.clone()
-        } else {
-            (0..n).map(|i| h_od[i].max(dab_od[i])).collect()
-        };
-        watershed_segment_od(
-            &nuc_signal,
-            &tissue_mask,
+        // Nuclear IHC (Ki-67, ER/PR): independent dual-channel Hematoxylin + DAB thresholding so
+        // intense brown DAB+ nuclei never suppress blue Hematoxylin-only negative nuclei.
+        // Membranous IHC (HER2, PD-L1): segment strictly from Hematoxylin (`nuclear_channel_only`)
+        // so membranous DAB rings stay outside nuclear labels.
+        segment_ihc_nuclei(
+            &rf,
+            &gf,
+            &bf,
             width,
             height,
-            0.14,
+            wp,
+            dec.stain_matrix,
+            &tissue_mask,
+            &h_od,
+            &dab_od,
+            params.tier_1_od,
+            is_membranous,
             params.nuclei_h_maxima_h,
             params.min_nucleus_area_px,
         )

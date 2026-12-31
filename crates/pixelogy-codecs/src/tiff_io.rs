@@ -1938,14 +1938,20 @@ fn decode_tiff_lzw_msb_with_early_eoi_quirk(
 
         if code > table_len {
             // Recognize the classic TIFF early-change writer quirk where EOI (257) is emitted
-            // with (code_len - 1) bits right after reaching table_len = 2^(code_len - 1) - 1,
-            // followed only by < 8 zero padding bits to end of strip.
+            // with (code_len - 1) bits right after reaching table_len = 2^(code_len - 1) - 1.
+            // Accept:
+            // - < 8 trailing bits after the (code_len - 1)-bit EOI (sub-byte padding, 0 or non-zero,
+            //   since fewer than 8 bits cannot contain another 9..12-bit LZW code), or
+            // - up to 32 zero trailing bits (word/dword-aligned strip padding).
             let is_boundary = code_len >= 10 && table_len == ((1usize << (code_len - 1)) - 1);
-            if is_boundary && (code >> 1) == EOI && (code & 1) == 0 {
+            if is_boundary && (code >> 1) == EOI {
                 let eoi_end_bit = bitpos.saturating_sub(1);
                 let trailing_bits = total_bits.saturating_sub(eoi_end_bit);
-                let mut trailing_zero = trailing_bits < 8;
-                if trailing_zero {
+                if trailing_bits < 8 {
+                    return Ok(out);
+                }
+                if (code & 1) == 0 && trailing_bits <= 32 {
+                    let mut trailing_zero = true;
                     for b in bitpos..total_bits {
                         let bit = (raw[b >> 3] >> (7 - (b & 7))) & 1;
                         if bit != 0 {
@@ -1953,9 +1959,9 @@ fn decode_tiff_lzw_msb_with_early_eoi_quirk(
                             break;
                         }
                     }
-                }
-                if trailing_zero {
-                    return Ok(out);
+                    if trailing_zero {
+                        return Ok(out);
+                    }
                 }
             }
             return Err(CodecError::MalformedHeader(
@@ -2035,16 +2041,16 @@ fn decode_tiff_lzw_msb_with_early_eoi_quirk(
     Ok(out)
 }
 
-/// Bounded LZW decoder preventing OOM decompression bombs.
-pub fn decode_lzw_bounded(
+fn decode_lzw_weezl_bounded(
     raw: &[u8],
+    bit_order: weezl::BitOrder,
     tiff_size_switch: bool,
     max_output_bytes: usize,
-) -> Result<Vec<u8>, CodecError> {
+) -> Result<(Vec<u8>, usize), CodecError> {
     let mut decoder = if tiff_size_switch {
-        weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
+        weezl::decode::Decoder::with_tiff_size_switch(bit_order, 8)
     } else {
-        weezl::decode::Decoder::new(weezl::BitOrder::Msb, 8)
+        weezl::decode::Decoder::new(bit_order, 8)
     };
     let mut out = Vec::new();
     let mut scratch = vec![0u8; 8192];
@@ -2063,10 +2069,10 @@ pub fn decode_lzw_bounded(
         }
         input = &input[res.consumed_in..];
         match res.status {
-            Ok(weezl::LzwStatus::Done) => return Ok(out),
+            Ok(weezl::LzwStatus::Done) => return Ok((out, input.len())),
             Ok(weezl::LzwStatus::NoProgress) => {
                 if input.is_empty() {
-                    return Ok(out);
+                    return Ok((out, 0));
                 }
                 return Err(CodecError::MalformedHeader(
                     "TIFF LZW decode stalled".to_string(),
@@ -2074,16 +2080,67 @@ pub fn decode_lzw_bounded(
             }
             Ok(weezl::LzwStatus::Ok) => {
                 if res.consumed_in == 0 && res.consumed_out == 0 {
-                    return Ok(out);
+                    return Ok((out, input.len()));
                 }
             }
-            Err(weezl::LzwError::InvalidCode) if tiff_size_switch => {
-                return decode_tiff_lzw_msb_with_early_eoi_quirk(raw, max_output_bytes);
+            Err(weezl::LzwError::InvalidCode)
+                if tiff_size_switch && matches!(bit_order, weezl::BitOrder::Msb) =>
+            {
+                let v = decode_tiff_lzw_msb_with_early_eoi_quirk(raw, max_output_bytes)?;
+                return Ok((v, 0));
             }
             Err(e) => {
                 return Err(CodecError::MalformedHeader(format!(
                     "TIFF LZW decode failed: {e}"
                 )));
+            }
+        }
+    }
+}
+
+/// Bounded LZW decoder preventing OOM decompression bombs.
+pub fn decode_lzw_bounded(
+    raw: &[u8],
+    tiff_size_switch: bool,
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, CodecError> {
+    decode_lzw_weezl_bounded(
+        raw,
+        weezl::BitOrder::Msb,
+        tiff_size_switch,
+        max_output_bytes,
+    )
+    .map(|(out, _)| out)
+}
+
+/// Bounded TIFF LZW decoder supporting standard TIFF 6.0 MSB early-change LZW (including the
+/// early-EOI boundary quirk), legacy TIFF 5.0 LSB-first LZW (`0x00 0x01` CLEAR header), and
+/// late-change MSB LZW fallback, while strictly preserving `max_output_bytes` bomb limits.
+fn decode_tiff_lzw_chunk_bounded(
+    raw: &[u8],
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, CodecError> {
+    // Legacy TIFF 5.0 old-style LZW (libtiff `LZWDecodeCompat`): LSB-first bit order starting
+    // with 9-bit CLEAR (256) encoded as `raw[0] == 0x00 && (raw[1] & 0x01) == 0x01`.
+    if raw.len() >= 2 && raw[0] == 0x00 && (raw[1] & 0x01) == 0x01 {
+        match decode_lzw_weezl_bounded(raw, weezl::BitOrder::Lsb, false, max_output_bytes) {
+            Ok((out, _)) => return Ok(out),
+            Err(CodecError::OutOfBounds) => return Err(CodecError::OutOfBounds),
+            Err(_) => {}
+        }
+    }
+
+    match decode_lzw_bounded(raw, true, max_output_bytes) {
+        Ok(out) => Ok(out),
+        Err(CodecError::OutOfBounds) => Err(CodecError::OutOfBounds),
+        Err(early_err) => {
+            // Fall back to late-change MSB LZW (512/1024/2048 switches) only if the stream
+            // consumes through to the end (<= 4 trailing alignment bytes), preventing a
+            // mid-stream corrupt code at table_len==511 from being misread as a 9-bit EOI.
+            match decode_lzw_weezl_bounded(raw, weezl::BitOrder::Msb, false, max_output_bytes) {
+                Ok((out, trailing)) if trailing <= 4 => Ok(out),
+                Err(CodecError::OutOfBounds) => Err(CodecError::OutOfBounds),
+                _ => Err(early_err),
             }
         }
     }
@@ -2119,7 +2176,7 @@ pub fn decompress_chunk_bounded_with_photometric(
             }
             Ok(raw.to_vec())
         }
-        COMPRESSION_LZW => decode_lzw_bounded(raw, true, limit),
+        COMPRESSION_LZW => decode_tiff_lzw_chunk_bounded(raw, limit),
         COMPRESSION_DEFLATE | COMPRESSION_ADOBE_DEFLATE => {
             if let Ok(v) = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(raw, limit) {
                 Ok(v)

@@ -117,6 +117,254 @@ fn tiff_lzw_early_change_boundary_eoi_decodes_exact_pixels_and_rejects_corrupt_s
 }
 
 #[test]
+fn tiff_lzw_hardened_quirks_lsb_late_change_padding_and_negative_bounds() {
+    struct MsbBitWriter {
+        bytes: Vec<u8>,
+        cur: u8,
+        used: u8,
+    }
+    impl MsbBitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                cur: 0,
+                used: 0,
+            }
+        }
+        fn push_bits(&mut self, val: usize, width: usize) {
+            for shift in (0..width).rev() {
+                let bit = ((val >> shift) & 1) as u8;
+                self.cur = (self.cur << 1) | bit;
+                self.used += 1;
+                if self.used == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.used = 0;
+                }
+            }
+        }
+        fn finish(mut self, pad_ones: bool, extra_zero_bytes: usize) -> Vec<u8> {
+            if self.used > 0 {
+                let rem = 8 - self.used;
+                let pad = if pad_ones { (1u8 << rem) - 1 } else { 0 };
+                self.bytes.push((self.cur << rem) | pad);
+            }
+            self.bytes.resize(self.bytes.len() + extra_zero_bytes, 0u8);
+            self.bytes
+        }
+    }
+
+    struct LsbBitWriter {
+        bytes: Vec<u8>,
+        cur: u8,
+        used: u8,
+    }
+    impl LsbBitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                cur: 0,
+                used: 0,
+            }
+        }
+        fn push_bits(&mut self, val: usize, width: usize) {
+            for shift in 0..width {
+                let bit = ((val >> shift) & 1) as u8;
+                self.cur |= bit << self.used;
+                self.used += 1;
+                if self.used == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.used = 0;
+                }
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.used > 0 {
+                self.bytes.push(self.cur);
+            }
+            self.bytes
+        }
+    }
+
+    // Helper: build a BBBC024-style multi-CLEAR stream reaching table_len == 511 at a
+    // non-byte-aligned bit position, then emitting 9-bit EOI (257).
+    let build_post_clear_511 = |pad_ones: bool, extra_zero_bytes: usize| -> (Vec<u8>, Vec<u8>) {
+        let mut bw = MsbBitWriter::new();
+        bw.push_bits(256, 9);
+        bw.push_bits(0x2A, 9);
+        bw.push_bits(256, 9);
+        let mut payload = vec![0x2Au8];
+        for i in 0..254usize {
+            let v = ((i * 17 + 3) % 256) as u8;
+            bw.push_bits(usize::from(v), 9);
+            payload.push(v);
+        }
+        bw.push_bits(257, 9);
+        (payload, bw.finish(pad_ones, extra_zero_bytes))
+    };
+
+    let wrap_u8_lzw_tiff = |width: u32, height: u32, raw_strip: Vec<u8>| -> Vec<u8> {
+        let page = TiffWritePage {
+            width,
+            height,
+            bits_per_sample: 8,
+            samples_per_pixel: 1,
+            sample_format: 1,
+            photometric: 1,
+            compression: COMPRESSION_LZW,
+            predictor: 1,
+            description: None,
+            raw_strip_data: raw_strip,
+            tile_size: None,
+            tiles: None,
+            extra_tags: BTreeMap::new(),
+            sub_ifds: Vec::new(),
+        };
+        encode_tiff_pages(&[page], false).unwrap()
+    };
+
+    // 1. Pre-switch EOI at table_len == 511 with non-zero padding bits (code == 515)
+    let (expected_511, raw_nonzero) = build_post_clear_511(true, 0);
+    let tiff_nonzero = wrap_u8_lzw_tiff(expected_511.len() as u32, 1, raw_nonzero);
+    let img_nonzero = decode_bytes(&tiff_nonzero, Some("early_eoi_511_nonzero_pad.tif")).unwrap();
+    assert_eq!(
+        img_nonzero.planes[0].pixels,
+        PixelBuffer::U8(expected_511.clone())
+    );
+
+    // 2. Pre-switch EOI at table_len == 511 with 2 extra zero padding bytes (word alignment)
+    let (_, raw_wordpad) = build_post_clear_511(false, 2);
+    let tiff_wordpad = wrap_u8_lzw_tiff(expected_511.len() as u32, 1, raw_wordpad);
+    let img_wordpad = decode_bytes(&tiff_wordpad, Some("early_eoi_511_wordpad.tif")).unwrap();
+    assert_eq!(
+        img_wordpad.planes[0].pixels,
+        PixelBuffer::U8(expected_511.clone())
+    );
+
+    // 3. Negative test: mid-stream corrupt code 514 at table_len == 511 followed by non-zero data
+    //    must STILL fail (neither early-EOI quirk nor late-change fallback may truncate it).
+    let (_, mut raw_midstream_corrupt) = build_post_clear_511(false, 0);
+    raw_midstream_corrupt.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    let tiff_corrupt = wrap_u8_lzw_tiff(expected_511.len() as u32, 1, raw_midstream_corrupt);
+    assert!(matches!(
+        decode_bytes(&tiff_corrupt, Some("midstream_514_corrupt.tif")),
+        Err(CodecError::MalformedHeader(_))
+    ));
+
+    // 4. Legacy TIFF 5.0 old-style LSB-first LZW (0x00 0x01 CLEAR header, late-change)
+    let payload_400: Vec<u8> = (0..400usize).map(|i| ((i * 29 + 7) % 256) as u8).collect();
+    let mut lsb_bw = LsbBitWriter::new();
+    let mut lsb_table: BTreeMap<Vec<u8>, usize> =
+        (0..256usize).map(|i| (vec![i as u8], i)).collect();
+    let mut next_code = 258usize;
+    let mut code_len = 9usize;
+    lsb_bw.push_bits(256, code_len);
+    let mut cur_w: Vec<u8> = Vec::new();
+    for &b in &payload_400 {
+        let mut wb = cur_w.clone();
+        wb.push(b);
+        if lsb_table.contains_key(&wb) {
+            cur_w = wb;
+        } else {
+            lsb_bw.push_bits(lsb_table[&cur_w], code_len);
+            if next_code < 4096 {
+                lsb_table.insert(wb, next_code);
+                next_code += 1;
+                if matches!(next_code, 513 | 1025 | 2049) && code_len < 12 {
+                    code_len += 1;
+                }
+            }
+            cur_w = vec![b];
+        }
+    }
+    if !cur_w.is_empty() {
+        lsb_bw.push_bits(lsb_table[&cur_w], code_len);
+    }
+    lsb_bw.push_bits(257, code_len);
+    let raw_lsb = lsb_bw.finish();
+    assert_eq!(raw_lsb[0], 0x00);
+    assert_eq!(raw_lsb[1] & 0x01, 0x01);
+    let tiff_lsb = wrap_u8_lzw_tiff(400, 1, raw_lsb);
+    let img_lsb = decode_bytes(&tiff_lsb, Some("old_style_lsb.tif")).unwrap();
+    assert_eq!(
+        img_lsb.planes[0].pixels,
+        PixelBuffer::U8(payload_400.clone())
+    );
+
+    // 5. Late-change MSB LZW (switches at 512/1024/2048 instead of 511/1023/2047)
+    let mut late_bw = MsbBitWriter::new();
+    let mut late_table: BTreeMap<Vec<u8>, usize> =
+        (0..256usize).map(|i| (vec![i as u8], i)).collect();
+    let mut late_next = 258usize;
+    let mut late_cl = 9usize;
+    late_bw.push_bits(256, late_cl);
+    let mut lw: Vec<u8> = Vec::new();
+    for &b in &payload_400 {
+        let mut wb = lw.clone();
+        wb.push(b);
+        if late_table.contains_key(&wb) {
+            lw = wb;
+        } else {
+            late_bw.push_bits(late_table[&lw], late_cl);
+            if late_next < 4096 {
+                late_table.insert(wb, late_next);
+                late_next += 1;
+                if matches!(late_next, 513 | 1025 | 2049) && late_cl < 12 {
+                    late_cl += 1;
+                }
+            }
+            lw = vec![b];
+        }
+    }
+    if !lw.is_empty() {
+        late_bw.push_bits(late_table[&lw], late_cl);
+    }
+    late_bw.push_bits(257, late_cl);
+    let raw_late = late_bw.finish(false, 0);
+    let tiff_late = wrap_u8_lzw_tiff(400, 1, raw_late);
+    let img_late = decode_bytes(&tiff_late, Some("late_change_msb.tif")).unwrap();
+    assert_eq!(img_late.planes[0].pixels, PixelBuffer::U8(payload_400));
+
+    // 6. Decompression bomb bound must remain strictly enforced (OutOfBounds)
+    let bomb_zeros = vec![0u8; 50_000];
+    let mut bomb_bw = LsbBitWriter::new();
+    bomb_bw.push_bits(256, 9);
+    // Repeat 0x00 in LSB LZW -> rapidly builds long runs of zeros exceeding 10*10 + 4096 bytes
+    let mut bomb_table: BTreeMap<Vec<u8>, usize> =
+        (0..256usize).map(|i| (vec![i as u8], i)).collect();
+    let mut bn = 258usize;
+    let mut bcl = 9usize;
+    let mut bw_cur: Vec<u8> = Vec::new();
+    for &b in &bomb_zeros {
+        let mut wb = bw_cur.clone();
+        wb.push(b);
+        if bomb_table.contains_key(&wb) {
+            bw_cur = wb;
+        } else {
+            bomb_bw.push_bits(bomb_table[&bw_cur], bcl);
+            if bn < 4096 {
+                bomb_table.insert(wb, bn);
+                bn += 1;
+                if matches!(bn, 513 | 1025 | 2049) && bcl < 12 {
+                    bcl += 1;
+                }
+            }
+            bw_cur = vec![b];
+        }
+    }
+    if !bw_cur.is_empty() {
+        bomb_bw.push_bits(bomb_table[&bw_cur], bcl);
+    }
+    bomb_bw.push_bits(257, bcl);
+    let tiff_bomb = wrap_u8_lzw_tiff(10, 10, bomb_bw.finish());
+    assert!(matches!(
+        decode_bytes(&tiff_bomb, Some("lsb_bomb.tif")),
+        Err(CodecError::OutOfBounds)
+    ));
+}
+
+#[test]
 fn ome_tiff_missing_external_companion_falls_back_to_local_ifds_and_rejects_corrupt_coords() {
     let ome_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2008-02">

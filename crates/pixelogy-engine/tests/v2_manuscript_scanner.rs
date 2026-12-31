@@ -1012,3 +1012,169 @@ fn test_native_wasm_golden_sha256_parity_fixture() {
         "02786f096141fbbe71daf29f4f3456916f9b947ca8073d05d38ebb545b9a8d48"
     );
 }
+
+/// Compose a 2x2 publication-style composite figure with white gutters, panel borders,
+/// and identical corner scale bars inside a single image buffer.
+fn compose_2x2_figure(
+    panels: [&[f64]; 4],
+    pw: usize,
+    ph: usize,
+    gutter: usize,
+    pad: usize,
+    add_scale_bars: bool,
+) -> (Vec<f64>, usize, usize) {
+    let w = pad * 2 + pw * 2 + gutter;
+    let h = pad * 2 + ph * 2 + gutter;
+    let mut canvas = vec![255.0_f64; w * h];
+    let offsets = [
+        (pad, pad),
+        (pad + pw + gutter, pad),
+        (pad, pad + ph + gutter),
+        (pad + pw + gutter, pad + ph + gutter),
+    ];
+    for (idx, &(ox, oy)) in offsets.iter().enumerate() {
+        for y in 0..ph {
+            for x in 0..pw {
+                canvas[(oy + y) * w + (ox + x)] = panels[idx][y * pw + x].clamp(0.0, 235.0);
+            }
+        }
+        if add_scale_bars {
+            // Identical white 32x4 scale bar in lower-right corner of every panel
+            for dy in 0..4 {
+                for dx in 0..32 {
+                    let sx = ox + pw - 42 + dx;
+                    let sy = oy + ph - 14 + dy;
+                    canvas[sy * w + sx] = 250.0;
+                }
+            }
+        }
+    }
+    (canvas, w, h)
+}
+
+#[test]
+fn test_composite_multipanel_figure_clean_zero_fp_and_duplicate_detected() {
+    let (pw, ph) = (200, 180);
+    let p0 = make_microscopy_panel(pw, ph, 11001);
+    let p1 = make_microscopy_panel(pw, ph, 11002);
+    let p2 = make_microscopy_panel(pw, ph, 11003);
+    let p3 = make_microscopy_panel(pw, ph, 11004);
+
+    // 1. Clean 2x2 composite figure with white gutters and identical scale bars -> 0 FPs!
+    let (clean_fig, fw, fh) = compose_2x2_figure([&p0, &p1, &p2, &p3], pw, ph, 12, 16, true);
+    let clean_report = scan_manuscript_panels(
+        &[ManuscriptPanelInput::new("clean_comp", fw, fh, clean_fig)],
+        &ManuscriptScanParams::default(),
+    )
+    .unwrap();
+    assert!(
+        clean_report.summary.clean,
+        "clean 2x2 composite figure must have 0 matches and 0 splice seams, got matches={:?} seams={:?}",
+        clean_report.matches,
+        clean_report.splice_seams
+    );
+    assert_eq!(clean_report.summary.panel_count, 1);
+
+    // 2. Manipulated 2x2 composite figure where Panel D is a Rot180 copy of Panel A -> detected!
+    let (p0_rot, _, _) = apply_dihedral_transform(&p0, pw, ph, DihedralTransform::Rot180).unwrap();
+    let (dup_fig, dw, dh) = compose_2x2_figure([&p0, &p1, &p2, &p0_rot], pw, ph, 12, 16, false);
+    let dup_report = scan_manuscript_panels(
+        &[ManuscriptPanelInput::new("dup_comp", dw, dh, dup_fig)],
+        &ManuscriptScanParams::default(),
+    )
+    .unwrap();
+    assert!(
+        !dup_report.summary.clean && !dup_report.matches.is_empty(),
+        "Rot180 duplicate sub-panel inside composite figure must be detected"
+    );
+    assert_eq!(
+        dup_report.splice_seams.len(),
+        0,
+        "white panel gutters must not trigger false splice seams: {:?}",
+        dup_report.splice_seams
+    );
+    let m = &dup_report.matches[0];
+    assert_eq!(m.transform, DihedralTransform::Rot180);
+    assert!(m.ncc > 0.99);
+}
+
+#[test]
+fn test_nonsquare_rot90_awkward_stride_and_noise_robust_full_panel() {
+    // Non-square 300x212 has (300-48)=252 == 12 mod 24 (maximally misaligned under stride 24!)
+    let (w, h) = (300, 212);
+    let src = make_microscopy_panel(w, h, 12001);
+    let (rot90, rw, rh) = apply_dihedral_transform(&src, w, h, DihedralTransform::Rot90).unwrap();
+    assert_eq!((rw, rh), (h, w));
+
+    let rep_rot = scan_manuscript_panels(
+        &[
+            ManuscriptPanelInput::new("orig_300x212", w, h, src.clone()).with_splice_check(false),
+            ManuscriptPanelInput::new("rot90_212x300", rw, rh, rot90).with_splice_check(false),
+        ],
+        &ManuscriptScanParams::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        rep_rot.matches.len(),
+        1,
+        "non-square 300x212 Rot90 duplicate must be detected: {:?}",
+        rep_rot.matches
+    );
+    assert_eq!(rep_rot.matches[0].transform, DihedralTransform::Rot90);
+    assert!(rep_rot.matches[0].ncc > 0.995);
+
+    // Full-panel duplicate with mild additive sensor noise (mimicking JPEG/recompression HF loss)
+    let mut rng = ParityLcg::new(12009);
+    let noisy: Vec<f64> = src
+        .iter()
+        .map(|&v| (v * 1.15 + 10.0 + 4.5 * rng.next_approx_normal()).clamp(0.0, 255.0))
+        .collect();
+    let rep_noisy = scan_manuscript_panels(
+        &[
+            ManuscriptPanelInput::new("orig_clean", w, h, src).with_splice_check(false),
+            ManuscriptPanelInput::new("noisy_copy", w, h, noisy).with_splice_check(false),
+        ],
+        &ManuscriptScanParams::default(),
+    )
+    .unwrap();
+    assert!(
+        !rep_noisy.matches.is_empty(),
+        "photometric + sensor-noise duplicate must be detected"
+    );
+}
+
+#[test]
+fn test_splice_detector_rejects_thin_box_line_and_saturated_band_shoulder() {
+    let (w, h) = (240, 140);
+    // 1. Clean blot with a 1-px vertical black divider/box line at x = 120 (left_med ≈ right_med)
+    let mut boxed = make_clean_western_blot(w, h, 210.0, 3.5, 13001);
+    for y in 0..h {
+        boxed[y * w + 120] = 0.0;
+    }
+    let seams_box =
+        detect_blot_splice_seams(&boxed, w, h, "thin_line_box", &SpliceSeamParams::default())
+            .unwrap();
+    assert!(
+        seams_box.is_empty(),
+        "1-px thin divider line with matching left/right background must not fire as splice: {:?}",
+        seams_box
+    );
+
+    // 2. Clean blot with a bright saturated horizontal band clipping at 255 (wide shoulder)
+    let mut sat = make_clean_western_blot(w, h, 40.0, 2.5, 13002);
+    for y in 0..h {
+        let dy = (y as f64) - 70.0;
+        let band = 260.0 * det_exp(-(dy * dy) / (2.0 * 9.0 * 9.0));
+        for x in 0..w {
+            sat[y * w + x] = (sat[y * w + x] + band).clamp(0.0, 255.0);
+        }
+    }
+    let seams_sat =
+        detect_blot_splice_seams(&sat, w, h, "saturated_band", &SpliceSeamParams::default())
+            .unwrap();
+    assert!(
+        seams_sat.is_empty(),
+        "smooth saturated Gaussian band shoulder must not fire as splice: {:?}",
+        seams_sat
+    );
+}

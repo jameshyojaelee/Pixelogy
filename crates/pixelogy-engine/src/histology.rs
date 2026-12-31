@@ -10,16 +10,17 @@
 //! - QuPath-standard 0 / 1+ / 2+ / 3+ IHC scoring: `% Positive Area`, Pixel H-Score (`0..300`),
 //!   Nuclear H-Score (`0..300`), and Allred Score (`0` or `2..8`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, EngineResult};
 use crate::math::{
-    det_atan2, det_cos, det_fabs, det_log10, det_sin, det_sqrt, percentile_f64, NeumaierSum,
+    det_atan2, det_ceil, det_cos, det_exp, det_fabs, det_log10, det_round, det_sin, det_sqrt,
+    percentile_f64, NeumaierSum, PI,
 };
 use crate::microscopy::{
-    connected_components_2d, euclidean_distance_transform_2d, h_maxima_2d, threshold_otsu,
+    connected_components_2d, euclidean_distance_transform_2d, threshold_otsu,
     voronoi_cytoplasmic_rings, watershed_2d,
 };
 
@@ -571,6 +572,707 @@ fn classify_tier(od: f64, t1: f64, t2: f64, t3: f64) -> u8 {
     }
 }
 
+// ===========================================================================
+// Deterministic Brightfield Nuclear Segmentation Primitives (Bugs A & B)
+// ===========================================================================
+
+/// Separable 1D Gaussian blur (deterministic `libm` `det_exp`, clamp-to-edge boundary).
+fn gaussian_blur_2d(src: &[f64], width: usize, height: usize, sigma: f64) -> Vec<f64> {
+    let n = width * height;
+    if n == 0 || !sigma.is_finite() || sigma <= 0.1 {
+        return src.to_vec();
+    }
+    let radius = (det_ceil(3.0 * sigma).clamp(1.0, 20.0)) as usize;
+    let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+    let mut kernel = vec![0.0_f64; 2 * radius + 1];
+    let mut ksum = 0.0_f64;
+    for k in 0..=radius {
+        let d = k as f64;
+        let v = det_exp(-(d * d) * inv_2s2);
+        kernel[radius + k] = v;
+        kernel[radius - k] = v;
+        ksum += if k == 0 { v } else { 2.0 * v };
+    }
+    for v in &mut kernel {
+        *v /= ksum;
+    }
+
+    let mut tmp = vec![0.0_f64; n];
+    let w_last = width - 1;
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let mut acc = 0.0_f64;
+            for (ki, &kv) in kernel.iter().enumerate() {
+                let dx = ki as isize - radius as isize;
+                let sx = (x as isize + dx).clamp(0, w_last as isize) as usize;
+                acc += src[row + sx] * kv;
+            }
+            tmp[row + x] = acc;
+        }
+    }
+
+    let mut out = vec![0.0_f64; n];
+    let h_last = height - 1;
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = 0.0_f64;
+            for (ki, &kv) in kernel.iter().enumerate() {
+                let dy = ki as isize - radius as isize;
+                let sy = (y as isize + dy).clamp(0, h_last as isize) as usize;
+                acc += tmp[sy * width + x] * kv;
+            }
+            out[y * width + x] = acc;
+        }
+    }
+    out
+}
+
+/// Exact `O(W * H)` 3-pass separable box blur for smooth large-radius brightfield illumination
+/// background estimation (approximates Gaussian with `sigma ~ radius`).
+fn smooth_background_box_3pass(
+    src: &[f64],
+    width: usize,
+    height: usize,
+    radius: usize,
+) -> Vec<f64> {
+    let n = width * height;
+    if n == 0 || radius == 0 {
+        return src.to_vec();
+    }
+    let mut cur = src.to_vec();
+    let mut tmp = vec![0.0_f64; n];
+    let win = (2 * radius + 1) as f64;
+    let w_last = width - 1;
+    let h_last = height - 1;
+
+    for _ in 0..3 {
+        // Horizontal pass via prefix sum with clamp-to-edge padding
+        let mut pref = vec![0.0_f64; width + 1];
+        for y in 0..height {
+            let row = y * width;
+            pref[0] = 0.0;
+            for x in 0..width {
+                pref[x + 1] = pref[x] + cur[row + x];
+            }
+            let left_val = cur[row];
+            let right_val = cur[row + w_last];
+            for x in 0..width {
+                let x0 = x as isize - radius as isize;
+                let x1 = x as isize + radius as isize;
+                let left_pad = if x0 < 0 { (-x0) as f64 * left_val } else { 0.0 };
+                let right_pad = if x1 > w_last as isize {
+                    (x1 - w_last as isize) as f64 * right_val
+                } else {
+                    0.0
+                };
+                let lo = x0.max(0) as usize;
+                let hi = (x1.min(w_last as isize) as usize) + 1;
+                tmp[row + x] = (left_pad + (pref[hi] - pref[lo]) + right_pad) / win;
+            }
+        }
+        // Vertical pass via prefix sum with clamp-to-edge padding
+        let mut col_pref = vec![0.0_f64; height + 1];
+        for x in 0..width {
+            col_pref[0] = 0.0;
+            for y in 0..height {
+                col_pref[y + 1] = col_pref[y] + tmp[y * width + x];
+            }
+            let top_val = tmp[x];
+            let bot_val = tmp[h_last * width + x];
+            for y in 0..height {
+                let y0 = y as isize - radius as isize;
+                let y1 = y as isize + radius as isize;
+                let top_pad = if y0 < 0 { (-y0) as f64 * top_val } else { 0.0 };
+                let bot_pad = if y1 > h_last as isize {
+                    (y1 - h_last as isize) as f64 * bot_val
+                } else {
+                    0.0
+                };
+                let lo = y0.max(0) as usize;
+                let hi = (y1.min(h_last as isize) as usize) + 1;
+                cur[y * width + x] = (top_pad + (col_pref[hi] - col_pref[lo]) + bot_pad) / win;
+            }
+        }
+    }
+    cur
+}
+
+/// 4-connected interior binary hole-filling via border flood-fill (`O(W * H)`).
+fn fill_holes_2d(mask: &[bool], width: usize, height: usize) -> Vec<bool> {
+    let n = width * height;
+    if width < 3 || height < 3 || mask.len() != n {
+        return mask.to_vec();
+    }
+    let mut outside = vec![false; n];
+    let mut queue = VecDeque::new();
+
+    for x in 0..width {
+        let top = x;
+        if !mask[top] && !outside[top] {
+            outside[top] = true;
+            queue.push_back(top);
+        }
+        let bot = (height - 1) * width + x;
+        if !mask[bot] && !outside[bot] {
+            outside[bot] = true;
+            queue.push_back(bot);
+        }
+    }
+    for y in 1..height.saturating_sub(1) {
+        let left = y * width;
+        if !mask[left] && !outside[left] {
+            outside[left] = true;
+            queue.push_back(left);
+        }
+        let right = left + width - 1;
+        if !mask[right] && !outside[right] {
+            outside[right] = true;
+            queue.push_back(right);
+        }
+    }
+
+    while let Some(cur) = queue.pop_front() {
+        let cx = cur % width;
+        let cy = cur / width;
+        if cx > 0 {
+            let ni = cur - 1;
+            if !mask[ni] && !outside[ni] {
+                outside[ni] = true;
+                queue.push_back(ni);
+            }
+        }
+        if cx + 1 < width {
+            let ni = cur + 1;
+            if !mask[ni] && !outside[ni] {
+                outside[ni] = true;
+                queue.push_back(ni);
+            }
+        }
+        if cy > 0 {
+            let ni = cur - width;
+            if !mask[ni] && !outside[ni] {
+                outside[ni] = true;
+                queue.push_back(ni);
+            }
+        }
+        if cy + 1 < height {
+            let ni = cur + width;
+            if !mask[ni] && !outside[ni] {
+                outside[ni] = true;
+                queue.push_back(ni);
+            }
+        }
+    }
+
+    (0..n).map(|i| mask[i] || !outside[i]).collect()
+}
+
+/// Binary dilation with 4-connected radius-1 cross structuring element.
+fn binary_dilate_cross_2d(mask: &[bool], width: usize, height: usize) -> Vec<bool> {
+    let n = width * height;
+    let mut out = vec![false; n];
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let i = row + x;
+            let hit = mask[i]
+                || (x > 0 && mask[i - 1])
+                || (x + 1 < width && mask[i + 1])
+                || (y > 0 && mask[i - width])
+                || (y + 1 < height && mask[i + width]);
+            out[i] = hit;
+        }
+    }
+    out
+}
+
+/// Binary erosion with 4-connected radius-1 cross structuring element.
+fn binary_erode_cross_2d(mask: &[bool], width: usize, height: usize) -> Vec<bool> {
+    let n = width * height;
+    let mut out = vec![false; n];
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let i = row + x;
+            if !mask[i] {
+                continue;
+            }
+            let keep = (x == 0 || mask[i - 1])
+                && (x + 1 == width || mask[i + 1])
+                && (y == 0 || mask[i - width])
+                && (y + 1 == height || mask[i + width]);
+            out[i] = keep;
+        }
+    }
+    out
+}
+
+/// Exact `O(W * H)` separable 2D sliding-window local maxima mask on `img` restricted to `fg`.
+fn local_maxima_2d(
+    img: &[f64],
+    fg: &[bool],
+    width: usize,
+    height: usize,
+    radius: usize,
+    min_val: f64,
+) -> Vec<bool> {
+    let n = width * height;
+    if n == 0 {
+        return Vec::new();
+    }
+    let rad = radius.max(1);
+    let mut row_max = vec![f64::NEG_INFINITY; n];
+    let mut dq: VecDeque<usize> = VecDeque::with_capacity(2 * rad + 2);
+
+    // 1D horizontal sliding-window maximum
+    for y in 0..height {
+        let row = y * width;
+        dq.clear();
+        let init_end = rad.min(width - 1);
+        for x in 0..=init_end {
+            let v = img[row + x];
+            while let Some(&back) = dq.back() {
+                if img[row + back] <= v {
+                    dq.pop_back();
+                } else {
+                    break;
+                }
+            }
+            dq.push_back(x);
+        }
+        for x in 0..width {
+            let add_x = x + rad;
+            if add_x > init_end && add_x < width {
+                let v = img[row + add_x];
+                while let Some(&back) = dq.back() {
+                    if img[row + back] <= v {
+                        dq.pop_back();
+                    } else {
+                        break;
+                    }
+                }
+                dq.push_back(add_x);
+            }
+            let min_x = x.saturating_sub(rad);
+            while let Some(&front) = dq.front() {
+                if front < min_x {
+                    dq.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if let Some(&front) = dq.front() {
+                row_max[row + x] = img[row + front];
+            }
+        }
+    }
+
+    // 1D vertical sliding-window maximum -> compare with `img`
+    let mut peaks = vec![false; n];
+    for x in 0..width {
+        dq.clear();
+        let init_end = rad.min(height - 1);
+        for y in 0..=init_end {
+            let v = row_max[y * width + x];
+            while let Some(&back) = dq.back() {
+                if row_max[back * width + x] <= v {
+                    dq.pop_back();
+                } else {
+                    break;
+                }
+            }
+            dq.push_back(y);
+        }
+        for y in 0..height {
+            let add_y = y + rad;
+            if add_y > init_end && add_y < height {
+                let v = row_max[add_y * width + x];
+                while let Some(&back) = dq.back() {
+                    if row_max[back * width + x] <= v {
+                        dq.pop_back();
+                    } else {
+                        break;
+                    }
+                }
+                dq.push_back(add_y);
+            }
+            let min_y = y.saturating_sub(rad);
+            while let Some(&front) = dq.front() {
+                if front < min_y {
+                    dq.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let idx = y * width + x;
+            if fg[idx] && img[idx] >= min_val {
+                if let Some(&front) = dq.front() {
+                    let win_max = row_max[front * width + x];
+                    if img[idx] >= win_max - 1e-12 {
+                        peaks[idx] = true;
+                    }
+                }
+            }
+        }
+    }
+    peaks
+}
+
+/// Shared scale-adaptive brightfield nuclear watershed segmentation:
+/// hole filling -> gentle cross closing & opening -> area-weighted characteristic radius
+/// estimation -> Gaussian-smoothed EDT -> separable local-maxima seeds -> Meyer watershed.
+pub(crate) fn segment_brightfield_foreground_watershed(
+    fg_raw: &[bool],
+    width: usize,
+    height: usize,
+    h_maxima_h: f64,
+    min_nucleus_area_px: usize,
+    adaptive_min_area: bool,
+) -> (Vec<u32>, usize) {
+    let n = width * height;
+    if n == 0 || !fg_raw.iter().any(|&v| v) {
+        return (vec![0u32; n], 0);
+    }
+
+    let min_a = min_nucleus_area_px.max(1);
+    let mut fg = fill_holes_2d(fg_raw, width, height);
+    // Gentle radius-1 cross closing bridges 1-2px clefts/open chromatin rims inside large nuclei
+    let closed = binary_erode_cross_2d(&binary_dilate_cross_2d(&fg, width, height), width, height);
+    fg = fill_holes_2d(&closed, width, height);
+    // Gentle radius-1 cross opening removes 1px noise wisps while preserving disks of radius >= 2px
+    if min_a >= 9 {
+        let opened =
+            binary_dilate_cross_2d(&binary_erode_cross_2d(&fg, width, height), width, height);
+        if opened.iter().any(|&v| v) {
+            fg = fill_holes_2d(&opened, width, height);
+        }
+    }
+
+    let dist = euclidean_distance_transform_2d(&fg, width, height);
+    let dist_fg: Vec<f64> = (0..n).filter(|&i| fg[i]).map(|i| dist[i]).collect();
+    if dist_fg.is_empty() {
+        return (vec![0u32; n], 0);
+    }
+
+    // Area-weighted characteristic nuclear radius: for disks of radius R, 2.0 * p75(EDT[fg]) == R.
+    // Immune to small detached noise fragments because weighting is proportional to pixel area!
+    let char_r = (2.0 * percentile_f64(&dist_fg, 75.0).unwrap_or(3.0)).clamp(2.0, 40.0);
+    let edt_sigma = (0.18 * char_r).clamp(0.8, 4.5);
+    let dist_s = gaussian_blur_2d(&dist, width, height, edt_sigma);
+
+    // Scale seed separation & peak floor monotonically with `h_maxima_h` (default `0.8` -> scale 1.0)
+    let h_eff = if h_maxima_h.is_finite() && h_maxima_h > 0.0 {
+        h_maxima_h
+    } else {
+        0.8
+    };
+    let h_scale = (h_eff / 0.8).clamp(0.4, 4.0);
+    let peak_rad = (det_round(0.40 * char_r * h_scale).clamp(2.0, 24.0)) as usize;
+    let min_peak = (0.18 * char_r * h_scale).max(1.2).max(h_eff * 0.8);
+
+    let seeds_mask = local_maxima_2d(&dist_s, &fg, width, height, peak_rad, min_peak);
+    let (mut markers, seed_cnt) = connected_components_2d(&seeds_mask, width, height);
+
+    // Guarantee every connected component with area >= min_a receives at least one marker at its
+    // smoothed EDT peak (so isolated small nuclei such as lymphocytes are never lost).
+    let (cc_labels, cc_count) = connected_components_2d(&fg, width, height);
+    let cc_n = cc_count as usize;
+    let mut cc_has_seed = vec![false; cc_n + 1];
+    let mut cc_area = vec![0usize; cc_n + 1];
+    let mut cc_peak: Vec<(usize, f64)> = vec![(usize::MAX, -1.0); cc_n + 1];
+    for i in 0..n {
+        let c = cc_labels[i] as usize;
+        if c > 0 {
+            cc_area[c] += 1;
+            if markers[i] > 0 {
+                cc_has_seed[c] = true;
+            }
+            if dist_s[i] > cc_peak[c].1 {
+                cc_peak[c] = (i, dist_s[i]);
+            }
+        }
+    }
+    let mut next_m = seed_cnt;
+    for c in 1..=cc_n {
+        if !cc_has_seed[c] && cc_area[c] >= min_a && cc_peak[c].0 != usize::MAX {
+            next_m += 1;
+            markers[cc_peak[c].0] = next_m;
+        }
+    }
+
+    let neg_dist: Vec<f64> = dist_s.iter().map(|&d| -d).collect();
+    let raw_labels = watershed_2d(&neg_dist, &markers, &fg, width, height);
+
+    let mut areas: BTreeMap<u32, usize> = BTreeMap::new();
+    for &l in &raw_labels {
+        if l > 0 {
+            *areas.entry(l).or_insert(0) += 1;
+        }
+    }
+    let mut eff_min_area = min_a;
+    if adaptive_min_area && char_r > 6.5 {
+        let rel = det_round(0.06 * PI * char_r * char_r) as usize;
+        eff_min_area = eff_min_area.max(rel);
+    }
+
+    let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut next_id = 0u32;
+    for (id, area) in areas {
+        if area >= eff_min_area {
+            next_id += 1;
+            remap.insert(id, next_id);
+        }
+    }
+    let mut out = vec![0u32; n];
+    for i in 0..n {
+        out[i] = remap.get(&raw_labels[i]).copied().unwrap_or(0);
+    }
+    (out, next_id as usize)
+}
+
+/// Compute orthogonal-residual Hematoxylin OD projection using `[m0, m1, normalize(m0 x m1)]`.
+///
+/// Mathematically identical to `stain1_od` on exact 2-stain Beer–Lambert pixels (`c3 == 0`),
+/// while preventing non-orthogonal 3rd residual columns (e.g., Fiji H-DAB's `[0.711, 0.423, 0.562]`,
+/// which has `cos(H, R) = 0.92`) from stealing Hematoxylin optical density on blue/gray real slides.
+fn orthogonal_hematoxylin_od(
+    r: &[f64],
+    g: &[f64],
+    b: &[f64],
+    wp: [f64; 3],
+    stain_matrix: [[f64; 3]; 3],
+    fallback_h: &[f64],
+) -> Vec<f64> {
+    let m0 = stain_matrix[0];
+    let m1 = stain_matrix[1];
+    let Some(m2_orth) = normalize_vec3(cross_vec3(m0, m1)) else {
+        return fallback_h.to_vec();
+    };
+    let Ok((inv_rows, _)) = invert_3x3_columns([m0, m1, m2_orth]) else {
+        return fallback_h.to_vec();
+    };
+    let row0 = inv_rows[0];
+    let n = r.len();
+    let mut out = vec![0.0_f64; n];
+    for i in 0..n {
+        let rv = if r[i].is_finite() { r[i] } else { wp[0] };
+        let gv = if g[i].is_finite() { g[i] } else { wp[1] };
+        let bv = if b[i].is_finite() { b[i] } else { wp[2] };
+        let od_r = (-det_log10((rv.max(1e-3) / wp[0]).clamp(1e-6, 10.0))).max(0.0);
+        let od_g = (-det_log10((gv.max(1e-3) / wp[1]).clamp(1e-6, 10.0))).max(0.0);
+        let od_b = (-det_log10((bv.max(1e-3) / wp[2]).clamp(1e-6, 10.0))).max(0.0);
+        out[i] = (row0[0] * od_r + row0[1] * od_g + row0[2] * od_b).max(0.0);
+    }
+    out
+}
+
+/// Independent dual-channel H-DAB / H-AEC nuclear segmentation (Bug A fix).
+///
+/// Segments blue Hematoxylin nuclei (`fg_h`) and brown chromogen nuclei (`fg_dab`) with
+/// separate Otsu thresholds so intense DAB+ nuclei (`OD ~ 1.0–2.0`) never drown out weaker
+/// Hematoxylin-only nuclei (`OD ~ 0.10–0.35`). When `nuclear_channel_only` is true (HER2 / PD-L1),
+/// strictly uses `fg_h` so membranous/cytoplasmic DAB stays outside nuclear labels.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn segment_ihc_nuclei(
+    r: &[f64],
+    g: &[f64],
+    b: &[f64],
+    width: usize,
+    height: usize,
+    wp: [f64; 3],
+    stain_matrix: [[f64; 3]; 3],
+    tissue_mask: &[bool],
+    h_od_std: &[f64],
+    dab_od: &[f64],
+    tier_1_od: f64,
+    nuclear_channel_only: bool,
+    h_maxima_h: f64,
+    min_nucleus_area_px: usize,
+) -> (Vec<u32>, usize) {
+    let n = width * height;
+    if n == 0 || !tissue_mask.iter().any(|&v| v) {
+        return (vec![0u32; n], 0);
+    }
+
+    let h_seg = orthogonal_hematoxylin_od(r, g, b, wp, stain_matrix, h_od_std);
+    let dab_gate = tier_1_od.max(0.05);
+    let min_a = min_nucleus_area_px.max(1);
+
+    // 1. Hematoxylin nuclear foreground (`fg_h`): calibrate Otsu strictly on non-DAB pixels
+    // (`dab_od < dab_gate`) so brown DAB nuclei and halos never inflate the blue-nucleus threshold.
+    let mut h_non_dab_all = Vec::with_capacity(n);
+    let mut h_non_dab_tiss = Vec::new();
+    let mut h_max_tiss = 0.0_f64;
+    for i in 0..n {
+        if dab_od[i] < dab_gate {
+            let v = h_seg[i];
+            h_non_dab_all.push(v);
+            if tissue_mask[i] {
+                h_non_dab_tiss.push(v);
+                if v > h_max_tiss {
+                    h_max_tiss = v;
+                }
+            }
+        }
+    }
+
+    let mut fg_h = vec![false; n];
+    if !h_non_dab_tiss.is_empty() {
+        // When non-DAB tissue covers >= 40% of the field, stroma resides inside `tissue_mask`, so
+        // its 15th percentile estimates the stroma baseline (rejecting uniform stroma on 100%-DAB
+        // slides). When non-DAB tissue is sparse (< 40%, e.g. clean pale background already
+        // excluded by `tissue_mask`), estimate the background baseline over all non-DAB pixels so
+        // uniform nuclei inside `tissue_mask` are never mistaken for stroma.
+        let non_dab_tiss_frac = (h_non_dab_tiss.len() as f64) / (n as f64);
+        let h_stroma_base = if non_dab_tiss_frac >= 0.40 {
+            percentile_f64(&h_non_dab_tiss, 15.0).unwrap_or(0.0)
+        } else {
+            percentile_f64(&h_non_dab_all, 15.0).unwrap_or(0.0)
+        };
+        let h_floor = 0.06_f64.max(h_stroma_base + 0.035);
+        if h_max_tiss >= h_floor {
+            let h_p995 = percentile_f64(&h_non_dab_all, 99.5).unwrap_or(h_max_tiss);
+            let h_cap = if h_p995 >= h_floor {
+                h_p995.min(2.2)
+            } else {
+                h_max_tiss.min(2.2)
+            };
+            let h_clamped: Vec<f64> = h_non_dab_all.iter().map(|&v| v.min(h_cap)).collect();
+            let t_h = threshold_otsu(&h_clamped).unwrap_or(h_floor).max(h_floor);
+            for i in 0..n {
+                if tissue_mask[i]
+                    && h_seg[i] > t_h
+                    && (!nuclear_channel_only || dab_od[i] < dab_gate)
+                {
+                    fg_h[i] = true;
+                }
+            }
+        }
+    }
+
+    // 2. Independent DAB+ nuclear foreground (`fg_dab`) for nuclear IHC (Ki-67, ER/PR, default HDab).
+    let mut fg_dab = vec![false; n];
+    if !nuclear_channel_only {
+        let mut dab_above_cnt = 0usize;
+        let mut dab_max_tiss = 0.0_f64;
+        for i in 0..n {
+            if tissue_mask[i] {
+                let d = dab_od[i];
+                if d >= dab_gate {
+                    dab_above_cnt += 1;
+                }
+                if d > dab_max_tiss {
+                    dab_max_tiss = d;
+                }
+            }
+        }
+        if dab_above_cnt >= min_a && dab_max_tiss >= dab_gate {
+            // Cap Otsu input at physical 8-bit dynamic range (p99.5 <= 2.2) so pure-black `[0,0,0]`
+            // pixels (`OD ~ 5.35`) never drag the DAB threshold above dark-brown nuclei.
+            let dab_p995 = percentile_f64(dab_od, 99.5).unwrap_or(dab_max_tiss);
+            let dab_cap = if dab_p995 >= dab_gate {
+                dab_p995.min(2.2)
+            } else {
+                dab_max_tiss.min(2.2)
+            };
+            let dab_clamped: Vec<f64> = dab_od.iter().map(|&v| v.min(dab_cap)).collect();
+            let t_dab = threshold_otsu(&dab_clamped)
+                .unwrap_or(dab_gate)
+                .max(dab_gate);
+            for i in 0..n {
+                if tissue_mask[i] && dab_od[i] > t_dab {
+                    fg_dab[i] = true;
+                }
+            }
+        }
+    }
+
+    let fg_raw: Vec<bool> = (0..n).map(|i| fg_h[i] || fg_dab[i]).collect();
+    segment_brightfield_foreground_watershed(
+        &fg_raw,
+        width,
+        height,
+        h_maxima_h,
+        min_nucleus_area_px,
+        false,
+    )
+}
+
+/// Brightfield H&E / single-nuclear-stain segmentation (Bug B fix).
+///
+/// Handles both purple-pink H&E histopathology (with pre-threshold smoothing to bridge vesicular
+/// chromatin inside large 40x nuclei) and unevenly illuminated grayscale brightfield cultures
+/// (with smooth illumination subtraction), followed by scale-adaptive watershed segmentation.
+#[allow(clippy::too_many_arguments)]
+fn segment_he_nuclei(
+    h_od: &[f64],
+    e_od: &[f64],
+    tissue_mask: &[bool],
+    tissue_area_px: usize,
+    width: usize,
+    height: usize,
+    h_maxima_h: f64,
+    min_nucleus_area_px: usize,
+) -> (Vec<u32>, usize) {
+    let n = width * height;
+    if n == 0 || tissue_area_px == 0 {
+        return (vec![0u32; n], 0);
+    }
+
+    let mut e_tiss = Vec::with_capacity(tissue_area_px);
+    for i in 0..n {
+        if tissue_mask[i] {
+            e_tiss.push(e_od[i]);
+        }
+    }
+    let e_p75 = percentile_f64(&e_tiss, 75.0).unwrap_or(0.0);
+    let tissue_frac = (tissue_area_px as f64) / (n as f64);
+    let is_gray_bf = e_p75 < 0.03 && tissue_frac < 0.50 && width.min(height) >= 256;
+
+    // For unevenly illuminated grayscale brightfield cultures (near-zero Eosin chroma),
+    // subtract smooth large-scale illumination shading before thresholding.
+    let h_work: Vec<f64> = if is_gray_bf {
+        let bg = smooth_background_box_3pass(h_od, width, height, 24);
+        (0..n).map(|i| (h_od[i] - bg[i]).max(0.0)).collect()
+    } else {
+        h_od.to_vec()
+    };
+
+    // Gentle pre-threshold Gaussian blur bridges granular/vesicular chromatin inside large nuclei.
+    let h_smooth = if width.min(height) >= 64 {
+        gaussian_blur_2d(&h_work, width, height, 1.0)
+    } else {
+        h_work
+    };
+
+    let max_h = (0..n)
+        .filter(|&i| tissue_mask[i])
+        .map(|i| h_smooth[i])
+        .fold(0.0_f64, f64::max);
+    if max_h <= 0.08 {
+        return (vec![0u32; n], 0);
+    }
+
+    let h_p995 = percentile_f64(&h_smooth, 99.5).unwrap_or(max_h);
+    let h_cap = h_p995.clamp(0.10, 2.2);
+    let h_clamped: Vec<f64> = h_smooth.iter().map(|&v| v.min(h_cap)).collect();
+    let thresh = threshold_otsu(&h_clamped).unwrap_or(0.12).max(0.08);
+
+    let fg_raw: Vec<bool> = (0..n)
+        .map(|i| (is_gray_bf || tissue_mask[i]) && h_smooth[i] > thresh)
+        .collect();
+
+    segment_brightfield_foreground_watershed(
+        &fg_raw,
+        width,
+        height,
+        h_maxima_h,
+        min_nucleus_area_px,
+        true,
+    )
+}
+
 fn allred_scores(positive_pct: f64, tier_counts: [usize; 4]) -> (u8, u8, u8) {
     let pos_count = tier_counts[1] + tier_counts[2] + tier_counts[3];
     if pos_count == 0 || positive_pct <= 0.0 {
@@ -649,7 +1351,7 @@ pub fn analyze_histology_rgb(
     let mut sum_s1 = NeumaierSum::new();
     let mut sum_s2 = NeumaierSum::new();
     let mut stain1_f64 = vec![0.0_f64; n];
-    let mut stain1_tissue_vals = Vec::new();
+    let mut stain2_f64 = vec![0.0_f64; n];
 
     for i in 0..n {
         let rv = if r[i].is_finite() { r[i] } else { wp[0] };
@@ -663,6 +1365,7 @@ pub fn analyze_histology_rgb(
         let s1 = dec.stain1_od[i] as f64;
         let s2 = dec.stain2_od[i] as f64;
         stain1_f64[i] = s1;
+        stain2_f64[i] = s2;
 
         if od_norm >= params.tau_tissue_od {
             tissue_bool[i] = true;
@@ -670,7 +1373,6 @@ pub fn analyze_histology_rgb(
             tissue_area_px += 1;
             sum_s1.add(s1);
             sum_s2.add(s2);
-            stain1_tissue_vals.push(s1);
 
             let tier = classify_tier(s2, params.tier_1_od, params.tier_2_od, params.tier_3_od);
             tier_mask[i] = tier;
@@ -695,132 +1397,85 @@ pub fn analyze_histology_rgb(
         0.0
     };
 
-    // 2. Segment Hematoxylin nuclei inside tissue (H-maxima distance-transform watershed)
+    // 2. Segment brightfield nuclei inside tissue
+    //    - H-DAB / H-AEC: independent dual-channel Hematoxylin + DAB thresholding + smoothed EDT watershed
+    //    - H&E / other: vesicular-chromatin-aware pre-smoothed H_od + scale-adaptive EDT watershed
     let mut nuclei_labels = vec![0u32; n];
     let mut nuclei_count = 0usize;
     let mut nuclear_tier_counts = [0usize; 4];
 
     if params.segment_nuclei && tissue_area_px > 0 {
-        // Compute nuclear OD threshold over tissue pixels (combining Hematoxylin + DAB so
-        // strongly DAB-stained nuclei are also captured in nuclear IHC like Ki67/ER/p53!)
-        let mut nuc_signal = vec![0.0_f64; n];
-        let mut nuc_tissue_vals = Vec::with_capacity(tissue_area_px);
-        for i in 0..n {
-            if tissue_bool[i] {
-                let v = if params.nuclear_channel_only {
-                    stain1_f64[i]
-                } else {
-                    match params.preset {
-                        StainPreset::HDab | StainPreset::HAec => {
-                            stain1_f64[i].max(dec.stain2_od[i] as f64)
-                        }
-                        _ => stain1_f64[i],
-                    }
-                };
-                nuc_signal[i] = v;
-                nuc_tissue_vals.push(v);
-            }
-        }
-        let max_nuc = nuc_tissue_vals.iter().copied().fold(0.0_f64, f64::max);
-        if max_nuc > 0.12 {
-            let nuc_thresh = threshold_otsu(&nuc_tissue_vals).unwrap_or(0.18).max(0.12);
-            let nuc_fg: Vec<bool> = (0..n)
-                .map(|i| tissue_bool[i] && nuc_signal[i] > nuc_thresh)
-                .collect();
-            let dist = euclidean_distance_transform_2d(&nuc_fg, width, height);
-            let h_val = if params.nuclei_h_maxima_h.is_finite() && params.nuclei_h_maxima_h > 0.0 {
-                params.nuclei_h_maxima_h
+        let (seg_labels, seg_count) = match params.preset {
+            StainPreset::HDab | StainPreset::HAec => segment_ihc_nuclei(
+                r,
+                g,
+                b,
+                width,
+                height,
+                wp,
+                dec.stain_matrix,
+                &tissue_bool,
+                &stain1_f64,
+                &stain2_f64,
+                params.tier_1_od,
+                params.nuclear_channel_only,
+                params.nuclei_h_maxima_h,
+                params.min_nucleus_area_px,
+            ),
+            _ => segment_he_nuclei(
+                &stain1_f64,
+                &stain2_f64,
+                &tissue_bool,
+                tissue_area_px,
+                width,
+                height,
+                params.nuclei_h_maxima_h,
+                params.min_nucleus_area_px,
+            ),
+        };
+        nuclei_labels = seg_labels;
+        nuclei_count = seg_count;
+
+        if nuclei_count > 0 {
+            // Optional Voronoi cytoplasmic/membranous expansion inside tissue mask
+            let eval_labels = if params.cytoplasm_ring_px > 0 {
+                match voronoi_cytoplasmic_rings(
+                    &nuclei_labels,
+                    width,
+                    height,
+                    1.0,
+                    0.0,
+                    params.cytoplasm_ring_px as f64,
+                    Some(&tissue_bool),
+                ) {
+                    Ok((whole_cell, _ring)) => whole_cell,
+                    Err(_) => nuclei_labels.clone(),
+                }
             } else {
-                0.8
+                nuclei_labels.clone()
             };
-            let seeds_mask = h_maxima_2d(&dist, width, height, h_val);
-            let (mut markers, seed_cnt) = connected_components_2d(&seeds_mask, width, height);
-            // Guarantee isolated small nuclei whose max EDT <= h_val still receive a marker
-            let (cc_labels, cc_count) = connected_components_2d(&nuc_fg, width, height);
-            let mut cc_has_seed = vec![false; (cc_count as usize) + 1];
-            for i in 0..n {
-                if markers[i] > 0 && cc_labels[i] > 0 {
-                    cc_has_seed[cc_labels[i] as usize] = true;
-                }
-            }
-            let mut cc_peak: Vec<(usize, f64)> = vec![(usize::MAX, -1.0); (cc_count as usize) + 1];
-            for i in 0..n {
-                let c = cc_labels[i] as usize;
-                if c > 0 && !cc_has_seed[c] && dist[i] > cc_peak[c].1 {
-                    cc_peak[c] = (i, dist[i]);
-                }
-            }
-            let mut next_m = seed_cnt;
-            for &(idx, _) in cc_peak.iter().skip(1) {
-                if idx != usize::MAX {
-                    next_m += 1;
-                    markers[idx] = next_m;
-                }
-            }
-            let neg_dist: Vec<f64> = dist.iter().map(|&d| -d).collect();
-            let raw_labels = watershed_2d(&neg_dist, &markers, &nuc_fg, width, height);
 
-            let mut areas: BTreeMap<u32, usize> = BTreeMap::new();
-            for &l in &raw_labels {
-                if l > 0 {
-                    *areas.entry(l).or_insert(0) += 1;
-                }
-            }
-            let min_a = params.min_nucleus_area_px.max(1);
-            let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
-            let mut next_id = 0u32;
-            for (id, area) in areas {
-                if area >= min_a {
-                    next_id += 1;
-                    remap.insert(id, next_id);
-                }
-            }
+            let mut cell_s2_sum = vec![0.0_f64; nuclei_count + 1];
+            let mut cell_cnt = vec![0usize; nuclei_count + 1];
             for i in 0..n {
-                nuclei_labels[i] = remap.get(&raw_labels[i]).copied().unwrap_or(0);
+                let cid = eval_labels[i] as usize;
+                if cid > 0 && cid <= nuclei_count {
+                    cell_s2_sum[cid] += dec.stain2_od[i] as f64;
+                    cell_cnt[cid] += 1;
+                }
             }
-            nuclei_count = next_id as usize;
-
-            if nuclei_count > 0 {
-                // Optional Voronoi cytoplasmic/membranous expansion inside tissue mask
-                let eval_labels = if params.cytoplasm_ring_px > 0 {
-                    match voronoi_cytoplasmic_rings(
-                        &nuclei_labels,
-                        width,
-                        height,
-                        1.0,
-                        0.0,
-                        params.cytoplasm_ring_px as f64,
-                        Some(&tissue_bool),
-                    ) {
-                        Ok((whole_cell, _ring)) => whole_cell,
-                        Err(_) => nuclei_labels.clone(),
-                    }
-                } else {
-                    nuclei_labels.clone()
-                };
-
-                let mut cell_s2_sum = vec![0.0_f64; nuclei_count + 1];
-                let mut cell_cnt = vec![0usize; nuclei_count + 1];
-                for i in 0..n {
-                    let cid = eval_labels[i] as usize;
-                    if cid > 0 && cid <= nuclei_count {
-                        cell_s2_sum[cid] += dec.stain2_od[i] as f64;
-                        cell_cnt[cid] += 1;
-                    }
+            for cid in 1..=nuclei_count {
+                if cell_cnt[cid] == 0 {
+                    continue;
                 }
-                for cid in 1..=nuclei_count {
-                    if cell_cnt[cid] == 0 {
-                        continue;
-                    }
-                    let mean_s2 = cell_s2_sum[cid] / (cell_cnt[cid] as f64);
-                    let tier = classify_tier(
-                        mean_s2,
-                        params.tier_1_od,
-                        params.tier_2_od,
-                        params.tier_3_od,
-                    );
-                    nuclear_tier_counts[tier as usize] += 1;
-                }
+                let mean_s2 = cell_s2_sum[cid] / (cell_cnt[cid] as f64);
+                let tier = classify_tier(
+                    mean_s2,
+                    params.tier_1_od,
+                    params.tier_2_od,
+                    params.tier_3_od,
+                );
+                nuclear_tier_counts[tier as usize] += 1;
             }
         }
     }

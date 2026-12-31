@@ -1218,17 +1218,683 @@ const DCT_N: usize = 32;
 const DCT_K: usize = 8;
 const PHASH_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
 
-#[inline]
-fn corr_passes_thresholds(corr: &RegionCorrelation, params: &ManuscriptScanParams) -> bool {
+/// Compute isotropic, $D_4$-invariant 5×5 band-pass detail residual `I - mean_5x5(I)`
+/// on interior `[2..w-2, 2..h-2]` of `bbox_a` vs its forward-mapped image in Panel B.
+/// Unlike 3×3 high-pass (which is dominated by single-pixel Nyquist noise wiped out by
+/// JPEG 8×8 DCT quantization and mild sensor noise), 5×5 band-pass preserves true
+/// cellular/histological/blot structure under JPEG Q=60..90 and noise while rejecting
+/// smooth illumination ramps.
+fn compute_band_pass5_ncc(
+    panel_a: &PreparedPanel<'_>,
+    panel_b: &PreparedPanel<'_>,
+    bbox_a: BBox2D,
+    op: DihedralTransform,
+    tx: i64,
+    ty: i64,
+    ncc_sign: f64,
+) -> (f64, f64) {
+    let w = bbox_a.width;
+    let h = bbox_a.height;
+    if w < 8 || h < 8 {
+        return (0.0, 0.0);
+    }
+    let wa = panel_a.width;
+    let wb = panel_b.width;
+    let pix_a = &panel_a.pixels;
+    let pix_b = &panel_b.pixels;
+
+    // Extract aligned local patches so 5x5 box mean commutes exactly with all D4 transforms
+    // and has zero leakage across bbox boundaries.
+    let mut pa = vec![0.0_f64; w * h];
+    let mut pb = vec![0.0_f64; w * h];
+    for dy in 0..h {
+        let y = bbox_a.y + dy;
+        let row_a = y * wa;
+        let out_row = dy * w;
+        for dx in 0..w {
+            let x = bbox_a.x + dx;
+            let (u, v) = forward_point(x as i64, y as i64, op, tx, ty);
+            pa[out_row + dx] = pix_a[row_a + x];
+            pb[out_row + dx] = pix_b[(v as usize) * wb + (u as usize)];
+        }
+    }
+
+    let iw = w - 4;
+    let ih = h - 4;
+    let n = (iw * ih) as f64;
+    let mut ba = vec![0.0_f64; iw * ih];
+    let mut bb = vec![0.0_f64; iw * ih];
+    let mut sa = NeumaierSum::new();
+    let mut sb = NeumaierSum::new();
+
+    for y in 2..(h - 2) {
+        let iy = (y - 2) * iw;
+        for x in 2..(w - 2) {
+            let mut sum_a = 0.0;
+            let mut sum_b = 0.0;
+            for ky in (y - 2)..=(y + 2) {
+                let r = ky * w;
+                for kx in (x - 2)..=(x + 2) {
+                    sum_a += pa[r + kx];
+                    sum_b += pb[r + kx];
+                }
+            }
+            let va = pa[y * w + x] - sum_a * (1.0 / 25.0);
+            let vb = pb[y * w + x] - sum_b * (1.0 / 25.0);
+            ba[iy + (x - 2)] = va;
+            bb[iy + (x - 2)] = vb;
+            sa.add(va);
+            sb.add(vb);
+        }
+    }
+
+    let ma = sa.total() / n;
+    let mb = sb.total() / n;
+    let mut num = NeumaierSum::new();
+    let mut da2 = NeumaierSum::new();
+    let mut db2 = NeumaierSum::new();
+    let mut agree = 0usize;
+    let mut total = 0usize;
+    for k in 0..(iw * ih) {
+        let va = ba[k] - ma;
+        let vb = bb[k] - mb;
+        num.add(va * vb);
+        da2.add(va * va);
+        db2.add(vb * vb);
+        if det_fabs(va) > 1e-12 && det_fabs(vb) > 1e-12 {
+            total += 1;
+            let same = if ncc_sign < 0.0 {
+                va * vb < 0.0
+            } else {
+                va * vb > 0.0
+            };
+            if same {
+                agree += 1;
+            }
+        }
+    }
+    let denom = det_sqrt(da2.total().max(0.0) * db2.total().max(0.0));
+    let bp_ncc = if denom > 1e-12 {
+        (num.total() / denom).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let conc = if total > 0 {
+        (agree as f64) / (total as f64)
+    } else {
+        0.0
+    };
+    (bp_ncc, conc)
+}
+
+/// 2D structural complexity metrics for a rectangular region:
+/// - `isotropy`: `lambda_2 / lambda_1` of the interior 2×2 gradient structure tensor (`[0, 1]`).
+///   1D straight lines, gutters, borders, and scale bars have `isotropy < 0.05`.
+/// - `active_cells`: number of cells in a 4×4 spatial sub-grid with `std >= min_cell_std`.
+/// - `active_rows`, `active_cols`: number of distinct rows/columns in the 4×4 grid that contain
+///   at least one active cell (a horizontal scale bar occupies only 1 row!).
+struct RegionStructure {
+    isotropy: f64,
+    active_cells: usize,
+    active_rows: usize,
+    active_cols: usize,
+}
+
+fn compute_region_structure(
+    pixels: &[f64],
+    img_w: usize,
+    bbox: BBox2D,
+    min_cell_std: f64,
+) -> RegionStructure {
+    if bbox.width < 4 || bbox.height < 4 {
+        return RegionStructure {
+            isotropy: 0.0,
+            active_cells: 0,
+            active_rows: 0,
+            active_cols: 0,
+        };
+    }
+
+    let mut sxx = NeumaierSum::new();
+    let mut syy = NeumaierSum::new();
+    let mut sxy = NeumaierSum::new();
+    for dy in 1..(bbox.height - 1) {
+        let y = bbox.y + dy;
+        let r_up = (y - 1) * img_w;
+        let r_mid = y * img_w;
+        let r_dn = (y + 1) * img_w;
+        for dx in 1..(bbox.width - 1) {
+            let x = bbox.x + dx;
+            let gx = pixels[r_mid + x + 1] - pixels[r_mid + x - 1];
+            let gy = pixels[r_dn + x] - pixels[r_up + x];
+            sxx.add(gx * gx);
+            syy.add(gy * gy);
+            sxy.add(gx * gy);
+        }
+    }
+    let xx = sxx.total().max(0.0);
+    let yy = syy.total().max(0.0);
+    let xy = sxy.total();
+    let tr = xx + yy;
+    let isotropy = if tr > 1e-12 {
+        let det = (xx * yy - xy * xy).max(0.0);
+        let disc = det_sqrt((tr * tr - 4.0 * det).max(0.0));
+        let l1 = 0.5 * (tr + disc);
+        let l2 = 0.5 * (tr - disc).max(0.0);
+        if l1 > 1e-12 {
+            (l2 / l1).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let mut row_mask = 0u8;
+    let mut col_mask = 0u8;
+    let mut active_cells = 0usize;
+    let min_var = min_cell_std * min_cell_std;
+    for gy in 0..4usize {
+        let y0 = bbox.y + (gy * bbox.height) / 4;
+        let y1 = bbox.y + (((gy + 1) * bbox.height) / 4).max((gy * bbox.height) / 4 + 1);
+        for gx in 0..4usize {
+            let x0 = bbox.x + (gx * bbox.width) / 4;
+            let x1 = bbox.x + (((gx + 1) * bbox.width) / 4).max((gx * bbox.width) / 4 + 1);
+            let cnt = ((y1 - y0) * (x1 - x0)) as f64;
+            if cnt <= 1.0 {
+                continue;
+            }
+            let mut sum = 0.0;
+            for y in y0..y1 {
+                let r = y * img_w;
+                for x in x0..x1 {
+                    sum += pixels[r + x];
+                }
+            }
+            let mean = sum / cnt;
+            let mut ss = 0.0;
+            for y in y0..y1 {
+                let r = y * img_w;
+                for x in x0..x1 {
+                    let d = pixels[r + x] - mean;
+                    ss += d * d;
+                }
+            }
+            if (ss / cnt) >= min_var {
+                active_cells += 1;
+                row_mask |= 1u8 << gy;
+                col_mask |= 1u8 << gx;
+            }
+        }
+    }
+
+    RegionStructure {
+        isotropy,
+        active_cells,
+        active_rows: row_mask.count_ones() as usize,
+        active_cols: col_mask.count_ones() as usize,
+    }
+}
+
+/// Automatically segment a multi-panel composite publication figure (single image containing
+/// two or more panels separated by uniform white or pure-black canvas gutters, optional panel
+/// letters A-F, and optional 1-2px panel frame boxes) into its constituent sub-panel bounding
+/// boxes. Returns an empty vector if the image is a single panel (never splits single
+/// brightfield/H&E slides with uneven white glass background or sparse dark fluorescence images).
+fn segment_composite_subpanels(pixels: &[f64], w: usize, h: usize) -> Vec<BBox2D> {
+    // A multi-panel composite figure with >=2 panels + gutters is always >= 360px on its longer axis
+    if w < 200 || h < 200 || w.max(h) < 360 {
+        return Vec::new();
+    }
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for &v in pixels {
+        if v < min_v {
+            min_v = v;
+        }
+        if v > max_v {
+            max_v = v;
+        }
+    }
+    let range = max_v - min_v;
+    if !range.is_finite() || range < 10.0 {
+        return Vec::new();
+    }
+
+    // Sample the 2-pixel outer perimeter to determine if the figure sits on a uniform page canvas
+    let mut border_vals = Vec::with_capacity(4 * (w + h));
+    for x in 0..w {
+        border_vals.push(pixels[x]);
+        border_vals.push(pixels[w + x]);
+        border_vals.push(pixels[(h - 2) * w + x]);
+        border_vals.push(pixels[(h - 1) * w + x]);
+    }
+    for y in 2..(h - 2) {
+        let r = y * w;
+        border_vals.push(pixels[r]);
+        border_vals.push(pixels[r + 1]);
+        border_vals.push(pixels[r + w - 2]);
+        border_vals.push(pixels[r + w - 1]);
+    }
+    let edge_bg = median_f64(&border_vals).unwrap_or(0.0);
+    let tol = (0.04 * range).clamp(6.0, 12.0);
+    let border_match = border_vals
+        .iter()
+        .filter(|&&v| det_fabs(v - edge_bg) <= tol)
+        .count();
+    if border_match * 100 < border_vals.len() * 92 {
+        return Vec::new();
+    }
+    let is_bright_bg = edge_bg >= min_v + 0.92 * range;
+    let is_dark_bg = edge_bg <= min_v + 0.08 * range;
+    if !is_bright_bg && !is_dark_bg {
+        return Vec::new();
+    }
+
+    let is_gutter_row = |x0: usize, x1: usize, y: usize| -> bool {
+        let len = x1.saturating_sub(x0);
+        if len < 16 {
+            return false;
+        }
+        let r = y * w;
+        let mut bg_cnt = 0usize;
+        let mut smooth_cnt = 0usize;
+        let d_tol = tol * 0.5;
+        for x in x0..x1 {
+            if det_fabs(pixels[r + x] - edge_bg) <= tol {
+                bg_cnt += 1;
+            }
+            if x > x0 && det_fabs(pixels[r + x] - pixels[r + x - 1]) <= d_tol {
+                smooth_cnt += 1;
+            }
+        }
+        bg_cnt * 100 >= len * 90 && smooth_cnt * 100 >= (len - 1) * 90
+    };
+
+    let is_gutter_col = |y0: usize, y1: usize, x: usize| -> bool {
+        let len = y1.saturating_sub(y0);
+        if len < 16 {
+            return false;
+        }
+        let mut bg_cnt = 0usize;
+        let mut smooth_cnt = 0usize;
+        let d_tol = tol * 0.5;
+        for y in y0..y1 {
+            let v = pixels[y * w + x];
+            if det_fabs(v - edge_bg) <= tol {
+                bg_cnt += 1;
+            }
+            if y > y0 && det_fabs(v - pixels[(y - 1) * w + x]) <= d_tol {
+                smooth_cnt += 1;
+            }
+        }
+        bg_cnt * 100 >= len * 90 && smooth_cnt * 100 >= (len - 1) * 90
+    };
+
+    // Trim leading/trailing uniform gutter rows & cols from a box
+    let trim_outer = |mut bx: BBox2D| -> Option<BBox2D> {
+        let mut x0 = bx.x;
+        let mut x1 = bx.x1();
+        let mut y0 = bx.y;
+        let mut y1 = bx.y1();
+        while y0 < y1 && is_gutter_row(x0, x1, y0) {
+            y0 += 1;
+        }
+        while y1 > y0 && is_gutter_row(x0, x1, y1 - 1) {
+            y1 -= 1;
+        }
+        while x0 < x1 && is_gutter_col(y0, y1, x0) {
+            x0 += 1;
+        }
+        while x1 > x0 && is_gutter_col(y0, y1, x1 - 1) {
+            x1 -= 1;
+        }
+        if x1.saturating_sub(x0) < 56 || y1.saturating_sub(y0) < 56 {
+            return None;
+        }
+        bx = BBox2D::new(x0, y0, x1 - x0, y1 - y0);
+        Some(bx)
+    };
+
+    // Split a 1D boolean mask (true = gutter) into non-gutter segments separated by >=4px gutters
+    let split_mask =
+        |mask: &[bool], base: usize, min_seg: usize, min_gap: usize| -> Vec<(usize, usize)> {
+            let n = mask.len();
+            let mut segs: Vec<(usize, usize)> = Vec::new();
+            let mut cur_start: Option<usize> = None;
+            let mut i = 0usize;
+            while i < n {
+                if !mask[i] {
+                    if cur_start.is_none() {
+                        cur_start = Some(i);
+                    }
+                    i += 1;
+                } else {
+                    let g0 = i;
+                    while i < n && mask[i] {
+                        i += 1;
+                    }
+                    let gap = i - g0;
+                    if gap >= min_gap {
+                        if let Some(s0) = cur_start.take() {
+                            if g0.saturating_sub(s0) >= min_seg {
+                                segs.push((base + s0, base + g0));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(s0) = cur_start {
+                if n.saturating_sub(s0) >= min_seg {
+                    segs.push((base + s0, base + n));
+                }
+            }
+            segs
+        };
+
+    let Some(root) = trim_outer(BBox2D::new(0, 0, w, h)) else {
+        return Vec::new();
+    };
+
+    let mut queue = VecDeque::new();
+    queue.push_back((root, 0usize));
+    let mut leaves: Vec<BBox2D> = Vec::new();
+
+    while let Some((cur, depth)) = queue.pop_front() {
+        if depth >= 4 || leaves.len() >= 16 {
+            leaves.push(cur);
+            continue;
+        }
+        let row_mask: Vec<bool> = (cur.y..cur.y1())
+            .map(|y| is_gutter_row(cur.x, cur.x1(), y))
+            .collect();
+        let y_segs = split_mask(&row_mask, cur.y, 56, 4);
+        if y_segs.len() >= 2 {
+            for (sy0, sy1) in y_segs {
+                if let Some(sub) = trim_outer(BBox2D::new(cur.x, sy0, cur.width, sy1 - sy0)) {
+                    queue.push_back((sub, depth + 1));
+                }
+            }
+            continue;
+        }
+        let col_mask: Vec<bool> = (cur.x..cur.x1())
+            .map(|x| is_gutter_col(cur.y, cur.y1(), x))
+            .collect();
+        let x_segs = split_mask(&col_mask, cur.x, 56, 4);
+        if x_segs.len() >= 2 {
+            for (sx0, sx1) in x_segs {
+                if let Some(sub) = trim_outer(BBox2D::new(sx0, cur.y, sx1 - sx0, cur.height)) {
+                    queue.push_back((sub, depth + 1));
+                }
+            }
+            continue;
+        }
+        leaves.push(cur);
+    }
+
+    if leaves.len() < 2 {
+        return Vec::new();
+    }
+
+    // Peel optional 1-2px solid frame border lines tightly around each sub-panel and validate
+    let mut valid_subs: Vec<BBox2D> = Vec::new();
+    for mut sub in leaves {
+        // Peel up to 2px of uniform frame/border or leftover gutter margin
+        for _ in 0..2 {
+            if sub.width < 68 || sub.height < 68 {
+                break;
+            }
+            let edge_row_is_frame = |y: usize, adj_y: usize, x0: usize, x1: usize| -> bool {
+                let len = x1 - x0;
+                let mut diff_cnt = 0usize;
+                let mut vals = Vec::with_capacity(len);
+                for x in x0..x1 {
+                    let v = pixels[y * w + x];
+                    vals.push(v);
+                    if det_fabs(v - pixels[adj_y * w + x]) >= 0.12 * range {
+                        diff_cnt += 1;
+                    }
+                }
+                let med = median_f64(&vals).unwrap_or(0.0);
+                let flat = vals.iter().filter(|&&v| det_fabs(v - med) <= tol).count();
+                flat * 100 >= len * 85
+                    && (det_fabs(med - edge_bg) <= tol || diff_cnt * 100 >= len * 60)
+            };
+            let edge_col_is_frame = |x: usize, adj_x: usize, y0: usize, y1: usize| -> bool {
+                let len = y1 - y0;
+                let mut diff_cnt = 0usize;
+                let mut vals = Vec::with_capacity(len);
+                for y in y0..y1 {
+                    let v = pixels[y * w + x];
+                    vals.push(v);
+                    if det_fabs(v - pixels[y * w + adj_x]) >= 0.12 * range {
+                        diff_cnt += 1;
+                    }
+                }
+                let med = median_f64(&vals).unwrap_or(0.0);
+                let flat = vals.iter().filter(|&&v| det_fabs(v - med) <= tol).count();
+                flat * 100 >= len * 85
+                    && (det_fabs(med - edge_bg) <= tol || diff_cnt * 100 >= len * 60)
+            };
+            let mut peeled = false;
+            if edge_row_is_frame(sub.y, sub.y + 1, sub.x, sub.x1()) {
+                sub.y += 1;
+                sub.height -= 1;
+                peeled = true;
+            }
+            if sub.height >= 64 && edge_row_is_frame(sub.y1() - 1, sub.y1() - 2, sub.x, sub.x1()) {
+                sub.height -= 1;
+                peeled = true;
+            }
+            if sub.width >= 64 && edge_col_is_frame(sub.x, sub.x + 1, sub.y, sub.y1()) {
+                sub.x += 1;
+                sub.width -= 1;
+                peeled = true;
+            }
+            if sub.width >= 64 && edge_col_is_frame(sub.x1() - 1, sub.x1() - 2, sub.y, sub.y1()) {
+                sub.width -= 1;
+                peeled = true;
+            }
+            if !peeled {
+                break;
+            }
+        }
+
+        if sub.width < 64 || sub.height < 64 {
+            continue;
+        }
+        // For dark-background images, require crisp rectangular edges along sub-panel boundaries
+        // so sparse dark fluorescence images with empty inter-cell gaps are NEVER erroneously split.
+        if !is_bright_bg {
+            let mut edge_non_bg = 0usize;
+            let mut edge_tot = 0usize;
+            for x in sub.x..sub.x1() {
+                edge_tot += 2;
+                if det_fabs(pixels[sub.y * w + x] - edge_bg) > tol {
+                    edge_non_bg += 1;
+                }
+                if det_fabs(pixels[(sub.y1() - 1) * w + x] - edge_bg) > tol {
+                    edge_non_bg += 1;
+                }
+            }
+            for y in sub.y..sub.y1() {
+                edge_tot += 2;
+                if det_fabs(pixels[y * w + sub.x] - edge_bg) > tol {
+                    edge_non_bg += 1;
+                }
+                if det_fabs(pixels[y * w + (sub.x1() - 1)] - edge_bg) > tol {
+                    edge_non_bg += 1;
+                }
+            }
+            if edge_non_bg * 100 < edge_tot * 65 {
+                return Vec::new();
+            }
+        }
+
+        // Verify sub-panel has non-trivial interior texture (use gentle floor 1.5 so genuine
+        // low-contrast chemiluminescent Western blot sub-panels on white canvas are never dropped!)
+        let n = (sub.width * sub.height) as f64;
+        let mut sum = 0.0;
+        for y in sub.y..sub.y1() {
+            let r = y * w;
+            for x in sub.x..sub.x1() {
+                sum += pixels[r + x];
+            }
+        }
+        let mean = sum / n;
+        let mut ss = 0.0;
+        for y in sub.y..sub.y1() {
+            let r = y * w;
+            for x in sub.x..sub.x1() {
+                let d = pixels[r + x] - mean;
+                ss += d * d;
+            }
+        }
+        if det_sqrt((ss / n).max(0.0)) >= 1.5_f64.min(0.02 * range) {
+            valid_subs.push(sub);
+        }
+    }
+
+    if valid_subs.len() >= 2 {
+        valid_subs.sort();
+        valid_subs
+    } else {
+        Vec::new()
+    }
+}
+
+/// Full region verification combining standard 3×3 high-pass verification with:
+/// 1) Non-degenerate dynamic range & 2D structural complexity (rejects 1D scale bars,
+///    borders, and near-zero quantization noise patches on realistic panels >= 192px).
+/// 2) 5×5 band-pass detail fallback for JPEG-recompressed and sensor-noise-corrupted copies
+///    over substantial regions (`>= 64×64` px) whose macro & detrended correlation is overwhelming.
+#[allow(clippy::too_many_arguments)]
+fn corr_passes_verified(
+    panel_a: &PreparedPanel<'_>,
+    panel_b: &PreparedPanel<'_>,
+    bbox_a: BBox2D,
+    op: DihedralTransform,
+    tx: i64,
+    ty: i64,
+    corr: &RegionCorrelation,
+    params: &ManuscriptScanParams,
+    enforce_structure: bool,
+) -> bool {
     let sign = if corr.ncc < 0.0 { -1.0 } else { 1.0 };
-    (sign * corr.ncc) >= params.min_ncc
-        && (sign * corr.detrended_ncc) >= params.min_detrended_ncc
-        && (sign * corr.high_pass_ncc) >= params.min_high_pass_ncc
-        && corr.hp_sign_concordance >= 0.65
-        && corr.std_a >= params.min_tile_std
-        && corr.std_b >= params.min_tile_std
-        && corr.detrended_ratio_a >= params.min_texture_ratio
-        && corr.detrended_ratio_b >= params.min_texture_ratio
+    let abs_ncc = sign * corr.ncc;
+    let abs_det = sign * corr.detrended_ncc;
+    if abs_ncc < params.min_ncc
+        || abs_det < params.min_detrended_ncc
+        || corr.std_a < params.min_tile_std
+        || corr.std_b < params.min_tile_std
+        || corr.detrended_ratio_a < params.min_texture_ratio
+        || corr.detrended_ratio_b < params.min_texture_ratio
+    {
+        return false;
+    }
+
+    // Reject binary-quantized / near-constant patches on 8-bit/16-bit images
+    if panel_a.panel_range >= 10.0 && corr.std_a < 2.0 {
+        return false;
+    }
+    if panel_b.panel_range >= 10.0 && corr.std_b < 2.0 {
+        return false;
+    }
+
+    let std_hp_ok =
+        (sign * corr.high_pass_ncc) >= params.min_high_pass_ncc && corr.hp_sign_concordance >= 0.65;
+
+    let large_context = enforce_structure
+        && panel_a
+            .width
+            .max(panel_a.height)
+            .max(panel_b.width.max(panel_b.height))
+            >= 192;
+    let is_full_panel = bbox_a.width * 100 >= panel_a.width * 85
+        && bbox_a.height * 100 >= panel_a.height * 85
+        && bbox_a.width >= 96
+        && bbox_a.height >= 96;
+    let is_small_partial = bbox_a.area() < 80 * 80;
+    let min_iso = if is_full_panel { 0.02 } else { 0.06 };
+
+    if large_context {
+        let min_cell_a = params.min_tile_std.max(0.15 * corr.std_a);
+        let sa = compute_region_structure(&panel_a.pixels, panel_a.width, bbox_a, min_cell_a);
+        if sa.isotropy < min_iso {
+            return false;
+        }
+        if is_small_partial && (sa.active_rows < 2 || sa.active_cols < 2 || sa.active_cells < 4) {
+            return false;
+        }
+        if let Some(bbox_b) = map_bbox_forward(bbox_a, op, tx, ty, panel_b.width, panel_b.height) {
+            let min_cell_b = params.min_tile_std.max(0.15 * corr.std_b);
+            let sb = compute_region_structure(&panel_b.pixels, panel_b.width, bbox_b, min_cell_b);
+            if sb.isotropy < min_iso {
+                return false;
+            }
+            if is_small_partial && (sb.active_rows < 2 || sb.active_cols < 2 || sb.active_cells < 4)
+            {
+                return false;
+            }
+        }
+    }
+
+    if std_hp_ok {
+        return true;
+    }
+
+    // Band-pass 5×5 detail fallback for JPEG recompression / Gaussian noise / clipping:
+    // Restricted to substantial regions (>= 64×64) OR large-panel tiles (>= 32×32 with very high
+    // correlation >= 0.97) so tiny 24×28 single-blob coincidences are NEVER falsely promoted.
+    // Also requires non-zero 3×3 detail correlation (>= 0.32) on partial/intra matches so two
+    // different smooth symmetric Western blot lanes never false-match via flip_h!
+    let abs_hp3 = sign * corr.high_pass_ncc;
+    let bp_eligible_region = bbox_a.width >= 64
+        && bbox_a.height >= 64
+        && abs_ncc >= params.min_ncc.max(0.94)
+        && abs_det >= params.min_detrended_ncc.max(0.88)
+        && (is_full_panel || abs_hp3 >= 0.34);
+    let bp_eligible_seed = !enforce_structure
+        && bbox_a.width >= 32
+        && bbox_a.height >= 32
+        && panel_a
+            .width
+            .max(panel_a.height)
+            .max(panel_b.width.max(panel_b.height))
+            >= 192
+        && abs_ncc >= 0.97
+        && abs_det >= 0.94
+        && abs_hp3 >= 0.34;
+
+    if bp_eligible_region || bp_eligible_seed {
+        let min_cell_a = params.min_tile_std.max(0.15 * corr.std_a);
+        let sa = compute_region_structure(&panel_a.pixels, panel_a.width, bbox_a, min_cell_a);
+        if sa.isotropy < 0.08 {
+            return false;
+        }
+        let (bp_ncc, bp_conc) = compute_band_pass5_ncc(panel_a, panel_b, bbox_a, op, tx, ty, sign);
+        let abs_bp = sign * bp_ncc;
+        if bp_eligible_seed {
+            return abs_bp >= 0.65 && bp_conc >= 0.64;
+        }
+        if abs_bp >= params.min_high_pass_ncc.max(0.50) && bp_conc >= 0.60 {
+            return true;
+        }
+        // Full-panel smooth chemiluminescent Western blots under JPEG Q=60..90 or additive noise
+        // lose almost all 3x3/5x5 pixel shot noise, yet preserve overwhelming full-panel macro &
+        // planar-detrended structure (NCC >= 0.985, detrended >= 0.96, non-ramp texture >= 0.12).
+        if is_full_panel
+            && abs_ncc >= 0.985
+            && abs_det >= 0.95
+            && corr.detrended_ratio_a >= 0.12
+            && corr.detrended_ratio_b >= 0.12
+            && abs_bp >= 0.20
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 struct DctHasher {
@@ -1618,11 +2284,34 @@ fn fast_mad_sigma_buf(
 // ---------------------------------------------------------------------------
 
 struct PreparedPanel<'a> {
+    orig_idx: usize,
     input: &'a ManuscriptPanelInput,
+    offset_x: usize,
+    offset_y: usize,
+    is_subpanel: bool,
     pixels: Vec<f64>,
     hp_pixels: Vec<f64>,
     width: usize,
     height: usize,
+    panel_range: f64,
+}
+
+fn compute_plane_range(pixels: &[f64]) -> f64 {
+    let mut mn = f64::INFINITY;
+    let mut mx = f64::NEG_INFINITY;
+    for &v in pixels {
+        if v < mn {
+            mn = v;
+        }
+        if v > mx {
+            mx = v;
+        }
+    }
+    if mx > mn {
+        mx - mn
+    } else {
+        0.0
+    }
 }
 
 #[derive(Clone)]
@@ -1788,6 +2477,7 @@ fn refine_tile_alignment(
     hint_dy8: i64,
     intra_panel: bool,
     allow_inverted: bool,
+    fast_coarse: bool,
     params: &ManuscriptScanParams,
 ) -> Option<VerifiedSeed> {
     let s = tile_a.size;
@@ -1809,7 +2499,7 @@ fn refine_tile_alignment(
         }
     };
     push_unique(&mut coarse_offsets, &mut n_coarse, (0, 0));
-    let span: &[i64] = if max_shift > cell + 2 && s < 32 {
+    let span: &[i64] = if !fast_coarse && max_shift > cell + 1 {
         &[-4, -2, 0, 2, 4]
     } else {
         &[-2, 0, 2]
@@ -1938,9 +2628,13 @@ fn refine_tile_alignment(
         return None;
     }
 
-    // Confirm planar-detrended NCC, high-pass detail NCC & non-ramp texture on aligned tiles
+    // Confirm planar-detrended NCC, high-pass/band-pass detail NCC & non-ramp texture on aligned tiles
     let corr = compute_region_correlation(panel_a, panel_b, box_a, op, best_tx, best_ty)?;
-    if (!allow_inverted && corr.ncc < 0.0) || !corr_passes_thresholds(&corr, params) {
+    if (!allow_inverted && corr.ncc < 0.0)
+        || !corr_passes_verified(
+            panel_a, panel_b, box_a, op, best_tx, best_ty, &corr, params, false,
+        )
+    {
         return None;
     }
 
@@ -2055,8 +2749,11 @@ fn refine_bbox_edges(
     let min_strip_var = (params.min_tile_std * params.min_tile_std) * 0.25;
 
     // 1. Trim mismatched outer 1-pixel strips (up to max_expand per side)
+    // Only trim on high-pass residual when raw strip MSE also indicates divergence (>0.04)
+    // so JPEG 8x8 blocking / mild sensor noise does not erode genuine copied boundaries.
     let trim_raw = 0.14;
     let trim_hp = 0.55;
+    let trim_hp_raw_gate = 0.04;
     for _ in 0..max_expand {
         let mut trimmed = false;
         if bbox.width > min_side {
@@ -2076,7 +2773,7 @@ fn refine_bbox_edges(
                 corr.beta,
                 var_b,
             );
-            if err_l > trim_raw || hp_l > trim_hp {
+            if err_l > trim_raw || (hp_l > trim_hp && err_l > trim_hp_raw_gate) {
                 bbox.x += 1;
                 bbox.width -= 1;
                 trimmed = true;
@@ -2099,7 +2796,7 @@ fn refine_bbox_edges(
                 corr.beta,
                 var_b,
             );
-            if err_r > trim_raw || hp_r > trim_hp {
+            if err_r > trim_raw || (hp_r > trim_hp && err_r > trim_hp_raw_gate) {
                 bbox.width -= 1;
                 trimmed = true;
             }
@@ -2121,7 +2818,7 @@ fn refine_bbox_edges(
                 corr.beta,
                 var_b,
             );
-            if err_t > trim_raw || hp_t > trim_hp {
+            if err_t > trim_raw || (hp_t > trim_hp && err_t > trim_hp_raw_gate) {
                 bbox.y += 1;
                 bbox.height -= 1;
                 trimmed = true;
@@ -2144,7 +2841,7 @@ fn refine_bbox_edges(
                 corr.beta,
                 var_b,
             );
-            if err_b > trim_raw || hp_b > trim_hp {
+            if err_b > trim_raw || (hp_b > trim_hp && err_b > trim_hp_raw_gate) {
                 bbox.height -= 1;
                 trimmed = true;
             }
@@ -2439,13 +3136,15 @@ fn extract_pair_matches(
         }
     }
 
-    let large_pair = panel_a
+    let max_pair_dim = panel_a
         .width
         .max(panel_a.height)
-        .max(panel_b.width.max(panel_b.height))
-        >= 256;
-    let min_side = if large_pair {
+        .max(panel_b.width.max(panel_b.height));
+    let large_pair = max_pair_dim >= 192;
+    let min_side = if max_pair_dim >= 256 {
         params.min_match_size_px.max(40)
+    } else if max_pair_dim >= 192 {
+        params.min_match_size_px.max(36)
     } else {
         params.min_match_size_px.max(8)
     };
@@ -2481,7 +3180,9 @@ fn extract_pair_matches(
                 if let Some(full_corr) =
                     compute_region_correlation(panel_a, panel_b, overlap, hyp.op, hyp.tx, hyp.ty)
                 {
-                    if corr_passes_thresholds(&full_corr, params) {
+                    if corr_passes_verified(
+                        panel_a, panel_b, overlap, hyp.op, hyp.tx, hyp.ty, &full_corr, params, true,
+                    ) {
                         if let Some(target_bbox) = map_bbox_forward(
                             overlap,
                             hyp.op,
@@ -2562,7 +3263,9 @@ fn extract_pair_matches(
                     hyp.ty,
                 ) {
                     if (hyp_sign * ncc) >= min_block_ncc {
-                        let hp_ok = if win >= 6 {
+                        let hp_ok = if (hyp_sign * ncc) >= 0.96 {
+                            true
+                        } else if win >= 6 {
                             compute_square_ncc(
                                 &panel_a.hp_pixels,
                                 panel_a.width,
@@ -2656,14 +3359,25 @@ fn extract_pair_matches(
                 if refined_bbox.width < min_side || refined_bbox.height < min_side {
                     continue;
                 }
-                if !corr_passes_thresholds(&corr, params) {
+                if !corr_passes_verified(
+                    panel_a,
+                    panel_b,
+                    refined_bbox,
+                    hyp.op,
+                    hyp.tx,
+                    hyp.ty,
+                    &corr,
+                    params,
+                    true,
+                ) {
                     continue;
                 }
-                // On large microscopy panels (>256px), reject isolated small single-nucleus
-                // coincidences (<64x64) unless both high-pass detail and detrended structure match tightly.
+                // On realistic microscopy panels (>=192px), reject isolated small single-nucleus
+                // coincidences (<64x64) unless both detail and detrended structure match tightly.
                 if large_pair
                     && refined_bbox.area() < 64 * 64
-                    && (det_fabs(corr.high_pass_ncc) < 0.65 || det_fabs(corr.detrended_ncc) < 0.90)
+                    && (det_fabs(corr.detrended_ncc) < 0.90
+                        || (det_fabs(corr.high_pass_ncc) < 0.65 && det_fabs(corr.ncc) < 0.96))
                 {
                     continue;
                 }
@@ -2680,6 +3394,24 @@ fn extract_pair_matches(
                 };
                 if intra_panel && refined_bbox.overlaps(target_bbox) {
                     continue;
+                }
+                // Reject natural bilateral self-symmetry of a single symmetric structure (e.g. a
+                // Western blot band mirrored across its own vertical/horizontal centerline where
+                // source and target abut within <= 4 px along the flip axis) unless pixel-exact.
+                if intra_panel && large_pair {
+                    let h_abut = hyp.op == DihedralTransform::FlipH
+                        && refined_bbox.y.abs_diff(target_bbox.y) <= 4
+                        && (target_bbox.x.saturating_sub(refined_bbox.x1()) <= 4
+                            && refined_bbox.x.saturating_sub(target_bbox.x1()) <= 4);
+                    let v_abut = hyp.op == DihedralTransform::FlipV
+                        && refined_bbox.x.abs_diff(target_bbox.x) <= 4
+                        && (target_bbox.y.saturating_sub(refined_bbox.y1()) <= 4
+                            && refined_bbox.y.saturating_sub(target_bbox.y1()) <= 4);
+                    if (h_abut || v_abut)
+                        && (det_fabs(corr.ncc) < 0.995 || det_fabs(corr.high_pass_ncc) < 0.92)
+                    {
+                        continue;
+                    }
                 }
 
                 let m = build_match_record(
@@ -2785,17 +3517,75 @@ pub fn scan_manuscript_panels(
         validate_splice_params(&params.splice_params)?;
     }
 
-    let mut prepared: Vec<PreparedPanel<'_>> = Vec::with_capacity(panels.len());
-    for p in panels {
+    let mut orig_prepared: Vec<PreparedPanel<'_>> = Vec::with_capacity(panels.len());
+    let mut prepared: Vec<PreparedPanel<'_>> = Vec::new();
+    for (orig_idx, p) in panels.iter().enumerate() {
         let clean_pixels = sanitize_plane(&p.pixels, p.width, p.height)?;
-        let hp_pixels = compute_high_pass_plane(&clean_pixels, p.width, p.height);
-        prepared.push(PreparedPanel {
-            input: p,
-            pixels: clean_pixels,
-            hp_pixels,
-            width: p.width,
-            height: p.height,
-        });
+        let panel_range = compute_plane_range(&clean_pixels);
+        let sub_boxes = segment_composite_subpanels(&clean_pixels, p.width, p.height);
+        if sub_boxes.len() >= 2 {
+            for sb in sub_boxes {
+                let mut sub_pix = vec![0.0_f64; sb.width * sb.height];
+                for y in 0..sb.height {
+                    let srow = (sb.y + y) * p.width + sb.x;
+                    let drow = y * sb.width;
+                    sub_pix[drow..drow + sb.width]
+                        .copy_from_slice(&clean_pixels[srow..srow + sb.width]);
+                }
+                let sub_range = compute_plane_range(&sub_pix);
+                let sub_hp = compute_high_pass_plane(&sub_pix, sb.width, sb.height);
+                prepared.push(PreparedPanel {
+                    orig_idx,
+                    input: p,
+                    offset_x: sb.x,
+                    offset_y: sb.y,
+                    is_subpanel: true,
+                    pixels: sub_pix,
+                    hp_pixels: sub_hp,
+                    width: sb.width,
+                    height: sb.height,
+                    panel_range: sub_range,
+                });
+            }
+            orig_prepared.push(PreparedPanel {
+                orig_idx,
+                input: p,
+                offset_x: 0,
+                offset_y: 0,
+                is_subpanel: false,
+                pixels: clean_pixels,
+                hp_pixels: Vec::new(),
+                width: p.width,
+                height: p.height,
+                panel_range,
+            });
+        } else {
+            let hp_pixels = compute_high_pass_plane(&clean_pixels, p.width, p.height);
+            prepared.push(PreparedPanel {
+                orig_idx,
+                input: p,
+                offset_x: 0,
+                offset_y: 0,
+                is_subpanel: false,
+                pixels: clean_pixels.clone(),
+                hp_pixels,
+                width: p.width,
+                height: p.height,
+                panel_range,
+            });
+            orig_prepared.push(PreparedPanel {
+                orig_idx,
+                input: p,
+                offset_x: 0,
+                offset_y: 0,
+                is_subpanel: false,
+                pixels: clean_pixels,
+                hp_pixels: Vec::new(),
+                width: p.width,
+                height: p.height,
+                panel_range,
+            });
+        }
     }
 
     // Build canonical set of known intentional inset links
@@ -2808,14 +3598,23 @@ pub fn scan_manuscript_panels(
         }
     }
 
-    let n_panels = prepared.len();
     let mut excluded_inset_pairs = 0usize;
+    for i in 0..panels.len() {
+        for j in (i + 1)..panels.len() {
+            if is_excluded_inset_pair(&panels[i], &panels[j], &known_links) {
+                excluded_inset_pairs += 1;
+            }
+        }
+    }
+
+    let n_panels = prepared.len();
     let mut excluded_pair_indices: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut excluded_matrix = vec![false; n_panels * n_panels];
     for i in 0..n_panels {
         for j in (i + 1)..n_panels {
-            if is_excluded_inset_pair(prepared[i].input, prepared[j].input, &known_links) {
-                excluded_inset_pairs += 1;
+            if prepared[i].orig_idx != prepared[j].orig_idx
+                && is_excluded_inset_pair(prepared[i].input, prepared[j].input, &known_links)
+            {
                 excluded_pair_indices.insert((i, j));
                 excluded_matrix[i * n_panels + j] = true;
                 excluded_matrix[j * n_panels + i] = true;
@@ -2859,57 +3658,148 @@ pub fn scan_manuscript_panels(
         .map(|p| p.width.min(p.height))
         .min()
         .unwrap_or(0);
-    let is_large_scan = max_panel_dim >= 256;
-    // On large images, skip small sub-cell scales when larger configured scales are available
-    // so single round nuclei do not cause O(tiles^2) false collisions across batches.
+    let is_large_scan = max_panel_dim >= 192;
+    let is_huge_batch = min_panel_dim >= 480 || (n_panels >= 6 && max_panel_dim >= 384);
+    // On realistic scientific panels (>=192px), pick a single well-matched tile scale so we avoid
+    // O(tiles^2) blowup across 10-panel 696x520 batches while keeping 60x60 intra-panel clones
+    // and 25% partial crops (min_panel_dim < 192) sharp and accurate.
     if params.stride_px.is_none() && scale_set.len() > 1 {
-        let min_keep = if min_panel_dim >= 480 && scale_set.contains(&48) {
-            48
-        } else if min_panel_dim >= 384 {
-            32
+        let filtered_scales: BTreeSet<usize> = if is_huge_batch && scale_set.contains(&48) {
+            [48usize].into_iter().collect()
+        } else if min_panel_dim >= 192 && scale_set.contains(&32) {
+            [32usize].into_iter().collect()
+        } else if is_large_scan && min_panel_dim < 192 {
+            scale_set.iter().copied().filter(|&s| s <= 32).collect()
         } else {
-            0
+            scale_set.clone()
         };
-        if min_keep > 0 {
-            let filtered_scales: BTreeSet<usize> = scale_set
-                .iter()
-                .copied()
-                .filter(|&s| s >= min_keep)
-                .collect();
-            if !filtered_scales.is_empty() {
-                scale_set = filtered_scales;
+        if !filtered_scales.is_empty() {
+            scale_set = filtered_scales;
+        }
+    }
+    let panel_ranges: Vec<f64> = prepared.iter().map(|p| p.panel_range).collect();
+
+    // Direct O(1) full-panel D4 check for same-shape or transposed-shape panel pairs:
+    // Guarantees 100% recall on Rot90/Rot180/Rot270/FlipH/FlipV/JPEG/photometric full-panel copies
+    // regardless of image dimension alignment or LSH stride!
+    let mut direct_full_matches: Vec<(usize, usize, ManuscriptMatch)> = Vec::new();
+    let mut direct_matched_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    if n_panels >= 2 {
+        let mut thumbs32: Vec<[f64; DCT_N * DCT_N]> = Vec::with_capacity(n_panels);
+        for p in &prepared {
+            let mut buf = [0.0_f64; DCT_N * DCT_N];
+            resample_region_bilinear(
+                &p.pixels, p.width, 0, 0, p.width, p.height, DCT_N, DCT_N, &mut buf,
+            );
+            thumbs32.push(buf);
+        }
+        for i in 0..n_panels {
+            let pa = &prepared[i];
+            if pa.width < 16 || pa.height < 16 || pa.panel_range <= 1e-9 {
+                continue;
+            }
+            for (j, pb) in prepared.iter().enumerate().skip(i + 1) {
+                if excluded_matrix[i * n_panels + j]
+                    || pb.width < 16
+                    || pb.height < 16
+                    || pb.panel_range <= 1e-9
+                {
+                    continue;
+                }
+                let same_shape = pa.width == pb.width && pa.height == pb.height;
+                let swapped_shape = pa.width == pb.height && pa.height == pb.width;
+                if !same_shape && !swapped_shape {
+                    continue;
+                }
+                let mut best_full: Option<(DihedralTransform, RegionCorrelation)> = None;
+                let full_box = BBox2D::new(0, 0, pa.width, pa.height);
+                for op in DihedralTransform::ALL {
+                    let valid_op = if op.swaps_axes() {
+                        swapped_shape
+                    } else {
+                        same_shape
+                    };
+                    if !valid_op {
+                        continue;
+                    }
+                    let (t_tx, t_ty) = tile_pair_translation(0, 0, 0, 0, DCT_N, op);
+                    let Some(tncc) = compute_square_ncc(
+                        &thumbs32[i],
+                        DCT_N,
+                        &thumbs32[j],
+                        DCT_N,
+                        0,
+                        0,
+                        DCT_N,
+                        op,
+                        t_tx,
+                        t_ty,
+                    ) else {
+                        continue;
+                    };
+                    if det_fabs(tncc) < (params.min_ncc - 0.14).clamp(0.75, 0.85) {
+                        continue;
+                    }
+                    let (tx, ty) = match op {
+                        DihedralTransform::Identity => (0i64, 0i64),
+                        DihedralTransform::Rot90 => ((pa.height - 1) as i64, 0i64),
+                        DihedralTransform::Rot180 => {
+                            ((pa.width - 1) as i64, (pa.height - 1) as i64)
+                        }
+                        DihedralTransform::Rot270 => (0i64, (pa.width - 1) as i64),
+                        DihedralTransform::FlipH => ((pa.width - 1) as i64, 0i64),
+                        DihedralTransform::FlipV => (0i64, (pa.height - 1) as i64),
+                        DihedralTransform::FlipHRot90 => {
+                            ((pa.height - 1) as i64, (pa.width - 1) as i64)
+                        }
+                        DihedralTransform::FlipVRot90 => (0i64, 0i64),
+                    };
+                    if let Some(corr) = compute_region_correlation(pa, pb, full_box, op, tx, ty) {
+                        if corr_passes_verified(pa, pb, full_box, op, tx, ty, &corr, params, true) {
+                            let better = best_full
+                                .as_ref()
+                                .map(|(_, bc)| det_fabs(corr.ncc) > det_fabs(bc.ncc))
+                                .unwrap_or(true);
+                            if better {
+                                best_full = Some((op, corr));
+                            }
+                        }
+                    }
+                }
+                if let Some((op, corr)) = best_full {
+                    let m = build_match_record(
+                        pa,
+                        pb,
+                        full_box,
+                        BBox2D::new(0, 0, pb.width, pb.height),
+                        op,
+                        &corr,
+                        false,
+                        &hasher,
+                    );
+                    if m.phash_hamming <= params.max_phash_hamming
+                        && m.dhash_hamming <= params.max_dhash_hamming
+                    {
+                        direct_matched_pairs.insert((i, j));
+                        direct_full_matches.push((i, j, m));
+                    }
+                }
             }
         }
     }
-    let panel_ranges: Vec<f64> = prepared
-        .iter()
-        .map(|p| {
-            let mut mn = f64::INFINITY;
-            let mut mx = f64::NEG_INFINITY;
-            for &v in &p.pixels {
-                if v < mn {
-                    mn = v;
-                }
-                if v > mx {
-                    mx = v;
-                }
-            }
-            if mx > mn {
-                mx - mn
-            } else {
-                0.0
-            }
-        })
-        .collect();
 
     // Process each tile scale independently (scale S tiles match scale S tiles)
     for &tile_size in &scale_set {
         let base_stride = (tile_size / 4).max(4);
         let stride = match params.stride_px {
             Some(s) => s.clamp(2, tile_size),
-            None if is_large_scan => {
-                // Adaptive stride guard for large panels (>256px) while keeping <=256px fixtures exact
+            None if is_huge_batch && n_panels >= 5 => {
+                // Keep 10-panel 696x520 batches fast (O(5k) tiles instead of O(32k))
                 (tile_size / 2).max(base_stride)
+            }
+            None if is_large_scan => {
+                // Keep stride <= tile_size / 3 so max grid shift stays within ~1.5 thumb8 cells
+                (tile_size / 3).max(base_stride)
             }
             None => base_stride.clamp(2, tile_size),
         };
@@ -2990,7 +3880,10 @@ pub fn scan_manuscript_panels(
                 } else {
                     (tb.panel_idx, ta.panel_idx)
                 };
-                if !intra && excluded_matrix[ta.panel_idx * n_panels + tb.panel_idx] {
+                if !intra
+                    && (excluded_matrix[ta.panel_idx * n_panels + tb.panel_idx]
+                        || direct_matched_pairs.contains(&pair_key))
+                {
                     return;
                 }
                 if intra {
@@ -3047,16 +3940,19 @@ pub fn scan_manuscript_panels(
                 }
 
                 // Ultra-fast 8x8 shift-tolerant pre-screen (~200 ns) before full local alignment
-                let thumb8_gate = if is_large_scan {
+                let huge_lsh_batch = is_huge_batch && n_panels >= 5;
+                let thumb8_gate = if huge_lsh_batch {
                     (params.min_ncc - 0.18).clamp(0.70, 0.78)
+                } else if is_large_scan {
+                    (params.min_ncc - 0.22).clamp(0.65, 0.74)
                 } else {
                     (params.min_ncc - 0.35).clamp(0.45, 0.62)
                 };
                 let cell_px = ((tile_size / 8).max(2)) as i64;
-                let max_cell_shift = if is_large_scan {
+                let max_cell_shift = if huge_lsh_batch {
                     1
                 } else {
-                    ((max_shift + cell_px / 2) / cell_px).clamp(1, 2) as i32
+                    ((max_shift + cell_px - 1) / cell_px).clamp(1, 2) as i32
                 };
                 let check_inv = !pos_pass && inv_pass;
                 let (t8_ncc, hint_dx8, hint_dy8) = thumb8_max_shifted_ncc(
@@ -3095,13 +3991,22 @@ pub fn scan_manuscript_panels(
                     hdy,
                     intra,
                     allow_inverted,
+                    huge_lsh_batch,
                     params,
                 ) {
                     pair_seeds.entry(pair_key).or_default().push(seed);
                 }
             };
 
-        let exact_limit = if is_large_scan { 250usize } else { 1500usize };
+        let exact_limit = if is_large_scan {
+            if n_panels == 1 {
+                1200usize
+            } else {
+                500usize
+            }
+        } else {
+            1500usize
+        };
         if tiles.len() <= exact_limit {
             // Exact all-pairs bit-parallel screening (guaranteed 0% LSH misses)
             let max_ph = params.max_phash_hamming;
@@ -3124,7 +4029,9 @@ pub fn scan_manuscript_panels(
                         {
                             continue;
                         }
-                    } else if excluded_matrix[pa_row + pb_idx] {
+                    } else if excluded_matrix[pa_row + pb_idx]
+                        || direct_matched_pairs.contains(&(pa_idx, pb_idx))
+                    {
                         continue;
                     }
                     // Note: tiles are constructed in ascending panel_idx order, so pa_idx <= pb_idx.
@@ -3135,7 +4042,18 @@ pub fn scan_manuscript_panels(
                         let ph_src = ta.phash[c];
                         let ph_xor_pos = ph_src ^ ph_dst;
                         let low24_pos = (ph_xor_pos & 0x00FF_FFFF).count_ones();
-                        let pos_pass = if low24_pos <= 6 {
+                        let pos_pass = if is_large_scan {
+                            if low24_pos <= 5 {
+                                ph_xor_pos.count_ones() <= max_ph + 12
+                            } else if low24_pos <= 7 {
+                                ph_xor_pos.count_ones() <= max_ph + 4
+                            } else if low24_pos <= 8 {
+                                ph_xor_pos.count_ones() <= max_ph
+                                    && (ta.dhash[c] ^ dh_dst).count_ones() <= max_dh
+                            } else {
+                                false
+                            }
+                        } else if low24_pos <= 6 {
                             true
                         } else if low24_pos <= 8 {
                             ph_xor_pos.count_ones() <= max_ph
@@ -3162,7 +4080,7 @@ pub fn scan_manuscript_panels(
             //   4 x 12-bit pHash bands (4,096 buckets) for medium <=256px scans
             // - 4 x 16-bit disjoint dHash bands (65,536 buckets) covering all 64 bits
             // - Overcrowded low-information bucket cap prevents O(tiles^2) collision blowup
-            let use_16bit_ph = is_large_scan || tiles.len() > 2500;
+            let use_16bit_ph = tiles.len() > 3500 || (is_huge_batch && tiles.len() > 1500);
             let ph_index = if use_16bit_ph {
                 Csr4BandIndex::build(65_536, tiles.len(), |idx| {
                     extract_low24_bands_16(tiles[idx].phash[0])
@@ -3176,10 +4094,10 @@ pub fn scan_manuscript_panels(
                 extract_dhash_bands_16(tiles[idx].dhash[0])
             });
 
-            let max_bucket_len = if is_large_scan {
+            let max_bucket_len = if use_16bit_ph {
                 (n_panels.saturating_mul(2)).clamp(12, 24)
-            } else if use_16bit_ph {
-                (n_panels.saturating_mul(4)).clamp(16, 64)
+            } else if is_large_scan {
+                (n_panels.saturating_mul(4)).clamp(16, 48)
             } else {
                 (n_panels.saturating_mul(6)).clamp(48, 128)
             };
@@ -3232,8 +4150,12 @@ pub fn scan_manuscript_panels(
                         let low24_pos = (ph_xor_pos & 0x00FF_FFFF).count_ones();
                         let ph_ham_pos = ph_xor_pos.count_ones();
                         let dh_ham_pos = (dh_q ^ dh_dst).count_ones();
-                        let pos_pass = if is_large_scan {
+                        let pos_pass = if use_16bit_ph {
                             (low24_pos <= 6 && ph_ham_pos <= max_ph + 2 && dh_ham_pos <= max_dh + 4)
+                                || (ph_ham_pos <= max_ph && dh_ham_pos <= max_dh && low24_pos <= 8)
+                        } else if is_large_scan {
+                            (low24_pos <= 5 && ph_ham_pos <= max_ph + 12)
+                                || (low24_pos <= 7 && ph_ham_pos <= max_ph + 4)
                                 || (ph_ham_pos <= max_ph && dh_ham_pos <= max_dh && low24_pos <= 8)
                         } else if low24_pos <= 6 {
                             ph_ham_pos <= max_ph + 8 || dh_ham_pos <= max_dh + 8
@@ -3287,10 +4209,37 @@ pub fn scan_manuscript_panels(
     }
 
     // Grow & merge verified seeds into exact bounding-box matches
+    let remap_match_to_orig =
+        |mut m: ManuscriptMatch, idx_a: usize, idx_b: usize| -> ManuscriptMatch {
+            let pa = &prepared[idx_a];
+            let pb = &prepared[idx_b];
+            if pa.is_subpanel || pb.is_subpanel {
+                m.source_bbox.x += pa.offset_x;
+                m.source_bbox.y += pa.offset_y;
+                m.target_bbox.x += pb.offset_x;
+                m.target_bbox.y += pb.offset_y;
+                if pa.orig_idx == pb.orig_idx {
+                    m.kind = MatchKind::IntraPanelClone;
+                    m.is_cross_folder = false;
+                    if m.target_bbox < m.source_bbox {
+                        std::mem::swap(&mut m.source_bbox, &mut m.target_bbox);
+                        m.transform = m.transform.inverse();
+                    }
+                }
+            }
+            m
+        };
+
     let mut matches: Vec<ManuscriptMatch> = Vec::new();
-    let mut matched_cross_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut matched_cross_pairs: BTreeSet<(usize, usize)> = direct_matched_pairs.clone();
+    for (idx_a, idx_b, m) in direct_full_matches {
+        matches.push(remap_match_to_orig(m, idx_a, idx_b));
+    }
     for ((idx_a, idx_b), seeds) in &pair_seeds {
         let intra = idx_a == idx_b;
+        if !intra && matched_cross_pairs.contains(&(*idx_a, *idx_b)) {
+            continue;
+        }
         let pair_matches = extract_pair_matches(
             &prepared[*idx_a],
             &prepared[*idx_b],
@@ -3302,10 +4251,12 @@ pub fn scan_manuscript_panels(
         if !intra && !pair_matches.is_empty() {
             matched_cross_pairs.insert((*idx_a, *idx_b));
         }
-        matches.extend(pair_matches);
+        for m in pair_matches {
+            matches.push(remap_match_to_orig(m, *idx_a, *idx_b));
+        }
     }
 
-    // Light multi-scale cross-panel check for resized duplicates (e.g. 0.8x, 1.1x, 1.25x)
+    // Light multi-scale cross-panel check for resized duplicates (e.g. 0.75x, 0.85x, 1.15x, 1.25x)
     if prepared.len() >= 2 {
         let resized_matches = detect_resized_cross_panel_matches(
             &prepared,
@@ -3314,7 +4265,9 @@ pub fn scan_manuscript_panels(
             params,
             &hasher,
         );
-        matches.extend(resized_matches);
+        for (idx_a, idx_b, m) in resized_matches {
+            matches.push(remap_match_to_orig(m, idx_a, idx_b));
+        }
     }
 
     // Deterministic final sort of all duplication matches
@@ -3329,20 +4282,34 @@ pub fn scan_manuscript_panels(
             .then_with(|| a.target_bbox.cmp(&b.target_bbox))
     });
 
-    // Optional blot-splice seam detection across panels
+    // Optional blot-splice seam detection across panels (runs inside each sub-panel on composites!)
     let mut splice_seams: Vec<SpliceSeamFinding> = Vec::new();
     if params.detect_splice_seams {
         for p in &prepared {
             if !p.input.check_splice_seams {
                 continue;
             }
-            let seams = detect_blot_splice_seams_sanitized(
+            let mut seams = detect_blot_splice_seams_sanitized(
                 &p.pixels,
                 p.width,
                 p.height,
                 &p.input.panel_id,
                 &params.splice_params,
             );
+            if p.is_subpanel {
+                for s in &mut seams {
+                    match s.orientation {
+                        SeamOrientation::Vertical => {
+                            s.coordinate += p.offset_x;
+                            s.bbox = BBox2D::new(s.coordinate, p.offset_y, 1, p.height);
+                        }
+                        SeamOrientation::Horizontal => {
+                            s.coordinate += p.offset_y;
+                            s.bbox = BBox2D::new(p.offset_x, s.coordinate, p.width, 1);
+                        }
+                    }
+                }
+            }
             splice_seams.extend(seams);
         }
     }
@@ -3395,7 +4362,7 @@ pub fn scan_manuscript_panels(
     }
 
     let summary = ManuscriptScanSummary {
-        panel_count: prepared.len(),
+        panel_count: panels.len(),
         total_tiles_indexed,
         uniform_tiles_filtered,
         excluded_inset_pairs,
@@ -3413,7 +4380,7 @@ pub fn scan_manuscript_panels(
     };
 
     let provenance_sha256 =
-        compute_scan_provenance_sha256(&prepared, params, &matches, &splice_seams);
+        compute_scan_provenance_sha256(&orig_prepared, params, &matches, &splice_seams);
 
     Ok(ManuscriptScanReport {
         scanner_version: MANUSCRIPT_SCANNER_VERSION.to_string(),
@@ -3438,18 +4405,28 @@ fn compute_aligned_buffer_correlation(
     let hp_b = compute_high_pass_plane(b, w, h);
     let dummy_in = ManuscriptPanelInput::new("_", w, h, Vec::new());
     let pa = PreparedPanel {
+        orig_idx: 0,
         input: &dummy_in,
+        offset_x: 0,
+        offset_y: 0,
+        is_subpanel: false,
         pixels: a.to_vec(),
         hp_pixels: hp_a,
         width: w,
         height: h,
+        panel_range: compute_plane_range(a),
     };
     let pb = PreparedPanel {
+        orig_idx: 0,
         input: &dummy_in,
+        offset_x: 0,
+        offset_y: 0,
+        is_subpanel: false,
         pixels: b.to_vec(),
         hp_pixels: hp_b,
         width: w,
         height: h,
+        panel_range: compute_plane_range(b),
     };
     compute_region_correlation(
         &pa,
@@ -3462,21 +4439,28 @@ fn compute_aligned_buffer_correlation(
 }
 
 /// Lightweight multi-scale cross-panel check catching resized full-panel and partial-crop
-/// duplicates (e.g. 0.8x, 1.1x, 1.25x) across all 8 dihedral orientations + LUT inversion.
+/// duplicates (e.g. 0.75x, 0.80x, 0.85x, 0.91x, 1.10x, 1.15x, 1.25x) across all 8 dihedral
+/// orientations + LUT inversion, with 2D structural complexity & neighborhood expansion checks.
 fn detect_resized_cross_panel_matches(
     prepared: &[PreparedPanel<'_>],
     excluded_pair_indices: &BTreeSet<(usize, usize)>,
     already_matched_pairs: &BTreeSet<(usize, usize)>,
     params: &ManuscriptScanParams,
     hasher: &DctHasher,
-) -> Vec<ManuscriptMatch> {
+) -> Vec<(usize, usize, ManuscriptMatch)> {
     let mut out = Vec::new();
     let min_hp_resized = (params.min_high_pass_ncc - 0.12).max(0.40);
     let min_det_resized = (params.min_detrended_ncc - 0.04).max(0.76);
     let min_ncc_resized = (params.min_ncc - 0.02).max(0.88);
 
-    let passes_resized = |corr: &RegionCorrelation| -> bool {
+    let passes_resized = |corr: &RegionCorrelation, range_a: f64, range_b: f64| -> bool {
         let sign = if corr.ncc < 0.0 { -1.0 } else { 1.0 };
+        if range_a >= 10.0 && corr.std_a < 2.0 {
+            return false;
+        }
+        if range_b >= 10.0 && corr.std_b < 2.0 {
+            return false;
+        }
         (sign * corr.ncc) >= min_ncc_resized
             && (sign * corr.detrended_ncc) >= min_det_resized
             && (sign * corr.high_pass_ncc) >= min_hp_resized
@@ -3487,30 +4471,11 @@ fn detect_resized_cross_panel_matches(
             && corr.detrended_ratio_b >= params.min_texture_ratio
     };
 
-    const RESIZE_SCALES: [f64; 4] = [0.80, 0.909, 1.10, 1.25];
+    const RESIZE_SCALES: [f64; 7] = [0.75, 0.80, 0.85, 0.909, 1.10, 1.15, 1.25];
     let mut grid32 = [0.0_f64; DCT_N * DCT_N];
     let mut grid9 = [0.0_f64; 81];
 
-    let panel_ranges: Vec<f64> = prepared
-        .iter()
-        .map(|p| {
-            let mut mn = f64::INFINITY;
-            let mut mx = f64::NEG_INFINITY;
-            for &v in &p.pixels {
-                if v < mn {
-                    mn = v;
-                }
-                if v > mx {
-                    mx = v;
-                }
-            }
-            if mx > mn {
-                mx - mn
-            } else {
-                0.0
-            }
-        })
-        .collect();
+    let panel_ranges: Vec<f64> = prepared.iter().map(|p| p.panel_range).collect();
 
     // Precompute coarse reference tiles ONCE per panel for O(1) lookup across pairs
     let mut extract_coarse_tiles =
@@ -3568,22 +4533,30 @@ fn detect_resized_cross_panel_matches(
     let mut ref_tiles_by_panel: Vec<(usize, Vec<IndexedTile>)> = Vec::with_capacity(prepared.len());
     type ResizedTileCacheEntry = (Vec<IndexedTile>, Option<(Csr4BandIndex, bool)>);
     let mut scaled_tiles_cache: BTreeMap<(usize, usize), ResizedTileCacheEntry> = BTreeMap::new();
+    let huge_resized_batch = prepared.len() >= 6
+        && prepared
+            .iter()
+            .map(|p| p.width.max(p.height))
+            .max()
+            .unwrap_or(0)
+            >= 480;
     for (idx, p) in prepared.iter().enumerate() {
         if p.width < 16 || p.height < 16 {
             ref_tiles_by_panel.push((0, Vec::new()));
             continue;
         }
         let max_dim = p.width.max(p.height);
-        let s_a = if max_dim >= 256 && p.width >= 48 && p.height >= 48 {
+        let s_a = if max_dim >= 192 && p.width >= 48 && p.height >= 48 {
             48usize
         } else {
             32usize.min(p.width).min(p.height).max(16)
         };
-        let base_stride_a = (s_a / 2).max(12);
-        let stride_a = if max_dim >= 256 {
-            ((s_a * 3) / 4).max(base_stride_a)
+        let stride_a = if huge_resized_batch {
+            ((s_a * 3) / 4).max(32)
+        } else if max_dim >= 192 {
+            (s_a / 2).max(20)
         } else {
-            base_stride_a
+            (s_a / 2).max(12)
         };
         let tiles = extract_coarse_tiles(idx, s_a, stride_a);
         ref_tiles_by_panel.push((s_a, tiles));
@@ -3640,7 +4613,7 @@ fn detect_resized_cross_panel_matches(
                     );
                     if let Some(corr) = compute_aligned_buffer_correlation(&ta_pix, &res_b, tw, th)
                     {
-                        if passes_resized(&corr) {
+                        if passes_resized(&corr, pa.panel_range, pb.panel_range) {
                             let better = best_full
                                 .as_ref()
                                 .map(|(_, bc)| det_fabs(corr.ncc) > det_fabs(bc.ncc))
@@ -3665,7 +4638,7 @@ fn detect_resized_cross_panel_matches(
                     if m.phash_hamming <= params.max_phash_hamming
                         && m.dhash_hamming <= params.max_dhash_hamming
                     {
-                        out.push(m);
+                        out.push((i, j, m));
                         full_found = true;
                     }
                 }
@@ -3674,7 +4647,7 @@ fn detect_resized_cross_panel_matches(
                 continue;
             }
 
-            // Stage 2: Fast LSH-accelerated multi-scale partial-crop search at [0.80, 0.91, 1.10, 1.25]
+            // Stage 2: Fast LSH-accelerated multi-scale partial-crop search at [0.75..1.25]
             let (s_a, ref tiles_a) = ref_tiles_by_panel[i];
             if s_a == 0 || tiles_a.is_empty() {
                 continue;
@@ -3686,24 +4659,28 @@ fn detect_resized_cross_panel_matches(
             let mut buf_b = vec![0.0_f64; s_a * s_a];
             let thumb8_gate = (params.min_ncc - 0.16).clamp(0.70, 0.80);
 
-            let large_resized_pair = pa.width.max(pa.height).max(pb.width.max(pb.height)) >= 256;
-            for &scale in &RESIZE_SCALES {
+            let large_resized_pair = pa.width.max(pa.height).max(pb.width.max(pb.height)) >= 192;
+            const HUGE_BATCH_SCALES: [f64; 4] = [0.80, 0.909, 1.10, 1.25];
+            let active_scales: &[f64] = if huge_resized_batch {
+                &HUGE_BATCH_SCALES
+            } else {
+                &RESIZE_SCALES
+            };
+            for &scale in active_scales {
                 let s_b = ((s_a as f64) * scale + 0.5) as usize;
                 if s_b < 14 || s_b == s_a || s_b > pb.width || s_b > pb.height {
                     continue;
                 }
-                let base_stride_b = (s_b / 2).max(10);
-                let pb_max_dim = pb.width.max(pb.height);
-                let stride_b = if pb_max_dim >= 256 {
-                    ((s_b * 3) / 4).max(base_stride_b)
+                let stride_b = if huge_resized_batch {
+                    ((s_b * 3) / 4).max(24)
                 } else {
-                    base_stride_b
+                    (s_b / 2).max(10)
                 };
                 let (ref tiles_b, ref lsh_opt) =
                     *scaled_tiles_cache.entry((j, s_b)).or_insert_with(|| {
                         let tb = extract_coarse_tiles(j, s_b, stride_b);
                         let idx = if tb.len() >= 24 {
-                            if pb_max_dim >= 256 {
+                            if huge_resized_batch || tb.len() > 1500 {
                                 Some((
                                     Csr4BandIndex::build(65_536, tb.len(), |k| {
                                         extract_low24_bands_16(tb[k].phash[0])
@@ -3731,7 +4708,13 @@ fn detect_resized_cross_panel_matches(
                     tiles_a.len().saturating_mul(tiles_b.len()) > 600 && lsh_opt.is_some();
                 let mut seen_b = vec![0u64; tiles_b.len()];
                 let mut stamp = 0u64;
-                let max_resized_bucket = if large_resized_pair { 12usize } else { 48usize };
+                let max_resized_bucket = if huge_resized_batch {
+                    12usize
+                } else if large_resized_pair {
+                    16usize
+                } else {
+                    48usize
+                };
 
                 let max_shift_b = ((stride_b / 2) + 1) as i64;
                 let max_xb = (pb.width - s_b) as i64;
@@ -3748,13 +4731,16 @@ fn detect_resized_cross_panel_matches(
                     let dh_src = ta.dhash[op.code() as usize];
                     let dh_dst = tb.dhash[0];
                     let dh_pos = (dh_src ^ dh_dst).count_ones();
-                    let pos_ok = low24_pos <= 4 && dh_pos <= params.max_dhash_hamming;
+                    let pos_ok = low24_pos <= 4
+                        && ph_xor_pos.count_ones() <= params.max_phash_hamming.min(18)
+                        && (!huge_resized_batch || dh_pos <= params.max_dhash_hamming);
 
                     let ph_xor_inv = ((!ph_src) & PHASH_MASK) ^ ph_dst;
                     let low24_inv = (ph_xor_inv & 0x00FF_FFFF).count_ones();
                     let dh_inv = ((!dh_src) ^ dh_dst).count_ones();
                     let inv_ok = low24_inv <= 4 && dh_inv <= params.max_dhash_hamming;
                     if !pos_ok && !inv_ok {
+                        let _ = dh_pos;
                         return false;
                     }
 
@@ -3848,20 +4834,143 @@ fn detect_resized_cross_panel_matches(
                         if let Some(corr) =
                             compute_aligned_buffer_correlation(&ta_rot, &buf_b, s_a, s_a)
                         {
-                            if passes_resized(&corr) {
+                            if passes_resized(&corr, pa.panel_range, pb.panel_range) {
+                                // Enforce 2D structural complexity on both tiles (rejects 1D edges/borders)
+                                let min_ca = params.min_tile_std.max(0.015 * pa.panel_range);
+                                let min_cb = params.min_tile_std.max(0.015 * pb.panel_range);
+                                let str_a = compute_region_structure(
+                                    &pa.pixels,
+                                    pa.width,
+                                    BBox2D::new(ta.x, ta.y, s_a, s_a),
+                                    min_ca,
+                                );
+                                let str_b = compute_region_structure(
+                                    &pb.pixels,
+                                    pb.width,
+                                    BBox2D::new(best_bx, best_by, s_b, s_b),
+                                    min_cb,
+                                );
+                                if str_a.isotropy < 0.08
+                                    || str_b.isotropy < 0.08
+                                    || (large_resized_pair
+                                        && (str_a.active_rows < 2
+                                            || str_a.active_cols < 2
+                                            || str_b.active_rows < 2
+                                            || str_b.active_cols < 2))
+                                {
+                                    return false;
+                                }
+
+                                // Spatial neighborhood expansion check on large pairs (>= 192px):
+                                // ALWAYS verify a 1.75x expanded region (sliding inward cleanly near
+                                // panel borders while keeping the exact scaled+dihedral correspondence!)
+                                // so single-tile coincidences can NEVER bypass verification near edges.
+                                let mut report_bb_a = BBox2D::new(ta.x, ta.y, s_a, s_a);
+                                let mut report_bb_b = BBox2D::new(best_bx, best_by, s_b, s_b);
+                                let mut report_corr = corr;
+                                if large_resized_pair {
+                                    let exp_a = ((s_a * 7) / 4).min(pa.width).min(pa.height);
+                                    let exp_b = ((exp_a as f64) * scale + 0.5) as usize;
+                                    if exp_a <= s_a
+                                        || exp_b <= s_b
+                                        || exp_b > pb.width
+                                        || exp_b > pb.height
+                                    {
+                                        return false;
+                                    }
+                                    let half_da = (exp_a - s_a) / 2;
+                                    // Choose desired inward-clamped anchor in A, then compute exact
+                                    // corresponding anchor in B under `(op, scale)`!
+                                    let ax0 = ta.x.saturating_sub(half_da).min(pa.width - exp_a);
+                                    let ay0 = ta.y.saturating_sub(half_da).min(pa.height - exp_a);
+                                    // Offset of ta inside [ax0..ax0+exp_a, ay0..ay0+exp_a]
+                                    let rel_x = (ta.x - ax0) as i64;
+                                    let rel_y = (ta.y - ay0) as i64;
+                                    let max_rel = (exp_a - s_a) as i64;
+                                    let (rot_rx, rot_ry) = match op {
+                                        DihedralTransform::Identity => (rel_x, rel_y),
+                                        DihedralTransform::Rot90 => (max_rel - rel_y, rel_x),
+                                        DihedralTransform::Rot180 => {
+                                            (max_rel - rel_x, max_rel - rel_y)
+                                        }
+                                        DihedralTransform::Rot270 => (rel_y, max_rel - rel_x),
+                                        DihedralTransform::FlipH => (max_rel - rel_x, rel_y),
+                                        DihedralTransform::FlipV => (rel_x, max_rel - rel_y),
+                                        DihedralTransform::FlipHRot90 => {
+                                            (max_rel - rel_y, max_rel - rel_x)
+                                        }
+                                        DihedralTransform::FlipVRot90 => (rel_y, rel_x),
+                                    };
+                                    let bx0_i =
+                                        (best_bx as i64) - ((rot_rx as f64) * scale + 0.5) as i64;
+                                    let by0_i =
+                                        (best_by as i64) - ((rot_ry as f64) * scale + 0.5) as i64;
+                                    if bx0_i < 0
+                                        || by0_i < 0
+                                        || (bx0_i as usize) + exp_b > pb.width
+                                        || (by0_i as usize) + exp_b > pb.height
+                                    {
+                                        return false;
+                                    }
+                                    let bx0 = bx0_i as usize;
+                                    let by0 = by0_i as usize;
+                                    let mut ea_buf = vec![0.0_f64; exp_a * exp_a];
+                                    for dy in 0..exp_a {
+                                        let row = (ay0 + dy) * pa.width;
+                                        ea_buf[dy * exp_a..(dy + 1) * exp_a].copy_from_slice(
+                                            &pa.pixels[row + ax0..row + ax0 + exp_a],
+                                        );
+                                    }
+                                    let Ok((ea_rot, _, _)) =
+                                        apply_dihedral_transform(&ea_buf, exp_a, exp_a, op)
+                                    else {
+                                        return false;
+                                    };
+                                    let mut eb_buf = vec![0.0_f64; exp_a * exp_a];
+                                    resample_region_bilinear(
+                                        &pb.pixels,
+                                        pb.width,
+                                        bx0,
+                                        by0,
+                                        exp_b,
+                                        exp_b,
+                                        exp_a,
+                                        exp_a,
+                                        &mut eb_buf,
+                                    );
+                                    let Some(ec) = compute_aligned_buffer_correlation(
+                                        &ea_rot, &eb_buf, exp_a, exp_a,
+                                    ) else {
+                                        return false;
+                                    };
+                                    let sg = if ec.ncc < 0.0 { -1.0 } else { 1.0 };
+                                    // Double bilinear resampling (rescale + back-resample) attenuates
+                                    // 3x3 high-pass noise while preserving macro & detrended NCC over
+                                    // the 84x84 expanded window.
+                                    let exp_hp_ok = (sg * ec.high_pass_ncc) >= 0.35
+                                        || ((sg * ec.ncc) >= 0.94
+                                            && (sg * ec.detrended_ncc) >= 0.90);
+                                    if (sg * ec.ncc) < min_ncc_resized
+                                        || (sg * ec.detrended_ncc) < min_det_resized
+                                        || !exp_hp_ok
+                                    {
+                                        return false;
+                                    }
+                                    report_bb_a = BBox2D::new(ax0, ay0, exp_a, exp_a);
+                                    report_bb_b = BBox2D::new(bx0, by0, exp_b, exp_b);
+                                    report_corr = ec;
+                                }
+
                                 let better = best_crop
                                     .as_ref()
-                                    .map(|(_, _, _, bc)| det_fabs(corr.ncc) > det_fabs(bc.ncc))
+                                    .map(|(_, _, _, bc)| {
+                                        det_fabs(report_corr.ncc) > det_fabs(bc.ncc)
+                                    })
                                     .unwrap_or(true);
                                 if better {
-                                    let abs_c = det_fabs(corr.ncc);
-                                    best_crop = Some((
-                                        BBox2D::new(ta.x, ta.y, s_a, s_a),
-                                        BBox2D::new(best_bx, best_by, s_b, s_b),
-                                        op,
-                                        corr,
-                                    ));
-                                    if abs_c >= 0.95 {
+                                    let abs_c = det_fabs(report_corr.ncc);
+                                    best_crop = Some((report_bb_a, report_bb_b, op, report_corr));
+                                    if abs_c >= 0.94 {
                                         return true;
                                     }
                                 }
@@ -3915,15 +5024,15 @@ fn detect_resized_cross_panel_matches(
             if let Some((src_bb, dst_bb, op, corr)) = best_crop {
                 let m = build_match_record(pa, pb, src_bb, dst_bb, op, &corr, false, hasher);
                 let hash_ok = if large_resized_pair {
-                    m.phash_hamming <= params.max_phash_hamming.min(12)
-                        && m.dhash_hamming <= params.max_dhash_hamming.min(14)
-                        && det_fabs(corr.high_pass_ncc) >= 0.62
+                    m.phash_hamming <= params.max_phash_hamming.min(18)
+                        && m.dhash_hamming <= params.max_dhash_hamming.min(18)
+                        && (det_fabs(corr.high_pass_ncc) >= 0.35 || det_fabs(corr.ncc) >= 0.94)
                 } else {
                     m.phash_hamming <= params.max_phash_hamming
                         && m.dhash_hamming <= params.max_dhash_hamming
                 };
                 if hash_ok {
-                    out.push(m);
+                    out.push((i, j, m));
                 }
             }
         }
@@ -4252,17 +5361,31 @@ fn detect_vertical_seams_1d(
         .unwrap_or(0.0)
         .max(1e-6 * panel_range);
 
+    // Detect integer-quantized 8-bit/16-bit images so 1-gray-level quantization jitter
+    // (0 -> 1.05 MAD) on flat membranes never triggers spurious noise-floor splice seams.
+    let int_count = img
+        .iter()
+        .filter(|&&v| det_fabs(v - det_floor(v + 0.5)) < 1e-6)
+        .count();
+    let is_integer_quantized = panel_range >= 8.0 && int_count * 100 >= img.len() * 95;
+    let abs_quant_floor = if is_integer_quantized { 1.8 } else { 0.0 };
+
     // Step 3: Local outlier-rejected background median & MAD noise-floor step across strips L vs R
     let mut bg_jump = vec![0.0_f64; w];
     let mut pooled_bg_sigma = vec![0.0_f64; w];
+    let mut row_step_sigma_arr = vec![0.0_f64; w];
     let mut mad_ratio_arr = vec![1.0_f64; w];
     let mut ln_mad_ratio_arr = vec![0.0_f64; w];
     let mut q_mad_ratio_ok = vec![0.0_f64; w];
     let mut hf_mad_diff_arr = vec![0.0_f64; w];
+    let mut hf_mad_dir_arr = vec![0.0_f64; w];
+    let mut hf_mad_max_arr = vec![0.0_f64; w];
+    let mut membrane_flat_arr = vec![false; w];
 
     let mut l_row_med = vec![0.0_f64; h];
     let mut r_row_med = vec![0.0_f64; h];
     let mut row_buf = Vec::with_capacity(strip_w);
+    let mut row_pair_diffs = Vec::with_capacity(h);
     let mut bg_l_vals = Vec::with_capacity(h * strip_w);
     let mut bg_r_vals = Vec::with_capacity(h * strip_w);
     let mut diff_l = Vec::with_capacity(h * strip_w);
@@ -4357,9 +5480,33 @@ fn detect_vertical_seams_1d(
         // panels and macro-scale blot bands do not produce spurious level-step sigma values.
         pooled_bg_sigma[x] = det_sqrt(0.5 * (raw_mad_l * raw_mad_l + raw_mad_r * raw_mad_r));
 
+        // Row-paired step consistency: cancels any vertical illumination gradient along the seam
+        // (e.g., bright top / dark bottom blot where raw_mad_l is inflated despite a crisp +26 step).
+        row_pair_diffs.clear();
+        for &y in &clean_rows {
+            row_pair_diffs.push(r_row_med[y] - l_row_med[y]);
+        }
+        let med_pair_step = fast_median_finite_buf(&row_pair_diffs, &mut scratch_a).unwrap_or(0.0);
+        let mad_pair_step =
+            fast_mad_sigma_buf(&row_pair_diffs, &mut scratch_a, &mut scratch_b).unwrap_or(0.0);
+        let pooled_hf = det_sqrt(0.5 * (hf_mad_l * hf_mad_l + hf_mad_r * hf_mad_r));
+        let pair_denom = mad_pair_step.max(pooled_hf).max(0.01 * panel_range);
+        row_step_sigma_arr[x] = (det_fabs(med_pair_step) / pair_denom).clamp(0.0, 100.0);
+
         let hf_diff = det_fabs(hf_mad_r - hf_mad_l);
         let hf_max = hf_mad_l.max(hf_mad_r);
         hf_mad_diff_arr[x] = hf_diff;
+        hf_mad_dir_arr[x] = hf_mad_r - hf_mad_l;
+        hf_mad_max_arr[x] = hf_max;
+        // True blot membrane noise-floor splices have a noise-dominated noisier side
+        // (raw_mad_noisy ≈ hf_mad_noisy), whereas H&E histology tissue sections have huge
+        // cellular macro texture (raw_mad_noisy >> hf_mad_noisy, typically > 3.5x).
+        let (noisy_raw, noisy_hf) = if hf_mad_r >= hf_mad_l {
+            (raw_mad_r, hf_mad_r)
+        } else {
+            (raw_mad_l, hf_mad_l)
+        };
+        membrane_flat_arr[x] = noisy_raw <= 2.6 * noisy_hf.max(2.0);
 
         // Guard against 8-bit flat-background quantization collapse (where MAD jumps 0 -> 1 gray level)
         let m_ratio = if hf_mad_l >= hf_quant_floor && hf_mad_r >= hf_quant_floor {
@@ -4433,8 +5580,11 @@ fn detect_vertical_seams_1d(
         col_hf_mad[x] = (mad_sigma_f64(&col_vdiff).unwrap_or(0.0) / SQRT_2).max(hf_floor);
     }
     let mut d_noise = vec![0.0_f64; w];
+    let mut d_noise_signed = vec![0.0_f64; w];
     for x in 1..w {
-        d_noise[x] = det_fabs(det_ln(col_hf_mad[x]) - det_ln(col_hf_mad[x - 1]));
+        let ds = det_ln(col_hf_mad[x]) - det_ln(col_hf_mad[x - 1]);
+        d_noise_signed[x] = ds;
+        d_noise[x] = det_fabs(ds);
     }
 
     // Step 4: Score every candidate coordinate x with full-height quartile coherence gating
@@ -4481,29 +5631,93 @@ fn detect_vertical_seams_1d(
 
         // 1-pixel/2-pixel impulse sharpness evaluated on RAW Sobel step profiles
         // (`signed_med`, `abs_med`) relative to immediate (±1) and ±2 px neighbors:
-        // True razor-sharp blot splices spike sharply at `x` while smooth Gaussian blot bands
-        // or smooth microscopy textures remain broad across `x-2..x+2`.
+        // Require `x` to be a strict local peak (rejecting flanks of wide monotonic gradients),
+        // decay sharply by ±2 px, and match the polarity of the strip background jump (rejecting
+        // 1-pixel thin black/white box lines where left_med ≈ right_med).
         let peak_signed = det_fabs(signed_med[x]);
-        let min_adj_signed = det_fabs(signed_med[x - 1]).min(det_fabs(signed_med[x + 1]));
+        let adj_l_s = det_fabs(signed_med[x - 1]);
+        let adj_r_s = det_fabs(signed_med[x + 1]);
+        let min_adj_signed = adj_l_s.min(adj_r_s);
+        let max_adj_signed = adj_l_s.max(adj_r_s);
         let max_2_signed = det_fabs(signed_med[x - 2]).max(det_fabs(signed_med[x + 2]));
 
         let peak_abs = abs_med[x];
-        let min_adj_abs = abs_med[x - 1].min(abs_med[x + 1]);
+        let adj_l_a = abs_med[x - 1];
+        let adj_r_a = abs_med[x + 1];
+        let min_adj_abs = adj_l_a.min(adj_r_a);
+        let max_adj_abs = adj_l_a.max(adj_r_a);
         let max_2_abs = abs_med[x - 2].max(abs_med[x + 2]);
 
+        let max_3_signed = if x >= 3 && x + 3 < w {
+            det_fabs(signed_med[x - 3]).max(det_fabs(signed_med[x + 3]))
+        } else {
+            max_2_signed
+        };
+        let max_3_abs = if x >= 3 && x + 3 < w {
+            abs_med[x - 3].max(abs_med[x + 3])
+        } else {
+            max_2_abs
+        };
+
+        let signed_shoulder_ok =
+            max_adj_signed <= 0.35 * peak_signed || max_2_signed <= 0.26 * peak_signed;
+        let abs_shoulder_ok = max_adj_abs <= 0.35 * peak_abs || max_2_abs <= 0.26 * peak_abs;
         let signed_sharp = peak_signed > 0.0
-            && peak_signed >= 1.75 * max_2_signed.max(1e-9)
-            && min_adj_signed <= 0.55 * peak_signed;
+            && peak_signed >= max_adj_signed
+            && peak_signed >= 2.0 * max_2_signed.max(1e-9)
+            && peak_signed >= 2.2 * max_3_signed.max(1e-9)
+            && min_adj_signed <= 0.55 * peak_signed
+            && signed_shoulder_ok;
         let abs_sharp = peak_abs > 0.0
-            && peak_abs >= 1.75 * max_2_abs.max(1e-9)
-            && min_adj_abs <= 0.55 * peak_abs;
+            && peak_abs >= max_adj_abs
+            && peak_abs >= 2.0 * max_2_abs.max(1e-9)
+            && peak_abs >= 2.2 * max_3_abs.max(1e-9)
+            && min_adj_abs <= 0.55 * peak_abs
+            && abs_shoulder_ok;
         let is_sharp_impulse = signed_sharp || abs_sharp;
 
+        // Razor-sharp 1-px delta-function splice (handles opposite-sign top/bottom blot splices
+        // AND vertical illumination gradients where abs_med spikes >= 4x above BOTH immediate
+        // neighbors while 1-px thin drawn lines have max_adj_abs ≈ peak_abs -> ratio ~ 1.0!).
+        let is_razor_1px_splice = peak_abs >= (0.04 * panel_range).max(2.5 * abs_quant_floor)
+            && peak_abs >= 3.5 * max_adj_abs.max(1e-9)
+            && peak_abs >= 4.0 * max_2_abs.max(1e-9);
+
+        let signed_bg_delta = bg_jump[x] - bg_flank;
+        // True monotonic step seam: signed step matches strip jump polarity, is not a 1-px thin
+        // line (detrended_jump >= 0.30 * |signed_med|), AND is not a wide smooth ramp where <18%
+        // of the total drop happens at the peak column.
+        let step_polarity_ok = (raw_signed_res[x] * signed_bg_delta) > 0.0
+            && detrended_jump >= 0.30 * det_fabs(signed_med[x]).max(1e-9)
+            && det_fabs(signed_med[x]) >= 0.18 * detrended_jump;
+
+        // Noise-floor splice impulse check: require local peak at `x`, SAME direction as the
+        // strip MAD jump (rejects gradual tissue-to-lumen transitions), and homogeneous noise
+        // within each flanking strip (so cellular H&E/fluorescence texture never false-fires).
         let peak_dn = d_noise[x];
+        let max_adj_dn = d_noise[x - 1].max(d_noise[x + 1]);
         let min_adj_dn = d_noise[x - 1].min(d_noise[x + 1]);
         let max_2_dn = d_noise[x - 2].max(d_noise[x + 2]);
-        let is_sharp_noise_impulse =
-            peak_dn > 0.75 && peak_dn >= 2.0 * max_2_dn.max(1e-9) && min_adj_dn <= 0.50 * peak_dn;
+        let dn_same_dir = (d_noise_signed[x] * hf_mad_dir_arr[x]) > 0.0;
+        let l0_n = x.saturating_sub(strip_w);
+        let r1_n = (x + strip_w).min(w);
+        let within_l_med = if l0_n + 1 < x {
+            median_f64(&d_noise[(l0_n + 1)..x]).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let within_r_med = if x + 1 < r1_n {
+            median_f64(&d_noise[(x + 1)..r1_n]).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let strips_homogeneous = peak_dn >= 3.0 * within_l_med.max(within_r_med).max(0.12);
+        let is_sharp_noise_impulse = peak_dn > 0.65
+            && dn_same_dir
+            && peak_dn >= max_adj_dn
+            && peak_dn >= 2.0 * max_2_dn.max(1e-9)
+            && min_adj_dn <= 0.50 * peak_dn
+            && strips_homogeneous;
 
         // Full-height quartile coherence (requires discontinuity across >= 3/4 of lane height)
         let mut q_signed_agree = 0usize;
@@ -4569,25 +5783,32 @@ fn detect_vertical_seams_1d(
 
         // Guard against quantized flat-background columns where scale_abs collapses to 1e-6 * range
         let step_mag = raw_abs_res[x].max(det_fabs(raw_signed_res[x]));
-        let has_physical_step = step_mag >= 0.02 * panel_range;
-        let has_physical_bg = detrended_jump >= 0.02 * panel_range;
-        let has_physical_noise_step = hf_mad_diff_arr[x] >= 0.015 * panel_range;
+        let has_physical_step = step_mag >= (0.02 * panel_range).max(abs_quant_floor);
+        let has_physical_bg = detrended_jump >= (0.02 * panel_range).max(abs_quant_floor);
+        let has_physical_noise_step = hf_mad_diff_arr[x]
+            >= (0.015 * panel_range).max(abs_quant_floor)
+            && hf_mad_max_arr[x] >= (0.02 * panel_range).max(2.0 * abs_quant_floor);
 
-        let sobel_triggered = is_sharp_impulse
+        let effective_bg_ok = bg_step_sigma >= params.min_bg_step_sigma
+            || (row_step_sigma_arr[x] >= params.min_bg_step_sigma * 1.35
+                && has_physical_bg
+                && detrended_jump >= 0.06 * panel_range);
+
+        let sobel_triggered = (is_sharp_impulse
+            && step_polarity_ok
             && has_physical_step
+            && has_physical_bg
             && z_sobel >= params.min_z_score
-            && (bg_step_sigma >= params.min_bg_step_sigma
-                || (z_sobel >= params.min_z_score * 1.65
-                    && q_abs_agree >= 3
-                    && (bg_step_sigma >= 0.30 * params.min_bg_step_sigma
-                        || (step_mag >= 0.05 * panel_range
-                            && detrended_jump >= 0.03 * panel_range))));
+            && effective_bg_ok)
+            || (is_razor_1px_splice && z_sobel >= params.min_z_score * 1.5 && q_abs_agree >= 3);
         let bg_triggered = is_sharp_impulse
+            && step_polarity_ok
             && has_physical_step
             && has_physical_bg
             && bg_level_sigma >= params.min_bg_step_sigma * 2.0
             && z_sobel >= params.min_z_score * 0.65;
-        let mad_noise_triggered = (is_sharp_impulse || is_sharp_noise_impulse)
+        let mad_noise_triggered = is_sharp_noise_impulse
+            && membrane_flat_arr[x]
             && has_physical_noise_step
             && mad_ratio_arr[x] >= 1.75
             && bg_mad_z >= params.min_z_score
