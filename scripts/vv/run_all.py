@@ -2,12 +2,13 @@
 """
 Pixelogy Comprehensive V&V Master Orchestrator (`run_all.py`).
 
-Runs any subset of Pillars 1..6 (`--pillars 1,2,3,4,5,6`), persists individual
+Runs any subset of Pillars 1..7 (`--pillars 1,2,3,4,5,6,7`), persists individual
 pillar verdicts in `--verdicts-dir`, and aggregates all results into
 `docs/benchmarks/VV_MASTER_VERDICT.json` with domain-by-domain and codec-by-codec
 verification rollups.
 
 Usage:
+  python3 scripts/vv/run_all.py --pillars 1,2,3,4,5,6,7 --workers 8
   python3 scripts/vv/run_all.py --pillars 1,2,3,4,5,6 --workers 8
   python3 scripts/vv/run_all.py --pillars 1,2,5 --quick
 """
@@ -64,6 +65,7 @@ def _invoke_pillar(
     skip_download: bool,
     quick: bool,
     update_repo_verdicts: bool,
+    models_dir: Path | None = None,
 ) -> tuple[str, dict[str, Any]]:
     mod_name, stem = _discover_pillar_module(pillar_num)
     if not mod_name or not stem:
@@ -93,6 +95,7 @@ def _invoke_pillar(
         "skip_download": skip_download,
         "quick": quick,
         "update_repo_verdicts": update_repo_verdicts,
+        "models_dir": models_dir,
     }
     sig = inspect.signature(fn)
     call_kwargs = {k: v for k, v in available_kwargs.items() if k in sig.parameters}
@@ -169,6 +172,8 @@ _DOMAIN_ALIASES: dict[str, str] = {
     "pillar2_oracles": "scientific_oracles",
     "pillar4_adversarial_forensics": "forensics_integrity",
     "pillar6_performance": "performance_scaling",
+    "pillar7_media_qc": "media_qc",
+    "media_qc": "media_qc",
 }
 
 _CODEC_ALIASES: dict[str, str] = {
@@ -222,6 +227,13 @@ _CODEC_ALIASES: dict[str, str] = {
     "lsm": "lsm",
     "oir": "oir",
     "vsi": "vsi",
+    "ims": "imaris_ims",
+    "imaris": "imaris_ims",
+    "imaris_ims": "imaris_ims",
+    "nrrd": "nrrd",
+    "h5ad": "anndata_h5ad",
+    "anndata": "anndata_h5ad",
+    "anndata_h5ad": "anndata_h5ad",
     "vectra": "qptiff",
     "qptiff": "qptiff",
     "jpg": "jpeg",
@@ -273,6 +285,14 @@ def _extract_codec_from_oracle_id(check_id: str) -> str:
         return "imagej_roi"
     if "geojson" in low or "shapely" in low:
         return "geojson"
+    if "imaris" in low or "_ims" in low:
+        return "imaris_ims"
+    if "h5ad" in low or "anndata" in low:
+        return "anndata_h5ad"
+    if "nrrd" in low:
+        return "nrrd"
+    if "olympus_oir" in low or "_oir" in low:
+        return "oir"
     if "tifffile" in low or "_tiff" in low:
         return "tiff"
     rest = low.replace("oracle_codec_", "")
@@ -456,7 +476,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cache", type=Path, default=DEFAULT_CACHE, help="Dataset cache directory")
     ap.add_argument("--verdicts-dir", type=Path, default=DEFAULT_VERDICTS, help="Directory for per-pillar verdict JSONs")
     ap.add_argument("--master-out", type=Path, default=DEFAULT_MASTER_OUT, help="Path to VV_MASTER_VERDICT.json")
-    ap.add_argument("--pillars", type=str, default="1,2,3,4,5,6", help="Comma-separated pillar numbers (e.g. 1,2,3,4,5,6)")
+    ap.add_argument("--pillars", type=str, default="1,2,3,4,5,6,7", help="Comma-separated pillar numbers (e.g. 1,2,3,4,5,6,7)")
+    ap.add_argument("--models-dir", type=Path, default=None, help="Optional local ONNX models directory for Pillars 2 & 3")
     ap.add_argument("--workers", type=int, default=8, help="Parallel worker count for Pillar 3")
     ap.add_argument("--with-onnx", action="store_true", help="Enable Stage D BYO-ONNX benchmarks in Pillar 3")
     ap.add_argument("--skip-download", action="store_true", help="Skip remote dataset downloads in Pillar 3")
@@ -491,6 +512,7 @@ def main(argv: list[str] | None = None) -> int:
             skip_download=args.skip_download,
             quick=args.quick,
             update_repo_verdicts=args.update_repo_verdicts,
+            models_dir=args.models_dir,
         )
         pillars_data[stem] = verdict
         ok = _pillar_passed(verdict)
@@ -573,7 +595,7 @@ def main(argv: list[str] | None = None) -> int:
 
     master_verdict = {
         "suite": "Pixelogy Comprehensive V&V Suite",
-        "version": "v0.2.4",
+        "version": "v0.3.0",
         "git_sha": current_sha,
         "cli_binary": str(cli),
         "cli_version": cli_version(cli),

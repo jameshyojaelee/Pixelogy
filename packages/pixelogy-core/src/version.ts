@@ -1,4 +1,4 @@
-const FALLBACK_PIXELOGY_VERSION = '0.2.4';
+const FALLBACK_PIXELOGY_VERSION = '0.3.0';
 
 function resolveDynamicPackageVersion(): string {
   const globalOverride = (globalThis as { __PIXELOGY_VERSION__?: unknown }).__PIXELOGY_VERSION__;

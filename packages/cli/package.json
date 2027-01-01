@@ -1,6 +1,6 @@
 {
   "name": "@pixelogy/cli",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "description": "Deterministic bio-imaging CLI, Reviewer #2 auditor, recipe transpiler, and 6-host AI agent installer for Pixelogy",
   "license": "MIT",
   "repository": {
@@ -32,10 +32,10 @@
     "test": "vitest run test"
   },
   "dependencies": {
-    "@pixelogy/core": "0.2.4",
-    "@pixelogy/data": "0.2.4",
-    "@pixelogy/mcp-server": "0.2.4",
-    "@pixelogy/plugin-sdk": "0.2.4"
+    "@pixelogy/core": "0.3.0",
+    "@pixelogy/data": "0.3.0",
+    "@pixelogy/mcp-server": "0.3.0",
+    "@pixelogy/plugin-sdk": "0.3.0"
   },
   "engines": {
     "node": ">=20.0.0"

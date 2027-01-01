@@ -231,7 +231,7 @@ def _build_representative_recipes() -> list[dict[str, Any]]:
                 "recipeId": "vv_transpile_blot",
                 "name": "VV Blot Densitometry Verification",
                 "createdAt": "2026-12-29T00:00:00Z",
-                "engineVersion": "0.2.4",
+                "engineVersion": "0.3.0",
                 "determinism": base_det,
                 "steps": [
                     {"stepId": "s1", "op": "io.open", "params": {}},
@@ -253,7 +253,7 @@ def _build_representative_recipes() -> list[dict[str, Any]]:
                 "recipeId": "vv_transpile_segment",
                 "name": "VV Nuclear Segmentation Verification",
                 "createdAt": "2026-12-29T00:00:00Z",
-                "engineVersion": "0.2.4",
+                "engineVersion": "0.3.0",
                 "determinism": base_det,
                 "steps": [
                     {"stepId": "s1", "op": "io.open", "params": {}},
@@ -272,7 +272,7 @@ def _build_representative_recipes() -> list[dict[str, Any]]:
                 "recipeId": "vv_transpile_histology",
                 "name": "VV Histology Preprocessing & Segmentation",
                 "createdAt": "2026-12-29T00:00:00Z",
-                "engineVersion": "0.2.4",
+                "engineVersion": "0.3.0",
                 "determinism": base_det,
                 "steps": [
                     {"stepId": "s1", "op": "io.open", "params": {}},
@@ -301,7 +301,7 @@ def _build_representative_recipes() -> list[dict[str, Any]]:
                 "recipeId": "vv_transpile_coloc",
                 "name": "VV Colocalization Verification",
                 "createdAt": "2026-12-29T00:00:00Z",
-                "engineVersion": "0.2.4",
+                "engineVersion": "0.3.0",
                 "determinism": base_det,
                 "steps": [
                     {"stepId": "s1", "op": "io.open", "params": {}},
@@ -883,6 +883,125 @@ def run_export_metrology(cli: Path, quick: bool = False) -> dict[str, Any]:
         )
         plos_font_7pt_rejected_exit4 = (r_plos_neg.get("exit") == 4) and (not r_plos_neg.get("panic"))
 
+        # v0.3.0 Zoom-Inset Callout Verification (SVG + zero-JPEG PDF + LZW TIFF + scale-bar metrology <= 0.02 mm)
+        inset_fig_w, inset_fig_h, inset_dpi = 174.0, 80.0, 300
+        parent_w_mm, parent_h_mm = 72.0, 54.0
+        inset_w_mm, inset_h_mm = 54.0, 54.0
+        crop_parent_w, crop_parent_h = 1440.0, 1080.0
+        crop_inset_w, crop_inset_h = 360.0, 360.0
+        inset_um_per_px = 0.25
+        parent_bar_um = 100.0
+        inset_bar_um = 25.0
+        expected_parent_bar_mm = parent_w_mm * (parent_bar_um / (crop_parent_w * inset_um_per_px))
+        expected_inset_bar_mm = inset_w_mm * (inset_bar_um / (crop_inset_w * inset_um_per_px))
+        inset_scene = {
+            "schemaVersion": "figure-scene-ir-v1",
+            "figureId": "vv_zoom_inset_callout",
+            "title": "VV Zoom-Inset Callout Metrology",
+            "journalPreset": "nature",
+            "widthMm": inset_fig_w,
+            "heightMm": inset_fig_h,
+            "targetDpi": inset_dpi,
+            "backgroundColorHex": "#FFFFFF",
+            "colorProfile": "sRGB_IEC61966_2_1",
+            "editableText": True,
+            "losslessOnly": True,
+            "panels": [
+                {
+                    "panelId": "panel_parent",
+                    "label": "a",
+                    "kind": "micrograph",
+                    "boundsMm": {"xMm": 10.0, "yMm": 12.0, "widthMm": parent_w_mm, "heightMm": parent_h_mm},
+                    "sourceCropPx": {"x": 0.0, "y": 0.0, "width": crop_parent_w, "height": crop_parent_h},
+                    "effectiveDpi": float(inset_dpi),
+                    "scaleBar": {
+                        "physicalLength": parent_bar_um,
+                        "unit": "um",
+                        "physicalSizeUmPerPx": inset_um_per_px,
+                        "barHeightMm": 1.6,
+                        "position": "bottom_right",
+                        "colorHex": "#0072B2",
+                        "pillBackgroundHex": None,
+                        "showLabel": True,
+                        "fontPt": 7.0,
+                    },
+                },
+                {
+                    "panelId": "panel_inset",
+                    "label": "b",
+                    "kind": "inset_zoom",
+                    "insetParentId": "panel_parent",
+                    "boundsMm": {"xMm": 96.0, "yMm": 12.0, "widthMm": inset_w_mm, "heightMm": inset_h_mm},
+                    "sourceCropPx": {"x": 540.0, "y": 360.0, "width": crop_inset_w, "height": crop_inset_h},
+                    "effectiveDpi": float(inset_dpi),
+                    "scaleBar": {
+                        "physicalLength": inset_bar_um,
+                        "unit": "um",
+                        "physicalSizeUmPerPx": inset_um_per_px,
+                        "barHeightMm": 1.6,
+                        "position": "bottom_right",
+                        "colorHex": "#0072B2",
+                        "pillBackgroundHex": None,
+                        "showLabel": True,
+                        "fontPt": 7.0,
+                    },
+                },
+            ],
+            "insetCallouts": [
+                {
+                    "parentPanelId": "panel_parent",
+                    "insetPanelId": "panel_inset",
+                    "cropRectPx": {"x": 540.0, "y": 360.0, "width": crop_inset_w, "height": crop_inset_h},
+                    "borderColorHex": "#E69F00",
+                    "strokeWidthPt": 1.0,
+                    "connectorLines": True,
+                    "label": "4x Zoom",
+                }
+            ],
+            "annotations": [],
+        }
+        inset_scene_path = work_dir / "zoom_inset.scene.json"
+        inset_svg = work_dir / "zoom_inset.svg"
+        inset_pdf = work_dir / "zoom_inset.pdf"
+        inset_tif = work_dir / "zoom_inset.tif"
+        inset_scene_path.write_text(json.dumps(inset_scene, indent=2), encoding="utf-8")
+        r_isvg = run_cli(cli, ["export-figure", str(inset_scene_path), "--format", "svg", "--out", str(inset_svg), "--json"], timeout_s=60)
+        r_ipdf = run_cli(cli, ["export-figure", str(inset_scene_path), "--format", "pdf", "--out", str(inset_pdf), "--json"], timeout_s=60)
+        r_itif = run_cli(cli, ["export-figure", str(inset_scene_path), "--format", "tiff", "--out", str(inset_tif), "--json"], timeout_s=90)
+
+        inset_svg_txt = inset_svg.read_text(encoding="utf-8") if inset_svg.exists() else ""
+        inset_has_callout = ("#E69F00" in inset_svg_txt) and ("<line" in inset_svg_txt)
+        inset_pdf_zero_jpeg = inset_pdf.exists() and (b"/DCTDecode" not in inset_pdf.read_bytes())
+        parent_bar_err_mm = 999.0
+        inset_bar_err_mm = 999.0
+        if inset_tif.exists():
+            with tifffile.TiffFile(str(inset_tif)) as tf:
+                iarr = tf.pages[0].asarray()
+                meas_parent = _measure_rendered_scale_bar_mm(
+                    iarr, float(inset_dpi), 10.0, 12.0, parent_w_mm, parent_h_mm, expected_parent_bar_mm, 1.6
+                )
+                meas_inset = _measure_rendered_scale_bar_mm(
+                    iarr, float(inset_dpi), 96.0, 12.0, inset_w_mm, inset_h_mm, expected_inset_bar_mm, 1.6
+                )
+                parent_bar_err_mm = abs(meas_parent - expected_parent_bar_mm)
+                inset_bar_err_mm = abs(meas_inset - expected_inset_bar_mm)
+                max_bar_err_mm = max(max_bar_err_mm, parent_bar_err_mm, inset_bar_err_mm)
+        zoom_inset_check = {
+            "passed": (
+                r_isvg.get("exit") == 0
+                and r_ipdf.get("exit") == 0
+                and r_itif.get("exit") == 0
+                and inset_has_callout
+                and inset_pdf_zero_jpeg
+                and parent_bar_err_mm <= 0.02
+                and inset_bar_err_mm <= 0.02
+            ),
+            "svg_has_callout_and_connectors": inset_has_callout,
+            "pdf_zero_jpeg": inset_pdf_zero_jpeg,
+            "parent_bar_err_mm": round(parent_bar_err_mm, 5),
+            "inset_bar_err_mm": round(inset_bar_err_mm, 5),
+        }
+
     # Verify Archival 16-bit TIFF & Publication Package SHA-256 manifest via Rust pixelogy-export tests
     archival_and_pkg = {"executed": False, "passed": True, "note": "skipped in quick mode"}
     if not quick and shutil.which("cargo"):
@@ -905,10 +1024,17 @@ def run_export_metrology(cli: Path, quick: bool = False) -> dict[str, Any]:
     passed_cases = sum(1 for r in results if r["passed"])
     all_manifest_ok = all(m["sha256_match"] for m in manifest_entries)
     return {
-        "passed": (passed_cases == len(results)) and all_manifest_ok and archival_and_pkg["passed"] and plos_font_7pt_rejected_exit4,
+        "passed": (
+            (passed_cases == len(results))
+            and all_manifest_ok
+            and archival_and_pkg["passed"]
+            and plos_font_7pt_rejected_exit4
+            and zoom_inset_check["passed"]
+        ),
         "cases_total": len(results),
         "cases_passed": passed_cases,
         "plos_font_7pt_rejected_exit4": plos_font_7pt_rejected_exit4,
+        "zoom_inset_callout": zoom_inset_check,
         "max_scale_bar_error_mm": round(max_bar_err_mm, 5),
         "scale_bar_tolerance_mm": 0.02,
         "max_pdf_dim_error_mm": round(max_pdf_dim_err_mm, 5),
@@ -1265,7 +1391,7 @@ def run_pillar5(
     all_passed = all(c["passed"] for c in checks)
     verdict = {
         "pillar": "pillar5_cross_platform",
-        "version": "v0.2.4",
+        "version": "v0.3.0",
         "cli_version": cli_version(cli),
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "quick_mode": quick,

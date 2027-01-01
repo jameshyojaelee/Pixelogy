@@ -615,7 +615,7 @@ pub enum V2AssayCommand {
         /// Spot detection engine (`classical`, `neural`, `neural-3d`, `auto`).
         #[arg(long, value_enum, default_value_t = AnalysisEngine::Classical)]
         engine: AnalysisEngine,
-        /// Optional neural model ID (`spotiflow-2d` / `spotiflow-3d`) or `.onnx` path.
+        /// Optional neural model ID (`spotiflow-2d-synth-complex-onnx` / `spotiflow-3d-synth-onnx`) or `.onnx` path.
         #[arg(long)]
         model: Option<String>,
         /// Override local models directory (defaults to ~/.pixelogy/models).
@@ -2216,7 +2216,7 @@ pub fn run_v2_command_with_options(
                 AnalysisEngine::Auto => {
                     if is_model_installed_locally(
                         model.as_deref(),
-                        "pixelogy-nuclei-3d-fluo",
+                        "pixelogy-nuclei-3d",
                         models_dir.as_deref(),
                     ) {
                         AnalysisEngine::Neural3d
@@ -2259,7 +2259,7 @@ pub fn run_v2_command_with_options(
                     AnalysisEngine::Neural3d => {
                         let loaded = resolve_and_verify_model_for_assay(
                             model.as_deref(),
-                            "pixelogy-nuclei-3d-fluo",
+                            "pixelogy-nuclei-3d",
                             models_dir.as_deref(),
                         )?;
                         let n3_p: Nuclei3dBoundaryOffsetParams =
@@ -2734,9 +2734,9 @@ pub fn run_v2_command_with_options(
                 && is_model_installed_locally(
                     model.as_deref(),
                     if img.size_z > 1 {
-                        "spotiflow-3d"
+                        "spotiflow-3d-synth-onnx"
                     } else {
-                        "spotiflow-2d"
+                        "spotiflow-2d-synth-complex-onnx"
                     },
                     models_dir.as_deref(),
                 );
@@ -2744,7 +2744,7 @@ pub fn run_v2_command_with_options(
             if use_neural_3d || (auto_neural && img.size_z > 1) {
                 let loaded = resolve_and_verify_model_for_assay(
                     model.as_deref(),
-                    "spotiflow-3d",
+                    "spotiflow-3d-synth-onnx",
                     models_dir.as_deref(),
                 )?;
                 let (w, h, d, vol_f64) = extract_z_volume_f64(&img, 0, 0)?;
@@ -2852,7 +2852,7 @@ pub fn run_v2_command_with_options(
             if use_neural_2d || (auto_neural && img.size_z <= 1) {
                 let loaded = resolve_and_verify_model_for_assay(
                     model.as_deref(),
-                    "spotiflow-2d",
+                    "spotiflow-2d-synth-complex-onnx",
                     models_dir.as_deref(),
                 )?;
                 let sp2: Spotiflow2DParams = parse_json_arg_or_default(params.as_deref())?;

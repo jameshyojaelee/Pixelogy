@@ -18,6 +18,9 @@ describe('pixelogy models CLI subcommand', () => {
           runtime: string;
           decoderTask: string;
           exportRecipe: string;
+          downloadUrl?: string;
+          expectedSha256: string | null;
+          requiresUserWeights?: boolean;
           trainingDatasets: string[];
           licenseValidation: { valid: boolean };
         }>;
@@ -32,6 +35,15 @@ describe('pixelogy models CLI subcommand', () => {
     expect(parsed.data.models.some((m) => m.id === 'instanseg-2d-brightfield-nuclei-onnx')).toBe(true);
     expect(parsed.data.models.some((m) => m.id === 'meta-sam2-hvit-tiny-onnx')).toBe(true);
     expect(parsed.data.models.every((m) => m.licenseValidation.valid)).toBe(true);
+    const hosted = parsed.data.models.filter((m) => m.requiresUserWeights === false);
+    expect(hosted.length).toBe(16);
+    for (const m of hosted) {
+      expect(m.downloadUrl).toContain(
+        '/resolve/9a3455f9e03124e1d53ecef528d6839fa35ae121/v1/',
+      );
+      expect(m.downloadUrl).not.toContain('/resolve/main/');
+      expect(m.expectedSha256).toMatch(/^[0-9a-f]{64}$/);
+    }
     expect(
       parsed.data.models.every(
         (m) =>

@@ -1,6 +1,6 @@
 {
   "name": "@pixelogy/data",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "description": "Zod schemas, journal presets, Open Science Infra wire contracts, and WASM bridge for Pixelogy",
   "license": "MIT",
   "publishConfig": {

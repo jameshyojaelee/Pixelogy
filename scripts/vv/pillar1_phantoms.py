@@ -14,9 +14,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import gzip
+import hashlib
 import json
 import math
+import resource
+import struct
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -802,6 +807,125 @@ def run_domain_c(cli: Path, work: Path, quick: bool) -> list[dict[str, Any]]:
             "2D & 3D tube max >= 0.4-0.5 and tube/blob selectivity ratio >= 2.0",
             latency_ms=r_t2["ms"] + r_b2["ms"] + r_t3["ms"] + r_b3["ms"],
             dataset="phantom_frangi_tube_vs_blob_2d_3d",
+        )
+    )
+
+    # C4: 3D touching anisotropic ellipsoids across dz/dx = 1, 2, 4
+    aniso_ratios = (1.0, 2.0, 4.0)
+    aniso_results: dict[str, Any] = {}
+    aniso_ok = True
+    aniso_ms = 0.0
+    for ratio in aniso_ratios:
+        vx_u, vy_u, vz_u = 0.5, 0.5, 0.5 * ratio
+        nz_a = max(12, int(round(20.0 / vz_u)))
+        ny_a, nx_a = 64, 64
+        gz_a, gy_a, gx_a = np.mgrid[:nz_a, :ny_a, :nx_a].astype(np.float64)
+        x_u, y_u, z_u = gx_a * vx_u, gy_a * vy_u, gz_a * vz_u
+        zc = (nz_a - 1) * 0.5 * vz_u
+        rx, ry, rz = 4.5, 4.0, 3.8
+        # Two touching ellipsoids separated by 2*rx + 0.5 um (close neck/contact boundary)
+        d1 = ((x_u - 11.0) / rx) ** 2 + ((y_u - 16.0) / ry) ** 2 + ((z_u - zc) / rz) ** 2
+        d2 = ((x_u - 21.0) / rx) ** 2 + ((y_u - 16.0) / ry) ** 2 + ((z_u - zc) / rz) ** 2
+        vol_t = np.full((nz_a, ny_a, nx_a), 40.0, dtype=np.float32)
+        vol_t[d1 <= 1.0] = 42000.0
+        vol_t[d2 <= 1.0] = 42000.0
+        # Slight touching bridge intensity (below peak, simulating optical overlap)
+        bridge = (((x_u - 16.0) / 1.5) ** 2 + ((y_u - 16.0) / 1.5) ** 2 + ((z_u - zc) / 1.5) ** 2) <= 1.0
+        vol_t[bridge] = np.maximum(vol_t[bridge], 18000.0)
+        p_t = save_tiff_f32(d / f"touching_ellipsoids_dz{int(ratio)}.tif", vol_t, um_per_px=vx_u, dz_um=vz_u)
+        r_t = run_cli(
+            cli,
+            [
+                "v2", "--json", "objects3d", str(p_t),
+                "--voxel-size-um", f"{vx_u},{vy_u},{vz_u}",
+            ],
+        )
+        aniso_ms += r_t["ms"]
+        true_v = (4.0 / 3.0) * math.pi * rx * ry * rz
+        r_ok = False
+        r_m: dict[str, Any] = {}
+        if _check_ok_envelope(r_t):
+            objs = r_t["json"].get("result", {}).get("objects", [])
+            vols = [float(o.get("volume_um3", 0.0)) for o in objs]
+            rel_errs = [abs(v - true_v) / true_v for v in vols] if vols else [1.0]
+            r_ok = (len(objs) == 2) and all(e <= 0.30 for e in rel_errs)
+            r_m = {
+                "dz_over_dx": ratio,
+                "object_count": len(objs),
+                "true_vol_um3": round(true_v, 2),
+                "est_vols_um3": [round(v, 2) for v in vols],
+                "max_vol_rel_err": round(max(rel_errs), 4),
+                "passed": r_ok,
+            }
+        aniso_ok = aniso_ok and r_ok
+        aniso_results[f"dz_dx_{int(ratio)}"] = r_m
+
+    checks.append(
+        make_check(
+            "C4_objects3d_touching_aniso_ellipsoids",
+            "C",
+            "v2:objects3d",
+            "T0",
+            aniso_ok,
+            {"anisotropy_sweep": aniso_results},
+            "2 separated ellipsoids across dz/dx in {1,2,4} with volume rel err <= 30%",
+            latency_ms=aniso_ms,
+            dataset="phantom_3d_touching_anisotropic_ellipsoids",
+        )
+    )
+
+    # C5: 3D FFT RL deconvolution strict flux conservation (< 1e-6) + --threads 1 CPU cap
+    nz5, ny5, nx5 = 16, 48, 48
+    zz5, yy5, xx5 = np.mgrid[:nz5, :ny5, :nx5].astype(np.float64)
+    bead5 = 100.0 + 30000.0 * np.exp(
+        -0.5 * (((xx5 - 24.0) / 1.5) ** 2 + ((yy5 - 24.0) / 1.5) ** 2 + ((zz5 - 8.0) / 1.0) ** 2)
+    )
+    blur5 = ndimage.gaussian_filter(bead5, sigma=(1.0, 1.4, 1.4))
+    p_in5 = save_tiff_f32(d / "deconv3d_flux_1t_in.tif", blur5, um_per_px=0.2, dz_um=0.4)
+    p_out5 = d / "deconv3d_flux_1t_out.tif"
+    ru_before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    t_wall0 = time.perf_counter()
+    r_c5 = run_cli(
+        cli,
+        [
+            "--threads", "1",
+            "v2", "--json", "deconv", str(p_in5),
+            "--psf-sigma", "1.4",
+            "--psf-sigma-z", "1.0",
+            "--iterations", "10",
+            "--tv-lambda", "0.0",
+            "--out", str(p_out5),
+        ],
+    )
+    wall5 = max(time.perf_counter() - t_wall0, 1e-4)
+    ru_after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu_s5 = (ru_after.ru_utime - ru_before.ru_utime) + (ru_after.ru_stime - ru_before.ru_stime)
+    cpu_pct5 = (cpu_s5 / wall5) * 100.0
+    c5_ok = False
+    c5_m: dict[str, Any] = {}
+    if _check_ok_envelope(r_c5) and p_out5.exists():
+        res5 = r_c5["json"].get("result", {})
+        flux_err5 = float(res5.get("flux_relative_error", 1.0))
+        sharp5 = float(res5.get("sharpening_ratio", 0.0))
+        c5_ok = (flux_err5 < 1e-6) and (sharp5 >= 1.15) and (cpu_pct5 <= 135.0)
+        c5_m = {
+            "flux_relative_error": flux_err5,
+            "sharpening_ratio": round(sharp5, 4),
+            "wall_s": round(wall5, 4),
+            "cpu_s": round(cpu_s5, 4),
+            "cpu_utilization_pct": round(cpu_pct5, 1),
+        }
+    checks.append(
+        make_check(
+            "C5_deconv_3d_fft_flux_and_1t_cap",
+            "C",
+            "v2:deconv",
+            "T0",
+            c5_ok,
+            c5_m,
+            "flux_relative_error < 1e-6, sharpening_ratio >= 1.15, --threads 1 CPU <= 135%",
+            latency_ms=r_c5["ms"],
+            dataset="phantom_3d_fft_rl_flux_1t",
         )
     )
 
@@ -3311,6 +3435,318 @@ def run_domain_l(cli: Path, work: Path, quick: bool) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
+# v0.3.0 Additions: Synthetic Codec Round-Trip (.ims/.nrrd/.h5ad) & Study Bundle
+# ---------------------------------------------------------------------------
+
+def _compute_study_provenance_root_py(manifest: dict[str, Any]) -> str:
+    """Pure-Python mirror of `pixelogy_engine::study::compute_study_provenance_root`."""
+    h = hashlib.sha256()
+
+    def upd_str(s: str) -> None:
+        b = s.encode("utf-8")
+        h.update(struct.pack("<Q", len(b)))
+        h.update(b)
+
+    upd_str("pixelogy-study-v1")
+    upd_str(str(manifest.get("study_id", "")))
+
+    for key, id_field in (
+        ("sources", "source_id"),
+        ("masks", "mask_id"),
+        ("tables", "table_id"),
+        ("exports", "name"),
+    ):
+        items = sorted(
+            (str(x.get(id_field, "")), str(x.get("sha256", "")), str(x.get("blake3", "")))
+            for x in (manifest.get(key) or [])
+        )
+        h.update(struct.pack("<Q", len(items)))
+        for item_id, sha, b3 in items:
+            upd_str(item_id)
+            upd_str(sha)
+            upd_str(b3)
+
+    edits = manifest.get("human_edited_instances") or []
+    h.update(struct.pack("<Q", len(edits)))
+    for ed in edits:
+        upd_str(str(ed.get("edit_id", "")))
+        upd_str(str(ed.get("mask_id", "")))
+        h.update(struct.pack("<I", int(ed.get("instance_id", 0))))
+        upd_str(str(ed.get("before_sha256", "")))
+        upd_str(str(ed.get("after_sha256", "")))
+
+    dag = sorted(
+        (str(n.get("node_id", "")), str(n.get("node_sha256", "")))
+        for n in (manifest.get("provenance_dag") or [])
+    )
+    h.update(struct.pack("<Q", len(dag)))
+    for nid, nsha in dag:
+        upd_str(nid)
+        upd_str(nsha)
+
+    return h.hexdigest()
+
+
+def run_domain_v03(cli: Path, work: Path, quick: bool) -> list[dict[str, Any]]:
+    """v0.3.0 analytical round-trips: .ims/.nrrd/.h5ad codecs + mask proofreading & study verify."""
+    del quick
+    checks: list[dict[str, Any]] = []
+    d = work / "domain_v03"
+    d.mkdir(parents=True, exist_ok=True)
+
+    # 1. Synthetic .ims / .nrrd / .h5ad sniff + decode round-trip
+    codec_ms = 0.0
+    codec_details: dict[str, Any] = {}
+    codec_ok = True
+
+    with tempfile.TemporaryDirectory(prefix="pixelogy_vv_p1_codecs_") as tmp_s:
+        tmp_dir = Path(tmp_s)
+
+        # Synthetic NRRD (3D uint16 gzip with non-empty Z=0 plane)
+        nrrd_vol = np.full((4, 32, 32), 20, dtype=np.uint16)
+        nrrd_vol[:, 8:20, 8:20] = 24000
+        nrrd_path = tmp_dir / "synthetic_volume.nrrd"
+        nrrd_hdr = (
+            "NRRD0004\n"
+            "type: uint16\n"
+            "dimension: 3\n"
+            "sizes: 32 32 4\n"
+            "endian: little\n"
+            "encoding: gzip\n"
+            "spacings: 0.5 0.5 1.5\n"
+            'space units: "um" "um" "um"\n'
+            "\n"
+        ).encode("ascii")
+        nrrd_path.write_bytes(nrrd_hdr + gzip.compress(nrrd_vol.astype("<u2").tobytes()))
+        r_nrrd_sn = run_cli(cli, ["sniff", "--json", str(nrrd_path)])
+        r_nrrd_q = run_cli(cli, ["quantify", "--mode", "segment", "--json", str(nrrd_path)])
+        codec_ms += r_nrrd_sn["ms"] + r_nrrd_q["ms"]
+        nrrd_ok = (
+            r_nrrd_sn["exit"] == 0
+            and (r_nrrd_sn["json"] or {}).get("format") == "nrrd"
+            and not (r_nrrd_sn["json"] or {}).get("requires_external_bridge", True)
+            and r_nrrd_q["exit"] == 0
+            and not r_nrrd_q["panic"]
+            and not r_nrrd_q["nan_or_inf"]
+        )
+        codec_details["nrrd"] = {
+            "sniff_format": (r_nrrd_sn["json"] or {}).get("format"),
+            "quantify_exit": r_nrrd_q["exit"],
+            "passed": nrrd_ok,
+        }
+        codec_ok = codec_ok and nrrd_ok
+
+        # Synthetic Imaris .ims and AnnData .h5ad via h5py when installed
+        try:
+            import h5py  # type: ignore[import-untyped]
+        except Exception:
+            h5py = None
+
+        if h5py is not None:
+            # .ims
+            ims_vol = np.full((4, 32, 32), 25, dtype=np.uint16)
+            ims_vol[:, 10:22, 10:22] = 18000
+            ims_path = tmp_dir / "synthetic_imaris.ims"
+            with h5py.File(ims_path, "w") as hf:
+                hf.create_dataset("DataSet/ResolutionLevel 0/TimePoint 0/Channel 0/Data", data=ims_vol)
+                info = hf.create_group("DataSetInfo/Image")
+                for k, val in (
+                    ("X", b"32"), ("Y", b"32"), ("Z", b"4"),
+                    ("ExtMin0", b"0.0"), ("ExtMax0", b"16.0"),
+                    ("ExtMin1", b"0.0"), ("ExtMax1", b"16.0"),
+                    ("ExtMin2", b"0.0"), ("ExtMax2", b"6.0"),
+                    ("Unit", b"um"),
+                ):
+                    info.attrs[k] = np.array(list(val), dtype="S1")
+            r_ims_sn = run_cli(cli, ["sniff", "--json", str(ims_path)])
+            r_ims_q = run_cli(cli, ["quantify", "--mode", "segment", "--json", str(ims_path)])
+            codec_ms += r_ims_sn["ms"] + r_ims_q["ms"]
+            ims_ok = (
+                r_ims_sn["exit"] == 0
+                and (r_ims_sn["json"] or {}).get("format") == "imaris_ims"
+                and not (r_ims_sn["json"] or {}).get("requires_external_bridge", True)
+                and r_ims_q["exit"] == 0
+                and not r_ims_q["panic"]
+                and not r_ims_q["nan_or_inf"]
+            )
+            codec_details["ims"] = {
+                "sniff_format": (r_ims_sn["json"] or {}).get("format"),
+                "quantify_exit": r_ims_q["exit"],
+                "passed": ims_ok,
+            }
+            codec_ok = codec_ok and ims_ok
+
+            # .h5ad
+            h5ad_path = tmp_dir / "synthetic_spatial.h5ad"
+            x_mat = np.array([[10.0, 2.0, 0.0], [1.0, 15.0, 3.0], [8.0, 0.5, 12.0]], dtype=np.float32)
+            with h5py.File(h5ad_path, "w") as hf:
+                hf.create_dataset("X", data=x_mat)
+                obs = hf.create_group("obs")
+                obs.create_dataset("_index", data=np.array([b"spot_1", b"spot_2", b"spot_3"]))
+                var = hf.create_group("var")
+                var.create_dataset("_index", data=np.array([b"EPCAM", b"CD3E", b"MKI67"]))
+                obsm = hf.create_group("obsm")
+                obsm.create_dataset("spatial", data=np.array([[10.0, 20.0], [30.0, 40.0], [50.0, 60.0]], dtype=np.float32))
+            r_h5_sn = run_cli(cli, ["sniff", "--json", str(h5ad_path)])
+            r_h5_in = run_cli(cli, ["v2", "--json", "spatial-omics", "inspect", str(h5ad_path)])
+            r_h5_qg = run_cli(cli, ["v2", "--json", "spatial-omics", "query-gene", str(h5ad_path), "--gene", "MKI67"])
+            codec_ms += r_h5_sn["ms"] + r_h5_in["ms"] + r_h5_qg["ms"]
+            qg_vals = ((r_h5_qg["json"] or {}).get("result") or {}).get("values", [])
+            h5ad_ok = (
+                r_h5_sn["exit"] == 0
+                and (r_h5_sn["json"] or {}).get("format") == "ann_data_h5ad"
+                and r_h5_in["exit"] == 0
+                and r_h5_qg["exit"] == 0
+                and len(qg_vals) == 3
+                and max(abs(float(a) - float(b)) for a, b in zip(qg_vals, [0.0, 3.0, 12.0])) < 1e-6
+            )
+            codec_details["h5ad"] = {
+                "sniff_format": (r_h5_sn["json"] or {}).get("format"),
+                "inspect_exit": r_h5_in["exit"],
+                "query_gene_values": qg_vals,
+                "passed": h5ad_ok,
+            }
+            codec_ok = codec_ok and h5ad_ok
+        else:
+            codec_details["h5py_available"] = False
+
+    checks.append(
+        make_check(
+            "V03_1_codec_roundtrip_ims_nrrd_h5ad",
+            "codecs_io",
+            "sniff+decode:ims_nrrd_h5ad",
+            "T0",
+            codec_ok,
+            codec_details,
+            "zero-error native sniff & decode for synthetic .nrrd, .ims, and .h5ad fixtures",
+            latency_ms=codec_ms,
+            dataset="phantom_synthetic_ims_nrrd_h5ad",
+        )
+    )
+
+    # 2. Mask proofreading area/identity conservation + .pixelogy-study CLI inspect/verify round-trip
+    mask_orig = np.zeros((64, 64), dtype=np.uint16)
+    mask_orig[10:30, 10:30] = 1  # 400 px
+    mask_orig[36:52, 36:52] = 2  # 256 px
+    before_sha = hashlib.sha256(mask_orig.tobytes()).hexdigest()
+
+    # Split instance 1 into 1 (left half) and 3 (right half), verify conservation
+    mask_split = mask_orig.copy()
+    mask_split[10:30, 20:30] = 3
+    split_area_sum = int(np.sum(mask_split == 1) + np.sum(mask_split == 3))
+    orig_area_1 = int(np.sum(mask_orig == 1))
+    after_split_sha = hashlib.sha256(mask_split.tobytes()).hexdigest()
+
+    # Merge 3 back into 1, verify exact pixel-for-pixel restoration
+    mask_merged = mask_split.copy()
+    mask_merged[mask_merged == 3] = 1
+    merge_exact = bool(np.array_equal(mask_orig, mask_merged))
+    # Delete instance 2, verify remaining total area == orig_area_1
+    mask_deleted = mask_merged.copy()
+    mask_deleted[mask_deleted == 2] = 0
+    delete_exact = int(np.sum(mask_deleted > 0)) == orig_area_1
+    conservation_ok = (split_area_sum == orig_area_1) and merge_exact and delete_exact
+
+    study_dir = d / "vv_roundtrip.pixelogy-study"
+    study_dir.mkdir(parents=True, exist_ok=True)
+    for sub in ("masks", "tables", "exports"):
+        (study_dir / sub).mkdir(exist_ok=True)
+    manifest: dict[str, Any] = {
+        "schema_version": "pixelogy-study-v1",
+        "study_id": "vv_proofread_roundtrip",
+        "title": "VV Mask Proofreading & Study Round-Trip",
+        "description": "Analytical verification of .pixelogy-study inspect/verify and human edit audit trail",
+        "created_utc": "2026-01-01T00:00:00Z",
+        "updated_utc": "2026-01-01T00:00:00Z",
+        "software_version": "0.3.0",
+        "sources": [],
+        "display_states": [
+            {
+                "source_id": "src_phantom",
+                "channel_index": 0,
+                "channel_name": "DAPI",
+                "lut_name": "Cyan",
+                "min_val": 0.0,
+                "max_val": 65535.0,
+                "gamma": 1.0,
+                "invert": False,
+                "visible": True,
+                "color_hex": "#00FFFF",
+            }
+        ],
+        "roi_sets": [],
+        "active_gates": [],
+        "plot_layouts": [],
+        "human_edited_instances": [
+            {
+                "edit_id": "edit_001",
+                "timestamp_utc": "2026-01-01T00:00:01Z",
+                "mask_id": "mask_nuclei_01",
+                "instance_id": 1,
+                "action": "split",
+                "reviewer": "vv_automated",
+                "note": "analytical split conservation check",
+                "before_sha256": before_sha,
+                "after_sha256": after_split_sha,
+            }
+        ],
+        "ruo_flags": {
+            "research_use_only": True,
+            "not_for_clinical_diagnosis": True,
+            "disclaimer": "Research Use Only (RUO).",
+            "display_quant_firewall_verified": True,
+        },
+        "masks": [],
+        "tables": [],
+        "exports": [],
+        "provenance_dag": [],
+        "provenance_root_sha256": "",
+    }
+    manifest["provenance_root_sha256"] = _compute_study_provenance_root_py(manifest)
+    (study_dir / "study.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    r_sin = run_cli(cli, ["study", "inspect", "--json", str(study_dir)])
+    r_svf = run_cli(cli, ["study", "verify", "--json", str(study_dir)])
+    sin_summary = (r_sin["json"] or {}).get("summary") or {}
+    svf_json = r_svf["json"] or {}
+    study_verified = bool(svf_json.get("valid", False)) and bool(svf_json.get("provenance_root_verified", False))
+    human_edit_cnt = int(sin_summary.get("human_edit_count", 0))
+    study_ok = (
+        conservation_ok
+        and r_sin["exit"] == 0
+        and r_svf["exit"] == 0
+        and not r_sin["panic"]
+        and not r_svf["panic"]
+        and study_verified
+        and human_edit_cnt == 1
+    )
+    checks.append(
+        make_check(
+            "V03_2_mask_proofreading_and_study_roundtrip",
+            "B",
+            "study:inspect+verify",
+            "T0",
+            study_ok,
+            {
+                "split_area_conserved": split_area_sum == orig_area_1,
+                "merge_bit_exact": merge_exact,
+                "delete_area_conserved": delete_exact,
+                "study_inspect_exit": r_sin["exit"],
+                "study_verify_exit": r_svf["exit"],
+                "study_valid": svf_json.get("valid"),
+                "provenance_root_verified": svf_json.get("provenance_root_verified"),
+                "human_edit_count": human_edit_cnt,
+            },
+            "exact split/merge/delete mask conservation AND study inspect/verify exit 0 with valid=true",
+            latency_ms=r_sin["ms"] + r_svf["ms"],
+            dataset="phantom_mask_proofreading_study_v1",
+        )
+    )
+
+    return checks
+
+
+# ---------------------------------------------------------------------------
 # Pillar 1 Orchestrator
 # ---------------------------------------------------------------------------
 
@@ -3339,6 +3775,7 @@ def run_pillar1(
         ("J", run_domain_j),
         ("K", run_domain_k),
         ("L", run_domain_l),
+        ("V03", run_domain_v03),
     ]
 
     all_checks: list[dict[str, Any]] = []

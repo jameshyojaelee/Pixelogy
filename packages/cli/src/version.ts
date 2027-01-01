@@ -10,7 +10,7 @@ function resolveCliVersion(): string {
   } catch {
     // Fallback if invoked outside standard package layout
   }
-  return '0.2.4';
+  return '0.3.0';
 }
 
 export const CLI_VERSION: string = resolveCliVersion();

@@ -582,7 +582,164 @@ async function main() {
       await exportBtn.click().catch(() => {});
       await page.waitForTimeout(350);
       exportButtonOk = walkPageErrors.length === 0;
+      const closeExp = page.locator('[aria-label="Close"], .sheet-title button').first();
+      if (await closeExp.isVisible().catch(() => false)) {
+        await closeExp.click().catch(() => {});
+        await page.waitForTimeout(200);
+      }
     }
+
+    // Part 3: v0.3.0 Workbench Interactive Scenarios
+    const v03Checks = {};
+
+    // 3a. Model Zoo modal open / search / filter / close
+    {
+      const before = walkPageErrors.length;
+      let ok = false;
+      const btn = page.locator('[data-testid="ribbon-model-catalog"]').first();
+      if (await btn.isVisible().catch(() => false)) {
+        await btn.click().catch(() => {});
+        await page.waitForTimeout(350);
+        const modalVis = await page.locator('[data-testid="model-zoo-modal"]').isVisible().catch(() => false);
+        const searchInp = page.locator('[data-testid="model-zoo-modal"] input[type="search"], [data-testid="model-zoo-modal"] input').first();
+        if (modalVis && (await searchInp.isVisible().catch(() => false))) {
+          await searchInp.fill('nuclei').catch(() => {});
+          await page.waitForTimeout(200);
+        }
+        const gridCount = await page.locator('[data-testid="model-zoo-grid"] > *').count().catch(() => 0);
+        const closeBtn = page.locator('[data-testid="model-zoo-modal"] button[aria-label*="Close" i], [data-testid="model-zoo-modal"] .sheet-title button').first();
+        if (await closeBtn.isVisible().catch(() => false)) {
+          await closeBtn.click().catch(() => {});
+          await page.waitForTimeout(200);
+        }
+        ok = modalVis && gridCount > 0 && walkPageErrors.length === before;
+      }
+      v03Checks.model_zoo_modal = { passed: ok, page_errors_delta: walkPageErrors.length - before };
+    }
+
+    // 3b. Mask Proofreading toolbar toggle
+    {
+      const before = walkPageErrors.length;
+      let ok = false;
+      const btn = page.locator('[data-testid="ribbon-mask-proofread"]').first();
+      if (await btn.isVisible().catch(() => false)) {
+        await btn.click().catch(() => {});
+        await page.waitForTimeout(300);
+        const tbVis = await page.locator('[data-testid="mask-proofread-toolbar"]').isVisible().catch(() => false);
+        await btn.click().catch(() => {});
+        await page.waitForTimeout(200);
+        ok = tbVis && walkPageErrors.length === before;
+      }
+      v03Checks.mask_proofread_toolbar = { passed: ok, page_errors_delta: walkPageErrors.length - before };
+    }
+
+    // 3c. Biaxial LinkedPlotPanel tab & lasso
+    {
+      const before = walkPageErrors.length;
+      let ok = false;
+      const biaxialBtn = page.locator('button').filter({ hasText: /Biaxial/i }).first();
+      if (await biaxialBtn.isVisible().catch(() => false)) {
+        await biaxialBtn.click().catch(() => {});
+        await page.waitForTimeout(350);
+        const panelVis = await page.locator('[data-testid="linked-plot-panel"]').isVisible().catch(() => false);
+        const lassoBtn = page.locator('[data-testid="linked-plot-panel"] button').filter({ hasText: /Lasso/i }).first();
+        if (await lassoBtn.isVisible().catch(() => false)) {
+          await lassoBtn.click().catch(() => {});
+          await page.waitForTimeout(150);
+        }
+        ok = panelVis && walkPageErrors.length === before;
+      }
+      v03Checks.linked_plot_biaxial = { passed: ok, page_errors_delta: walkPageErrors.length - before };
+    }
+
+    // 3d. PlateHeatmapPanel tab
+    {
+      const before = walkPageErrors.length;
+      let ok = false;
+      const plateBtn = page.locator('button').filter({ hasText: /Plate QC/i }).first();
+      if (await plateBtn.isVisible().catch(() => false)) {
+        await plateBtn.click().catch(() => {});
+        await page.waitForTimeout(350);
+        const panelVis = await page.locator('[data-testid="plate-heatmap-panel"]').isVisible().catch(() => false);
+        ok = panelVis && walkPageErrors.length === before;
+      }
+      v03Checks.plate_heatmap_panel = { passed: ok, page_errors_delta: walkPageErrors.length - before };
+    }
+
+    // 3e. FigureStripComposer tab
+    {
+      const before = walkPageErrors.length;
+      let ok = false;
+      const stripBtn = page.locator('button').filter({ hasText: /Strip/i }).first();
+      if (await stripBtn.isVisible().catch(() => false)) {
+        await stripBtn.click().catch(() => {});
+        await page.waitForTimeout(350);
+        const panelVis = await page.locator('[data-testid="figure-strip-composer"]').isVisible().catch(() => false);
+        ok = panelVis && walkPageErrors.length === before;
+      }
+      v03Checks.figure_strip_composer = { passed: ok, page_errors_delta: walkPageErrors.length - before };
+    }
+
+    // 3f. SpatialOmicsPanel mount inside Spatial IF & AI mode
+    {
+      const before = walkPageErrors.length;
+      let ok = false;
+      const spModeBtn = page.locator('nav button').filter({ hasText: 'Spatial IF & AI' }).first();
+      if (await spModeBtn.isVisible().catch(() => false)) {
+        await spModeBtn.click().catch(() => {});
+        await page.waitForTimeout(350);
+        const analysisTab = page.locator('button').filter({ hasText: /^Analysis$/ }).first();
+        if (await analysisTab.isVisible().catch(() => false)) {
+          await analysisTab.click().catch(() => {});
+          await page.waitForTimeout(250);
+        }
+        const spVis = await page.locator('[data-testid="spatial-omics-panel"]').isVisible().catch(() => false);
+        ok = spVis && walkPageErrors.length === before;
+      }
+      v03Checks.spatial_omics_panel = { passed: ok, page_errors_delta: walkPageErrors.length - before };
+    }
+
+    // 3g. Volume3D open & mode switch (when a multi-Z stack button is available)
+    {
+      const before = walkPageErrors.length;
+      let ok = true;
+      let opened = false;
+      const volBtn = page.locator('button[aria-label="3D Volume MIP"]').first();
+      if (await volBtn.isVisible().catch(() => false)) {
+        await volBtn.click().catch(() => {});
+        await page.waitForTimeout(450);
+        opened = await page.locator('[data-testid="volume3d-viewer"]').isVisible().catch(() => false);
+        const modeSwitch = page.locator('[data-testid^="volume3d-mode-"]').nth(1);
+        if (opened && (await modeSwitch.isVisible().catch(() => false))) {
+          await modeSwitch.click().catch(() => {});
+          await page.waitForTimeout(250);
+        }
+        ok = opened && walkPageErrors.length === before;
+      }
+      v03Checks.volume3d_viewer = { passed: ok, opened, page_errors_delta: walkPageErrors.length - before };
+    }
+
+    // 3h. Study workspace modal open & close
+    {
+      const before = walkPageErrors.length;
+      let ok = false;
+      const studyBtn = page.locator('[data-testid="ribbon-study-workspace"]').first();
+      if (await studyBtn.isVisible().catch(() => false)) {
+        await studyBtn.click().catch(() => {});
+        await page.waitForTimeout(300);
+        const dlgVis = await page.locator('[data-testid="pixelogy-study-dialog"]').isVisible().catch(() => false);
+        const closeBtn = page.locator('[aria-label="Close study dialog"]').first();
+        if (await closeBtn.isVisible().catch(() => false)) {
+          await closeBtn.click().catch(() => {});
+          await page.waitForTimeout(200);
+        }
+        const dlgHidden = !(await page.locator('[data-testid="pixelogy-study-dialog"]').isVisible().catch(() => false));
+        ok = dlgVis && dlgHidden && walkPageErrors.length === before;
+      }
+      v03Checks.study_workspace_dialog = { passed: ok, page_errors_delta: walkPageErrors.length - before };
+    }
+
+    const v03AllPassed = Object.values(v03Checks).every((c) => c.passed);
 
     page.off('pageerror', onWalkErr);
     page.off('console', onWalkConsole);
@@ -596,7 +753,8 @@ async function main() {
       rendererInitialized &&
       walkPageErrors.length === 0 &&
       roiTabOk &&
-      exportButtonOk;
+      exportButtonOk &&
+      v03AllPassed;
 
     const verdict = {
       pillar: 'pillar5_web_e2e',
@@ -618,10 +776,13 @@ async function main() {
         modes_passed: modesPassed,
         roi_manager_controls_ok: roiTabOk,
         export_panel_ok: exportButtonOk,
+        v03_workbench_checks_passed: Object.values(v03Checks).filter((c) => c.passed).length,
+        v03_workbench_checks_total: Object.keys(v03Checks).length,
         walk_page_errors: walkPageErrors.length,
       },
       file_results: fileResults,
       mode_walk: modeWalk,
+      v03_workbench_checks: v03Checks,
       roi_import_results: roiImportResults,
       walk_page_errors: walkPageErrors,
       walk_console_errors: walkConsoleErrors.slice(0, 10),

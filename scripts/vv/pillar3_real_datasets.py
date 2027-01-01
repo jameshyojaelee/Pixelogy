@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Pixelogy Comprehensive V&V Pillar 3: Expanded Real-World Public Dataset Verification Suite (v0.2.4).
+Pixelogy Comprehensive V&V Pillar 3: Expanded Real-World Public Dataset Verification Suite (v0.3.0).
 
 Covers ALL strictly permissive public bio-imaging collections in `scripts/vv/datasets_manifest.json`
 across four stages:
@@ -1888,11 +1888,123 @@ def stage_c_expanded_domain_benchmarks(
         ("nibabel_mit", cache / "v2_medical_video" / "nibabel_mit", {".nii", ".nii.gz"}),
     ]
     for ds_id, ds_dir, exts in codec_targets:
+        if ds_id == "zenodo_oir_16598994":
+            # Explicitly verify native Olympus REF_LSM0 .oir decoding on Fibre_0001.oir & poussiere-test.oir
+            # with zero ExternalBridgeRequired errors
+            oir_files = sorted(ds_dir.rglob("*.oir")) if ds_dir.exists() else []
+            if not oir_files:
+                _record_domain_result(
+                    results, "codec_zenodo_oir_16598994", "codecs_io", ds_id, "sniff+quantify",
+                    "SKIPPED_NETWORK", {"files_found": 0}, note="Olympus .oir dataset not cached on disk",
+                )
+            else:
+                oir_ok_n = 0
+                bridge_errs = 0
+                oir_lats: list[float] = []
+                oir_details: list[dict[str, Any]] = []
+                for ofp in oir_files:
+                    sn = run_cli(cli, ["sniff", str(ofp), "--json"], timeout_s=60)
+                    q = run_cli(cli, ["quantify", str(ofp), "--mode", "segment", "--json"], timeout_s=180)
+                    oir_lats.append(q["ms"])
+                    sn_j = sn["json"] or {}
+                    q_j = q["json"] or {}
+                    err_txt = (q.get("stderr") or "") + " " + str(q_j.get("error") or "")
+                    has_bridge_err = bool(sn_j.get("requires_external_bridge")) or ("ExternalBridgeRequired" in err_txt)
+                    if has_bridge_err:
+                        bridge_errs += 1
+                    f_ok = (
+                        sn["exit"] == 0
+                        and sn_j.get("format") == "olympus_oir"
+                        and not has_bridge_err
+                        and q["exit"] == 0
+                        and not q["panic"]
+                        and not q["nan_or_inf"]
+                    )
+                    if f_ok:
+                        oir_ok_n += 1
+                    oir_details.append({
+                        "file": ofp.name,
+                        "requires_external_bridge": sn_j.get("requires_external_bridge"),
+                        "um_per_px": q_j.get("um_per_px"),
+                        "passed": f_ok,
+                    })
+                _record_domain_result(
+                    results,
+                    "codec_zenodo_oir_16598994",
+                    "codecs_io",
+                    ds_id,
+                    "sniff+quantify:olympus_oir_native",
+                    "PASS" if (oir_ok_n == len(oir_files) and bridge_errs == 0) else "FAIL",
+                    {
+                        "files_tested": len(oir_files),
+                        "files_passed": oir_ok_n,
+                        "external_bridge_errors": bridge_errs,
+                        "files": oir_details,
+                    },
+                    latency_ms=round(sum(oir_lats), 2),
+                )
+            continue
         run_simple_cli_batch(
             f"codec_{ds_id}", "codecs_io", ds_id, ds_dir, exts, "sniff+quantify",
             lambda fp: ["quantify", str(fp), "--mode", "segment", "--json"],
             limit=1 if quick else 3,
         )
+
+    # Spatial Omics inspect & query-gene smoke verification (cached Visium/AnnData or synthetic .h5ad)
+    spatial_h5ad = next(iter(_find_files(cache, {".h5ad"}, limit=1, exclude_masks=False)), None)
+    if spatial_h5ad is not None:
+        r_spi = run_cli(cli, ["v2", "--json", "spatial-omics", "inspect", str(spatial_h5ad)], timeout_s=60)
+        res_i = (r_spi["json"] or {}).get("result") or {}
+        sample_genes = res_i.get("sample_genes") or res_i.get("var_names") or []
+        q_ok = True
+        gene_tested = None
+        if r_spi["exit"] == 0 and sample_genes:
+            gene_tested = str(sample_genes[0])
+            r_spq = run_cli(cli, ["v2", "--json", "spatial-omics", "query-gene", str(spatial_h5ad), "--gene", gene_tested], timeout_s=60)
+            q_ok = r_spq["exit"] == 0 and not r_spq["panic"] and not r_spq["nan_or_inf"]
+        sp_ok = r_spi["exit"] == 0 and not r_spi["panic"] and not r_spi["nan_or_inf"] and q_ok
+        _record_domain_result(
+            results, "spatial_omics_cached_h5ad", "codecs_io", "spatial_omics_h5ad",
+            "v2:spatial-omics", "PASS" if sp_ok else "FAIL",
+            {"file": spatial_h5ad.name, "gene_tested": gene_tested, "n_obs": res_i.get("n_obs"), "n_vars": res_i.get("n_vars")},
+            latency_ms=r_spi["ms"],
+        )
+    else:
+        try:
+            import h5py as _h5py  # type: ignore[import-untyped]
+        except Exception:
+            _h5py = None
+        if _h5py is not None:
+            with tempfile.TemporaryDirectory(prefix="pixelogy_vv_p3_spatial_") as sp_tmp:
+                sp_p = Path(sp_tmp) / "smoke_visium_like.h5ad"
+                with _h5py.File(sp_p, "w") as hf:
+                    hf.create_dataset("X", data=np.array([[5.0, 1.0, 9.0], [0.0, 12.0, 2.5]], dtype=np.float32))
+                    obs = hf.create_group("obs")
+                    obs.create_dataset("_index", data=np.array([b"AAACAAGTATCTCCCA-1", b"AAACACCAATAACTGC-1"]))
+                    var = hf.create_group("var")
+                    var.create_dataset("_index", data=np.array([b"EPCAM", b"CD3E", b"MKI67"]))
+                    obsm = hf.create_group("obsm")
+                    obsm.create_dataset("spatial", data=np.array([[100.0, 120.0], [210.0, 180.0]], dtype=np.float32))
+                r_spi = run_cli(cli, ["v2", "--json", "spatial-omics", "inspect", str(sp_p)], timeout_s=60)
+                r_spq = run_cli(cli, ["v2", "--json", "spatial-omics", "query-gene", str(sp_p), "--gene", "MKI67"], timeout_s=60)
+                qv = ((r_spq["json"] or {}).get("result") or {}).get("values", [])
+                sp_ok = (
+                    r_spi["exit"] == 0 and r_spq["exit"] == 0
+                    and not r_spi["panic"] and not r_spq["panic"]
+                    and len(qv) == 2 and abs(float(qv[0]) - 9.0) < 1e-6 and abs(float(qv[1]) - 2.5) < 1e-6
+                )
+                _record_domain_result(
+                    results, "spatial_omics_h5ad_smoke", "codecs_io", "spatial_omics_synthetic_h5ad",
+                    "v2:spatial-omics", "PASS" if sp_ok else "FAIL",
+                    {"n_obs": 2, "n_vars": 3, "gene_tested": "MKI67", "values": qv},
+                    latency_ms=r_spi["ms"] + r_spq["ms"],
+                )
+        else:
+            _record_domain_result(
+                results, "spatial_omics_h5ad_smoke", "codecs_io", "spatial_omics_h5ad",
+                "v2:spatial-omics", "SKIPPED_NETWORK", {"reason": "no cached .h5ad and h5py unavailable"},
+                note="Skipped: no cached spatial-omics fixture and h5py not installed",
+            )
 
     # OME-Zarr store directory check (select real multiscale image inside plate .zarr store)
     zarr_root = cache / "zenodo" / "zenodo_omezarr_20559997"
@@ -2714,6 +2826,230 @@ def stage_d_byo_onnx_benchmarks(
     }
 
 
+def _resolve_models_dir(models_dir: Path | None) -> Path:
+    if models_dir is not None:
+        return models_dir
+    env_dir = os.environ.get("PIXELOGY_MODELS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    return Path.home() / ".pixelogy" / "models"
+
+
+def _find_installed_model(models_dir: Path, model_id: str) -> tuple[Path, Path] | None:
+    flat_onnx = models_dir / f"{model_id}.onnx"
+    flat_man = models_dir / f"{model_id}.manifest.json"
+    if flat_onnx.is_file() and flat_man.is_file():
+        return flat_onnx, flat_man
+    sub_onnx = models_dir / model_id / "model.onnx"
+    sub_man = models_dir / model_id / "manifest.json"
+    if sub_onnx.is_file() and sub_man.is_file():
+        return sub_onnx, sub_man
+    return None
+
+
+def _psnr_ssim_2d(clean: np.ndarray, test: np.ndarray) -> tuple[float, float]:
+    c = clean.astype(np.float64)
+    t = test.astype(np.float64)
+    dr = max(float(c.max() - c.min()), 1e-6)
+    mse = float(np.mean((c - t) ** 2))
+    psnr = 99.0 if mse <= 1e-12 else float(20.0 * math.log10(dr / math.sqrt(mse)))
+    try:
+        from skimage.metrics import structural_similarity as _ssim
+        ssim_v = float(_ssim(c, t, data_range=dr))
+    except Exception:
+        # Lightweight global SSIM fallback if skimage.metrics is absent
+        mu_c, mu_t = float(c.mean()), float(t.mean())
+        var_c, var_t = float(c.var()), float(t.var())
+        cov = float(np.mean((c - mu_c) * (t - mu_t)))
+        c1, c2 = (0.01 * dr) ** 2, (0.03 * dr) ** 2
+        ssim_v = ((2 * mu_c * mu_t + c1) * (2 * cov + c2)) / max((mu_c**2 + mu_t**2 + c1) * (var_c + var_t + c2), 1e-12)
+    return psnr, ssim_v
+
+
+def stage_e_neural_benchmarks(
+    cli: Path,
+    cache: Path,
+    models_dir: Path | None = None,
+    quick: bool = False,
+) -> dict[str, Any]:
+    """Held-out neural benchmark checks using locally installed models (~/.pixelogy/models or $PIXELOGY_MODELS_DIR)."""
+    mdir = _resolve_models_dir(models_dir)
+    cohorts: list[dict[str, Any]] = []
+    if not mdir.is_dir():
+        return {
+            "models_dir": str(mdir),
+            "available": False,
+            "cohorts_executed": 0,
+            "cohorts_passed": 0,
+            "cohorts_failed": 0,
+            "passed": True,
+            "cohorts": [],
+            "note": "No local models directory found; neural cohort checks skipped cleanly",
+        }
+
+    n_lim = 3 if quick else 8
+
+    def _rec(cid: str, model_id: str, status: str, metrics: dict[str, Any], note: str = "") -> None:
+        cohorts.append({
+            "cohort_id": cid,
+            "model_id": model_id,
+            "status": status,
+            "metrics": metrics,
+            "note": note,
+        })
+
+    # 1. BBBC039 held-out test wells (pixelogy-nuclei-2d-fluo)
+    m_fluo = _find_installed_model(mdir, "pixelogy-nuclei-2d-fluo")
+    b39_imgs = sorted((cache / "bbbc039" / "images").glob("*.tif*")) if (cache / "bbbc039" / "images").is_dir() else []
+    b39_test_txt = cache / "bbbc039" / "metadata" / "test.txt"
+    if b39_test_txt.is_file():
+        test_stems = {Path(ln.strip()).stem for ln in b39_test_txt.read_text(encoding="utf-8").splitlines() if ln.strip()}
+        b39_imgs = [p for p in b39_imgs if p.stem in test_stems] or b39_imgs[-20:]
+    else:
+        b39_imgs = b39_imgs[-20:]
+    if m_fluo and b39_imgs:
+        aps: list[float] = []
+        ok_n = 0
+        with tempfile.TemporaryDirectory(prefix="px_nn_b39_") as td:
+            for ip in b39_imgs[:n_lim]:
+                pref = Path(td) / ip.stem
+                r = run_cli(
+                    cli,
+                    ["quantify", str(ip), "--mode", "segment", "--engine", "neural", "--model", str(m_fluo[0]), "--models-dir", str(mdir), "--mask-out-prefix", str(pref), "--json"],
+                    timeout_s=180,
+                )
+                if r["exit"] == 0 and not r["panic"] and not r["nan_or_inf"]:
+                    ok_n += 1
+                    gt_p = cache / "bbbc039" / "masks" / f"{ip.stem}.png"
+                    lbl_p = Path(f"{pref}_labels.u32")
+                    if gt_p.is_file() and lbl_p.is_file():
+                        gt = load_bbbc039_instance_gt(gt_p)
+                        pred = np.frombuffer(lbl_p.read_bytes(), dtype=np.uint32).reshape(gt.shape)
+                        m_inst = compute_instance_metrics(gt, pred)
+                        if m_inst.get("ap_50") is not None:
+                            aps.append(float(m_inst["ap_50"]))
+        mean_ap = round(float(np.mean(aps)), 4) if aps else None
+        _rec("neural_bbbc039_test_wells", "pixelogy-nuclei-2d-fluo", "PASS" if ok_n == min(len(b39_imgs), n_lim) and (mean_ap is None or mean_ap >= 0.70) else "FAIL", {"n_images": min(len(b39_imgs), n_lim), "ok": ok_n, "mean_ap_50": mean_ap})
+    else:
+        _rec("neural_bbbc039_test_wells", "pixelogy-nuclei-2d-fluo", "SKIPPED_UNAVAILABLE", {"model_cached": bool(m_fluo), "images_found": len(b39_imgs)})
+
+    # 2. BBBC038 stage1_test fluorescence (pixelogy-nuclei-2d-fluo)
+    b38_test_imgs = _find_files(cache / "bbbc038_test", {".png", ".tif", ".tiff"}, limit=n_lim * 3, exclude_masks=True)
+    b38_test_fluo = [p for p in b38_test_imgs if _classify_bbbc038_modality(p)[0] == "fluorescence"][:n_lim]
+    if m_fluo and b38_test_fluo:
+        ok_n = sum(
+            1 for ip in b38_test_fluo
+            if run_cli(cli, ["quantify", str(ip), "--mode", "segment", "--engine", "neural", "--model", str(m_fluo[0]), "--models-dir", str(mdir), "--json"], timeout_s=180)["exit"] == 0
+        )
+        _rec("neural_bbbc038_stage1_test_fluo", "pixelogy-nuclei-2d-fluo", "PASS" if ok_n == len(b38_test_fluo) else "FAIL", {"n_images": len(b38_test_fluo), "ok": ok_n})
+    else:
+        _rec("neural_bbbc038_stage1_test_fluo", "pixelogy-nuclei-2d-fluo", "SKIPPED_UNAVAILABLE", {"model_cached": bool(m_fluo), "images_found": len(b38_test_fluo)})
+
+    # 3. BBBC038 H&E held-out fold (pixelogy-nuclei-2d-brightfield)
+    m_bf = _find_installed_model(mdir, "pixelogy-nuclei-2d-brightfield")
+    b38_he_imgs = [p for p in _find_files(cache / "bbbc038_test", {".png", ".tif", ".tiff"}, limit=n_lim * 4, exclude_masks=True) if _classify_bbbc038_modality(p)[0] != "fluorescence"][:n_lim]
+    if m_bf and b38_he_imgs:
+        ok_n = sum(
+            1 for ip in b38_he_imgs
+            if run_cli(cli, ["quantify", str(ip), "--mode", "segment", "--allow-brightfield-segment", "--engine", "neural", "--model", str(m_bf[0]), "--models-dir", str(mdir), "--json"], timeout_s=180)["exit"] == 0
+        )
+        _rec("neural_bbbc038_he_heldout", "pixelogy-nuclei-2d-brightfield", "PASS" if ok_n == len(b38_he_imgs) else "FAIL", {"n_images": len(b38_he_imgs), "ok": ok_n})
+    else:
+        _rec("neural_bbbc038_he_heldout", "pixelogy-nuclei-2d-brightfield", "SKIPPED_UNAVAILABLE", {"model_cached": bool(m_bf), "images_found": len(b38_he_imgs)})
+
+    # 4. DeepLIIF bc_validation Ki-67 (RUO)
+    dl_manifests = _discover_deepliif_manifests(cache)
+    bc_val = dl_manifests.get("bc_validation", [])[:n_lim]
+    if m_bf and bc_val:
+        ok_n = 0
+        ruo_ok = True
+        for row in bc_val:
+            ihc_p = Path(row["ihc_path"])
+            r = run_cli(cli, ["v2", "--json", "pathology", "--assay", "ihc", "--input", str(ihc_p), "--params", json.dumps({"mode": "ki67"})], timeout_s=180)
+            if r["exit"] == 0 and not r["panic"] and not r["nan_or_inf"]:
+                ok_n += 1
+                ruo_ok = ruo_ok and check_ruo_notice(r["json"])
+        _rec("neural_deepliif_bc_validation_ki67_ruo", "pixelogy-nuclei-2d-brightfield", "PASS" if (ok_n == len(bc_val) and ruo_ok) else "FAIL", {"n_images": len(bc_val), "ok": ok_n, "ruo_verified": ruo_ok})
+    else:
+        _rec("neural_deepliif_bc_validation_ki67_ruo", "pixelogy-nuclei-2d-brightfield", "SKIPPED_UNAVAILABLE", {"model_cached": bool(m_bf), "bc_validation_found": len(bc_val)})
+
+    # 5. ScratchSeg held-out fold (pixelogy-scratch-2d)
+    m_scr = _find_installed_model(mdir, "pixelogy-scratch-2d")
+    scr_imgs = _find_files(cache / "zenodo" / "zenodo_scratchseg_24416065", {".png", ".tif", ".tiff", ".jpg"}, limit=n_lim, exclude_masks=True)
+    if m_scr and scr_imgs:
+        ok_n = sum(
+            1 for ip in scr_imgs
+            if run_cli(cli, ["v2", "--json", "assays", "--assay", "scratch", str(ip), "--engine", "neural", "--model", str(m_scr[0]), "--models-dir", str(mdir)], timeout_s=180)["exit"] == 0
+        )
+        _rec("neural_scratchseg_heldout", "pixelogy-scratch-2d", "PASS" if ok_n == len(scr_imgs) else "FAIL", {"n_images": len(scr_imgs), "ok": ok_n})
+    else:
+        _rec("neural_scratchseg_heldout", "pixelogy-scratch-2d", "SKIPPED_UNAVAILABLE", {"model_cached": bool(m_scr), "images_found": len(scr_imgs)})
+
+    # 6. pixelogy-denoise-2d PSNR/SSIM gain on held-out BBBC039
+    m_den = _find_installed_model(mdir, "pixelogy-denoise-2d")
+    if m_den and b39_imgs:
+        psnr_gains: list[float] = []
+        ssim_gains: list[float] = []
+        ok_n = 0
+        rng = np.random.default_rng(2026)
+        with tempfile.TemporaryDirectory(prefix="px_nn_denoise_") as td:
+            for ip in b39_imgs[: min(n_lim, 3)]:
+                clean = tifffile.imread(str(ip)).astype(np.float32)
+                if clean.ndim > 2:
+                    clean = clean[0]
+                sig = max(float(np.std(clean)) * 0.45, 1.0)
+                noisy = np.clip(clean + rng.normal(0.0, sig, size=clean.shape), 0.0, None).astype(np.float32)
+                in_p = Path(td) / f"{ip.stem}_noisy.tif"
+                out_p = Path(td) / f"{ip.stem}_denoised.tif"
+                tifffile.imwrite(str(in_p), noisy)
+                r = run_cli(
+                    cli,
+                    ["v2", "--json", "restore", str(in_p), "--mode", "denoise-2d", "--model", str(m_den[0]), "--models-dir", str(mdir), "--out", str(out_p)],
+                    timeout_s=180,
+                )
+                if r["exit"] == 0 and out_p.is_file() and not r["panic"] and not r["nan_or_inf"]:
+                    ok_n += 1
+                    restored = tifffile.imread(str(out_p)).astype(np.float32)
+                    if restored.shape == clean.shape:
+                        p_in, s_in = _psnr_ssim_2d(clean, noisy)
+                        p_out, s_out = _psnr_ssim_2d(clean, restored)
+                        psnr_gains.append(p_out - p_in)
+                        ssim_gains.append(s_out - s_in)
+        mean_psnr_gain = round(float(np.mean(psnr_gains)), 3) if psnr_gains else None
+        mean_ssim_gain = round(float(np.mean(ssim_gains)), 4) if ssim_gains else None
+        den_ok = ok_n > 0 and (mean_psnr_gain is not None and mean_psnr_gain > 0.0)
+        _rec("neural_denoise_2d_bbbc039_psnr_ssim", "pixelogy-denoise-2d", "PASS" if den_ok else "FAIL", {"n_images": ok_n, "mean_psnr_gain_db": mean_psnr_gain, "mean_ssim_gain": mean_ssim_gain})
+    else:
+        _rec("neural_denoise_2d_bbbc039_psnr_ssim", "pixelogy-denoise-2d", "SKIPPED_UNAVAILABLE", {"model_cached": bool(m_den), "images_found": len(b39_imgs)})
+
+    # 7. BBBC024 c00/c50/c75 + BBBC034 hiPSC 3D neural segmentation
+    b24_vols = _find_files(cache / "bbbc024", {".tif", ".tiff"}, limit=2 if quick else 3, exclude_masks=True)
+    b34_vols = _find_files(cache / "bbbc034", {".tif", ".tiff"}, limit=1 if quick else 2, exclude_masks=True)
+    vols_3d = b24_vols + b34_vols
+    if m_fluo and vols_3d:
+        ok_n = sum(
+            1 for vp in vols_3d
+            if run_cli(cli, ["v2", "--json", "objects3d", str(vp), "--engine", "neural-25d", "--model", str(m_fluo[0]), "--models-dir", str(mdir)], timeout_s=240)["exit"] == 0
+        )
+        _rec("neural_bbbc024_bbbc034_3d", "pixelogy-nuclei-2d-fluo", "PASS" if ok_n == len(vols_3d) else "FAIL", {"n_volumes": len(vols_3d), "ok": ok_n})
+    else:
+        _rec("neural_bbbc024_bbbc034_3d", "pixelogy-nuclei-2d-fluo", "SKIPPED_UNAVAILABLE", {"model_cached": bool(m_fluo), "volumes_found": len(vols_3d)})
+
+    executed = [c for c in cohorts if c["status"] in ("PASS", "FAIL")]
+    passed = [c for c in executed if c["status"] == "PASS"]
+    failed = [c for c in executed if c["status"] == "FAIL"]
+    return {
+        "models_dir": str(mdir),
+        "available": len(executed) > 0,
+        "cohorts_total": len(cohorts),
+        "cohorts_executed": len(executed),
+        "cohorts_passed": len(passed),
+        "cohorts_failed": len(failed),
+        "passed": len(failed) == 0,
+        "cohorts": cohorts,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Public Entrypoint
 # ---------------------------------------------------------------------------
@@ -2728,6 +3064,7 @@ def run_pillar3(
     quick: bool = False,
     update_repo_verdicts: bool = False,
     max_file_mb: float = 250.0,
+    models_dir: Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     print("[Pillar 3] Running Real-World Public Bio-Imaging Dataset Verification ...", flush=True)
@@ -2782,6 +3119,9 @@ def run_pillar3(
         stage_d = stage_d_byo_onnx_benchmarks(cli=cli, cache=cache, quick=quick)
     else:
         stage_d = {"enabled": False, "passed": True, "note": "Pass --with-onnx to enable Stage D BYO-ONNX benchmarks"}
+
+    print("  [Stage E] Neural Model Suite Held-Out Cohort Benchmarks (auto-detect models dir) ...", flush=True)
+    stage_e = stage_e_neural_benchmarks(cli=cli, cache=cache, models_dir=models_dir, quick=quick)
 
     # Build standardized checks separating T1a Quantitative GT from T1b Smoke-Only
     b_gt = stage_b.get("ground_truth_accuracy", {}) if not stage_b.get("skipped") else {}
@@ -2918,13 +3258,28 @@ def run_pillar3(
             },
             tolerance="ORT tensor parity < 1e-3, 0 panics/NaNs when enabled",
         ),
+        make_check(
+            check_id="p3_stage_e_neural_cohorts",
+            domain="onnx_inference",
+            assay="neural_heldout_cohorts",
+            tier="T1a_QUANTITATIVE_GT",
+            passed=bool(stage_e.get("passed", False)),
+            skipped=not bool(stage_e.get("available", False)),
+            status="SKIPPED_UNAVAILABLE" if not stage_e.get("available", False) else None,
+            metrics={
+                "cohorts_executed": stage_e.get("cohorts_executed", 0),
+                "cohorts_passed": stage_e.get("cohorts_passed", 0),
+                "cohorts_failed": stage_e.get("cohorts_failed", 0),
+            },
+            tolerance="All available held-out neural cohorts pass with 0 panics/NaNs and positive PSNR gain",
+        ),
     ]
 
     exec_checks = [c for c in checks if not c.get("skipped")]
     all_passed = bool(exec_checks) and all(c["passed"] for c in exec_checks)
     verdict = {
         "pillar": "pillar3_real_datasets",
-        "version": "v0.2.4",
+        "version": "v0.3.0",
         "cli_version": cli_version(cli),
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "quick_mode": quick,
@@ -2961,13 +3316,14 @@ def run_pillar3(
         "stage_b_v1_cohort": stage_b,
         "stage_c_domain_benchmarks": stage_c,
         "stage_d_byo_onnx": stage_d,
+        "stage_e_neural_cohorts": stage_e,
     }
     write_verdict(out_path, verdict)
 
     if update_repo_verdicts and not quick and not stage_b.get("skipped"):
         v1_repo_path = REPO_ROOT / "docs" / "benchmarks" / "PUBLIC_VERIFICATION_VERDICT.json"
         write_verdict(v1_repo_path, {
-            "version": "v0.2.4",
+            "version": "v0.3.0",
             "cli_version": cli_version(cli),
             "elapsed_s": stage_b["elapsed_s"],
             "throughput_files_per_sec": stage_b["throughput_files_per_sec"],
@@ -2979,7 +3335,7 @@ def run_pillar3(
         })
         v2_repo_path = REPO_ROOT / "docs" / "benchmarks" / "V2_PUBLIC_VERIFICATION_VERDICT.json"
         write_verdict(v2_repo_path, {
-            "version": "v0.2.4",
+            "version": "v0.3.0",
             "cli_version": cli_version(cli),
             "stage_a_summary": {k: v for k, v in stage_a.items() if k != "datasets"},
             "stage_c_domain_benchmarks": stage_c,
@@ -2997,6 +3353,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=8, help="Parallel CLI worker count")
     ap.add_argument("--max-file-mb", type=float, default=250.0, help="Per-file download cap in MB")
     ap.add_argument("--with-onnx", action="store_true", help="Enable Stage D BYO-ONNX benchmarks")
+    ap.add_argument("--models-dir", type=Path, default=None, help="Local ONNX models directory (defaults to $PIXELOGY_MODELS_DIR or ~/.pixelogy/models)")
     ap.add_argument("--skip-download", action="store_true", help="Reuse cached datasets without remote downloads")
     ap.add_argument("--quick", action="store_true", help="Run fast stratified subset")
     ap.add_argument("--update-repo-verdicts", action="store_true", help="Refresh docs/benchmarks/*VERDICT.json")
@@ -3013,6 +3370,7 @@ def main(argv: list[str] | None = None) -> int:
         quick=args.quick,
         update_repo_verdicts=args.update_repo_verdicts,
         max_file_mb=args.max_file_mb,
+        models_dir=args.models_dir,
     )
     return 0 if verdict["status"] == "PASS" else 1
 

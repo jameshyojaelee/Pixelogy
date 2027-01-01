@@ -12,6 +12,7 @@
 use pixelogy_cli::exit_codes::{EXIT_INTEGRITY_BLOCKER, EXIT_OK};
 use pixelogy_cli::models_cli::{
     is_disallowed_ip, validate_https_download_url, PIXELOGY_MODELS_HF_BASE,
+    PIXELOGY_MODELS_HF_COMMIT_SHA,
 };
 use pixelogy_codecs::encode_tiff_u8;
 use pixelogy_engine::provenance::hash_bytes_sha256;
@@ -164,7 +165,55 @@ fn test_models_list_verify_remove_airgapped_and_ssrf_guards() {
     assert_eq!(list_out.status.code(), Some(EXIT_OK));
     let items: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
     let arr = items.as_array().unwrap();
-    assert!(arr.len() >= 8);
+    assert!(arr.len() >= 16);
+    let hosted: Vec<&serde_json::Value> = arr
+        .iter()
+        .filter(|x| x["requires_user_weights"] == false)
+        .collect();
+    assert_eq!(
+        hosted.len(),
+        16,
+        "Expected 16 hosted commit-pinned HF packs"
+    );
+    let pinned_prefix =
+        format!("{PIXELOGY_MODELS_HF_BASE}/resolve/{PIXELOGY_MODELS_HF_COMMIT_SHA}/v1/");
+    for item in &hosted {
+        let url = item["download_url"].as_str().unwrap();
+        assert!(
+            url.starts_with(&pinned_prefix),
+            "{} download_url not commit-pinned: {url}",
+            item["id"]
+        );
+        assert!(
+            !url.contains("/resolve/main/"),
+            "{} contains unpinned /resolve/main/: {url}",
+            item["id"]
+        );
+        let sha = item["expected_sha256"].as_str().unwrap();
+        assert_eq!(
+            sha.len(),
+            64,
+            "{} expected_sha256 must be 64 hex chars",
+            item["id"]
+        );
+        assert!(sha
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    }
+    let sam2 = arr
+        .iter()
+        .find(|x| x["id"] == "meta-sam2-hvit-tiny-onnx")
+        .expect("meta-sam2-hvit-tiny-onnx in catalog");
+    assert!(sam2["download_url"]
+        .as_str()
+        .unwrap()
+        .ends_with("/sam2.1_hiera_tiny_encoder.onnx"));
+    assert!(sam2["decoder_url"]
+        .as_str()
+        .unwrap()
+        .ends_with("/sam2.1_hiera_tiny_decoder.onnx"));
+    assert_eq!(sam2["decoder_sha256"].as_str().unwrap().len(), 64);
+
     let fluo = arr
         .iter()
         .find(|x| x["id"] == "pixelogy-nuclei-2d-fluo")
@@ -173,7 +222,7 @@ fn test_models_list_verify_remove_airgapped_and_ssrf_guards() {
     assert!(fluo["download_url"]
         .as_str()
         .unwrap()
-        .starts_with(PIXELOGY_MODELS_HF_BASE));
+        .starts_with(&pinned_prefix));
     assert_eq!(fluo["installed"], false);
 
     // 2. Install local model -> `models verify` passes -> tamper -> `models verify` exits 4 -> `models remove` cleans up
@@ -597,11 +646,16 @@ fn test_neural_engines_across_segment_histology_ihc_objects3d_fish_assays_blot_r
     );
     install_synthetic_model(
         &models_dir,
-        "pixelogy-nuclei-3d-fluo",
+        "pixelogy-nuclei-3d",
         &[1, 1, 1, 16, 16],
         "nuclei_3d_boundary_offset",
     );
-    install_synthetic_model(&models_dir, "spotiflow-2d", &[1, 1, 16, 16], "spotiflow_2d");
+    install_synthetic_model(
+        &models_dir,
+        "spotiflow-2d-synth-complex-onnx",
+        &[1, 1, 16, 16],
+        "spotiflow_2d",
+    );
     install_synthetic_model(
         &models_dir,
         "pixelogy-scratch-2d",

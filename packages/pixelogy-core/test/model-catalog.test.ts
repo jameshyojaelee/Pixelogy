@@ -3,10 +3,12 @@ import {
   ALLOWED_MODEL_SPDX_IDS,
   MODEL_CATALOG,
   MODEL_ZOO_CATEGORIES,
+  PIXELOGY_HF_COMMIT_SHA,
   SYNTHETIC_PLACEHOLDER_MODEL_SHA256S,
   findCatalogModel,
   getModelCatalogEntry,
   isSafeModelId,
+  isSyntheticPlaceholderSha256,
   listClearedModels,
   recommendModelsForDataset,
   sha256Hex,
@@ -38,6 +40,9 @@ describe('V3 Opt-In ONNX Model Zoo Catalog & Hardened License Firewall', () => {
     expect(tierA.length).toBe(16);
     expect(tierB.length).toBe(6);
 
+    const pinnedBase = `https://huggingface.co/jameshyojaelee/pixelogy-models/resolve/${PIXELOGY_HF_COMMIT_SHA}/v1`;
+    expect(PIXELOGY_HF_COMMIT_SHA).toBe('9a3455f9e03124e1d53ecef528d6839fa35ae121');
+
     const firstPartyIds = [
       'pixelogy-nuclei-2d-fluo',
       'pixelogy-nuclei-2d-brightfield',
@@ -53,14 +58,17 @@ describe('V3 Opt-In ONNX Model Zoo Catalog & Hardened License Firewall', () => {
       expect(m, `Missing first-party MIT model ${id}`).toBeDefined();
       expect(m?.spdxId).toBe('MIT');
       expect(m?.provenanceTier).toBe('pixelogy_mit_first_party');
-      expect(m?.downloadUrl).toBe(
-        `https://huggingface.co/jameshyojaelee/pixelogy-models/resolve/main/v1/${id}/model.onnx`,
-      );
-      expect(m?.manifestUrl).toBe(
-        `https://huggingface.co/jameshyojaelee/pixelogy-models/resolve/main/v1/${id}/manifest.json`,
-      );
-      expect(m?.previewBeforeUrl).toContain(`/v1/${id}/preview_before.png`);
-      expect(m?.previewAfterUrl).toContain(`/v1/${id}/preview_after.png`);
+      expect(m?.requiresUserWeights).toBe(false);
+      expect(m?.expectedSha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(isSyntheticPlaceholderSha256(m!.expectedSha256!)).toBe(false);
+      expect(m?.downloadUrl).toBe(`${pinnedBase}/${id}/model.onnx`);
+      expect(m?.manifestUrl).toBe(`${pinnedBase}/${id}/manifest.json`);
+      expect(m?.previewBeforeUrl).toBe(`${pinnedBase}/${id}/preview_before.png`);
+      expect(m?.previewAfterUrl).toBe(`${pinnedBase}/${id}/preview_after.png`);
+      expect(m?.downloadUrl).not.toContain('/resolve/main/');
+      expect(m?.manifestUrl).not.toContain('/resolve/main/');
+      expect(m?.fp16DownloadUrl).toBe(`${pinnedBase}/${id}/model_fp16.onnx`);
+      expect(m?.fp16Sha256).toMatch(/^[0-9a-f]{64}$/);
       expect((m?.estimatedRamMb ?? 0) > 0).toBe(true);
       expect((m?.recommendedModalities?.length ?? 0) > 0).toBe(true);
     }
@@ -79,10 +87,23 @@ describe('V3 Opt-In ONNX Model Zoo Catalog & Hardened License Firewall', () => {
       const m = findCatalogModel(id);
       expect(m, `Missing Track B model ${id}`).toBeDefined();
       expect(m?.provenanceTier).toBe('permissive_verified_upstream');
-      expect(m?.downloadUrl).toBe(
-        `https://huggingface.co/jameshyojaelee/pixelogy-models/resolve/main/v1/${id}/model.onnx`,
-      );
+      expect(m?.requiresUserWeights).toBe(false);
+      expect(m?.expectedSha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(isSyntheticPlaceholderSha256(m!.expectedSha256!)).toBe(false);
+      expect(m?.manifestUrl).toBe(`${pinnedBase}/${id}/manifest.json`);
+      expect(m?.downloadUrl).not.toContain('/resolve/main/');
+      if (id === 'meta-sam2-hvit-tiny-onnx') {
+        expect(m?.downloadUrl).toBe(`${pinnedBase}/${id}/sam2.1_hiera_tiny_encoder.onnx`);
+        expect(m?.decoderUrl).toBe(`${pinnedBase}/${id}/sam2.1_hiera_tiny_decoder.onnx`);
+        expect(m?.decoderSha256).toMatch(/^[0-9a-f]{64}$/);
+        expect(isSyntheticPlaceholderSha256(m!.decoderSha256!)).toBe(false);
+      } else {
+        expect(m?.downloadUrl).toBe(`${pinnedBase}/${id}/model.onnx`);
+      }
     }
+
+    const hostedIds = new Set([...firstPartyIds, ...trackBIds]);
+    expect(hostedIds.size).toBe(16);
 
     const byoTemplateIds = [
       'instanseg-2d-multiplex-if-cells-onnx',
@@ -93,8 +114,12 @@ describe('V3 Opt-In ONNX Model Zoo Catalog & Hardened License Firewall', () => {
       'trackastra-byo-clean-onnx',
     ];
     for (const id of byoTemplateIds) {
-      expect(findCatalogModel(id), `Missing BYO template ${id}`).toBeDefined();
+      const m = findCatalogModel(id);
+      expect(m, `Missing BYO template ${id}`).toBeDefined();
       expect(getModelCatalogEntry(id)?.id).toBe(id);
+      expect(m?.requiresUserWeights).toBe(true);
+      expect(m?.expectedSha256).toBeNull();
+      expect(m?.downloadUrl).toBeUndefined();
     }
 
     // Legacy alias compatibility without polluting MODEL_CATALOG
@@ -106,13 +131,24 @@ describe('V3 Opt-In ONNX Model Zoo Catalog & Hardened License Firewall', () => {
       const check = validateModelLicense(entry, { allowTemplateDigest: true });
       expect(check.valid, `${entry.id} failed validation: ${check.reasons.join('; ')}`).toBe(true);
       expect(validateModelLicense(entry).valid).toBe(true);
-      // Enforcing concrete SHA-256 rejects unpinned templates
-      expect(validateModelLicense(entry, { allowTemplateDigest: false }).valid).toBe(false);
+
+      const isHosted = hostedIds.has(entry.id);
+      if (isHosted) {
+        // Hosted packs have concrete pinned SHA-256 digests and pass strict validation
+        expect(validateModelLicense(entry, { allowTemplateDigest: false }).valid).toBe(true);
+        expect(entry.expectedSha256).toMatch(/^[0-9a-f]{64}$/);
+        expect(entry.requiresUserWeights).toBe(false);
+        expect(entry.downloadUrl).toContain(`/resolve/${PIXELOGY_HF_COMMIT_SHA}/v1/`);
+        expect(entry.downloadUrl).not.toContain('/resolve/main/');
+      } else {
+        // Enforcing concrete SHA-256 rejects unpinned BYO templates
+        expect(validateModelLicense(entry, { allowTemplateDigest: false }).valid).toBe(false);
+        expect(entry.expectedSha256).toBeNull();
+        expect(entry.requiresUserWeights).toBe(true);
+      }
 
       expect(ALLOWED_MODEL_SPDX_IDS.has(entry.spdxId)).toBe(true);
       expect(entry.commercialSafe).toBe(true);
-      expect(entry.expectedSha256).toBeNull();
-      expect(entry.requiresUserWeights).toBe(true);
       expect(entry.tier).toMatch(/^tier_(a_tract|b_gpu_ort)$/);
       expect(entry.runtime).toMatch(/^(tract_onnx_cpu|webgpu_ort|ort_dynamic_gpu)$/);
       expect(entry.decoderTask).toBeTruthy();
@@ -136,7 +172,7 @@ describe('V3 Opt-In ONNX Model Zoo Catalog & Hardened License Firewall', () => {
     }
 
     const denoise2d = findCatalogModel('pixelogy-denoise-2d');
-    expect(denoise2d?.sizeMb).toBe(2.76);
+    expect(denoise2d?.sizeMb).toBe(5.44);
     expect(denoise2d?.decoderTask).toBe('image_to_image_2d');
 
     expect(listClearedModels().length).toBe(22);

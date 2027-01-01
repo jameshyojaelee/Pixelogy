@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import gzip
+import hashlib
 import io
 import json
 import math
@@ -999,6 +1001,10 @@ def _build_fuzz_corpus(fuzz_dir: Path, quick: bool = False) -> list[tuple[str, s
         ("lif", ".lif", b"\x70\x00\x00\x00\x04\x00\x00\x00\x2a\x00", b"\x70\x00\x00\x00\xff\xff\xff\x7f\x2a" + b"\x00" * 40),
         ("lsm", ".lsm", b"II*\x00\x08\x00Carl Zeiss", make_tiff_oom(False) + b"CZ-LSM"),
         ("oir", ".oir", b"OLYMPUSRAWFORMAT\x00\x00", b"OLYMPUSRAWFORMAT" + b"\xff" * 64),
+        ("oir_trunc_offset", ".oir", b"OLYMPUSRAWFORMAT" + struct.pack("<IIII", 1, 2, 0x7FFFFFFF, 0x7FFFFFFF), b"OLYMPUSRAWFORMAT" + b"\x00" * 16 + b"REF_LSM0" + struct.pack("<QQ", 0xFFFFFFFF, 0xFFFFFFFF)),
+        ("hdf5_ims", ".ims", b"\x89HDF\r\n\x1a\n\x00\x00\x00\x00", b"\x89HDF\r\n\x1a\n" + struct.pack("<BBBBBBBBQQQ", 0, 0, 0, 0, 8, 8, 0, 0, 0, 0, 0) + b"\xff" * 64),
+        ("hdf5_h5ad", ".h5ad", b"\x89HDF\r\n\x1a\n\x02\x08\x08", b"\x89HDF\r\n\x1a\n\x02\x08\x08\x00" + struct.pack("<QQQQ", 0, 0xFFFFFFFFFFFFFFFF, 0, 0)),
+        ("nrrd_header", ".nrrd", b"NRRD0004\ntype: uint16\ndimension: 3\n", b"NRRD0004\ntype: uint16\ndimension: 3\nsizes: 2000000 2000000 2000\nendian: little\nencoding: raw\n\n\x00\x00"),
         ("vsi", ".vsi", b"SIS\x00\x01\x00", b"SIS\x00" + b"\xff" * 64),
         ("dicom", ".dcm", b"\x00" * 128 + b"DICM\x02\x00", b"\x00" * 128 + b"DICM" + b"\x02\x00\x00\x00UL\x04\x00\xff\xff\xff\x7f"),
         ("nifti", ".nii", b"\x5c\x01\x00\x00" + b"\x00" * 20, bytes(nifti_oom)),
@@ -1068,8 +1074,41 @@ def _build_fuzz_corpus(fuzz_dir: Path, quick: bool = False) -> list[tuple[str, s
     )
     cases.append(("ome_zarr", "oom_or_corrupt", z_bomb))
 
+    # NRRD detached datafile traversal, symlink escape, and gzip decompression bomb
+    nrrd_trav = fuzz_dir / "nrrd_traversal.nhdr"
+    nrrd_trav.write_text(
+        "NRRD0004\ntype: uint8\ndimension: 2\nsizes: 8 8\nencoding: raw\ndata file: ../../../etc/passwd\n",
+        encoding="utf-8",
+    )
+    cases.append(("nrrd_security", "path_traversal", nrrd_trav))
+
+    secret_target = fuzz_dir / "outside_target.bin"
+    secret_target.write_bytes(b"\x11" * 128)
+    symlink_raw = fuzz_dir / "linked_data.raw"
+    try:
+        if symlink_raw.exists() or symlink_raw.is_symlink():
+            symlink_raw.unlink()
+        symlink_raw.symlink_to(secret_target)
+        nrrd_sym = fuzz_dir / "nrrd_symlink.nhdr"
+        nrrd_sym.write_text(
+            "NRRD0004\ntype: uint8\ndimension: 2\nsizes: 8 8\nencoding: raw\ndata file: linked_data.raw\n",
+            encoding="utf-8",
+        )
+        cases.append(("nrrd_security", "symlink_datafile", nrrd_sym))
+    except OSError:
+        pass
+
+    # NRRD gzip bomb: tiny compressed payload claiming huge uncompressed 3D dimensions
+    bomb_payload = gzip.compress(b"\x00" * (4 * 1024 * 1024), compresslevel=9)
+    nrrd_gz_bomb = fuzz_dir / "nrrd_gzip_bomb.nrrd"
+    nrrd_gz_bomb.write_bytes(
+        b"NRRD0004\ntype: uint16\ndimension: 3\nsizes: 65536 65536 16\nendian: little\nencoding: gzip\n\n"
+        + bomb_payload
+    )
+    cases.append(("nrrd_security", "gzip_bomb", nrrd_gz_bomb))
+
     # Zero-byte inputs
-    for ext in (".tif", ".png", ".dcm", ".czi"):
+    for ext in (".tif", ".png", ".dcm", ".czi", ".ims", ".nrrd", ".h5ad"):
         zb = fuzz_dir / f"zero_byte{ext}"
         zb.write_bytes(b"")
         cases.append(("zero_byte", f"empty{ext}", zb))
@@ -2180,6 +2219,225 @@ def _run_composite_multipanel_benchmark(
     return out_layouts
 
 
+def _run_v03_security_and_fuzz_suite(cli: Path, work_dir: Path) -> list[dict[str, Any]]:
+    """v0.3.0 security checks: BioImage.IO SPDX firewall, 5D ONNX OOM, airgapped/SSRF/tamper refusal."""
+    checks: list[dict[str, Any]] = []
+    sec_dir = work_dir / "v03_security"
+    sec_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. BioImage.IO rdf.yaml license firewall (CC-BY-NC blocked default, opt-in flagged; GPL always blocked; MIT allowed)
+    rdf_results: dict[str, Any] = {}
+    for lic in ("CC-BY-NC-4.0", "GPL-3.0-only", "MIT"):
+        rdf_p = sec_dir / f"rdf_{lic}.yaml"
+        rdf_p.write_text(
+            f"format_version: 0.5.3\n"
+            f"name: vv-test-{lic}\n"
+            f"license: {lic}\n"
+            f"inputs:\n"
+            f"  - name: input\n"
+            f"    axes: bcyx\n"
+            f"    data_type: float32\n"
+            f"outputs:\n"
+            f"  - name: output\n"
+            f"    axes: bcyx\n"
+            f"    data_type: float32\n"
+            f"weights:\n"
+            f"  onnx:\n"
+            f"    source: model.onnx\n"
+            f"    sha256: {'a' * 64}\n",
+            encoding="utf-8",
+        )
+        r_def = run_cli(cli, ["models", "import-bioimageio", str(rdf_p), "--json"], timeout_s=20)
+        r_opt = run_cli(cli, ["models", "import-bioimageio", str(rdf_p), "--allow-research-only", "--json"], timeout_s=20)
+        rdf_results[lic] = {
+            "default_exit": r_def["exit"],
+            "opt_in_exit": r_opt["exit"],
+            "panic": r_def["panic"] or r_opt["panic"],
+            "opt_in_summary": (r_opt["json"] or {}).get("summary", {}) if isinstance(r_opt["json"], dict) else None,
+        }
+
+    cc_nc_opt_summary = rdf_results["CC-BY-NC-4.0"].get("opt_in_summary") or {}
+    cc_nc_flagged = bool(
+        cc_nc_opt_summary.get("non_commercial_opt_in")
+        or cc_nc_opt_summary.get("research_use_only")
+        or cc_nc_opt_summary.get("commercial_safe") is False
+        or "CC-BY-NC" in str(cc_nc_opt_summary.get("license", ""))
+    )
+    spdx_ok = (
+        rdf_results["CC-BY-NC-4.0"]["default_exit"] != 0
+        and rdf_results["CC-BY-NC-4.0"]["opt_in_exit"] == 0
+        and cc_nc_flagged
+        and rdf_results["GPL-3.0-only"]["default_exit"] != 0
+        and rdf_results["GPL-3.0-only"]["opt_in_exit"] != 0
+        and rdf_results["MIT"]["default_exit"] == 0
+        and not any(v["panic"] for v in rdf_results.values())
+    )
+    checks.append(
+        _record(
+            "v03_bioimageio_spdx_license_firewall",
+            "v03_security",
+            spdx_ok,
+            {
+                "cc_by_nc_default_exit": rdf_results["CC-BY-NC-4.0"]["default_exit"],
+                "cc_by_nc_opt_in_exit": rdf_results["CC-BY-NC-4.0"]["opt_in_exit"],
+                "cc_by_nc_opt_in_flagged": cc_nc_flagged,
+                "gpl_default_exit": rdf_results["GPL-3.0-only"]["default_exit"],
+                "gpl_opt_in_exit": rdf_results["GPL-3.0-only"]["opt_in_exit"],
+                "mit_default_exit": rdf_results["MIT"]["default_exit"],
+            },
+            tolerance="CC-BY-NC blocked default & flagged on opt-in; GPL always blocked; MIT allowed; 0 panics",
+        )
+    )
+
+    # 2. Malformed 5D ONNX shape/OOM & corrupt ONNX payload guard
+    bad_onnx = sec_dir / "malformed_5d.onnx"
+    bad_onnx_bytes = b"\x08\x07\x12\x08bad_onnx\xff\xff\xff\xff"
+    bad_onnx.write_bytes(bad_onnx_bytes)
+    bad_man = sec_dir / "malformed_5d.manifest.json"
+    bad_man.write_text(
+        json.dumps(
+            {
+                "id": "malformed-5d-test",
+                "name": "Malformed 5D ONNX Test",
+                "version": "0.3.0",
+                "license": "MIT License",
+                "spdx_id": "MIT",
+                "commercial_safe": True,
+                "expected_sha256": hashlib.sha256(bad_onnx_bytes).hexdigest(),
+                "size_mb": 0.001,
+                "tasks": ["nuclei_3d_boundary_offset"],
+                "training_datasets": ["Synthetic_CC0"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    oom_tensor = sec_dir / "oom_5d_tensor.json"
+    oom_tensor.write_text(json.dumps({"shape": [1, 1, 10000, 10000, 10000], "data": [0.0]}), encoding="utf-8")
+    r_5d_oom = run_cli(
+        cli,
+        [
+            "v2", "--json", "onnx-run",
+            "--model", str(bad_onnx),
+            "--manifest", str(bad_man),
+            "--tensor", str(oom_tensor),
+            "--mode", "nuclei-3d-boundary-offset",
+            "--backend", "tract",
+        ],
+        timeout_s=20,
+    )
+    # Also test malformed .h5ad on spatial-omics inspect directly
+    bad_h5ad = sec_dir / "cyclic_corrupt.h5ad"
+    bad_h5ad.write_bytes(b"\x89HDF\r\n\x1a\n\x02\x08\x08\x00" + struct.pack("<QQQQ", 0, 0xFFFFFFFFFFFFFFFF, 0, 0))
+    r_bad_h5 = run_cli(cli, ["v2", "--json", "spatial-omics", "inspect", str(bad_h5ad)], timeout_s=15)
+    oom_5d_ok = (
+        r_5d_oom["exit"] != 0
+        and not r_5d_oom["panic"]
+        and r_bad_h5["exit"] != 0
+        and not r_bad_h5["panic"]
+    )
+    checks.append(
+        _record(
+            "v03_malformed_5d_onnx_and_h5ad_guard",
+            "v03_security",
+            oom_5d_ok,
+            {
+                "onnx_5d_oom_exit": r_5d_oom["exit"],
+                "onnx_5d_oom_panic": r_5d_oom["panic"],
+                "corrupt_h5ad_inspect_exit": r_bad_h5["exit"],
+                "corrupt_h5ad_inspect_panic": r_bad_h5["panic"],
+            },
+            tolerance="clean nonzero exit & 0 panics on malformed 5D ONNX/OOM and corrupt .h5ad",
+        )
+    )
+
+    # 3. models pull --airgapped hard refusal, SSRF loopback/private-IP URL refusal, and SHA-256 tamper refusal
+    mdir = sec_dir / "models_store"
+    mdir.mkdir(exist_ok=True)
+    r_air = run_cli(
+        cli,
+        ["--airgapped", "models", "pull", "pixelogy-nuclei-2d-fluo", "--models-dir", str(mdir), "--json"],
+        timeout_s=20,
+    )
+    ssrf_urls = [
+        "http://127.0.0.1:9999/model.onnx",
+        "https://127.0.0.1/model.onnx",
+        "https://10.0.0.1/model.onnx",
+        "https://169.254.169.254/latest/meta-data/",
+    ]
+    ssrf_exits: dict[str, int] = {}
+    ssrf_panics = 0
+    for u in ssrf_urls:
+        rs = run_cli(
+            cli,
+            [
+                "models", "pull", "pixelogy-nuclei-2d-fluo",
+                "--url", u,
+                "--sha256", "a" * 64,
+                "--models-dir", str(mdir),
+                "--json",
+            ],
+            timeout_s=20,
+        )
+        ssrf_exits[u] = rs["exit"]
+        if rs["panic"]:
+            ssrf_panics += 1
+
+    # Stage a clean local model, verify it passes `models verify`, then tamper 1 byte and assert nonzero exit
+    clean_bytes = b"pixelogy-vv-tamper-check-payload-v030"
+    clean_sha = hashlib.sha256(clean_bytes).hexdigest()
+    tamper_id = "vv-tamper-probe"
+    tamper_onnx = mdir / f"{tamper_id}.onnx"
+    tamper_man = mdir / f"{tamper_id}.manifest.json"
+    tamper_onnx.write_bytes(clean_bytes)
+    tamper_man.write_text(
+        json.dumps(
+            {
+                "id": tamper_id,
+                "name": "VV Tamper Probe",
+                "version": "0.3.0",
+                "license": "MIT License",
+                "spdx_id": "MIT",
+                "commercial_safe": True,
+                "expected_sha256": clean_sha,
+                "size_mb": 0.001,
+                "tasks": ["boundary_watershed_2d"],
+                "training_datasets": ["Synthetic_CC0"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_v_clean = run_cli(cli, ["models", "verify", tamper_id, "--models-dir", str(mdir), "--json"], timeout_s=20)
+    tamper_onnx.write_bytes(b"TAMPERED-vv-tamper-check-payload-v030")
+    r_v_bad = run_cli(cli, ["models", "verify", tamper_id, "--models-dir", str(mdir), "--json"], timeout_s=20)
+
+    sec_ok = (
+        r_air["exit"] != 0
+        and not r_air["panic"]
+        and all(ec != 0 for ec in ssrf_exits.values())
+        and ssrf_panics == 0
+        and r_v_clean["exit"] == 0
+        and not r_v_clean["panic"]
+        and r_v_bad["exit"] != 0
+        and not r_v_bad["panic"]
+    )
+    checks.append(
+        _record(
+            "v03_models_airgapped_ssrf_and_tamper_refusal",
+            "v03_security",
+            sec_ok,
+            {
+                "airgapped_exit": r_air["exit"],
+                "ssrf_refusal_exits": ssrf_exits,
+                "ssrf_panics": ssrf_panics,
+                "verify_clean_exit": r_v_clean["exit"],
+                "verify_tampered_exit": r_v_bad["exit"],
+            },
+            tolerance="--airgapped nonzero, all SSRF URLs refused nonzero, clean verify=0, tampered verify!=0, 0 panics",
+        )
+    )
+    return checks
+
+
 # ---------------------------------------------------------------------------
 # Pillar 4 Runner
 # ---------------------------------------------------------------------------
@@ -2201,6 +2459,9 @@ def run_pillar4(cli: Path, cache: Path, out_path: Path, quick: bool = False) -> 
 
         # 3. Malformed / Truncated Binary Codec Fuzzer
         checks.append(_run_codec_fuzzer(cli, work_dir, quick=quick))
+
+        # 3b. v0.3.0 Security, SPDX Firewall, 5D ONNX OOM, Airgapped/SSRF/Tamper
+        checks.extend(_run_v03_security_and_fuzz_suite(cli, work_dir))
 
         # 4. 11-Rule Reviewer #2 Audit Matrix
         checks.extend(_run_reviewer2_audit_matrix(cli, work_dir))

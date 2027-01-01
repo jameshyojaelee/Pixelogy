@@ -2,7 +2,7 @@
 """
 Pillar 2: Independent Cross-Tool Differential Reference Oracle Suite.
 
-Compares Pixelogy (`pixelogy-hpc` 0.2.4 and `pixelogy-wasm` / Rust outputs)
+Compares Pixelogy (`pixelogy-hpc` 0.3.0 and `pixelogy-wasm` / Rust outputs)
 head-to-head against independent Python and C reference libraries installed in
 the V&V environment (zero circularity):
 
@@ -30,6 +30,7 @@ the V&V environment (zero circularity):
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import math
 import os
@@ -2296,6 +2297,68 @@ def _run_oracle_deconv(cli: Path, work_dir: Path) -> list[dict[str, Any]]:
             data_origin="synthetic_analytical_oracle",
         )
     )
+
+    # 3. Mixed-radix r2c 3D FFT RL deconvolution (18x45x45, prime factors 2, 3, 5)
+    dm, hm, wm = 18, 45, 45
+    gt_mr = np.zeros((dm, hm, wm), dtype=np.float64)
+    gt_mr[9, 22, 22] = 900.0
+    gt_mr[8, 18, 26] = 650.0
+    blurred_mr = ndimage.convolve(gt_mr, psf3d, mode="constant", cval=0.0)
+    in_mr = work_dir / "oracle_deconv_3d_mixed_radix_in.tif"
+    out_mr = work_dir / "oracle_deconv_3d_mixed_radix_out.tif"
+    tifffile.imwrite(str(in_mr), blurred_mr.astype(np.float32))
+    res_mr = run_cli(
+        cli,
+        [
+            "v2",
+            "--json",
+            "deconv",
+            str(in_mr),
+            "--psf-sigma",
+            str(sig_xy),
+            "--psf-sigma-z",
+            str(sig_z),
+            "--iterations",
+            "10",
+            "--tv-lambda",
+            "0.0",
+            "--out",
+            str(out_mr),
+        ],
+        timeout_s=90,
+    )
+    rmr = (res_mr["json"] or {}).get("result", {}) if isinstance(res_mr["json"], dict) else {}
+    sk_mr = skimage_rl(blurred_mr, psf3d, num_iter=10, clip=False)
+    pix_mr = tifffile.imread(str(out_mr)).astype(np.float64) if out_mr.exists() else None
+    sl_mr = (slice(3, dm - 3), slice(6, hm - 6), slice(6, wm - 6))
+    corr_mr = (
+        (pearson_r(pix_mr[sl_mr].ravel().tolist(), sk_mr[sl_mr].ravel().tolist()) or 0.0)
+        if pix_mr is not None
+        else 0.0
+    )
+    flux_mr = float(rmr.get("flux_relative_error", 1.0))
+    ok_mr = (
+        res_mr["exit"] == 0
+        and not res_mr["nan_or_inf"]
+        and pix_mr is not None
+        and corr_mr >= 0.99999
+        and flux_mr < 1e-6
+    )
+    checks.append(
+        _record(
+            "algo_deconv_3d_mixed_radix_r2c_skimage_rl",
+            "algorithm_oracle",
+            "skimage.restoration.richardson_lucy",
+            ok_mr,
+            {
+                "shape_zyx": [dm, hm, wm],
+                "interior_pearson_r_vs_skimage": round(corr_mr, 8),
+                "flux_relative_error": flux_mr,
+                "pixelogy_sharpening_ratio": round(float(rmr.get("sharpening_ratio", 0.0)), 4),
+            },
+            data_origin="synthetic_analytical_oracle",
+        )
+    )
     return checks
 
 
@@ -3006,10 +3069,484 @@ def _run_oracle_fft_dspacing(cli: Path, work_dir: Path) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# v0.3.0 Oracles: Imaris .ims, AnnData .h5ad, NRRD, Olympus .oir, ONNX tract
+# ---------------------------------------------------------------------------
+
+def _parse_nrrd_spec_fallback(path: Path) -> tuple[np.ndarray, dict[str, str]]:
+    """Minimal standalone NRRD0004 parser fallback when optional `pynrrd` is unavailable."""
+    raw = path.read_bytes()
+    sep_idx = raw.find(b"\n\n")
+    if sep_idx < 0:
+        raise ValueError("NRRD missing header/data separator")
+    hdr_txt = raw[:sep_idx].decode("ascii")
+    payload = raw[sep_idx + 2 :]
+    fields: dict[str, str] = {}
+    for line in hdr_txt.splitlines()[1:]:
+        if ":" in line and not line.startswith("#"):
+            k, v = line.split(":", 1)
+            fields[k.strip().lower()] = v.strip()
+    enc = fields.get("encoding", "raw").lower()
+    if enc in ("gzip", "gz"):
+        payload = gzip.decompress(payload)
+    sizes = [int(x) for x in fields["sizes"].split()]
+    dtype_map = {
+        "uint8": "u1", "uint16": "u2", "int16": "i2", "float": "f4", "float32": "f4",
+    }
+    bo = "<" if fields.get("endian", "little").lower() == "little" else ">"
+    dt = np.dtype(bo + dtype_map[fields["type"].lower()])
+    # NRRD stores fastest axis first (X, Y, Z) -> C-order (Z, Y, X)
+    arr = np.frombuffer(payload, dtype=dt).reshape(tuple(reversed(sizes)))
+    return arr, fields
+
+
+def _run_codec_v03_oracles(cli: Path, cache: Path, work_dir: Path) -> list[dict[str, Any]]:
+    """Independent reference oracles for .ims, .h5ad, .nrrd, and real Olympus .oir."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    checks: list[dict[str, Any]] = []
+
+    # 1. h5py parity on synthetic Imaris .ims & AnnData .h5ad
+    try:
+        import h5py  # type: ignore[import-untyped]
+    except Exception:
+        h5py = None
+
+    if h5py is None:
+        checks.append(
+            _record(
+                "oracle_codec_h5py_imaris_ims",
+                "codec_oracle",
+                "h5py",
+                False,
+                {"reason": "h5py not installed"},
+                skipped=True,
+                skip_status="SKIPPED_UNAVAILABLE",
+                note="Skipped: h5py unavailable in current Python environment",
+            )
+        )
+        checks.append(
+            _record(
+                "oracle_codec_h5py_anndata_h5ad",
+                "codec_oracle",
+                "h5py",
+                False,
+                {"reason": "h5py not installed"},
+                skipped=True,
+                skip_status="SKIPPED_UNAVAILABLE",
+                note="Skipped: h5py unavailable in current Python environment",
+            )
+        )
+    else:
+        # Synthetic .ims
+        ims_vol = np.arange(4 * 32 * 32, dtype=np.uint16).reshape(4, 32, 32)
+        ims_path = work_dir / "oracle_synth.ims"
+        with h5py.File(ims_path, "w") as hf:
+            hf.create_dataset("DataSet/ResolutionLevel 0/TimePoint 0/Channel 0/Data", data=ims_vol)
+            info = hf.create_group("DataSetInfo/Image")
+            for k, v in (
+                ("X", b"32"), ("Y", b"32"), ("Z", b"4"),
+                ("ExtMin0", b"0.0"), ("ExtMax0", b"16.0"),
+                ("ExtMin1", b"0.0"), ("ExtMax1", b"16.0"),
+                ("ExtMin2", b"0.0"), ("ExtMax2", b"8.0"),
+                ("Unit", b"um"),
+            ):
+                info.attrs[k] = np.array(list(v), dtype="S1")
+        with h5py.File(ims_path, "r") as hf:
+            ref_ims = np.asarray(hf["DataSet/ResolutionLevel 0/TimePoint 0/Channel 0/Data"], dtype=np.float64)
+        out_ims = work_dir / "oracle_ims_decoded.tif"
+        r_ims_sn = run_cli(cli, ["sniff", "--json", str(ims_path)], timeout_s=30)
+        r_ims_dec = run_cli(
+            cli,
+            ["v2", "--json", "deconv", str(ims_path), "--iterations", "0", "--tv-lambda", "0.0", "--out", str(out_ims)],
+            timeout_s=60,
+        )
+        pix_ims = tifffile.imread(str(out_ims)).astype(np.float64) if out_ims.exists() else None
+        max_diff_ims = float(np.max(np.abs(pix_ims - ref_ims))) if (pix_ims is not None and pix_ims.shape == ref_ims.shape) else float("inf")
+        ok_ims = (
+            r_ims_sn["exit"] == 0
+            and (r_ims_sn["json"] or {}).get("format") == "imaris_ims"
+            and r_ims_dec["exit"] == 0
+            and not r_ims_dec["nan_or_inf"]
+            and max_diff_ims == 0.0
+        )
+        checks.append(
+            _record(
+                "oracle_codec_h5py_imaris_ims",
+                "codec_oracle",
+                "h5py",
+                ok_ims,
+                {
+                    "shape_zyx": list(ref_ims.shape),
+                    "max_abs_diff": max_diff_ims if math.isfinite(max_diff_ims) else None,
+                    "sniff_format": (r_ims_sn["json"] or {}).get("format"),
+                },
+                data_origin="synthetic_analytical_oracle",
+            )
+        )
+
+        # Synthetic .h5ad
+        h5ad_path = work_dir / "oracle_synth.h5ad"
+        x_ref = np.array(
+            [[12.5, 0.0, 3.25], [1.5, 42.0, 7.0], [0.0, 9.75, 18.5], [4.0, 2.0, 11.25]],
+            dtype=np.float32,
+        )
+        with h5py.File(h5ad_path, "w") as hf:
+            hf.create_dataset("X", data=x_ref)
+            obs = hf.create_group("obs")
+            obs.create_dataset("_index", data=np.array([b"s0", b"s1", b"s2", b"s3"]))
+            var = hf.create_group("var")
+            var.create_dataset("_index", data=np.array([b"EPCAM", b"CD3E", b"MKI67"]))
+            obsm = hf.create_group("obsm")
+            obsm.create_dataset("spatial", data=np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]], dtype=np.float32))
+        with h5py.File(h5ad_path, "r") as hf:
+            ref_col = np.asarray(hf["X"][:, 2], dtype=np.float64)
+        r_h5_in = run_cli(cli, ["v2", "--json", "spatial-omics", "inspect", str(h5ad_path)], timeout_s=30)
+        r_h5_qg = run_cli(cli, ["v2", "--json", "spatial-omics", "query-gene", str(h5ad_path), "--gene", "MKI67"], timeout_s=30)
+        pix_vals = ((r_h5_qg["json"] or {}).get("result") or {}).get("values", [])
+        max_diff_h5 = (
+            float(np.max(np.abs(np.asarray(pix_vals, dtype=np.float64) - ref_col)))
+            if len(pix_vals) == len(ref_col)
+            else float("inf")
+        )
+        ok_h5 = (
+            r_h5_in["exit"] == 0
+            and r_h5_qg["exit"] == 0
+            and not r_h5_qg["nan_or_inf"]
+            and max_diff_h5 == 0.0
+        )
+        checks.append(
+            _record(
+                "oracle_codec_h5py_anndata_h5ad",
+                "codec_oracle",
+                "h5py",
+                ok_h5,
+                {
+                    "n_obs": int(x_ref.shape[0]),
+                    "n_vars": int(x_ref.shape[1]),
+                    "gene_queried": "MKI67",
+                    "max_abs_diff": max_diff_h5 if math.isfinite(max_diff_h5) else None,
+                },
+                data_origin="synthetic_analytical_oracle",
+            )
+        )
+
+    # 2. NRRD parity (pynrrd when installed, honest pure-Python NRRD0004 spec parser fallback otherwise)
+    nrrd_vol = (np.arange(4 * 32 * 32, dtype=np.uint16).reshape(4, 32, 32) * 7) % 60000
+    nrrd_path = work_dir / "oracle_synth.nrrd"
+    nrrd_hdr = (
+        "NRRD0004\n"
+        "type: uint16\n"
+        "dimension: 3\n"
+        "sizes: 32 32 4\n"
+        "endian: little\n"
+        "encoding: gzip\n"
+        "spacings: 0.5 0.5 1.5\n"
+        'space units: "um" "um" "um"\n'
+        "\n"
+    ).encode("ascii")
+    nrrd_path.write_bytes(nrrd_hdr + gzip.compress(nrrd_vol.astype("<u2").tobytes()))
+
+    nrrd_backend = "nrrd_spec_parser_fallback"
+    try:
+        import nrrd as pynrrd  # type: ignore[import-untyped]
+        raw_nrrd, _hdr = pynrrd.read(str(nrrd_path))
+        # pynrrd returns (X, Y, Z) Fortran layout -> transpose to (Z, Y, X)
+        ref_nrrd = np.transpose(np.asarray(raw_nrrd, dtype=np.float64), (2, 1, 0))
+        nrrd_backend = "pynrrd"
+    except Exception:
+        ref_nrrd_u16, _hdr = _parse_nrrd_spec_fallback(nrrd_path)
+        ref_nrrd = ref_nrrd_u16.astype(np.float64)
+
+    out_nrrd = work_dir / "oracle_nrrd_decoded.tif"
+    r_nrrd_sn = run_cli(cli, ["sniff", "--json", str(nrrd_path)], timeout_s=30)
+    r_nrrd_dec = run_cli(
+        cli,
+        ["v2", "--json", "deconv", str(nrrd_path), "--iterations", "0", "--tv-lambda", "0.0", "--out", str(out_nrrd)],
+        timeout_s=60,
+    )
+    pix_nrrd = tifffile.imread(str(out_nrrd)).astype(np.float64) if out_nrrd.exists() else None
+    max_diff_nrrd = (
+        float(np.max(np.abs(pix_nrrd - ref_nrrd)))
+        if (pix_nrrd is not None and pix_nrrd.shape == ref_nrrd.shape)
+        else float("inf")
+    )
+    ok_nrrd = (
+        r_nrrd_sn["exit"] == 0
+        and (r_nrrd_sn["json"] or {}).get("format") == "nrrd"
+        and r_nrrd_dec["exit"] == 0
+        and not r_nrrd_dec["nan_or_inf"]
+        and max_diff_nrrd == 0.0
+    )
+    checks.append(
+        _record(
+            "oracle_codec_nrrd_gzip_volume",
+            "codec_oracle",
+            nrrd_backend,
+            ok_nrrd,
+            {
+                "nrrd_oracle_backend": nrrd_backend,
+                "pynrrd_installed": nrrd_backend == "pynrrd",
+                "shape_zyx": list(ref_nrrd.shape),
+                "max_abs_diff": max_diff_nrrd if math.isfinite(max_diff_nrrd) else None,
+            },
+            data_origin="synthetic_analytical_oracle",
+        )
+    )
+
+    # 3. Real Olympus REF_LSM0 .oir native decode verification (spatial autocorrelation + metadata)
+    for oir_name in ("Fibre_0001.oir", "poussiere-test.oir"):
+        cid = f"oracle_codec_olympus_oir_{oir_name.replace('.', '_').replace('-', '_')}"
+        oir_p = _find_first(cache, [oir_name])
+        if oir_p is None:
+            checks.append(
+                _record(
+                    cid,
+                    "codec_oracle",
+                    "olympus_oir_autocorr_metadata",
+                    False,
+                    {"file": oir_name, "reason": "not cached locally"},
+                    skipped=True,
+                    skip_status="SKIPPED_NOT_CACHED",
+                    note=f"Skipped: {oir_name} not present in cache",
+                )
+            )
+            continue
+        sn = run_cli(cli, ["sniff", "--json", str(oir_p)], timeout_s=30)
+        q = run_cli(cli, ["quantify", "--mode", "segment", "--json", str(oir_p)], timeout_s=120)
+        out_oir = work_dir / f"{oir_p.stem}_plane0.tif"
+        dec = run_cli(
+            cli,
+            ["v2", "--json", "deconv", str(oir_p), "--iterations", "0", "--tv-lambda", "0.0", "--out", str(out_oir)],
+            timeout_s=120,
+        )
+        ac_x = None
+        ac_y = None
+        dec_shape = None
+        if dec["exit"] == 0 and out_oir.exists():
+            arr = tifffile.imread(str(out_oir)).astype(np.float64)
+            dec_shape = list(arr.shape)
+            plane0 = arr[0] if arr.ndim == 3 else arr
+            if plane0.ndim == 2 and plane0.shape[0] > 4 and plane0.shape[1] > 4:
+                ac_x = float(np.corrcoef(plane0[:, :-1].ravel(), plane0[:, 1:].ravel())[0, 1])
+                ac_y = float(np.corrcoef(plane0[:-1, :].ravel(), plane0[1:, :].ravel())[0, 1])
+        sn_j = sn["json"] or {}
+        q_j = q["json"] or {}
+        cal_um = q_j.get("um_per_px")
+        summary = q_j.get("summary") or {}
+        ok_oir = (
+            sn["exit"] == 0
+            and sn_j.get("format") == "olympus_oir"
+            and sn_j.get("requires_external_bridge") is False
+            and q["exit"] == 0
+            and not q["panic"]
+            and not q["nan_or_inf"]
+            and isinstance(cal_um, (int, float))
+            and cal_um > 0
+            and ac_x is not None
+            and ac_y is not None
+            and ac_x > 0.70
+            and ac_y > 0.70
+        )
+        checks.append(
+            _record(
+                cid,
+                "codec_oracle",
+                "olympus_oir_autocorr_metadata",
+                ok_oir,
+                {
+                    "file": oir_p.name,
+                    "requires_external_bridge": sn_j.get("requires_external_bridge"),
+                    "um_per_px": cal_um,
+                    "calibration_source": q_j.get("calibration_source"),
+                    "size_xyzc": [summary.get("size_x"), summary.get("size_y"), summary.get("size_z"), summary.get("size_c")],
+                    "decoded_shape": dec_shape,
+                    "spatial_autocorr_x": round(ac_x, 5) if ac_x is not None else None,
+                    "spatial_autocorr_y": round(ac_y, 5) if ac_y is not None else None,
+                },
+                data_origin="real_cached_public_dataset",
+            )
+        )
+
+    return checks
+
+
+def _discover_local_model_pair(models_dir: Path, model_id: str) -> tuple[Path, Path] | None:
+    """Resolve `<id>.onnx` + `<id>.manifest.json` or `<id>/model.onnx` + `<id>/manifest.json`."""
+    flat_onnx = models_dir / f"{model_id}.onnx"
+    flat_man = models_dir / f"{model_id}.manifest.json"
+    if flat_onnx.is_file() and flat_man.is_file():
+        return flat_onnx, flat_man
+    sub_onnx = models_dir / model_id / "model.onnx"
+    sub_man = models_dir / model_id / "manifest.json"
+    if sub_onnx.is_file() and sub_man.is_file():
+        return sub_onnx, sub_man
+    return None
+
+
+def _run_oracle_onnx_tract_parity(
+    cli: Path,
+    work_dir: Path,
+    models_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """tract-onnx (`pixelogy-hpc v2 onnx-run --mode raw --backend tract`) vs Python onnxruntime parity (< 1e-4)."""
+    checks: list[dict[str, Any]] = []
+    resolved_dir = models_dir
+    if resolved_dir is None:
+        env_dir = os.environ.get("PIXELOGY_MODELS_DIR", "").strip()
+        resolved_dir = Path(env_dir) if env_dir else (Path.home() / ".pixelogy" / "models")
+
+    try:
+        import onnxruntime as ort  # type: ignore[import-untyped]
+    except Exception:
+        ort = None
+
+    tier_a_models = [
+        "pixelogy-nuclei-2d-fluo",
+        "pixelogy-nuclei-2d-brightfield",
+        "pixelogy-cells-2d-dual",
+        "pixelogy-denoise-2d",
+        "pixelogy-gel-bands-2d",
+        "pixelogy-scratch-2d",
+        "pixelogy-virtual-dapi-2d",
+        "spotiflow-2d-synth-complex-onnx",
+        "instanseg-2d-single-channel-nuclei-onnx",
+        "instanseg-2d-brightfield-nuclei-onnx",
+        "stardist-2d-versatile-fluo-onnx",
+    ]
+
+    if ort is None or not resolved_dir.is_dir():
+        checks.append(
+            _record(
+                "algo_onnx_tract_vs_ort_tier_a",
+                "algorithm_oracle",
+                "onnxruntime",
+                False,
+                {
+                    "onnxruntime_available": ort is not None,
+                    "models_dir_exists": resolved_dir.is_dir(),
+                },
+                skipped=True,
+                skip_status="SKIPPED_UNAVAILABLE",
+                note="Skipped: onnxruntime or local models directory unavailable",
+            )
+        )
+        return checks
+
+    found_any = False
+    for model_id in tier_a_models:
+        pair = _discover_local_model_pair(resolved_dir, model_id)
+        if pair is None:
+            continue
+        found_any = True
+        onnx_path, manifest_path = pair
+        try:
+            sess_opts = ort.SessionOptions()
+            sess_opts.intra_op_num_threads = 1
+            sess_opts.inter_op_num_threads = 1
+            sess = ort.InferenceSession(str(onnx_path), sess_options=sess_opts, providers=["CPUExecutionProvider"])
+            inp = sess.get_inputs()[0]
+            raw_shape = inp.shape
+            shape = [
+                int(dim) if isinstance(dim, int) and dim > 0 else (1 if idx == 0 else 64)
+                for idx, dim in enumerate(raw_shape)
+            ]
+            # Keep test tensor bounded so CPU parity check stays fast
+            if len(shape) == 4:
+                shape[0] = 1
+                shape[2] = min(max(shape[2], 64), 128) if not (isinstance(raw_shape[2], int) and raw_shape[2] > 0) else shape[2]
+                shape[3] = min(max(shape[3], 64), 128) if not (isinstance(raw_shape[3], int) and raw_shape[3] > 0) else shape[3]
+            rng = np.random.default_rng(2026)
+            arr = rng.uniform(0.05, 0.95, size=shape).astype(np.float32)
+            ort_outs = sess.run(None, {inp.name: arr})
+            t_path = work_dir / f"ort_in_{model_id}.json"
+            t_path.write_text(json.dumps({"shape": shape, "data": arr.ravel().tolist()}), encoding="utf-8")
+
+            r_cli = run_cli(
+                cli,
+                [
+                    "v2", "--json", "onnx-run",
+                    "--model", str(onnx_path),
+                    "--manifest", str(manifest_path),
+                    "--tensor", str(t_path),
+                    "--mode", "raw",
+                    "--backend", "tract",
+                ],
+                timeout_s=180,
+            )
+            cli_outs = ((r_cli["json"] or {}).get("result") or {}).get("outputs", [])
+            max_stat_diff = float("inf")
+            if r_cli["exit"] == 0 and len(cli_outs) == len(ort_outs) and len(ort_outs) > 0:
+                diffs: list[float] = []
+                for co, oo in zip(cli_outs, ort_outs):
+                    oo_f = np.asarray(oo, dtype=np.float64)
+                    for k_cli, ref_v in (
+                        ("min", float(oo_f.min())),
+                        ("max", float(oo_f.max())),
+                        ("mean", float(oo_f.mean())),
+                    ):
+                        if k_cli in co:
+                            diffs.append(abs(float(co[k_cli]) - ref_v))
+                max_stat_diff = max(diffs) if diffs else float("inf")
+            ok_m = (
+                r_cli["exit"] == 0
+                and not r_cli["panic"]
+                and not r_cli["nan_or_inf"]
+                and len(cli_outs) == len(ort_outs)
+                and max_stat_diff < 1e-4
+            )
+            checks.append(
+                _record(
+                    f"algo_onnx_tract_vs_ort_{model_id.replace('-', '_')}",
+                    "algorithm_oracle",
+                    "onnxruntime",
+                    ok_m,
+                    {
+                        "model_id": model_id,
+                        "input_shape": shape,
+                        "outputs_matched": len(cli_outs) == len(ort_outs),
+                        "max_stat_abs_diff": round(max_stat_diff, 8) if math.isfinite(max_stat_diff) else None,
+                        "cli_exit": r_cli["exit"],
+                    },
+                    data_origin="cached_onnx_model_parity",
+                )
+            )
+        except Exception as exc:
+            checks.append(
+                _record(
+                    f"algo_onnx_tract_vs_ort_{model_id.replace('-', '_')}",
+                    "algorithm_oracle",
+                    "onnxruntime",
+                    False,
+                    {"model_id": model_id, "error": f"{type(exc).__name__}: {exc}"},
+                )
+            )
+
+    if not found_any:
+        checks.append(
+            _record(
+                "algo_onnx_tract_vs_ort_tier_a",
+                "algorithm_oracle",
+                "onnxruntime",
+                False,
+                {"reason": "no Track A / Track B Tier-A models cached in models_dir"},
+                skipped=True,
+                skip_status="SKIPPED_UNAVAILABLE",
+                note="Skipped: no Tier-A ONNX models cached locally",
+            )
+        )
+    return checks
+
+
+# ---------------------------------------------------------------------------
 # Pillar 2 Runner
 # ---------------------------------------------------------------------------
 
-def run_pillar2(cli: Path, cache: Path, out_path: Path, quick: bool = False) -> dict[str, Any]:
+def run_pillar2(
+    cli: Path,
+    cache: Path,
+    out_path: Path,
+    quick: bool = False,
+    models_dir: Path | None = None,
+) -> dict[str, Any]:
     """Run the complete Pillar 2 independent cross-tool differential reference oracle suite."""
     t0 = time.perf_counter()
     checks: list[dict[str, Any]] = []
@@ -3029,6 +3566,7 @@ def run_pillar2(cli: Path, cache: Path, out_path: Path, quick: bool = False) -> 
         checks.extend(_run_codec_medical_oracles(cli, cache, work_dir))
         checks.extend(_run_codec_zarr_oracles(cli, cache, work_dir))
         checks.extend(_run_codec_roi_interop_oracles(cli, work_dir))
+        checks.extend(_run_codec_v03_oracles(cli, cache, work_dir))
 
         # Algorithm & Math Oracles
         checks.extend(_run_oracle_histology(cli, cache, work_dir))
@@ -3041,6 +3579,7 @@ def run_pillar2(cli: Path, cache: Path, out_path: Path, quick: bool = False) -> 
         checks.append(_run_oracle_smlm_dbscan(cli, work_dir))
         checks.append(_run_oracle_pixel_classifier(cli, cache, work_dir))
         checks.append(_run_oracle_fft_dspacing(cli, work_dir))
+        checks.extend(_run_oracle_onnx_tract_parity(cli, work_dir, models_dir=models_dir))
 
     wall_s = round(time.perf_counter() - t0, 2)
     executed = [c for c in checks if not c.get("skipped")]
@@ -3099,11 +3638,12 @@ def main() -> int:
         default=DEFAULT_VERDICTS / "pillar2_oracles.json",
         help="Output verdict JSON path",
     )
+    parser.add_argument("--models-dir", type=Path, default=None, help="Local ONNX models directory (defaults to $PIXELOGY_MODELS_DIR or ~/.pixelogy/models)")
     parser.add_argument("--quick", action="store_true", help="Fast smoke subset mode")
     args = parser.parse_args()
 
     cli = resolve_cli(args.cli)
-    verdict = run_pillar2(cli, args.cache, args.out, quick=args.quick)
+    verdict = run_pillar2(cli, args.cache, args.out, quick=args.quick, models_dir=args.models_dir)
     return 0 if verdict["summary"]["failed"] == 0 else 1
 
 

@@ -20,6 +20,10 @@ export interface CatalogModelEntry {
   readonly trainingDatasets: readonly string[];
   readonly citation: string;
   readonly sourceUrl: string;
+  readonly downloadUrl?: string;
+  readonly manifestUrl?: string;
+  readonly decoderUrl?: string;
+  readonly decoderSha256?: string;
   readonly notes?: string;
 }
 

@@ -2,7 +2,7 @@
 """
 Pillar 6: Scale, Throughput, Multi-Core Scaling, Memory-Ceiling & WSI Streaming Profiler.
 
-Profiles `pixelogy-hpc` 0.2.4 across:
+Profiles `pixelogy-hpc` 0.3.0 across:
   1. Rayon Multi-Core Scaling: `pixelogy-hpc batch` on a 100-image cohort (24 in --quick)
      of real BBBC039 + BBBC038 images (supplemented deterministically if cache is partial)
      at `--threads 1, 2, 4, 8, 16` -> wall time, files/sec, speedup vs 1T, efficiency %,
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import resource
@@ -719,6 +720,153 @@ def _run_domain_latency_profiler(cli: Path, work_dir: Path, quick: bool = False)
 
 
 # ---------------------------------------------------------------------------
+# Section 4: v0.3.0 1T 3D RL Deconv Benchmark & --max-memory-mb Hard-Cap Check
+# ---------------------------------------------------------------------------
+
+def _run_v03_deconv_1t_and_memcap(cli: Path, work_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """1T 25x400x400 3D RL Deconv vs skimage (>1.10x speedup, CPU <= 135%) + --max-memory-mb cap."""
+    checks: list[dict[str, Any]] = []
+    v03_dir = work_dir / "v03_perf"
+    v03_dir.mkdir(exist_ok=True)
+
+    # 1. 1T 25x400x400 3D RL Deconvolution benchmark (--threads 1, NO taskset required)
+    vol3d = np.full((25, 400, 400), 10.0, dtype=np.float32)
+    vol3d[12, 200, 200] = 500.0
+    vol3d[8, 120, 280] = 420.0
+    in_3d = v03_dir / "deconv_25x400x400.tif"
+    out_3d = v03_dir / "deconv_25x400x400_out.tif"
+    tifffile.imwrite(str(in_3d), vol3d)
+    sig_xy, sig_z, n_iter = 1.5, 1.2, 10
+
+    ru_before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    t_pix0 = time.perf_counter()
+    r_pix = run_cli(
+        cli,
+        [
+            "--threads", "1",
+            "v2", "--json", "deconv", str(in_3d),
+            "--psf-sigma", str(sig_xy),
+            "--psf-sigma-z", str(sig_z),
+            "--iterations", str(n_iter),
+            "--tv-lambda", "0.0",
+            "--out", str(out_3d),
+        ],
+        timeout_s=180,
+    )
+    pix_wall_s = max(time.perf_counter() - t_pix0, 1e-4)
+    ru_after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    pix_cpu_s = (ru_after.ru_utime - ru_before.ru_utime) + (ru_after.ru_stime - ru_before.ru_stime)
+    cpu_util_pct = (pix_cpu_s / pix_wall_s) * 100.0
+
+    sk_wall_s: float | None = None
+    speedup: float | None = None
+    try:
+        from skimage.restoration import richardson_lucy as _sk_rl
+        kxy = int(math.ceil(sig_xy * 6.0)) | 1
+        kz = int(math.ceil(sig_z * 6.0)) | 1
+        az = np.arange(kz) - kz // 2
+        ay = np.arange(kxy) - kxy // 2
+        zz, yy, xx = np.meshgrid(az, ay, ay, indexing="ij")
+        psf3d = np.exp(-((xx**2 + yy**2) / (2.0 * sig_xy**2) + (zz**2) / (2.0 * sig_z**2)))
+        psf3d /= psf3d.sum()
+        t_sk0 = time.perf_counter()
+        _sk_rl(vol3d.astype(np.float64), psf3d, num_iter=n_iter, clip=False)
+        sk_wall_s = max(time.perf_counter() - t_sk0, 1e-4)
+        speedup = sk_wall_s / pix_wall_s
+    except Exception:
+        sk_wall_s = None
+        speedup = None
+
+    flux_err = float(((r_pix.get("json") or {}).get("result") or {}).get("flux_relative_error", 1.0))
+    deconv_ok = (
+        r_pix["exit"] == 0
+        and not r_pix["panic"]
+        and not r_pix["nan_or_inf"]
+        and flux_err < 1e-6
+        and cpu_util_pct <= 135.0
+        and (speedup is None or speedup > 1.10)
+    )
+    deconv_metrics = {
+        "shape_zyx": [25, 400, 400],
+        "iterations": n_iter,
+        "threads": 1,
+        "pixelogy_wall_s": round(pix_wall_s, 3),
+        "pixelogy_cpu_s": round(pix_cpu_s, 3),
+        "cpu_utilization_pct": round(cpu_util_pct, 1),
+        "skimage_wall_s": round(sk_wall_s, 3) if sk_wall_s is not None else None,
+        "speedup_vs_skimage": round(speedup, 3) if speedup is not None else None,
+        "flux_relative_error": flux_err,
+    }
+    checks.append(
+        _record(
+            "perf_deconv_3d_1t_25x400x400_vs_skimage",
+            "deconv_3d_1t",
+            deconv_ok,
+            deconv_metrics,
+            tolerance="speedup > 1.10x vs skimage, CPU utilization <= 135% under --threads 1, flux err < 1e-6",
+        )
+    )
+
+    # 2. --max-memory-mb hard-cap check on a large synthetic .ims (or 3D TIFF fallback if h5py absent)
+    large_vol = np.zeros((32, 512, 512), dtype=np.uint16)  # 16 MB raw volume
+    large_vol[:, 64:192, 64:192] = 20000
+    target_kind = "tiff"
+    target_path = v03_dir / "large_3d_memcap.tif"
+    try:
+        import h5py  # type: ignore[import-untyped]
+        target_kind = "imaris_ims"
+        target_path = v03_dir / "large_3d_memcap.ims"
+        with h5py.File(target_path, "w") as hf:
+            hf.create_dataset("DataSet/ResolutionLevel 0/TimePoint 0/Channel 0/Data", data=large_vol)
+            info = hf.create_group("DataSetInfo/Image")
+            for k, v in (
+                ("X", b"512"), ("Y", b"512"), ("Z", b"32"),
+                ("ExtMin0", b"0"), ("ExtMax0", b"256"),
+                ("ExtMin1", b"0"), ("ExtMax1", b"256"),
+                ("ExtMin2", b"0"), ("ExtMax2", b"64"),
+                ("Unit", b"um"),
+            ):
+                info.attrs[k] = np.array(list(v), dtype="S1")
+    except Exception:
+        tifffile.imwrite(str(target_path), large_vol)
+
+    r_tight = run_cli(
+        cli,
+        ["--max-memory-mb", "1", "quantify", str(target_path), "--mode", "segment", "--json"],
+        timeout_s=60,
+    )
+    r_generous = run_cli(
+        cli,
+        ["--max-memory-mb", "512", "quantify", str(target_path), "--mode", "segment", "--json"],
+        timeout_s=60,
+    )
+    memcap_ok = (
+        r_tight["exit"] != 0
+        and not r_tight["panic"]
+        and r_generous["exit"] == 0
+        and not r_generous["panic"]
+        and not r_generous["nan_or_inf"]
+    )
+    memcap_metrics = {
+        "fixture_format": target_kind,
+        "raw_volume_mb": round(large_vol.nbytes / (1024 * 1024), 2),
+        "tight_cap_1mb_exit": r_tight["exit"],
+        "tight_cap_1mb_panic": r_tight["panic"],
+        "generous_cap_512mb_exit": r_generous["exit"],
+    }
+    checks.append(
+        _record(
+            "perf_max_memory_mb_hard_cap_3d",
+            "memory_and_wsi",
+            memcap_ok,
+            memcap_metrics,
+            tolerance="--max-memory-mb 1 refuses 16 MB 3D volume cleanly (nonzero, 0 panics); --max-memory-mb 512 succeeds",
+        )
+    )
+    return {"deconv_3d_1t": deconv_metrics, "max_memory_mb_cap": memcap_metrics}, checks
+
+
+# ---------------------------------------------------------------------------
 # Pillar 6 Runner
 # ---------------------------------------------------------------------------
 
@@ -739,6 +887,9 @@ def run_pillar6(cli: Path, cache: Path, out_path: Path, quick: bool = False) -> 
 
         latency_data, latency_checks = _run_domain_latency_profiler(cli, work_dir, quick=quick)
         checks.extend(latency_checks)
+
+        v03_perf_data, v03_perf_checks = _run_v03_deconv_1t_and_memcap(cli, work_dir)
+        checks.extend(v03_perf_checks)
 
     wall_s = round(time.perf_counter() - t0, 2)
     skipped = [c for c in checks if c.get("skipped")]
@@ -779,6 +930,7 @@ def run_pillar6(cli: Path, cache: Path, out_path: Path, quick: bool = False) -> 
         "multicore_scaling": scaling_data,
         "memory_and_wsi_profiles": mem_profiles,
         "latency_distribution": latency_data,
+        "v03_deconv_and_memcap": v03_perf_data,
         "checks": checks,
     }
     write_verdict(out_path, verdict)

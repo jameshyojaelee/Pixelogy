@@ -53,7 +53,12 @@ import {
   X,
 } from 'lucide-react'
 import { PIXELOGY_VERSION } from '@pixelogy/core'
-import { isOsiMobileHost, isTauriRuntime } from '../lib/desktop-bridge'
+import {
+  invokeOpenPixelogyStudy,
+  invokeSavePixelogyStudy,
+  isOsiMobileHost,
+  isTauriDesktop,
+} from '../lib/desktop-bridge'
 import {
   buildQuantificationCsv,
   handoffCalibratedImageToFigSmith,
@@ -2368,13 +2373,17 @@ function StudyWorkspaceDialog({
 }) {
   const [title, setTitle] = useState(v.d.name)
   const [description, setDescription] = useState(`Pixelogy workspace · ${v.d.mode}`)
+  const [desktopDirPath, setDesktopDirPath] = useState('')
   const [statusMsg, setStatusMsg] = useState('')
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
     if (open) {
+      const stem =
+        v.d.name.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9._-]+/g, '-') || 'workspace'
       setTitle(v.d.name)
       setDescription(`Pixelogy workspace · ${v.d.mode}`)
+      setDesktopDirPath((prev) => prev || `${stem}.pixelogy-study`)
       setStatusMsg('')
     }
   }, [open, v.d.name, v.d.mode])
@@ -2387,24 +2396,43 @@ function StudyWorkspaceDialog({
     try {
       const bundle = serializePixelogyStudyV1(v, { title, description })
       const json = JSON.stringify(bundle, null, 2)
-      const stem = (title || v.d.name).replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9._-]+/g, '-') || 'workspace'
+      const stem =
+        (title || v.d.name).replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9._-]+/g, '-') || 'workspace'
       const fileName = `${stem}.pixelogy-study.json`
 
-      if (isTauriRuntime()) {
-        const tauriInvoke = (
-          window as unknown as {
-            __TAURI__?: { core?: { invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> } }
-          }
-        ).__TAURI__?.core?.invoke
-        if (tauriInvoke) {
-          try {
-            await tauriInvoke('save_study_bundle', { fileName, studyJson: json })
-            setStatusMsg(`Saved ${fileName} via desktop study store.`)
-            v.u.notify(`Saved .pixelogy-study workspace: ${fileName}`)
+      if (isTauriDesktop()) {
+        const targetDir = (desktopDirPath.trim() || `${stem}.pixelogy-study`).replace(/\/+$/, '')
+        const quantPkg = buildQuantificationCsv(v)
+        const desktopPayload = {
+          manifest: {
+            ...bundle,
+            tables: [],
+          },
+          masks: [],
+          tables: [
+            {
+              table_id: 'measurements',
+              name: quantPkg.fileName,
+              columns: quantPkg.tableJson.columns,
+              rows: quantPkg.tableJson.rows.map((row) =>
+                quantPkg.tableJson.columns.map((col) => {
+                  const val = row[col]
+                  return val === null || val === undefined ? '' : String(val)
+                }),
+              ),
+            },
+          ],
+          exports: [],
+        }
+        try {
+          const saved = await invokeSavePixelogyStudy(targetDir, JSON.stringify(desktopPayload))
+          if (saved) {
+            setStatusMsg(`Saved ${targetDir} via desktop study store.`)
+            v.u.notify(`Saved .pixelogy-study workspace: ${targetDir}`)
             return
-          } catch {
-            // Fall through to standard Tauri/browser file save
           }
+        } catch {
+          // Fall through to standard browser JSON export
         }
       }
 
@@ -2453,6 +2481,28 @@ function StudyWorkspaceDialog({
       `Restored "${bundle.title}" (${bundle.display_states.length} channel LUTs, ${restoredRois.length} ROIs, ${bundle.active_gates.length} gate(s)).`,
     )
     v.u.notify(`Loaded .pixelogy-study workspace: ${bundle.title}`)
+  }
+
+  async function openDesktopStudy() {
+    const targetDir = desktopDirPath.trim()
+    if (!targetDir) {
+      setStatusMsg('Enter a .pixelogy-study bundle directory path to open.')
+      return
+    }
+    setBusy(true)
+    setStatusMsg('')
+    try {
+      const res = await invokeOpenPixelogyStudy(targetDir)
+      if (!res || typeof res !== 'object' || !('manifest' in res)) {
+        throw new Error('Desktop study store did not return a valid study manifest.')
+      }
+      const bundle = parsePixelogyStudyV1(JSON.stringify((res as { manifest: unknown }).manifest))
+      applyLoadedStudy(bundle)
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Failed to open desktop study bundle.')
+    } finally {
+      setBusy(false)
+    }
   }
 
   function openStudyFile() {
@@ -2515,6 +2565,17 @@ function StudyWorkspaceDialog({
               onChange={(e) => setDescription(e.target.value)}
             />
           </label>
+          {isTauriDesktop() && (
+            <label className="stack" style={{ gap: 4 }}>
+              <small>Desktop .pixelogy-study directory path</small>
+              <input
+                aria-label="Desktop study directory path"
+                value={desktopDirPath}
+                onChange={(e) => setDesktopDirPath(e.target.value)}
+                placeholder="workspace.pixelogy-study"
+              />
+            </label>
+          )}
           <div className="metrics">
             <div>
               <small>Channels / LUTs</small>
@@ -2538,6 +2599,16 @@ function StudyWorkspaceDialog({
             <button type="button" className="primary grow" disabled={busy} onClick={() => void saveStudy()}>
               <Save size={13} /> Save .pixelogy-study
             </button>
+            {isTauriDesktop() && (
+              <button
+                type="button"
+                className="secondary grow"
+                disabled={busy}
+                onClick={() => void openDesktopStudy()}
+              >
+                <FolderOpen size={13} /> Open Desktop Store
+              </button>
+            )}
             <button type="button" className="secondary grow" disabled={busy} onClick={openStudyFile}>
               <FolderOpen size={13} /> Open .pixelogy-study…
             </button>

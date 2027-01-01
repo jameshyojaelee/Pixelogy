@@ -3170,7 +3170,7 @@ dependencies = [
 
 [[package]]
 name = "pixelogy-codecs"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "flate2",
@@ -3194,7 +3194,7 @@ dependencies = [
 
 [[package]]
 name = "pixelogy-desktop"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3218,7 +3218,7 @@ dependencies = [
 
 [[package]]
 name = "pixelogy-engine"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -3234,7 +3234,7 @@ dependencies = [
 
 [[package]]
 name = "pixelogy-ort"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "libc",

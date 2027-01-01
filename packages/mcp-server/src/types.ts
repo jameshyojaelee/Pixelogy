@@ -11,7 +11,7 @@ function resolveMcpPackageVersion(): string {
   } catch {
     // Fallback when running from an isolated bundle without ../package.json
   }
-  return '0.2.4';
+  return '0.3.0';
 }
 
 export const MCP_PROTOCOL_VERSION = '2025-06-18';

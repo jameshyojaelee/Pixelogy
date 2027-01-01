@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Verified dynamic ONNX Runtime execution provider bridge for Pixelogy (CoreML, DirectML, CUDA, CPU)"
 
 [dependencies]
-pixelogy-engine = { version = "0.2.4", path = "../pixelogy-engine" }
+pixelogy-engine = { version = "0.3.0", path = "../pixelogy-engine" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -22,6 +22,7 @@ Held-out evaluation (ZERO leakage):
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -577,63 +578,144 @@ def _downsample_for_3d_training(vol: np.ndarray, lbl: np.ndarray, max_xy: int = 
     return percentile_normalize(vol), lbl.astype(np.int32)
 
 
+def _load_bbbc024_train_item(rec: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+    vol = tifffile.imread(rec["image"]).astype(np.float32)
+    gt = _load_bbbc024_label(rec, vol=vol)
+    return _downsample_for_3d_training(vol, gt, max_xy=448)
+
+
+def _load_bbbc035_train_item(rec: dict[str, Any]) -> tuple[np.ndarray, np.ndarray] | None:
+    vol = tifffile.imread(rec["image"]).astype(np.float32)
+    gt = tifffile.imread(rec["label_tif"]).astype(np.int32)
+    if vol.shape == gt.shape and gt.max() > 0:
+        return _downsample_for_3d_training(vol, gt, max_xy=448)
+    return None
+
+
+def _load_bbbc024_eval_item(rec: dict[str, Any]) -> tuple[str, str, np.ndarray, np.ndarray]:
+    vol = tifffile.imread(rec["image"]).astype(np.float32)
+    gt = _load_bbbc024_label(rec, vol=vol)
+    vol_ds, gt_ds = _downsample_for_3d_training(vol, gt, max_xy=448)
+    return str(rec["level"]), str(rec["id"]), vol_ds, gt_ds
+
+
+def _select_bbbc034_eval_records(bbbc034_eval: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Prefer explicit Hoechst nuclear DNA stacks for real hiPSC confocal evaluation."""
+    hoechst = [rec for rec in bbbc034_eval if "hoechst" in str(rec.get("id", "")).lower()]
+    if hoechst:
+        return hoechst
+    return bbbc034_eval[:1]
+
+
+def _load_bbbc034_eval_item(rec: dict[str, Any]) -> tuple[str, np.ndarray] | None:
+    try:
+        real_vol = tifffile.imread(rec["image"]).astype(np.float32)
+        if real_vol.ndim != 3:
+            return None
+        rv = percentile_normalize(real_vol[:, ::2, ::2])
+        return str(rec["id"]), rv
+    except Exception:
+        return None
+
+
 def evaluate_3d(
     model: nn.Module,
-    eval_stacks: list[dict[str, Any]],
-    bbbc034_eval: list[dict[str, Any]],
+    eval_volumes: list[tuple[str, str, np.ndarray, np.ndarray]],
+    bbbc034_volumes: list[tuple[str, np.ndarray]],
     device: torch.device,
 ) -> tuple[dict[str, Any], tuple[np.ndarray, np.ndarray] | None]:
     model.eval()
     by_level_f1: dict[str, list[float]] = {}
     by_level_ap: dict[str, list[float]] = {}
+    by_level_f1_75: dict[str, list[float]] = {}
+    by_level_ap_75: dict[str, list[float]] = {}
     preview_mip: tuple[np.ndarray, np.ndarray] | None = None
 
-    for rec in eval_stacks:
-        vol = tifffile.imread(rec["image"]).astype(np.float32)
-        gt = _load_bbbc024_label(rec, vol=vol)
-        vol_ds, gt_ds = _downsample_for_3d_training(vol, gt, max_xy=448)
+    for lvl, _stack_id, vol_ds, gt_ds in eval_volumes:
         out = predict_volume_tiled(model, vol_ds, device)
         pred = decode_nuclei_3d_boundary_offset_np(out, min_voxels=30)
-        m = compute_3d_f1_ap50(gt_ds, pred)
-        lvl = rec["level"]
-        by_level_f1.setdefault(lvl, []).append(m["f1_50"])
-        by_level_ap.setdefault(lvl, []).append(m["ap50"])
+        m50 = compute_3d_f1_ap50(gt_ds, pred, iou_thresh=0.5)
+        m75 = compute_3d_f1_ap50(gt_ds, pred, iou_thresh=0.75)
+        by_level_f1.setdefault(lvl, []).append(m50["f1_50"])
+        by_level_ap.setdefault(lvl, []).append(m50["ap50"])
+        by_level_f1_75.setdefault(lvl, []).append(m75["f1_50"])
+        by_level_ap_75.setdefault(lvl, []).append(m75["ap50"])
         if preview_mip is None and "c75" in lvl:
-            z_mid = vol_ds.shape[0] // 2
-            preview_mip = (vol_ds[z_mid], pred[z_mid])
+            z_best = int(np.argmax((gt_ds > 0).sum(axis=(1, 2))))
+            preview_mip = (vol_ds[z_best], pred[z_best])
 
     metrics: dict[str, Any] = {}
     all_f1: list[float] = []
+    all_ap75: list[float] = []
     for lvl in sorted(by_level_f1.keys()):
         f1_m = float(np.mean(by_level_f1[lvl]))
         ap_m = float(np.mean(by_level_ap[lvl]))
+        f1_75_m = float(np.mean(by_level_f1_75[lvl]))
+        ap_75_m = float(np.mean(by_level_ap_75[lvl]))
         metrics[f"bbbc024_{lvl}_f1_50"] = round(f1_m, 4)
         metrics[f"bbbc024_{lvl}_ap50"] = round(ap_m, 4)
+        metrics[f"bbbc024_{lvl}_f1_75"] = round(f1_75_m, 4)
+        metrics[f"bbbc024_{lvl}_ap75"] = round(ap_75_m, 4)
         metrics[f"bbbc024_{lvl}_n"] = len(by_level_f1[lvl])
         all_f1.append(f1_m)
+        all_ap75.append(ap_75_m)
 
     # Real wet-lab BBBC034 hiPSC confocal check (evaluation only — never trained on!)
-    if bbbc034_eval:
-        try:
-            real_vol = tifffile.imread(bbbc034_eval[0]["image"]).astype(np.float32)
-            if real_vol.ndim == 3:
-                rv = percentile_normalize(real_vol[:, ::2, ::2])
+    if bbbc034_volumes:
+        per_stack_counts: dict[str, int] = {}
+        for stack_id, rv in bbbc034_volumes:
+            try:
                 out_r = predict_volume_tiled(model, rv, device)
                 pred_r = decode_nuclei_3d_boundary_offset_np(out_r, min_voxels=25)
-                metrics["bbbc034_real_hipsc_instances"] = int(pred_r.max())
+                count = int(pred_r.max())
+                per_stack_counts[stack_id] = count
+                if "bbbc034_real_hipsc_instances" not in metrics:
+                    metrics["bbbc034_real_hipsc_instances"] = count
+                    metrics["bbbc034_real_hipsc_stack"] = stack_id
                 if preview_mip is None:
                     z_mid = rv.shape[0] // 2
                     preview_mip = (rv[z_mid], pred_r[z_mid])
-        except Exception as exc:
-            metrics["bbbc034_eval_note"] = str(exc)
+            except Exception as exc:
+                metrics["bbbc034_eval_note"] = str(exc)
+        if per_stack_counts:
+            metrics["bbbc034_real_hipsc_per_stack"] = per_stack_counts
 
     c75_hi = metrics.get("bbbc024_c75_highSNR_f1_50", float(np.mean(all_f1)) if all_f1 else 0.0)
     c75_lo = metrics.get("bbbc024_c75_lowSNR_f1_50", c75_hi)
     c75_mean = 0.5 * (float(c75_hi) + float(c75_lo))
+    metrics["mean_ap75"] = round(float(np.mean(all_ap75)) if all_ap75 else 0.0, 4)
     metrics["primary_score"] = round(
         0.5 * c75_mean + 0.5 * (float(np.mean(all_f1)) if all_f1 else 0.0), 4
     )
     return metrics, preview_mip
+
+
+def _load_init_checkpoint(model: nn.Module, ckpt_path: Path, model_id: str) -> int:
+    """Safely warm-start model weights from a compatible checkpoint if present."""
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"--init-ckpt not found: {ckpt_path}")
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    if not isinstance(ckpt, dict) or "state_dict" not in ckpt:
+        raise ValueError(f"Invalid checkpoint structure in {ckpt_path}")
+    state_dict = ckpt["state_dict"]
+    model_keys = set(model.state_dict().keys())
+    ckpt_keys = set(state_dict.keys())
+    if model_keys != ckpt_keys:
+        missing = sorted(model_keys - ckpt_keys)[:5]
+        extra = sorted(ckpt_keys - model_keys)[:5]
+        raise ValueError(
+            f"Incompatible checkpoint keys in {ckpt_path}: missing={missing}, extra={extra}"
+        )
+    for k, v in state_dict.items():
+        if not torch.isfinite(v).all():
+            raise ValueError(f"Non-finite parameter tensor '{k}' in checkpoint {ckpt_path}")
+    model.load_state_dict(state_dict, strict=True)
+    start_epoch = int(ckpt.get("epoch", 0))
+    print(
+        f"[{model_id}] warm-started weights from {ckpt_path.name} (source_epoch={start_epoch})",
+        flush=True,
+    )
+    return start_epoch
 
 
 def train(args: argparse.Namespace) -> int:
@@ -648,105 +730,160 @@ def train(args: argparse.Namespace) -> int:
 
     manifest, _ = build_all_splits(args.data_root, out_dir / "splits")
 
-    # Preload BBBC024 train 80% stacks into RAM (downsampled 2x XY/Z -> ~12 MB per stack -> ~1.1 GB total)
-    real_volumes: list[tuple[np.ndarray, np.ndarray]] = []
-    for rec in manifest["bbbc024"]["train"]:
-        vol = tifffile.imread(rec["image"]).astype(np.float32)
-        gt = _load_bbbc024_label(rec, vol=vol)
-        real_volumes.append(_downsample_for_3d_training(vol, gt, max_xy=448))
-
-    for rec in manifest["bbbc035"]["train"][:40]:
-        vol = tifffile.imread(rec["image"]).astype(np.float32)
-        gt = tifffile.imread(rec["label_tif"]).astype(np.int32)
-        if vol.shape == gt.shape and gt.max() > 0:
-            real_volumes.append(_downsample_for_3d_training(vol, gt, max_xy=448))
-
+    t_preload = time.time()
+    preload_workers = max(1, int(args.preload_workers))
+    bbbc024_train_recs = manifest["bbbc024"]["train"]
+    bbbc035_train_recs = manifest["bbbc035"]["train"][:40]
     eval_stacks = manifest["bbbc024"]["eval"]
-    bbbc034_eval = manifest["bbbc034_eval_only"]
+    bbbc034_selected = _select_bbbc034_eval_records(manifest["bbbc034_eval_only"])
+
+    # Parallel multi-worker preload of train & held-out eval stacks ONCE into RAM.
+    real_volumes: list[tuple[np.ndarray, np.ndarray]] = []
+    with ThreadPoolExecutor(max_workers=preload_workers) as pool:
+        if not args.eval_only:
+            train_024_futs = [pool.submit(_load_bbbc024_train_item, rec) for rec in bbbc024_train_recs]
+            train_035_futs = [pool.submit(_load_bbbc035_train_item, rec) for rec in bbbc035_train_recs]
+        else:
+            train_024_futs = []
+            train_035_futs = []
+        eval_024_futs = [pool.submit(_load_bbbc024_eval_item, rec) for rec in eval_stacks]
+        eval_034_futs = [pool.submit(_load_bbbc034_eval_item, rec) for rec in bbbc034_selected]
+
+        for fut in train_024_futs:
+            real_volumes.append(fut.result())
+        for fut in train_035_futs:
+            item = fut.result()
+            if item is not None:
+                real_volumes.append(item)
+        eval_volumes = [fut.result() for fut in eval_024_futs]
+        bbbc034_volumes = [item for fut in eval_034_futs if (item := fut.result()) is not None]
+
+    print(
+        f"[{model_id}] preloaded in {time.time() - t_preload:.1f}s (threads={preload_workers}): "
+        f"train_volumes={len(real_volumes)} cached_eval_bbbc024={len(eval_volumes)} "
+        f"cached_eval_bbbc034={len(bbbc034_volumes)}",
+        flush=True,
+    )
 
     model = AnisotropicResUNet3D().to(device)
     n_params = sum(p.numel() for p in model.parameters())
     print(
         f"[{model_id}] device={device} params={n_params:,} "
-        f"train_volumes={len(real_volumes)} eval_bbbc024={len(eval_stacks)} eval_bbbc034={len(bbbc034_eval)}",
+        f"train_volumes={len(real_volumes)} eval_bbbc024={len(eval_volumes)} eval_bbbc034={len(bbbc034_volumes)}",
         flush=True,
     )
 
-    dataset = Nuclei3DDataset(
-        real_volumes=real_volumes,
-        patch_shape=(32, 128, 128),
-        steps_per_epoch=args.samples_per_epoch,
-        synth_prob=0.35,
-        seed=args.seed,
-    )
-    loader = DataLoader(
-        dataset,
-        batch_size=args.batch_size,
-        shuffle=True,
-        num_workers=args.workers,
-        pin_memory=(device.type == "cuda"),
-        drop_last=True,
-    )
-
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-5)
-    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
-
     best_score = -1.0
+    best_ap75 = -1.0
     best_metrics: dict[str, Any] = {}
     best_preview: tuple[np.ndarray, np.ndarray] | None = None
     best_ckpt = out_dir / "best.pt"
+    last_ckpt = out_dir / "last.pt"
     history: list[dict[str, Any]] = []
     t0 = time.time()
 
-    for epoch in range(1, args.epochs + 1):
-        model.train()
-        dataset.base_seed = args.seed + epoch * 100003
-        run_loss = 0.0
-        steps = 0
-        for vol_t, fg_t, bnd_t, off_t in loader:
-            vol_t = vol_t.to(device, non_blocking=True)
-            fg_t = fg_t.to(device, non_blocking=True)
-            bnd_t = bnd_t.to(device, non_blocking=True)
-            off_t = off_t.to(device, non_blocking=True)
+    if args.eval_only and args.init_ckpt is None:
+        raise ValueError("--eval-only requires --init-ckpt")
 
-            optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
-                pred = model(vol_t)
-            losses = loss_3d_boundary_offset(pred, fg_t, bnd_t, off_t)
-            scaler.scale(losses["total"]).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-            scaler.step(optimizer)
-            scaler.update()
-            run_loss += float(losses["total"].item())
-            steps += 1
+    if args.init_ckpt is not None:
+        source_epoch = _load_init_checkpoint(model, args.init_ckpt, model_id)
+        init_metrics, init_preview = evaluate_3d(model, eval_volumes, bbbc034_volumes, device)
+        history.append({"epoch": 0, "source_epoch": source_epoch, "loss": None, "eval": init_metrics})
+        print(
+            f"[{model_id}] init_eval (source_epoch={source_epoch}) elapsed={time.time()-t0:.0f}s "
+            f"eval={json.dumps(init_metrics)}",
+            flush=True,
+        )
+        best_score = float(init_metrics["primary_score"])
+        best_ap75 = float(init_metrics.get("mean_ap75", 0.0))
+        best_metrics = init_metrics
+        best_preview = init_preview
+        torch.save(
+            {
+                "model_id": model_id,
+                "epoch": 0,
+                "source_epoch": source_epoch,
+                "state_dict": model.state_dict(),
+                "metrics": init_metrics,
+            },
+            best_ckpt,
+        )
 
-        scheduler.step()
-        avg_loss = round(run_loss / max(steps, 1), 4)
-        should_eval = (epoch == 1) or (epoch % args.eval_every == 0) or (epoch == args.epochs)
-        if should_eval:
-            eval_metrics, preview = evaluate_3d(model, eval_stacks, bbbc034_eval, device)
-            history.append({"epoch": epoch, "loss": avg_loss, "eval": eval_metrics})
-            print(
-                f"[{model_id}] epoch={epoch}/{args.epochs} elapsed={time.time()-t0:.0f}s "
-                f"loss={avg_loss:.4f} eval={json.dumps(eval_metrics)}",
-                flush=True,
+    if not args.eval_only and args.epochs > 0:
+        dataset = Nuclei3DDataset(
+            real_volumes=real_volumes,
+            patch_shape=(32, 128, 128),
+            steps_per_epoch=args.samples_per_epoch,
+            synth_prob=0.35,
+            seed=args.seed,
+        )
+        loader = DataLoader(
+            dataset,
+            batch_size=args.batch_size,
+            shuffle=True,
+            num_workers=args.workers,
+            pin_memory=(device.type == "cuda"),
+            drop_last=True,
+        )
+
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-5)
+        scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
+
+        for epoch in range(1, args.epochs + 1):
+            model.train()
+            dataset.base_seed = args.seed + epoch * 100003
+            run_loss = 0.0
+            steps = 0
+            for vol_t, fg_t, bnd_t, off_t in loader:
+                vol_t = vol_t.to(device, non_blocking=True)
+                fg_t = fg_t.to(device, non_blocking=True)
+                bnd_t = bnd_t.to(device, non_blocking=True)
+                off_t = off_t.to(device, non_blocking=True)
+
+                optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
+                    pred = model(vol_t)
+                losses = loss_3d_boundary_offset(pred, fg_t, bnd_t, off_t)
+                scaler.scale(losses["total"]).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                scaler.step(optimizer)
+                scaler.update()
+                run_loss += float(losses["total"].item())
+                steps += 1
+
+            scheduler.step()
+            avg_loss = round(run_loss / max(steps, 1), 4)
+            torch.save(
+                {"model_id": model_id, "epoch": epoch, "state_dict": model.state_dict(), "loss": avg_loss},
+                last_ckpt,
             )
-            if eval_metrics["primary_score"] >= best_score:
-                best_score = eval_metrics["primary_score"]
-                best_metrics = eval_metrics
-                if preview is not None:
-                    best_preview = preview
-                torch.save(
-                    {"model_id": model_id, "epoch": epoch, "state_dict": model.state_dict(), "metrics": eval_metrics},
-                    best_ckpt,
+            should_eval = (epoch == 1) or (epoch % args.eval_every == 0) or (epoch == args.epochs)
+            if should_eval:
+                eval_metrics, preview = evaluate_3d(model, eval_volumes, bbbc034_volumes, device)
+                history.append({"epoch": epoch, "loss": avg_loss, "eval": eval_metrics})
+                print(
+                    f"[{model_id}] epoch={epoch}/{args.epochs} elapsed={time.time()-t0:.0f}s "
+                    f"loss={avg_loss:.4f} eval={json.dumps(eval_metrics)}",
+                    flush=True,
                 )
-        else:
-            print(
-                f"[{model_id}] epoch={epoch}/{args.epochs} elapsed={time.time()-t0:.0f}s loss={avg_loss:.4f}",
-                flush=True,
-            )
+                cur_key = (float(eval_metrics["primary_score"]), float(eval_metrics.get("mean_ap75", 0.0)))
+                best_key = (best_score, best_ap75)
+                if cur_key >= best_key:
+                    best_score, best_ap75 = cur_key
+                    best_metrics = eval_metrics
+                    if preview is not None:
+                        best_preview = preview
+                    torch.save(
+                        {"model_id": model_id, "epoch": epoch, "state_dict": model.state_dict(), "metrics": eval_metrics},
+                        best_ckpt,
+                    )
+            else:
+                print(
+                    f"[{model_id}] epoch={epoch}/{args.epochs} elapsed={time.time()-t0:.0f}s loss={avg_loss:.4f}",
+                    flush=True,
+                )
 
     ckpt = torch.load(best_ckpt, map_location="cpu", weights_only=False)
     model.load_state_dict(ckpt["state_dict"])
@@ -806,7 +943,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=1.5e-3)
     parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--eval-every", type=int, default=10)
+    parser.add_argument("--preload-workers", type=int, default=8)
+    parser.add_argument("--eval-every", type=int, default=30)
+    parser.add_argument("--init-ckpt", type=Path, default=None)
+    parser.add_argument("--eval-only", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args(argv)
 

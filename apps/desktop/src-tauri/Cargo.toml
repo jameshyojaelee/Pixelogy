@@ -2,7 +2,7 @@
 
 [package]
 name = "pixelogy-desktop"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -20,7 +20,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 pixelogy-codecs = { path = "../../../crates/pixelogy-codecs" }
 pixelogy-engine = { path = "../../../crates/pixelogy-engine" }
-pixelogy-ort = { version = "0.2.4", path = "../../../crates/pixelogy-ort" }
+pixelogy-ort = { version = "0.3.0", path = "../../../crates/pixelogy-ort" }
 tauri = { version = "2", features = [] }
 tauri-plugin-process = "2"
 tauri-plugin-updater = "2"

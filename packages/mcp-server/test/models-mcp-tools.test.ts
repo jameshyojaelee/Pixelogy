@@ -49,11 +49,21 @@ describe('@pixelogy/mcp-server BYO-ONNX model catalog, inspection & hardened pro
       runtime: string;
       decoderTask: string;
       exportRecipe: string;
+      downloadUrl?: string;
+      expectedSha256: string | null;
+      requiresUserWeights?: boolean;
       licenseValidation: { valid: boolean };
     }>;
     expect(models).toHaveLength(22);
     expect(models.every((m) => m.licenseValidation.valid)).toBe(true);
     expect(models.every((m) => Boolean(m.tier && m.runtime && m.decoderTask && m.exportRecipe))).toBe(true);
+    const hosted = models.filter((m) => m.requiresUserWeights === false);
+    expect(hosted).toHaveLength(16);
+    for (const m of hosted) {
+      expect(m.downloadUrl).toContain('/resolve/9a3455f9e03124e1d53ecef528d6839fa35ae121/v1/');
+      expect(m.downloadUrl).not.toContain('/resolve/main/');
+      expect(m.expectedSha256).toMatch(/^[0-9a-f]{64}$/);
+    }
 
     const readiness = allRes.structuredContent.runtimeReadiness as {
       defaultTierARuntime: string;

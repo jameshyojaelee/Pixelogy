@@ -291,8 +291,10 @@ describe('V2 OnnxModelRunner: License Firewall, SHA-256 Gate, Tier A/B Desktop I
       now: () => fixedDate,
     });
 
-    // Rejects installing unpinned template (expectedSha256: null) or synthetic placeholder hash
-    await expect(runner.installModelFromFile('/downloads/stardist.onnx', STARDIST_TEMPLATE)).rejects.toThrow(
+    // Rejects installing unpinned BYO template (expectedSha256: null) or synthetic placeholder hash
+    const unpinnedByoTemplate = findCatalogModel('careamics-n2v2-2d-denoise-onnx')!;
+    expect(unpinnedByoTemplate.expectedSha256).toBeNull();
+    await expect(runner.installModelFromFile('/downloads/n2v2.onnx', unpinnedByoTemplate)).rejects.toThrow(
       OnnxIntegrityError,
     );
     await expect(
@@ -438,16 +440,27 @@ describe('V2 OnnxModelRunner: License Firewall, SHA-256 Gate, Tier A/B Desktop I
       }),
     ).rejects.toThrow(OnnxIntegrityError);
 
-    // Catalog template lookup by modelId (expectedSha256: null) omits expected_sha256 on Desktop IPC
+    // Unpinned BYO catalog template lookup by modelId (expectedSha256: null) omits expected_sha256 on Desktop IPC
     returnedVerifiedSha = pinnedSha;
     const unpinnedRes = await runner.runSegmentation({
-      modelId: STARDIST_TEMPLATE.id,
-      task: 'stardist_2d',
+      modelId: unpinnedByoTemplate.id,
+      task: 'image_to_image_2d',
       inputNchw: input,
       shape: [1, 1, 4, 4],
     });
     expect(seenRunRequests.at(-1)!['expected_sha256']).toBeUndefined();
     expect(unpinnedRes.provenance.modelSha256).toBe(pinnedSha);
+
+    // Hosted pinned catalog lookup by modelId forwards its pinned expected_sha256 on Desktop IPC
+    returnedVerifiedSha = STARDIST_TEMPLATE.expectedSha256!;
+    const pinnedRes = await runner.runSegmentation({
+      modelId: STARDIST_TEMPLATE.id,
+      task: 'stardist_2d',
+      inputNchw: input,
+      shape: [1, 1, 4, 4],
+    });
+    expect(seenRunRequests.at(-1)!['expected_sha256']).toBe(STARDIST_TEMPLATE.expectedSha256);
+    expect(pinnedRes.provenance.modelSha256).toBe(STARDIST_TEMPLATE.expectedSha256);
 
     expect(await runner.removeModel(manifest.id)).toBe(true);
   });
