@@ -1535,6 +1535,7 @@ version = "0.3.0"
 dependencies = [
  "blake3",
  "clap",
+ "flate2",
  "pixelogy-codecs",
  "pixelogy-engine",
  "pixelogy-export",

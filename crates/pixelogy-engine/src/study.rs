@@ -30,6 +30,9 @@ use crate::provenance::{bytes_to_hex, hash_bytes_blake3, hash_bytes_sha256};
 /// Current canonical schema version for `.pixelogy-study` bundles.
 pub const STUDY_SCHEMA_VERSION: &str = "pixelogy-study-v1";
 
+/// Maximum size for any single file inside a `.pixelogy-study` bundle (512 MiB).
+pub const MAX_STUDY_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Default Research Use Only disclaimer carried in study manifests.
 pub const DEFAULT_RUO_DISCLAIMER: &str =
     "Research Use Only (RUO). Not validated or cleared for clinical diagnostic use.";
@@ -1175,7 +1178,7 @@ pub struct StudyIntegrityReport {
 #[cfg(not(target_arch = "wasm32"))]
 mod fs_io {
     use std::fs::{self, File, OpenOptions};
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1184,6 +1187,43 @@ mod fs_io {
     use super::*;
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn open_regular_file_nofollow(path: &Path) -> std::io::Result<File> {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            ))]
+            const NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+            #[cfg(all(
+                target_os = "linux",
+                not(any(target_arch = "arm", target_arch = "aarch64"))
+            ))]
+            const NOFOLLOW_NONBLOCK: i32 = 0x20000 | 0x0800;
+            #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+            const NOFOLLOW_NONBLOCK: i32 = 0x10000 | 0x0800;
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "linux"
+            )))]
+            const NOFOLLOW_NONBLOCK: i32 = 0;
+            opts.custom_flags(NOFOLLOW_NONBLOCK);
+        }
+        opts.open(path)
+    }
 
     fn refuse_symlink(path: &Path) -> EngineResult<()> {
         match fs::symlink_metadata(path) {
@@ -1220,9 +1260,51 @@ mod fs_io {
                 path.display()
             )));
         }
-        fs::read(path).map_err(|e| {
-            EngineError::InvalidInput(format!("failed to read '{}': {e}", path.display()))
-        })
+        if meta.len() > MAX_STUDY_FILE_BYTES {
+            return Err(EngineError::InvalidInput(format!(
+                "study file '{}' ({} bytes) exceeds maximum limit {} bytes",
+                path.display(),
+                meta.len(),
+                MAX_STUDY_FILE_BYTES
+            )));
+        }
+        let file = open_regular_file_nofollow(path).map_err(|e| {
+            EngineError::ForbiddenOperation(format!(
+                "failed to safely open '{}' (symlink or special file refused): {e}",
+                path.display()
+            ))
+        })?;
+        let fmeta = file.metadata().map_err(|e| {
+            EngineError::InvalidInput(format!("fstat failed for '{}': {e}", path.display()))
+        })?;
+        if !fmeta.is_file() {
+            return Err(EngineError::ForbiddenOperation(format!(
+                "non-regular file refused inside .pixelogy-study bundle: {}",
+                path.display()
+            )));
+        }
+        if fmeta.len() > MAX_STUDY_FILE_BYTES {
+            return Err(EngineError::InvalidInput(format!(
+                "study file '{}' ({} bytes) exceeds maximum limit {} bytes",
+                path.display(),
+                fmeta.len(),
+                MAX_STUDY_FILE_BYTES
+            )));
+        }
+        let mut buf = Vec::with_capacity(fmeta.len().min(64 * 1024 * 1024) as usize);
+        file.take(MAX_STUDY_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| {
+                EngineError::InvalidInput(format!("failed to read '{}': {e}", path.display()))
+            })?;
+        if buf.len() as u64 > MAX_STUDY_FILE_BYTES {
+            return Err(EngineError::InvalidInput(format!(
+                "study file '{}' exceeded maximum limit {} bytes during read",
+                path.display(),
+                MAX_STUDY_FILE_BYTES
+            )));
+        }
+        Ok(buf)
     }
 
     fn ensure_dir_no_symlink(dir: &Path) -> EngineResult<()> {
@@ -1419,10 +1501,12 @@ mod fs_io {
     pub fn verify_study_integrity(dir: &Path) -> EngineResult<StudyIntegrityReport> {
         let manifest = load_study(dir)?;
         let mut errors = Vec::new();
+        let mut symlinked_subdirs = BTreeSet::new();
 
         for sub in ["masks", "tables", "exports"] {
             let sub_path = dir.join(sub);
             if let Err(e) = refuse_symlink(&sub_path) {
+                symlinked_subdirs.insert(sub);
                 errors.push(e.to_string());
             }
         }
@@ -1437,160 +1521,166 @@ mod fs_io {
             ));
         }
 
-        // Verify masks
+        // Verify masks (skip completely if `masks/` itself is a symlink)
         let mut checked_masks = 0usize;
-        for m in &manifest.masks {
-            checked_masks += 1;
-            let rel = match validate_bundle_relative_path(&m.relative_path, "masks") {
-                Ok(r) => r,
-                Err(e) => {
-                    errors.push(e.to_string());
-                    continue;
-                }
-            };
-            let path = dir.join(&rel);
-            let bytes = match read_regular_file_no_symlink(&path) {
-                Ok(b) => b,
-                Err(e) => {
-                    errors.push(format!("mask '{}': {e}", m.mask_id));
-                    continue;
-                }
-            };
-            let sha = hash_bytes_sha256(&bytes);
-            let b3 = hash_bytes_blake3(&bytes);
-            if sha != m.sha256 {
-                errors.push(format!(
-                    "mask '{}' sha256 mismatch (expected {}, got {sha})",
-                    m.mask_id, m.sha256
-                ));
-            }
-            if b3 != m.blake3 {
-                errors.push(format!(
-                    "mask '{}' blake3 mismatch (expected {}, got {b3})",
-                    m.mask_id, m.blake3
-                ));
-            }
-            match decode_bytes(&bytes, Some(&rel)) {
-                Ok(decoded) => {
-                    if let Some(plane) = decoded.planes.first() {
-                        if plane.width != m.width || plane.height != m.height {
-                            errors.push(format!(
-                                "mask '{}' decoded dimensions {}x{} != manifest {}x{}",
-                                m.mask_id, plane.width, plane.height, m.width, m.height
-                            ));
-                        }
-                    } else {
-                        errors.push(format!(
-                            "mask '{}' TIFF decoded with zero planes",
-                            m.mask_id
-                        ));
+        if !symlinked_subdirs.contains("masks") {
+            for m in &manifest.masks {
+                checked_masks += 1;
+                let rel = match validate_bundle_relative_path(&m.relative_path, "masks") {
+                    Ok(r) => r,
+                    Err(e) => {
+                        errors.push(e.to_string());
+                        continue;
                     }
-                }
-                Err(e) => {
-                    errors.push(format!("mask '{}' TIFF decode failed: {e}", m.mask_id));
-                }
-            }
-        }
-
-        // Verify tables
-        let mut checked_tables = 0usize;
-        for t in &manifest.tables {
-            checked_tables += 1;
-            let rel = match validate_bundle_relative_path(&t.relative_path, "tables") {
-                Ok(r) => r,
-                Err(e) => {
-                    errors.push(e.to_string());
-                    continue;
-                }
-            };
-            let path = dir.join(&rel);
-            let bytes = match read_regular_file_no_symlink(&path) {
-                Ok(b) => b,
-                Err(e) => {
-                    errors.push(format!("table '{}': {e}", t.table_id));
-                    continue;
-                }
-            };
-            let sha = hash_bytes_sha256(&bytes);
-            let b3 = hash_bytes_blake3(&bytes);
-            if sha != t.sha256 {
-                errors.push(format!(
-                    "table '{}' sha256 mismatch (expected {}, got {sha})",
-                    t.table_id, t.sha256
-                ));
-            }
-            if b3 != t.blake3 {
-                errors.push(format!(
-                    "table '{}' blake3 mismatch (expected {}, got {b3})",
-                    t.table_id, t.blake3
-                ));
-            }
-            match std::str::from_utf8(&bytes)
-                .ok()
-                .and_then(|s| parse_csv(s).ok())
-            {
-                Some((cols, rows)) => {
-                    if cols != t.columns {
-                        errors.push(format!("table '{}' column header mismatch", t.table_id));
+                };
+                let path = dir.join(&rel);
+                let bytes = match read_regular_file_no_symlink(&path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        errors.push(format!("mask '{}': {e}", m.mask_id));
+                        continue;
                     }
-                    if rows.len() != t.row_count {
-                        errors.push(format!(
-                            "table '{}' row_count mismatch (expected {}, got {})",
-                            t.table_id,
-                            t.row_count,
-                            rows.len()
-                        ));
-                    }
-                }
-                None => {
+                };
+                let sha = hash_bytes_sha256(&bytes);
+                let b3 = hash_bytes_blake3(&bytes);
+                if sha != m.sha256 {
                     errors.push(format!(
-                        "table '{}' is not valid UTF-8 RFC-4180 CSV",
-                        t.table_id
+                        "mask '{}' sha256 mismatch (expected {}, got {sha})",
+                        m.mask_id, m.sha256
                     ));
                 }
+                if b3 != m.blake3 {
+                    errors.push(format!(
+                        "mask '{}' blake3 mismatch (expected {}, got {b3})",
+                        m.mask_id, m.blake3
+                    ));
+                }
+                match decode_bytes(&bytes, Some(&rel)) {
+                    Ok(decoded) => {
+                        if let Some(plane) = decoded.planes.first() {
+                            if plane.width != m.width || plane.height != m.height {
+                                errors.push(format!(
+                                    "mask '{}' decoded dimensions {}x{} != manifest {}x{}",
+                                    m.mask_id, plane.width, plane.height, m.width, m.height
+                                ));
+                            }
+                        } else {
+                            errors.push(format!(
+                                "mask '{}' TIFF decoded with zero planes",
+                                m.mask_id
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(format!("mask '{}' TIFF decode failed: {e}", m.mask_id));
+                    }
+                }
             }
         }
 
-        // Verify exports
+        // Verify tables (skip completely if `tables/` itself is a symlink)
+        let mut checked_tables = 0usize;
+        if !symlinked_subdirs.contains("tables") {
+            for t in &manifest.tables {
+                checked_tables += 1;
+                let rel = match validate_bundle_relative_path(&t.relative_path, "tables") {
+                    Ok(r) => r,
+                    Err(e) => {
+                        errors.push(e.to_string());
+                        continue;
+                    }
+                };
+                let path = dir.join(&rel);
+                let bytes = match read_regular_file_no_symlink(&path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        errors.push(format!("table '{}': {e}", t.table_id));
+                        continue;
+                    }
+                };
+                let sha = hash_bytes_sha256(&bytes);
+                let b3 = hash_bytes_blake3(&bytes);
+                if sha != t.sha256 {
+                    errors.push(format!(
+                        "table '{}' sha256 mismatch (expected {}, got {sha})",
+                        t.table_id, t.sha256
+                    ));
+                }
+                if b3 != t.blake3 {
+                    errors.push(format!(
+                        "table '{}' blake3 mismatch (expected {}, got {b3})",
+                        t.table_id, t.blake3
+                    ));
+                }
+                match std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|s| parse_csv(s).ok())
+                {
+                    Some((cols, rows)) => {
+                        if cols != t.columns {
+                            errors.push(format!("table '{}' column header mismatch", t.table_id));
+                        }
+                        if rows.len() != t.row_count {
+                            errors.push(format!(
+                                "table '{}' row_count mismatch (expected {}, got {})",
+                                t.table_id,
+                                t.row_count,
+                                rows.len()
+                            ));
+                        }
+                    }
+                    None => {
+                        errors.push(format!(
+                            "table '{}' is not valid UTF-8 RFC-4180 CSV",
+                            t.table_id
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Verify exports (skip completely if `exports/` itself is a symlink)
         let mut checked_exports = 0usize;
-        for e in &manifest.exports {
-            checked_exports += 1;
-            let rel = match validate_bundle_relative_path(&e.relative_path, "exports") {
-                Ok(r) => r,
-                Err(err) => {
-                    errors.push(err.to_string());
-                    continue;
+        if !symlinked_subdirs.contains("exports") {
+            for e in &manifest.exports {
+                checked_exports += 1;
+                let rel = match validate_bundle_relative_path(&e.relative_path, "exports") {
+                    Ok(r) => r,
+                    Err(err) => {
+                        errors.push(err.to_string());
+                        continue;
+                    }
+                };
+                let path = dir.join(&rel);
+                let bytes = match read_regular_file_no_symlink(&path) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        errors.push(format!("export '{}': {err}", e.name));
+                        continue;
+                    }
+                };
+                if (bytes.len() as u64) != e.byte_len {
+                    errors.push(format!(
+                        "export '{}' byte_len mismatch (expected {}, got {})",
+                        e.name,
+                        e.byte_len,
+                        bytes.len()
+                    ));
                 }
-            };
-            let path = dir.join(&rel);
-            let bytes = match read_regular_file_no_symlink(&path) {
-                Ok(b) => b,
-                Err(err) => {
-                    errors.push(format!("export '{}': {err}", e.name));
-                    continue;
+                let sha = hash_bytes_sha256(&bytes);
+                let b3 = hash_bytes_blake3(&bytes);
+                if sha != e.sha256 {
+                    errors.push(format!(
+                        "export '{}' sha256 mismatch (expected {}, got {sha})",
+                        e.name, e.sha256
+                    ));
                 }
-            };
-            if (bytes.len() as u64) != e.byte_len {
-                errors.push(format!(
-                    "export '{}' byte_len mismatch (expected {}, got {})",
-                    e.name,
-                    e.byte_len,
-                    bytes.len()
-                ));
-            }
-            let sha = hash_bytes_sha256(&bytes);
-            let b3 = hash_bytes_blake3(&bytes);
-            if sha != e.sha256 {
-                errors.push(format!(
-                    "export '{}' sha256 mismatch (expected {}, got {sha})",
-                    e.name, e.sha256
-                ));
-            }
-            if b3 != e.blake3 {
-                errors.push(format!(
-                    "export '{}' blake3 mismatch (expected {}, got {b3})",
-                    e.name, e.blake3
-                ));
+                if b3 != e.blake3 {
+                    errors.push(format!(
+                        "export '{}' blake3 mismatch (expected {}, got {b3})",
+                        e.name, e.blake3
+                    ));
+                }
             }
         }
 
@@ -1624,6 +1714,7 @@ mod fs_io {
                 EngineError::InvalidInput(format!("table '{}' not found in study", clean_id))
             })?;
         let rel = validate_bundle_relative_path(&entry.relative_path, "tables")?;
+        refuse_symlink(&dir.join("tables"))?;
         let bytes = read_regular_file_no_symlink(&dir.join(&rel))?;
         let sha = hash_bytes_sha256(&bytes);
         if sha != entry.sha256 {

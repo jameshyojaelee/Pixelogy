@@ -35,6 +35,7 @@ import type { JsonSchemaObject } from './types.js';
 const SCHEMA_2020_12 = 'https://json-schema.org/draft/2020-12/schema';
 const STUDY_SCHEMA_VERSION = 'pixelogy-study-v1';
 const SAFE_COMPONENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const MAX_SPATIAL_TEXT_BYTES = 64 * 1024 * 1024;
 
 const WRITE_CONFIRM_SECRET = crypto.randomBytes(32);
 
@@ -547,29 +548,95 @@ interface ParsedSpatialDataset {
   metadata: Record<string, string>;
 }
 
-function readMaybeGzipText(basePath: string): string | null {
-  if (fs.existsSync(basePath)) {
-    const { buf } = sha256File(basePath);
-    return basePath.endsWith('.gz') ? zlib.gunzipSync(buf).toString('utf8') : buf.toString('utf8');
+function readRegularFileBoundedMcp(
+  filePath: string,
+  workspaceRoot: string | undefined,
+  maxBytes: number,
+): Buffer {
+  assertWorkspacePathAllowed(filePath, workspaceRoot);
+  assertNoSymlinkComponentsMcp(filePath, workspaceRoot);
+  const lst = fs.lstatSync(filePath);
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw new Error(`SYMLINK_REFUSED: "${filePath}" must be a regular non-symlink file.`);
+  }
+  if (lst.size > maxBytes) {
+    throw new Error(
+      `FILE_SIZE_LIMIT_EXCEEDED: "${path.basename(filePath)}" (${lst.size} bytes) exceeds maximum limit ${maxBytes} bytes.`,
+    );
+  }
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(filePath, flags);
+  try {
+    const fst = fs.fstatSync(fd);
+    if (!fst.isFile()) {
+      throw new Error(`SYMLINK_REFUSED: "${filePath}" must be a regular non-symlink file.`);
+    }
+    if (fst.size > maxBytes) {
+      throw new Error(
+        `FILE_SIZE_LIMIT_EXCEEDED: "${path.basename(filePath)}" (${fst.size} bytes) exceeds maximum limit ${maxBytes} bytes.`,
+      );
+    }
+    const buf = fs.readFileSync(fd);
+    if (buf.byteLength > maxBytes) {
+      throw new Error(
+        `FILE_SIZE_LIMIT_EXCEEDED: "${path.basename(filePath)}" exceeded maximum limit ${maxBytes} bytes during read.`,
+      );
+    }
+    return buf;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function lstatIfExistsMcp(targetPath: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+function readMaybeGzipText(basePath: string, workspaceRoot?: string): string | null {
+  assertNoSymlinkComponentsMcp(basePath, workspaceRoot);
+  if (lstatIfExistsMcp(basePath)) {
+    const buf = readRegularFileBoundedMcp(basePath, workspaceRoot, MAX_SPATIAL_TEXT_BYTES);
+    return basePath.endsWith('.gz')
+      ? zlib.gunzipSync(buf, { maxOutputLength: MAX_SPATIAL_TEXT_BYTES }).toString('utf8')
+      : buf.toString('utf8');
   }
   const gz = `${basePath}.gz`;
-  if (fs.existsSync(gz)) {
-    const { buf } = sha256File(gz);
-    return zlib.gunzipSync(buf).toString('utf8');
+  assertNoSymlinkComponentsMcp(gz, workspaceRoot);
+  if (lstatIfExistsMcp(gz)) {
+    const buf = readRegularFileBoundedMcp(gz, workspaceRoot, MAX_SPATIAL_TEXT_BYTES);
+    return zlib.gunzipSync(buf, { maxOutputLength: MAX_SPATIAL_TEXT_BYTES }).toString('utf8');
   }
   return null;
 }
 
-function loadVisiumDirectoryMcp(dirPath: string): ParsedSpatialDataset {
-  const spatialDir = fs.existsSync(path.join(dirPath, 'spatial'))
-    ? path.join(dirPath, 'spatial')
-    : dirPath;
-  const posPath = fs.existsSync(path.join(spatialDir, 'tissue_positions.csv'))
-    ? path.join(spatialDir, 'tissue_positions.csv')
-    : path.join(spatialDir, 'tissue_positions_list.csv');
+function loadVisiumDirectoryMcp(dirPath: string, workspaceRoot?: string): ParsedSpatialDataset {
+  const spatialSubdir = path.join(dirPath, 'spatial');
+  const spatialSubStat = lstatIfExistsMcp(spatialSubdir);
+  if (spatialSubStat) {
+    assertNoSymlinkComponentsMcp(spatialSubdir, workspaceRoot);
+    if (spatialSubStat.isSymbolicLink() || !spatialSubStat.isDirectory()) {
+      throw new Error(`SYMLINK_REFUSED: Visium spatial directory cannot be a symlink.`);
+    }
+  }
+  const spatialDir = spatialSubStat ? spatialSubdir : dirPath;
+  assertNoSymlinkComponentsMcp(spatialDir, workspaceRoot);
+
+  const posV2 = path.join(spatialDir, 'tissue_positions.csv');
+  const posV1 = path.join(spatialDir, 'tissue_positions_list.csv');
+  const posPath = lstatIfExistsMcp(posV2) ? posV2 : posV1;
   const spots: Array<{ barcode: string; x: number; y: number; inTissue?: boolean }> = [];
-  if (fs.existsSync(posPath)) {
-    const text = fs.readFileSync(posPath, 'utf8');
+  if (lstatIfExistsMcp(posPath)) {
+    assertNoSymlinkComponentsMcp(posPath, workspaceRoot);
+    const text = readRegularFileBoundedMcp(
+      posPath,
+      workspaceRoot,
+      MAX_SPATIAL_TEXT_BYTES,
+    ).toString('utf8');
     const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
     const hasHeader = lines[0]?.toLowerCase().includes('barcode') ?? false;
     for (const line of lines.slice(hasHeader ? 1 : 0)) {
@@ -588,8 +655,14 @@ function loadVisiumDirectoryMcp(dirPath: string): ParsedSpatialDataset {
 
   let scaleFactors: Record<string, number> | null = null;
   const sfPath = path.join(spatialDir, 'scalefactors_json.json');
-  if (fs.existsSync(sfPath)) {
-    const rawSf = JSON.parse(fs.readFileSync(sfPath, 'utf8')) as Record<string, unknown>;
+  if (lstatIfExistsMcp(sfPath)) {
+    assertNoSymlinkComponentsMcp(sfPath, workspaceRoot);
+    const sfText = readRegularFileBoundedMcp(
+      sfPath,
+      workspaceRoot,
+      MAX_SPATIAL_TEXT_BYTES,
+    ).toString('utf8');
+    const rawSf = JSON.parse(sfText) as Record<string, unknown>;
     scaleFactors = {};
     for (const [k, v] of Object.entries(rawSf)) {
       if (typeof v === 'number' && Number.isFinite(v)) {
@@ -598,9 +671,25 @@ function loadVisiumDirectoryMcp(dirPath: string): ParsedSpatialDataset {
     }
   }
 
-  const mtxDir = ['filtered_feature_bc_matrix', 'raw_feature_bc_matrix', '.']
-    .map((sub) => path.join(dirPath, sub))
-    .find((d) => fs.existsSync(path.join(d, 'matrix.mtx')) || fs.existsSync(path.join(d, 'matrix.mtx.gz')));
+  let mtxDir: string | undefined;
+  for (const sub of ['filtered_feature_bc_matrix', 'raw_feature_bc_matrix', '.']) {
+    const candidate = path.join(dirPath, sub);
+    const st = lstatIfExistsMcp(candidate);
+    if (!st) continue;
+    assertNoSymlinkComponentsMcp(candidate, workspaceRoot);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      if (sub !== '.') {
+        throw new Error(`SYMLINK_REFUSED: Visium matrix directory "${sub}" cannot be a symlink.`);
+      }
+      continue;
+    }
+    const mtxPlain = path.join(candidate, 'matrix.mtx');
+    const mtxGz = path.join(candidate, 'matrix.mtx.gz');
+    if (lstatIfExistsMcp(mtxPlain) || lstatIfExistsMcp(mtxGz)) {
+      mtxDir = candidate;
+      break;
+    }
+  }
 
   let barcodes = spots.map((s) => s.barcode);
   const varNames: string[] = [];
@@ -608,15 +697,17 @@ function loadVisiumDirectoryMcp(dirPath: string): ParsedSpatialDataset {
   const valuesByGene = new Map<number, number[]>();
 
   if (mtxDir) {
-    const bcText = readMaybeGzipText(path.join(mtxDir, 'barcodes.tsv'));
+    assertNoSymlinkComponentsMcp(mtxDir, workspaceRoot);
+    const bcText = readMaybeGzipText(path.join(mtxDir, 'barcodes.tsv'), workspaceRoot);
     if (bcText) {
       barcodes = bcText
         .split(/\r?\n/)
         .map((s) => s.trim())
         .filter(Boolean);
     }
-    const featText = readMaybeGzipText(path.join(mtxDir, 'features.tsv')) ??
-      readMaybeGzipText(path.join(mtxDir, 'genes.tsv'));
+    const featText =
+      readMaybeGzipText(path.join(mtxDir, 'features.tsv'), workspaceRoot) ??
+      readMaybeGzipText(path.join(mtxDir, 'genes.tsv'), workspaceRoot);
     if (featText) {
       for (const line of featText.split(/\r?\n/)) {
         const trimmed = line.trim();
@@ -626,7 +717,7 @@ function loadVisiumDirectoryMcp(dirPath: string): ParsedSpatialDataset {
         varNames.push((parts[1] ?? parts[0]!).trim());
       }
     }
-    const mtxText = readMaybeGzipText(path.join(mtxDir, 'matrix.mtx'));
+    const mtxText = readMaybeGzipText(path.join(mtxDir, 'matrix.mtx'), workspaceRoot);
     if (mtxText) {
       const lines = mtxText
         .split(/\r?\n/)
@@ -688,12 +779,22 @@ function loadSpatialOmicsDatasetMcp(
   }
 
   if (st.isDirectory()) {
+    const spatialSub = path.join(resolvedPath, 'spatial');
+    if (lstatIfExistsMcp(spatialSub)) {
+      assertNoSymlinkComponentsMcp(spatialSub, workspaceRoot);
+    }
+    for (const sub of ['filtered_feature_bc_matrix', 'raw_feature_bc_matrix']) {
+      const subPath = path.join(resolvedPath, sub);
+      if (lstatIfExistsMcp(subPath)) {
+        assertNoSymlinkComponentsMcp(subPath, workspaceRoot);
+      }
+    }
     const isVisium =
-      fs.existsSync(path.join(resolvedPath, 'spatial', 'tissue_positions.csv')) ||
-      fs.existsSync(path.join(resolvedPath, 'spatial', 'tissue_positions_list.csv')) ||
-      fs.existsSync(path.join(resolvedPath, 'tissue_positions.csv'));
+      lstatIfExistsMcp(path.join(spatialSub, 'tissue_positions.csv')) !== null ||
+      lstatIfExistsMcp(path.join(spatialSub, 'tissue_positions_list.csv')) !== null ||
+      lstatIfExistsMcp(path.join(resolvedPath, 'tissue_positions.csv')) !== null;
     if (isVisium) {
-      return { resolvedPath, dataset: loadVisiumDirectoryMcp(resolvedPath) };
+      return { resolvedPath, dataset: loadVisiumDirectoryMcp(resolvedPath, workspaceRoot) };
     }
     const hasZarr =
       fs.existsSync(path.join(resolvedPath, 'zarr.json')) ||
@@ -1529,13 +1630,16 @@ export function createV3AuditedMcpTools(): RegisteredTool[] {
           String(args.datasetPath),
           runtime.ctx.workspaceRoot,
         );
+        const safeDatasetName = runtime.policy.scrubPhiMetadata
+          ? 'redacted_spatial_dataset'
+          : dataset.name;
         return {
           pixelBlockEmitted: false,
           structuredContent: {
             privacyTier: runtime.policy.tier,
             pixelDataEmitted: false,
             datasetPath: redactFilePath(resolvedPath, runtime.policy.scrubPhiMetadata),
-            name: dataset.name,
+            name: safeDatasetName,
             modality: dataset.modality,
             nObs: dataset.nObs,
             nVars: dataset.nVars,
@@ -1606,6 +1710,9 @@ export function createV3AuditedMcpTools(): RegisteredTool[] {
           String(args.datasetPath),
           runtime.ctx.workspaceRoot,
         );
+        const safeDatasetName = runtime.policy.scrubPhiMetadata
+          ? 'redacted_spatial_dataset'
+          : dataset.name;
         const varIndex = dataset.varNames.findIndex(
           (g, i) =>
             g === targetGene ||
@@ -1614,7 +1721,9 @@ export function createV3AuditedMcpTools(): RegisteredTool[] {
             (dataset.varIds[i] ?? '').toLowerCase() === targetGene.toLowerCase(),
         );
         if (varIndex < 0) {
-          throw new Error(`Gene "${targetGene}" not found in spatial dataset "${dataset.name}".`);
+          throw new Error(
+            `Gene "${targetGene}" not found in spatial dataset "${safeDatasetName}".`,
+          );
         }
 
         const requestedLayer = typeof args.layer === 'string' ? args.layer.trim() : '';
@@ -1624,7 +1733,9 @@ export function createV3AuditedMcpTools(): RegisteredTool[] {
             : requestedLayer;
         const layerObj = dataset.layers[layerKey];
         if (!layerObj) {
-          throw new Error(`Layer "${layerKey}" not found in spatial dataset "${dataset.name}".`);
+          throw new Error(
+            `Layer "${layerKey}" not found in spatial dataset "${safeDatasetName}".`,
+          );
         }
 
         const values =

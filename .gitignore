@@ -4,6 +4,8 @@ dist-ios/
 build/
 coverage/
 target/
+.target/
+__pycache__/
 crates/tauri-plugin-pixelogy/target/
 pkg/
 crates/pixelogy-wasm/pkg/

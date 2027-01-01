@@ -815,7 +815,7 @@ Here is your quantitative blot proposal:
       provider: {
         mode: 'direct_api',
         provider: 'gemini',
-        model: 'gemini-4-neon',
+        model: 'gemini-3.8-flash',
         effort: 'high',
         privacyTier: 'open_local_default',
         maxVisionDimPx: 512,

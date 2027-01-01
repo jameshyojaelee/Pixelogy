@@ -514,6 +514,41 @@ fn study_rejects_path_traversal_tampering_and_symlinks() {
         let _ = std::fs::remove_file(&link);
     }
 
+    // Symlinked `masks/` subdirectory must be refused AND skipped (zero reads follow the symlink!)
+    #[cfg(unix)]
+    {
+        let sym_dir = fresh_temp_study_dir("symlink_masks_subdir");
+        let ext_dir =
+            std::env::temp_dir().join(format!("pixelogy_study_ext_masks_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ext_dir);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        save_study_atomic(&sym_dir, &bundle).unwrap();
+        // Move real masks/ aside and replace with a symlink to external directory containing a decoy file
+        std::fs::remove_dir_all(sym_dir.join("masks")).unwrap();
+        std::fs::write(ext_dir.join("nuclei_v1.tif"), b"decoy-outside-bundle").unwrap();
+        std::os::unix::fs::symlink(&ext_dir, sym_dir.join("masks")).unwrap();
+
+        let rep = verify_study_integrity(&sym_dir).unwrap();
+        assert!(!rep.valid, "symlinked masks/ must fail integrity check");
+        assert_eq!(
+            rep.checked_masks, 0,
+            "verify_study_integrity must skip reading entries inside symlinked masks/"
+        );
+        assert!(
+            rep.errors.iter().any(|e| e.contains("symlink refused")),
+            "expected symlink refused error, got: {:?}",
+            rep.errors
+        );
+        assert!(
+            !rep.errors.iter().any(|e| e.contains("sha256 mismatch")),
+            "must not read decoy file across symlinked masks/, got: {:?}",
+            rep.errors
+        );
+
+        let _ = std::fs::remove_dir_all(&sym_dir);
+        let _ = std::fs::remove_dir_all(&ext_dir);
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -1652,7 +1652,7 @@ fn test_claude_model_selection_and_effort_flags() {
     for (tool, model, effort) in [
         ("claude", Some("claude-sonnet-5-5"), Some("minimal")),
         ("claude", Some("opus; rm -rf /"), None),
-        ("gemini", Some("gemini-4-neon"), Some("high")),
+        ("gemini", Some("gemini-2.5-pro"), Some("high")),
     ] {
         let err = run_personal_ai_cli_with_policy(
             &PersonalAiCliRequest {

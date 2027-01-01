@@ -361,7 +361,7 @@ describe('@pixelogy/mcp-server Phase-B Personal AI CLI bridge upgrades', () => {
     // Reject unsupported effort for Claude (`minimal`), unsupported effort for Gemini, and leading-dash model
     for (const badBody of [
       { cli: 'claude', model: 'claude-sonnet-5', effort: 'minimal', prompt: 'hi' },
-      { cli: 'gemini', model: 'gemini-4-neon', effort: 'high', prompt: 'hi' },
+      { cli: 'gemini', model: 'gemini-2.5-pro', effort: 'high', prompt: 'hi' },
       { cli: 'claude', model: '--dangerously-skip-permissions', prompt: 'hi' },
       { cli: 'claude', model: 'claude-opus-5; rm -rf /', prompt: 'hi' },
     ]) {

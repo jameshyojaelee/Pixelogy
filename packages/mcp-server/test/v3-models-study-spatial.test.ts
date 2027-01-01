@@ -2,8 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import { PixelogyMcpServer, computeStudyProvenanceRoot } from '../src/index.js';
+import { MAX_SPATIAL_TEXT_BYTES } from '../src/v3-tools.js';
 
 const tempDirs: string[] = [];
 
@@ -285,5 +287,159 @@ describe('@pixelogy/mcp-server v0.3 audited models, study, and spatial-omics too
     expect(q.structuredContent.isRawCounts).toBe(true);
     expect(q.structuredContent.values).toEqual([7, 15]);
     expect(q.structuredContent.mean).toBe(11);
+  });
+
+  it('refuses Visium symlinks, traps oversized gunzip bombs, and redacts PHI dataset names', async () => {
+    const homeDir = makeTempDir('pixelogy-mcp-spsec-home-');
+    const workspace = makeTempDir('pixelogy-mcp-spsec-ws-');
+    const outsideDir = makeTempDir('pixelogy-mcp-spsec-outside-');
+    fs.writeFileSync(path.join(outsideDir, 'secret.csv'), 'barcode,in_tissue,0,0,1,2\nSECRET,1,0,0,1,2\n');
+
+    const phiVisiumDir = path.join(workspace, 'patient_DOE_MRN12345_visium');
+    fs.mkdirSync(path.join(phiVisiumDir, 'spatial'), { recursive: true });
+    fs.mkdirSync(path.join(phiVisiumDir, 'filtered_feature_bc_matrix'), { recursive: true });
+    fs.writeFileSync(
+      path.join(phiVisiumDir, 'spatial', 'tissue_positions.csv'),
+      'barcode,in_tissue,array_row,array_col,pxl_row_in_fullres,pxl_col_in_fullres\nBC1,1,0,0,10.0,20.0\n',
+    );
+    fs.writeFileSync(
+      path.join(phiVisiumDir, 'filtered_feature_bc_matrix', 'barcodes.tsv'),
+      'BC1\n',
+    );
+    fs.writeFileSync(
+      path.join(phiVisiumDir, 'filtered_feature_bc_matrix', 'features.tsv'),
+      'ENSG001\tMKI67\tGene Expression\n',
+    );
+    fs.writeFileSync(
+      path.join(phiVisiumDir, 'filtered_feature_bc_matrix', 'matrix.mtx'),
+      '%%MatrixMarket matrix coordinate integer general\n1 1 1\n1 1 5\n',
+    );
+
+    const server = new PixelogyMcpServer({
+      pixelogyHomeDir: homeDir,
+      workspaceRoot: workspace,
+      privacyTier: 'metrics_only_redaction',
+    });
+
+    // 1. [P1-4] Privacy tier redacts dataset.name in structuredContent and error messages
+    const insp = await callMcpTool(server, 'pixelogy_spatial_omics_inspect', {
+      datasetPath: phiVisiumDir,
+    });
+    expect(insp.isError).toBeUndefined();
+    expect(insp.structuredContent.name).toBe('redacted_spatial_dataset');
+    expect(JSON.stringify(insp.structuredContent)).not.toContain('patient_DOE');
+    expect(JSON.stringify(insp.structuredContent)).not.toContain('MRN12345');
+
+    const missingGeneResp = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 'missing-gene',
+      method: 'tools/call',
+      params: {
+        name: 'pixelogy_spatial_omics_query_gene',
+        arguments: { datasetPath: phiVisiumDir, gene: 'NONEXISTENT_GENE' },
+      },
+    });
+    const missingGeneText = JSON.stringify(missingGeneResp);
+    expect(missingGeneText).not.toContain('patient_DOE');
+    expect(missingGeneText).not.toContain('MRN12345');
+    expect(missingGeneText).toContain('redacted_spatial_dataset');
+
+    const missingLayerResp = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 'missing-layer',
+      method: 'tools/call',
+      params: {
+        name: 'pixelogy_spatial_omics_query_gene',
+        arguments: { datasetPath: phiVisiumDir, gene: 'MKI67', layer: 'bad_layer' },
+      },
+    });
+    const missingLayerText = JSON.stringify(missingLayerResp);
+    expect(missingLayerText).not.toContain('patient_DOE');
+    expect(missingLayerText).not.toContain('MRN12345');
+
+    // 2. [P0-4] Symlinked `tissue_positions.csv` is refused
+    const symFileVisium = path.join(workspace, 'visium_sym_file');
+    fs.mkdirSync(path.join(symFileVisium, 'spatial'), { recursive: true });
+    fs.symlinkSync(
+      path.join(outsideDir, 'secret.csv'),
+      path.join(symFileVisium, 'spatial', 'tissue_positions.csv'),
+    );
+    const symFileResp = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 'sym-file',
+      method: 'tools/call',
+      params: {
+        name: 'pixelogy_spatial_omics_inspect',
+        arguments: { datasetPath: symFileVisium },
+      },
+    });
+    expect(JSON.stringify(symFileResp)).toContain('SYMLINK_REFUSED');
+
+    // 3. [P0-4] Symlinked `spatial/` subdir is refused
+    const symDirVisium = path.join(workspace, 'visium_sym_dir');
+    fs.mkdirSync(symDirVisium, { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(symDirVisium, 'spatial'));
+    const symDirResp = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 'sym-dir',
+      method: 'tools/call',
+      params: {
+        name: 'pixelogy_spatial_omics_inspect',
+        arguments: { datasetPath: symDirVisium },
+      },
+    });
+    expect(JSON.stringify(symDirResp)).toContain('SYMLINK_REFUSED');
+
+    // 4. [P0-4] Symlinked `filtered_feature_bc_matrix/` subdir is refused
+    const symMtxVisium = path.join(workspace, 'visium_sym_mtx');
+    fs.mkdirSync(path.join(symMtxVisium, 'spatial'), { recursive: true });
+    fs.writeFileSync(
+      path.join(symMtxVisium, 'spatial', 'tissue_positions.csv'),
+      'barcode,in_tissue,array_row,array_col,pxl_row_in_fullres,pxl_col_in_fullres\nBC1,1,0,0,10.0,20.0\n',
+    );
+    fs.symlinkSync(outsideDir, path.join(symMtxVisium, 'filtered_feature_bc_matrix'));
+    const symMtxResp = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 'sym-mtx',
+      method: 'tools/call',
+      params: {
+        name: 'pixelogy_spatial_omics_inspect',
+        arguments: { datasetPath: symMtxVisium },
+      },
+    });
+    expect(JSON.stringify(symMtxResp)).toContain('SYMLINK_REFUSED');
+
+    // 5. [P0-4] Oversized `.gz` decompression bomb exceeding MAX_SPATIAL_TEXT_BYTES is trapped
+    const bombVisium = path.join(workspace, 'visium_gz_bomb');
+    fs.mkdirSync(path.join(bombVisium, 'spatial'), { recursive: true });
+    fs.mkdirSync(path.join(bombVisium, 'filtered_feature_bc_matrix'), { recursive: true });
+    fs.writeFileSync(
+      path.join(bombVisium, 'spatial', 'tissue_positions.csv'),
+      'barcode,in_tissue,array_row,array_col,pxl_row_in_fullres,pxl_col_in_fullres\nBC1,1,0,0,10.0,20.0\n',
+    );
+    const bombGz = zlib.gzipSync(Buffer.alloc(MAX_SPATIAL_TEXT_BYTES + 1024 * 1024, 0x20));
+    fs.writeFileSync(
+      path.join(bombVisium, 'filtered_feature_bc_matrix', 'barcodes.tsv.gz'),
+      bombGz,
+    );
+    fs.writeFileSync(
+      path.join(bombVisium, 'filtered_feature_bc_matrix', 'matrix.mtx'),
+      '%%MatrixMarket matrix coordinate integer general\n1 1 1\n1 1 5\n',
+    );
+    const bombResp = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 'gz-bomb',
+      method: 'tools/call',
+      params: {
+        name: 'pixelogy_spatial_omics_inspect',
+        arguments: { datasetPath: bombVisium },
+      },
+    });
+    const bombText = JSON.stringify(bombResp);
+    const bombResult = bombResp?.result as { isError?: boolean } | undefined;
+    expect(bombResult?.isError || 'error' in (bombResp ?? {})).toBeTruthy();
+    expect(bombText.toLowerCase()).toMatch(
+      /larger than 67108864|maxoutputlength|buffer length|limit|rangeerror/,
+    );
   });
 });

@@ -9426,6 +9426,60 @@ fn is_reason_copyleft_or_structural(reason: &str) -> bool {
         || low.contains("placeholder")
 }
 
+/// Validate that a local BioImage.IO `weights.onnx.source` path consists strictly of relative
+/// `Component::Normal(_)` segments (no leading `/`, `\`, drive prefixes like `C:`, `..`, `.`,
+/// or NUL/control characters).
+pub fn validate_bioimageio_relative_onnx_source(source: &str) -> EngineResult<()> {
+    if source.is_empty()
+        || source.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\')
+        || source.starts_with('/')
+        || source.contains(':')
+        || source.contains("..")
+    {
+        return Err(EngineError::InvalidInput(format!(
+            "BioImage.IO weights.onnx.source '{source}' must be an https:// URL or a safe relative path"
+        )));
+    }
+    let path = std::path::Path::new(source);
+    if path.is_absolute() {
+        return Err(EngineError::InvalidInput(format!(
+            "BioImage.IO weights.onnx.source '{source}' must not be an absolute path"
+        )));
+    }
+    let mut has_normal = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let Some(s) = seg.to_str() else {
+                    return Err(EngineError::InvalidInput(
+                        "BioImage.IO weights.onnx.source must be valid UTF-8".to_string(),
+                    ));
+                };
+                if s.is_empty() || s == "." || s == ".." || s.contains('\\') || s.contains(':') {
+                    return Err(EngineError::InvalidInput(format!(
+                        "BioImage.IO weights.onnx.source '{source}' contains an unsafe path segment"
+                    )));
+                }
+                has_normal = true;
+            }
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::ParentDir
+            | std::path::Component::CurDir => {
+                return Err(EngineError::InvalidInput(format!(
+                    "BioImage.IO weights.onnx.source '{source}' must consist strictly of relative normal path segments"
+                )));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(EngineError::InvalidInput(
+            "BioImage.IO weights.onnx.source must not be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Clean-room BioImage.IO `rdf.yaml` parser and provenance validator:
 /// extracts `name`, `license`, `inputs`, `outputs`, `weights.onnx.source`, `weights.onnx.sha256`,
 /// `preprocessing`, `test_inputs`, and `test_outputs`, and routes them through
@@ -9504,6 +9558,10 @@ pub fn parse_bioimageio_rdf_yaml(
             )
         })?
         .to_string();
+
+    if !onnx_source.starts_with("https://") {
+        validate_bioimageio_relative_onnx_source(&onnx_source)?;
+    }
 
     let onnx_sha256 = onnx_weights
         .get("sha256")

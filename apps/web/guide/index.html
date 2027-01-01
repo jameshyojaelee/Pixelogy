@@ -6,12 +6,12 @@
     <title>Pixelogy Guide Book: Scientific Bio-Imaging Workbench</title>
     <meta
       name="description"
-      content="Complete offline-ready user guide book for Pixelogy: 8 Studio Modes, Western blot densitometry, 16-bit 3D fluorescence, multiplex IF, pathology (RUO), local manuscript integrity screening, 51 MCP AI tools, Slurm HPC, and a 1-page printable lab cheat sheet."
+      content="Complete offline-ready user guide book for Pixelogy v0.3.0: 8 Studio Modes, Western blot densitometry, 16-bit 3D fluorescence, 16 verified Hugging Face ONNX packs, spatial omics (Visium/.h5ad/.zarr), pathology (RUO), local manuscript integrity screening, 58 MCP AI tools, Slurm HPC, and a 1-page printable lab cheat sheet."
     />
     <meta property="og:title" content="Pixelogy Guide Book: Scientific Bio-Imaging Workbench" />
     <meta
       property="og:description"
-      content="Searchable 9-chapter bench handbook for Pixelogy: 8 Studio Modes, Display != Quantification firewall, local manuscript integrity screening, BYO-ONNX, 51 MCP tools, Slurm HPC, and printable 1-page cheat sheet."
+      content="Searchable 9-chapter bench handbook for Pixelogy v0.3.0: 8 Studio Modes, Display != Quantification firewall, 16 verified ONNX packs, spatial omics, local manuscript integrity screening, 58 MCP tools, Slurm HPC, and printable 1-page cheat sheet."
     />
     <meta property="og:type" content="website" />
     <link rel="icon" type="image/svg+xml" href="../pixelogy-icon.svg" />
@@ -36,7 +36,7 @@
             <img src="../pixelogy-icon.svg" alt="Pixelogy" />
             <span>Pixelogy</span>
           </a>
-          <span class="guide-pill">Guide Book · v0.2.5</span>
+          <span class="guide-pill">Guide Book · v0.3.0</span>
         </div>
 
         <div class="search-wrap" id="guide-search-wrap">
@@ -192,18 +192,18 @@
         <section class="hero" aria-label="Guide book overview">
           <div class="hero-eyebrow">
             <i aria-hidden="true"></i>
-            <span>Open Science Infra · Pixelogy v0.2.5 · MIT License · Offline Ready</span>
+            <span>Open Science Infra · Pixelogy v0.3.0 · MIT License · Offline Ready</span>
           </div>
           <h1>Pixelogy User Guide Book</h1>
           <p class="hero-lead">
             Bench manual for the compact (<code>27.3 MiB</code> macOS) pure-Rust bio-imaging workbench. The same
-            deterministic math runs across Desktop, WebGPU Browser, Slurm HPC, and 51 MCP tools, without Java, Conda,
+            deterministic math runs across Desktop, WebGPU Browser, Slurm HPC, and 58 MCP tools, without Java, Conda,
             or license dongles.
           </p>
           <div class="hero-meta">
             <span class="meta-pill"><strong>9</strong> Chapters</span>
-            <span class="meta-pill"><strong>8</strong> Studio Modes · 35+ Assays</span>
-            <span class="meta-pill"><strong>BBBC039 AP@0.5 = 0.8586 · r = 0.9775</strong></span>
+            <span class="meta-pill"><strong>8</strong> Studio Modes · 36 Formats</span>
+            <span class="meta-pill"><strong>16 Verified ONNX · 7-Pillar V&amp;V 203/205</strong></span>
             <span class="meta-pill"><strong>0%</strong> GPL/LGPL/NC</span>
             <span class="meta-pill">Press <kbd>/</kbd> to Search</span>
           </div>
@@ -291,7 +291,7 @@
           </div>
 
           <figure class="figure">
-            <div class="figure-svg" role="img" aria-label="Architecture diagram showing one pure-Rust core powering Desktop, WebGPU Browser, Slurm HPC, and 51 MCP tools with 0-bit drift">
+            <div class="figure-svg" role="img" aria-label="Architecture diagram showing one pure-Rust core powering Desktop, WebGPU Browser, Slurm HPC, and 58 MCP tools with 0-bit drift">
               <svg viewBox="0 0 740 210" xmlns="http://www.w3.org/2000/svg">
                 <defs>
                   <linearGradient id="coreGrad" x1="0" y1="0" x2="1" y2="1">
@@ -323,7 +323,7 @@
 
                 <rect x="296" y="164" width="424" height="38" rx="9" fill="#121826" stroke="#334155" />
                 <text x="314" y="187" fill="#f8fafc" font-size="12.5" font-weight="700" font-family="system-ui, sans-serif">AI Agent &amp; MCP Server</text>
-                <text x="704" y="187" text-anchor="end" fill="#cbd5e1" font-size="11" font-family="ui-monospace, monospace">51 Tools · 6 Hosts · Privacy Shield</text>
+                <text x="704" y="187" text-anchor="end" fill="#cbd5e1" font-size="11" font-family="ui-monospace, monospace">58 Tools · 6 Hosts · Privacy Shield</text>
               </svg>
             </div>
             <figcaption>
@@ -422,9 +422,14 @@
                   <td>Automatic square-root linearization (<code>I = raw^2 * scale</code>) on Cytiva Molecular Dynamics <code>.gel</code> files; exact raw detector ceiling tracking (8/12/14/16-bit).</td>
                 </tr>
                 <tr>
-                  <td><strong>Microscopy &amp; WSI</strong></td>
-                  <td>OME-TIFF, BigTIFF, OME-Zarr v0.4/v0.5, Zeiss <code>.czi</code> &amp; <code>.lsm</code>, Nikon <code>.nd2</code>, Leica <code>.lif</code>, Olympus <code>.oir</code>/<code>.vsi</code>/<code>.oib</code>, Aperio <code>.svs</code> (JPEG &amp; JP2), Hamamatsu <code>.ndpi</code>, 3DHISTECH <code>.mrxs</code>, Akoya <code>.qptiff</code>, Leica <code>.scn</code> WSI (Tier-3 bridge)</td>
+                  <td><strong>Microscopy, 3D &amp; WSI</strong></td>
+                  <td>OME-TIFF, BigTIFF, OME-Zarr v0.4/v0.5, Zeiss <code>.czi</code> &amp; <code>.lsm</code>, Nikon <code>.nd2</code>, Leica <code>.lif</code>, Olympus <code>.vsi</code>/<code>.oib</code> &amp; native <code>REF_LSM0</code> <code>.oir</code>, Aperio <code>.svs</code> (JPEG &amp; JP2), Hamamatsu <code>.ndpi</code>, 3DHISTECH <code>.mrxs</code>, Akoya <code>.qptiff</code>, HDF5, Imaris <code>.ims</code>, <code>.nrrd</code>, Leica <code>.scn</code> WSI (Tier-3 bridge)</td>
                   <td>Preserves verified physical pixel calibration (um/px), Z/T/C axes, and multi-resolution pyramid tiles without downsampling raw intensities (rejecting unitless TIFF <code>ResolutionUnit=1</code>).</td>
+                </tr>
+                <tr>
+                  <td><strong>Spatial Omics &amp; Studies</strong></td>
+                  <td>10x Visium CytAssist, AnnData <code>.h5ad</code>, SpatialData <code>.zarr</code>, portable <code>.pixelogy-study</code> bundles</td>
+                  <td>Direct pure-Rust gene expression overlays, raw vs. normalized layer tracking, and SHA-256 + BLAKE3 verified study archives (+ Python/R SDK).</td>
                 </tr>
                 <tr>
                   <td><strong>Medical &amp; Video</strong></td>
@@ -441,18 +446,17 @@
           </div>
 
           <div class="callout amber">
-            <div class="callout-title">31-Codec Validation Status</div>
+            <div class="callout-title">36-Format Codec Validation Status (27 Tier-1 Native + 8 Tier-2 Native + 1 Tier-3 Bridge)</div>
             <p>
-              Verified on real public files (<code>T1a</code>/<code>T1b</code>) for TIFF (including 16-bit 3D LZW),
-              OME-TIFF, OME-Zarr v0.4 HCS plates, ImageJ 5D TIFF, PNG, JPEG, GIF, Windows <code>.bmp</code>,
-              <code>.svs</code>, <code>.qptiff</code>, <code>.czi</code>, <code>.lsm</code>, <code>.nd2</code>,
-              <code>.lif</code>, <code>.vsi</code> (primary IFD), DICOM, NIfTI, and AVI. Real tiled Olympus FluoView
-              <code>REF_LSM0</code> <code>.oir</code> files (1 honest V&amp;V gap), multi-GB <code>.vsi</code>
-              companion <code>.ets</code> pyramids, and Tier-3 Leica <code>.scn</code> WSI return structured
+              <strong>368 / 368 (100.0%)</strong> real cached bio-imaging files decoded cleanly, including native
+              Olympus FluoView <code>REF_LSM0</code> <code>.oir</code>, TIFF (16-bit 3D LZW), OME-TIFF, OME-Zarr v0.4
+              HCS plates, ImageJ 5D TIFF, PNG, JPEG, GIF, Windows <code>.bmp</code>, <code>.svs</code>,
+              <code>.qptiff</code>, <code>.czi</code>, <code>.lsm</code>, <code>.nd2</code>, <code>.lif</code>,
+              <code>.vsi</code>, DICOM, NIfTI, AVI, HDF5, Imaris <code>.ims</code>, <code>.nrrd</code>, 10x Visium
+              CytAssist, AnnData <code>.h5ad</code>, and SpatialData <code>.zarr</code>. Multi-GB <code>.vsi</code>
+              companion <code>.ets</code> pyramids and Tier-3 Leica <code>.scn</code> WSI return structured
               <code>exit 3</code> (<code>ExternalBridgeRequired</code>) recommending 16-bit OME-TIFF export or
-              <code>bioformats2raw</code>. Cytiva <code>.gel</code>, LI-COR, Bio-Rad <code>.scn</code>,
-              <code>.oib</code>, OME-Zarr v0.5, standalone &gt;4 GB BigTIFF, and uncached <code>.ndpi</code> /
-              <code>.mrxs</code> slides remain synthetic- or oracle-verified—compare initial outputs against vendor software.
+              <code>bioformats2raw</code>.
             </p>
           </div>
 
@@ -659,33 +663,35 @@
           </div>
 
           <div class="sub-block">
-            <h3 id="byo-onnx">Bring-Your-Own Local ONNX (14 Commercial-Safe Templates, 0 Bundled Weights)</h3>
+            <h3 id="byo-onnx">Verified Model Zoo (16 Pinned Hugging Face ONNX Packs + BioImage.IO, 0 Bundled Weights)</h3>
             <p>
               To keep Pixelogy's macOS bundle at <code>27.3 MiB</code> and strictly <code>0%</code> GPL/NC, Pixelogy
-              ships no bundled model weights. Instead, you supply local MIT, Apache-2.0, or BSD-3-Clause
-              <code>.onnx</code> models with pinned SHA-256 manifests stored privately in
-              <code>~/.pixelogy/models/</code> (<code>0700</code> dir, <code>0600</code> files).
+              ships no bundled model weights. Instead, opt-in 1-click downloads pull from <strong>16 verified ONNX
+              packs</strong> on Hugging Face (pinned at immutable commit <code>9a3455f9</code>: 8 first-party MIT +
+              8 permissive upstream) or import BioImage.IO <code>rdf.yaml</code>/ZIP packages into
+              <code>~/.pixelogy/models/</code> (<code>0700</code> dir, <code>0600</code> files) with mandatory
+              constant-time SHA-256 verification.
             </p>
 
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
-                    <th>Runtime Tier</th>
-                    <th>Execution Backend</th>
-                    <th>Commercial-Safe Template Catalog</th>
+                    <th>Runtime Backend</th>
+                    <th>Execution Mode</th>
+                    <th>Verified Model Zoo &amp; BYO Catalog</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr>
-                    <td><strong>Tier A (Built-in)</strong></td>
-                    <td>Pure-Rust <code>tract-onnx</code> (0 extra downloads; Desktop, Web &amp; HPC)</td>
-                    <td><code>InstanSeg 2D</code> (H&amp;E/IHC, DAPI, Multiplex IF; Apache-2.0), <code>Spotiflow 2D</code> (<code>synth_complex</code>/<code>hybiss</code>; BSD-3), <code>StarDist 2D Fluo</code> (BSD-3), <code>CAREamics 2D</code> (N2V2/CARE; BSD-3), <code>PanSeg 2D</code> (MIT), <code>nnU-Net v2 2D</code> (Apache-2.0).</td>
+                    <td><strong>Built-in <code>tract-onnx</code></strong></td>
+                    <td>Pure-Rust CPU (0 extra downloads; Desktop, Web &amp; HPC)</td>
+                    <td>First-party MIT packs (<code>pixelogy-nuclei-2d-fluo</code>, <code>pixelogy-nuclei-2d-brightfield</code>, <code>pixelogy-nuclei-3d</code>, <code>pixelogy-ki67-2d</code>, <code>pixelogy-denoise-2d</code>, <code>pixelogy-denoise-3d</code>, <code>pixelogy-scratch-2d</code>, <code>pixelogy-blot-2d</code>) plus permissive upstream <code>InstanSeg 2D</code>, <code>Spotiflow 2D</code>, <code>StarDist 2D</code>, <code>CAREamics 2D</code>, and <code>PanSeg 2D</code>.</td>
                   </tr>
                   <tr>
-                    <td><strong>Tier B (Opt-in)</strong></td>
-                    <td>Browser <code>onnxruntime-web</code> (WebGPU/WASM) today; native Desktop/HPC GPU planned</td>
-                    <td>Vanilla <code>Meta SAM 2</code> (<code>hvit_t</code>; Apache-2.0), <code>CellSeg3D WNet3D</code> (MIT), <code>Spotiflow 3D</code> (BSD-3), <code>PanSeg 3D</code> (MIT), clean-room <code>Trackastra</code> BYO (BSD-3).</td>
+                    <td><strong>Live <code>pixelogy-ort</code></strong></td>
+                    <td>Opt-in SHA-256-verified dynamic GPU (<code>CoreML</code> / <code>DirectML</code> / <code>CUDA</code> / <code>CPU</code>) + browser <code>onnxruntime-web</code></td>
+                    <td>Accelerates all 15 ONNX tasks including interactive <code>SAM 2.1</code> prompting &amp; Z-propagation, 3D volumes (<code>CellSeg3D</code>, <code>Spotiflow 3D</code>, <code>PanSeg 3D</code>), and BioImage.IO <code>rdf.yaml</code> imports.</td>
                   </tr>
                 </tbody>
               </table>
@@ -876,22 +882,24 @@ pixelogy audit ./study.pixelogy.json --journal jbc --json</code></pre>
               <li><strong><code>T1a</code> 2D Fluorescence &amp; Brightfield Ground-Truth Accuracy (human-annotated masks, pure deterministic Rust):</strong> Broad <code>BBBC039v1</code> (<code>n = 200</code> fields, 23,617 nuclei, <strong>AP@0.5 = 0.8586</strong>, <strong>PQ = 0.8425</strong>, F1@0.5 = 0.9199, count Pearson <strong>r = 0.9775</strong>), Broad <code>BBBC038v1</code> Stage-1 train fluorescence (<code>n = 549</code>, <strong>AP@0.5 = 0.7891</strong>, PQ = 0.7426, <strong>r = 0.9683</strong>), Broad <code>BBBC038v1</code> brightfield H&amp;E (<code>n = 121</code>, <strong>AP@0.5 = 0.4232&ndash;0.4254</strong>, PQ = 0.4377, <strong>r = 0.7679&ndash;0.7701</strong>; classical zero-ML baseline across heterogeneous H&amp;E/Giemsa/phase slides&mdash;use opt-in local BYO-ONNX <code>InstanSeg</code> DL for higher dense-histology precision), and held-out Random Forest pixel-classifier transfer on <code>BBBC039v1</code> (GT <code>4.53%</code> vs. predicted <code>4.48%</code>).</li>
               <li><strong><code>T1a</code> DeepLIIF Breast Ki-67 IHC *(RUO)* (<code>451</code> tiles across held-out OOS train + validation, <code>41</code> base fields):</strong> Dual-channel H+DAB scoring achieves <strong>MAE = 8.11&ndash;8.59 percentage points</strong>, <strong>0.0% false-100% tiles</strong>, median object nuclear recall <strong>0.759</strong>, and median Ki-67+ object recall <strong>0.832</strong> (<code>r = 0.9514&ndash;0.9596</code>; supports external/BYO-ONNX <code>--mask</code>).</li>
               <li><strong>3D Volumetric (<code>T2</code> Simulated Phantoms vs. <code>T1b</code> Real Wet-Lab Confocal):</strong> On <strong><code>BBBC024</code> simulated 3D HL60 phantoms</strong> (<code>129</code> Z; alongside <strong><code>BBBC035</code> simulated 3D phantoms</strong>), <code>v2 objects3d</code> reaches <strong>F1 = 0.999</strong> in <strong>~8.4 s single-thread vs. 19.8 s <code>scikit-image</code></strong> (2.4&times; faster, <strong>2.6&times; lower peak RAM</strong>), and decodes/segments real wet-lab confocal stacks (<code>BBBC034</code> hiPSC <code>52</code> Z, NIH ImageJ <code>confocal-series.tif</code> <code>25</code> Z).</li>
-              <li><strong><code>T1b</code> Execution &amp; Format Checks (6-Pillar V&amp;V Suite: 143/144 PASS):</strong> <code>993</code> cached V1 public files (plus <code>1,088</code> in the V1 baseline) and <code>68/69</code> 14-domain real-dataset checks ran with <code>0</code> crashes and <code>0</code> NaN/Inf outputs (1 honest bridge gap on real tiled FluoView <code>REF_LSM0</code> <code>.oir</code> returning <code>exit 3</code>). <strong>Never conflate <code>T1b</code> format/execution checks with clinical or diagnostic accuracy.</strong></li>
+              <li><strong><code>T1b</code> Execution &amp; Format Checks (7-Pillar V&amp;V Suite: 203/205 PASS = 99.02%):</strong> <code>368 / 368</code> (<code>100.0%</code>) real cached bio-imaging files decoded cleanly across all 36 formats (including native Olympus FluoView <code>REF_LSM0</code> <code>.oir</code>, HDF5, <code>.ims</code>, <code>.nrrd</code>, Visium, <code>.h5ad</code>, and SpatialData <code>.zarr</code>) with <code>0</code> crashes and <code>0</code> NaN/Inf outputs. <strong>Never conflate <code>T1b</code> format/execution checks with clinical or diagnostic accuracy.</strong></li>
             </ul>
 
             <figure class="figure">
               <img
                 src="./ground-truth-nuclei-accuracy.webp"
-                alt="Scatter plots showing Pixelogy pure-Rust nuclear count accuracy on Broad BBBC039v1 and BBBC038v1 (v0.2.4 baseline plot; v0.2.5 pure-Rust watershed reaches r = 0.9775 on BBBC039v1 and r = 0.9683 on BBBC038v1 fluorescence)"
+                alt="Scatter plots showing Pixelogy pure-Rust nuclear count accuracy on Broad BBBC039v1 and BBBC038v1 (pure-Rust classical reaches r = 0.9775 on BBBC039v1 and r = 0.9683 on BBBC038v1 fluorescence; v0.3.0 MIT neural adds calibrated H&E and Ki-67 segmentation)"
                 decoding="async"
               />
               <figcaption>
-                <strong>Ground-truth accuracy with zero deep learning:</strong> <code>v0.2.4</code> baseline scatter plot
-                (<code>r = 0.9491</code> / <code>0.9168</code>); <code>v0.2.5</code> raises pure-Rust watershed to
-                <strong>AP@0.5 = 0.8586</strong> (PQ = 0.8425, <strong>r = 0.9775</strong>) on Broad
-                <code>BBBC039v1</code> (23,617 human-annotated nuclei), <strong>AP@0.5 = 0.7891</strong>
-                (<strong>r = 0.9683</strong>) across 549 fluorescence images in <code>BBBC038v1</code>, and
-                <strong>AP@0.5 = 0.4232&ndash;0.4254</strong> across 121 brightfield H&amp;E images.
+                <strong>Ground-truth accuracy across classical pure-Rust &amp; MIT neural models:</strong> pure-Rust
+                watershed achieves <strong>AP@0.5 = 0.8586</strong> (PQ = 0.8425, <strong>r = 0.9775</strong>) on Broad
+                <code>BBBC039v1</code> (23,617 human-annotated nuclei) and <strong>AP@0.5 = 0.7891</strong>
+                (<strong>r = 0.9683</strong>) across 549 fluorescence images in <code>BBBC038v1</code>, while
+                <code>v0.3.0</code> first-party MIT neural models raise held-out brightfield H&amp;E to
+                <strong>0.752 F1</strong> (<code>0.629</code> AP@0.5), DeepLIIF Ki-67 IHC *(RUO)* to
+                <strong>4.99 pp MAE</strong>, and crowded 3D <code>BBBC024</code> stacks to <strong>35/35 exact counts
+                (F1 = 1.000)</strong>.
               </figcaption>
             </figure>
           </div>
@@ -908,14 +916,12 @@ pixelogy audit ./study.pixelogy.json --journal jbc --json</code></pre>
             <span class="chapter-kicker">Chapter 08 · AI, Privacy, HPC &amp; Open Science Infra</span>
             <span class="read-time">4 min read</span>
           </div>
-          <h2>Personal AI (51 MCP Tools), Privacy Shield, Slurm HPC &amp; Open Science Infra</h2>
+          <h2>Personal AI (58 MCP Tools), Privacy Shield, Slurm HPC &amp; Open Science Infra</h2>
           <p>
             Use the AI subscriptions you already have (Claude, Codex / ChatGPT, Gemini) or offline local Ollama models
-            via <strong>51 MCP tools</strong> (30 core tools plus 21 V2 tools, including the 6 <code>v0.2.3</code>
-            pathology AI tools: <code>pixelogy_tumor_margin_bands</code>, <code>pixelogy_find_similar_tissue</code>,
-            <code>pixelogy_slide_embeddings_mil</code>, <code>pixelogy_phenotype_cells</code>,
-            <code>pixelogy_register_serial_slides</code>, and <code>pixelogy_smart_tissue_wand</code>), with no extra
-            API keys or macro syntax required.
+            via <strong>58 MCP tools</strong> (30 core tools, 21 V2 tools including pathology AI, plus 7
+            <code>v0.3.0</code> audited ONNX model, <code>.pixelogy-study</code>, and spatial omics tools), with no
+            extra API keys or macro syntax required.
           </p>
 
           <div class="sub-block">
@@ -1293,7 +1299,7 @@ pixelogy recipe transpile analysis.recipe.json --target ijm --out run_analysis.i
 
         <footer class="guide-footer">
           <div>
-            <strong>Pixelogy v0.2.5</strong> · MIT-Licensed Clean-Room Core · 0% GPL/LGPL/AGPL/CC-BY-NC (permissive
+            <strong>Pixelogy v0.3.0</strong> · MIT-Licensed Clean-Room Core · 0% GPL/LGPL/AGPL/CC-BY-NC (permissive
             transitive crates &amp; Linux system GTK/WebKitGTK per <code>NOTICE</code>) · Works Offline · Part of the
             <strong>Open Science Infra</strong> suite.
           </div>

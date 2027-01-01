@@ -870,6 +870,36 @@ test_outputs:
     let tn_summary = parse_bioimageio_rdf_yaml(&tn_yaml, true).expect("opt-in TissueNet allowed");
     assert_eq!(tn_summary.provenance_tier, "community_noncommercial_byo");
     assert!(!tn_summary.manifest.commercial_safe);
+
+    // 5. Absolute path traversal, parent-dir traversal, drive prefixes, backslashes, and control chars
+    //    in `weights.onnx.source` MUST be rejected at parse time!
+    for bad_source in [
+        "/etc/passwd",
+        "../secret.onnx",
+        "weights/../../secret.onnx",
+        "C:\\Windows\\System32\\model.onnx",
+        "C:model.onnx",
+        "weights\\model.onnx",
+        "./model.onnx",
+        "http://example.com/model.onnx",
+    ] {
+        let bad_yaml = format!(
+            "format_version: 0.5.3\nname: Bad Path Model\nlicense: MIT\ninputs:\n  - name: raw\n    axes: bcyx\noutputs:\n  - name: out\n    axes: bcyx\nweights:\n  onnx:\n    source: \"{bad_source}\"\n    sha256: {valid_sha}\n"
+        );
+        let err = parse_bioimageio_rdf_yaml(&bad_yaml, true)
+            .expect_err(&format!("must reject unsafe source {bad_source:?}"));
+        assert!(
+            matches!(err, EngineError::InvalidInput(_)),
+            "expected InvalidInput for {bad_source:?}, got {err:?}"
+        );
+    }
+
+    // Safe nested relative path passes
+    let ok_rel_yaml = format!(
+        "format_version: 0.5.3\nname: Safe Rel Model\nlicense: MIT\ninputs:\n  - name: raw\n    axes: bcyx\noutputs:\n  - name: out\n    axes: bcyx\nweights:\n  onnx:\n    source: weights/model.onnx\n    sha256: {valid_sha}\n"
+    );
+    let rel_summary = parse_bioimageio_rdf_yaml(&ok_rel_yaml, false).expect("safe rel path passes");
+    assert_eq!(rel_summary.onnx_source, "weights/model.onnx");
 }
 
 // ---------------------------------------------------------------------------

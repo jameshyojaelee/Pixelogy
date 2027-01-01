@@ -4004,7 +4004,8 @@ fn copy_nd_chunk_into_output(
                 .ok_or(CodecError::OutOfBounds)?,
         )
         .map_err(|_| CodecError::OutOfBounds)?;
-        if let (Some(d), Some(s)) = (out.get_mut(dst_off..dst_off + nbytes), chunk.get(..nbytes)) {
+        let dst_end = dst_off.checked_add(nbytes).ok_or(CodecError::OutOfBounds)?;
+        if let (Some(d), Some(s)) = (out.get_mut(dst_off..dst_end), chunk.get(..nbytes)) {
             d.copy_from_slice(s);
         }
         return Ok(());
@@ -4047,9 +4048,12 @@ fn copy_nd_chunk_into_output(
         let mut dst_elem = chunk_offsets[inner];
         let mut src_elem = 0u64;
         for d in 0..inner {
+            let out_coord = chunk_offsets[d]
+                .checked_add(coord[d])
+                .ok_or(CodecError::OutOfBounds)?;
             dst_elem = dst_elem
                 .checked_add(
-                    (chunk_offsets[d] + coord[d])
+                    out_coord
                         .checked_mul(out_strides[d])
                         .ok_or(CodecError::OutOfBounds)?,
                 )
@@ -4074,10 +4078,13 @@ fn copy_nd_chunk_into_output(
                 .ok_or(CodecError::OutOfBounds)?,
         )
         .map_err(|_| CodecError::OutOfBounds)?;
-        if let (Some(d), Some(s)) = (
-            out.get_mut(dst_off..dst_off + row_bytes),
-            chunk.get(src_off..src_off + row_bytes),
-        ) {
+        let dst_end = dst_off
+            .checked_add(row_bytes)
+            .ok_or(CodecError::OutOfBounds)?;
+        let src_end = src_off
+            .checked_add(row_bytes)
+            .ok_or(CodecError::OutOfBounds)?;
+        if let (Some(d), Some(s)) = (out.get_mut(dst_off..dst_end), chunk.get(src_off..src_end)) {
             d.copy_from_slice(s);
         }
 
@@ -4137,12 +4144,27 @@ fn copy_3d_subregion(
             let sx = (x0 - src_origin[2]) as usize;
             let dx = (x0 - x_range.start) as usize;
 
-            let src_off = ((sz * src_dy + sy) * src_dx + sx) * elem_size;
-            let dst_off = ((dz * out_y + dy) * out_x + dx) * elem_size;
-            if let (Some(d), Some(s)) = (
-                out.get_mut(dst_off..dst_off + row_bytes),
-                src.get(src_off..src_off + row_bytes),
-            ) {
+            let src_off = sz
+                .checked_mul(src_dy)
+                .and_then(|v| v.checked_add(sy))
+                .and_then(|v| v.checked_mul(src_dx))
+                .and_then(|v| v.checked_add(sx))
+                .and_then(|v| v.checked_mul(elem_size))
+                .ok_or(CodecError::OutOfBounds)?;
+            let dst_off = dz
+                .checked_mul(out_y)
+                .and_then(|v| v.checked_add(dy))
+                .and_then(|v| v.checked_mul(out_x))
+                .and_then(|v| v.checked_add(dx))
+                .and_then(|v| v.checked_mul(elem_size))
+                .ok_or(CodecError::OutOfBounds)?;
+            let dst_end = dst_off
+                .checked_add(row_bytes)
+                .ok_or(CodecError::OutOfBounds)?;
+            let src_end = src_off
+                .checked_add(row_bytes)
+                .ok_or(CodecError::OutOfBounds)?;
+            if let (Some(d), Some(s)) = (out.get_mut(dst_off..dst_end), src.get(src_off..src_end)) {
                 d.copy_from_slice(s);
             }
         }

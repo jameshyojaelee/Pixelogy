@@ -1218,11 +1218,27 @@ fn read_text_or_gz(path: &std::path::Path) -> Result<String, CodecError> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn reject_symlink_dir(path: &std::path::Path) -> Result<(), CodecError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(CodecError::MalformedHeader(format!(
+            "Refusing symlinked directory '{}'",
+            path.display()
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Load a 10x Visium CytAssist (Space Ranger 2) output directory on native platforms.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_visium_cytassist_path(
     dir: &std::path::Path,
 ) -> Result<SpatialOmicsDataset, CodecError> {
+    reject_symlink_dir(dir)?;
+    reject_symlink_dir(&dir.join("spatial"))?;
+    reject_symlink_dir(&dir.join("filtered_feature_bc_matrix"))?;
+    reject_symlink_dir(&dir.join("raw_feature_bc_matrix"))?;
+
     let name = dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -1429,8 +1445,21 @@ fn read_zarr_array_strings<S: ReadableStorageTraits + 'static>(
 ) -> Result<Vec<String>, CodecError> {
     let array = Array::open(store.clone(), path)
         .map_err(|e| CodecError::Zarr(format!("Failed to open Zarr string array '{path}': {e}")))?;
+    let total_elems = array
+        .shape()
+        .iter()
+        .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+        .ok_or(CodecError::OutOfBounds)?;
+    let elem_est = array.data_type().fixed_size().unwrap_or(16).max(1) as u64;
+    if total_elems.saturating_mul(elem_est) > MAX_DECODED_IMAGE_BYTES as u64 {
+        return Err(CodecError::OutOfBounds);
+    }
     let subset = array.subset_all();
     if let Ok(v) = array.retrieve_array_subset::<Vec<String>>(&subset) {
+        let total_bytes: usize = v.iter().fold(0usize, |acc, s| acc.saturating_add(s.len()));
+        if total_bytes > MAX_DECODED_IMAGE_BYTES {
+            return Err(CodecError::OutOfBounds);
+        }
         return Ok(v);
     }
     // Fallback for fixed-length UTF-32 / ASCII byte arrays or variable-length byte arrays
@@ -1446,6 +1475,9 @@ fn read_zarr_array_strings<S: ReadableStorageTraits + 'static>(
     }
     match raw_bytes {
         zarrs::array::ArrayBytes::Fixed(raw) => {
+            if raw.len() > MAX_DECODED_IMAGE_BYTES {
+                return Err(CodecError::OutOfBounds);
+            }
             if raw.is_empty() {
                 return Ok(Vec::new());
             }
@@ -1483,7 +1515,10 @@ fn read_zarr_array_strings<S: ReadableStorageTraits + 'static>(
         }
         zarrs::array::ArrayBytes::Variable(vbytes) => {
             let (raw, offsets) = vbytes.into_parts();
-            let mut out = Vec::with_capacity(n);
+            if raw.len() > MAX_DECODED_IMAGE_BYTES {
+                return Err(CodecError::OutOfBounds);
+            }
+            let mut out = Vec::with_capacity(n.min(1024 * 1024));
             for w in offsets.windows(2) {
                 let start = w[0];
                 let end = w[1];

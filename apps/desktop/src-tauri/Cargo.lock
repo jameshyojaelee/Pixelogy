@@ -3198,6 +3198,7 @@ version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "flate2",
  "getrandom 0.4.4",
  "http",
  "pixelogy-codecs",

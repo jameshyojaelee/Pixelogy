@@ -1,4 +1,4 @@
-//! Regression tests for Lane 1 Brightfield IHC (Ki-67) & H&E Nuclear Segmentation fixes:
+//! Regression tests for Brightfield IHC (Ki-67) & H&E Nuclear Segmentation fixes:
 //!
 //! - Bug A: Default Ki-67 IHC (`analyze_ihc_scoring` and `analyze_histology_rgb` with `HDab`,
 //!   no explicit `--mask`) must detect both pale blue Hematoxylin-only nuclei and dark brown

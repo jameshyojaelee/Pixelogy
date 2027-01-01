@@ -144,12 +144,11 @@ export const CLI_MODEL_PRESETS: Record<PersonalAiCliId, ReadonlyArray<AiModelPre
   ],
   gemini: [
     { value: '', label: 'CLI Default', group: 'Default' },
-    { value: 'gemini-4-neon', label: 'Gemini 4 Neon', group: 'Gemini 4' },
-    { value: 'gemini-4-carbon', label: 'Gemini 4 Carbon', group: 'Gemini 4' },
     { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', group: 'Gemini 3' },
     { value: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro Preview', group: 'Gemini 3' },
     { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite', group: 'Gemini 3' },
     { value: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', group: 'Gemini 2.5' },
+    { value: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', group: 'Gemini 2.5' },
   ],
 };
 
@@ -172,8 +171,6 @@ export const DIRECT_API_MODEL_PRESETS: Record<DirectApiProviderId, ReadonlyArray
     { value: 'o4-mini', label: 'o4-mini', group: 'Reasoning' },
   ],
   gemini: [
-    { value: 'gemini-4-neon', label: 'Gemini 4 Neon', group: 'Gemini 4' },
-    { value: 'gemini-4-carbon', label: 'Gemini 4 Carbon', group: 'Gemini 4' },
     { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', group: 'Gemini 3' },
     { value: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro Preview', group: 'Gemini 3' },
     { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite', group: 'Gemini 3' },

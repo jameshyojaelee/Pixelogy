@@ -4,6 +4,7 @@
 
 use crate::bridge::default_pixelogy_dir;
 use crate::error::DesktopError;
+use flate2::read::GzDecoder;
 use pixelogy_codecs::spatial_omics::{
     is_10x_feature_h5, is_spatialdata_zarr_dir, is_visium_cytassist_dir, load_10x_h5_bytes,
     load_h5ad_path, load_spatialdata_zarr_path, load_visium_cytassist_path, query_gene_expression,
@@ -15,7 +16,8 @@ use pixelogy_engine::onnx::{
     decode_nuclei_3d_boundary_offset, decode_sam2_prompt, decode_spotiflow_3d,
     estimate_snr_delta_db, is_safe_model_id, normalize_nchw_percentile, parse_bioimageio_rdf_yaml,
     plan_overlap_tiles_3d, run_onnx_f32_ncdhw, run_onnx_f32_nchw, run_onnx_segmentation_from_bytes,
-    segment_3d_25d_ortho_stitch, stitch_tile_instances_3d, validate_model_manifest,
+    segment_3d_25d_ortho_stitch, stitch_tile_instances_3d,
+    validate_bioimageio_relative_onnx_source, validate_model_manifest,
     verify_model_manifest_and_bytes, BioImageIoRdfSummary, BoundaryWatershed2DParams,
     BoundaryWatershed2DResult, ImageToImageTile3d, InstanSeg2DParams, InstanSeg2DResult,
     MicroSamMaskResult, MicroSamParams, Nuclei3dBoundaryOffsetParams, OnnxModelManifest,
@@ -1119,7 +1121,7 @@ pub(crate) fn stream_reader_bounded_to_file<R: Read>(
 pub fn validate_permissive_model_download_url(raw_url: &str) -> Result<String, DesktopError> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty()
-        || trimmed.len() > 2048
+        || trimmed.len() > 4096
         || trimmed
             .bytes()
             .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
@@ -1134,16 +1136,24 @@ pub fn validate_permissive_model_download_url(raw_url: &str) -> Result<String, D
             "Model download URL must not embed userinfo credentials".to_string(),
         ));
     }
+    let (host, _) = extract_https_host_port(trimmed)?;
+    let after_scheme = trimmed.strip_prefix("https://").unwrap_or_default();
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
     let allowed = ALLOWED_MODEL_DOWNLOAD_PREFIXES
         .iter()
-        .any(|prefix| trimmed.starts_with(prefix));
+        .any(|prefix| trimmed.starts_with(prefix))
+        || (is_allowed_hf_cdn_host(&host)
+            && after_scheme.len() > authority.len()
+            && after_scheme.as_bytes()[authority.len()] == b'/');
     if !allowed {
         return Err(DesktopError::BadRequest(
             "Model download URL must point to an allowlisted HTTPS mirror (Pixelogy GitHub Releases or Hugging Face)"
                 .to_string(),
         ));
     }
-    let _ = extract_https_host_port(trimmed)?;
     Ok(trimmed.to_string())
 }
 
@@ -1576,6 +1586,38 @@ pub struct OpenStudyResponse {
     pub integrity: StudyIntegrityReport,
 }
 
+fn is_safe_dns_subdomain_prefix(prefix: &str) -> bool {
+    !prefix.is_empty()
+        && prefix.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+fn is_allowed_hf_cdn_host(host: &str) -> bool {
+    if host == "cdn-lfs.hf.co" || host == "cas-bridge.xethub.hf.co" {
+        return true;
+    }
+    if let Some(mid) = host
+        .strip_prefix("cdn-lfs-")
+        .and_then(|s| s.strip_suffix(".hf.co"))
+    {
+        return !mid.is_empty()
+            && mid
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    }
+    if let Some(sub) = host.strip_suffix(".cdn.hf.co") {
+        return is_safe_dns_subdomain_prefix(sub);
+    }
+    if let Some(sub) = host.strip_suffix(".xethub.hf.co") {
+        return is_safe_dns_subdomain_prefix(sub);
+    }
+    false
+}
+
 fn validate_url_against_prefixes(
     raw_url: &str,
     prefixes: &[&str],
@@ -1583,7 +1625,7 @@ fn validate_url_against_prefixes(
 ) -> Result<String, DesktopError> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty()
-        || trimmed.len() > 2048
+        || trimmed.len() > 4096
         || trimmed
             .bytes()
             .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
@@ -1597,13 +1639,81 @@ fn validate_url_against_prefixes(
             "{label} URL must not embed userinfo credentials"
         )));
     }
-    if !prefixes.iter().any(|p| trimmed.starts_with(p)) {
+    let (host, _) = extract_https_host_port(trimmed)?;
+    let allows_hf_cdn = prefixes.iter().any(|p| p.contains(".hf.co/"));
+    let after_scheme = trimmed.strip_prefix("https://").unwrap_or_default();
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let prefix_ok = prefixes.iter().any(|p| trimmed.starts_with(p))
+        || (allows_hf_cdn
+            && is_allowed_hf_cdn_host(&host)
+            && after_scheme.len() > authority.len()
+            && after_scheme.as_bytes()[authority.len()] == b'/');
+    if !prefix_ok {
         return Err(DesktopError::BadRequest(format!(
             "{label} URL is not in the verified HTTPS allowlist"
         )));
     }
-    let _ = extract_https_host_port(trimmed)?;
     Ok(trimmed.to_string())
+}
+
+pub(crate) fn resolve_redirect_url_against_prefixes(
+    current_url: &str,
+    location: &str,
+    prefixes: &[&str],
+) -> Result<String, DesktopError> {
+    let loc = location.trim();
+    if loc.is_empty() || loc.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'\\') {
+        return Err(DesktopError::BadRequest(
+            "Redirect Location header is empty or contains invalid characters".to_string(),
+        ));
+    }
+    let candidate = if loc.starts_with('/') && !loc.starts_with("//") {
+        let after = current_url
+            .strip_prefix("https://")
+            .ok_or_else(|| DesktopError::BadRequest("Current URL must use https://".to_string()))?;
+        let authority = after.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.is_empty() {
+            return Err(DesktopError::BadRequest(
+                "Current URL missing authority for relative redirect".to_string(),
+            ));
+        }
+        format!("https://{authority}{loc}")
+    } else {
+        loc.to_string()
+    };
+    validate_url_against_prefixes(&candidate, prefixes, "Redirect")
+}
+
+/// Roll back any 3xx redirect body bytes written into `part_path` by `curl -C - -o part_path`
+/// before continuing to the redirected CDN URL. Deletes `part_path` when `pre_len == 0` and
+/// truncates back to `pre_len` when resuming an existing partial download.
+pub(crate) fn rollback_part_file_after_redirect(
+    part_path: &Path,
+    pre_len: u64,
+) -> Result<(), DesktopError> {
+    match fs::symlink_metadata(part_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(DesktopError::BadRequest(format!(
+                    "Refusing symlink or non-regular partial download file '{}'",
+                    part_path.display()
+                )));
+            }
+            if pre_len == 0 {
+                let _ = fs::remove_file(part_path);
+            } else if meta.len() != pre_len {
+                let file = OpenOptions::new().write(true).open(part_path)?;
+                file.set_len(pre_len)?;
+                file.sync_all()?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(DesktopError::Io(e)),
+    }
 }
 
 fn parse_content_length_from_headers(raw_headers: &str) -> Option<u64> {
@@ -1728,6 +1838,21 @@ fn download_resumable_https_to_part(
         current_url = validate_url_against_prefixes(&current_url, allowed_prefixes, "Download")?;
         resolve_and_verify_public_https_host(&current_url)?;
 
+        // Record pre-hop `.part` byte length so any 3xx redirect body written by curl can be
+        // cleanly rolled back before continuing to the redirected CDN URL.
+        let pre_len: u64 = match fs::symlink_metadata(&part_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(DesktopError::BadRequest(format!(
+                        "Refusing symlink or non-regular partial download file '{}'",
+                        part_path.display()
+                    )));
+                }
+                meta.len()
+            }
+            Err(_) => 0,
+        };
+
         let mut nonce = [0u8; 8];
         getrandom::fill(&mut nonce)
             .map_err(|e| DesktopError::ToolError(format!("CSPRNG error: {e}")))?;
@@ -1827,6 +1952,7 @@ fn download_resumable_https_to_part(
         let parsed_http = parse_http_status_and_location(&header_text);
 
         if let Some((code @ (301 | 302 | 303 | 307 | 308), location)) = parsed_http {
+            rollback_part_file_after_redirect(&part_path, pre_len)?;
             if hop >= MAX_MODEL_REDIRECT_HOPS {
                 return Err(DesktopError::BadRequest(format!(
                     "Download exceeded maximum redirect limit ({MAX_MODEL_REDIRECT_HOPS} hops)"
@@ -1837,7 +1963,8 @@ fn download_resumable_https_to_part(
                     "Download received HTTP {code} redirect without Location header"
                 ))
             })?;
-            current_url = validate_url_against_prefixes(&next_loc, allowed_prefixes, "Redirect")?;
+            current_url =
+                resolve_redirect_url_against_prefixes(&current_url, &next_loc, allowed_prefixes)?;
             continue;
         }
 
@@ -1985,7 +2112,11 @@ pub fn install_ort_runtime_in(
         read_regular_file_bounded(&part_path, MAX_ONNX_MODEL_BYTES, "ORT runtime download")?;
     let _ = fs::remove_file(&part_path);
 
-    let dylib_bytes = if url.to_ascii_lowercase().ends_with(".zip") {
+    let lower_url = url.to_ascii_lowercase();
+    let is_tgz = lower_url.ends_with(".tgz")
+        || lower_url.ends_with(".tar.gz")
+        || (raw_bytes.len() >= 2 && raw_bytes[0] == 0x1f && raw_bytes[1] == 0x8b);
+    let dylib_bytes = if lower_url.ends_with(".zip") {
         let mut archive = zip::ZipArchive::new(Cursor::new(&raw_bytes))
             .map_err(|e| DesktopError::BadRequest(format!("Invalid ONNX Runtime ZIP: {e}")))?;
         let mut extracted = None;
@@ -2016,6 +2147,8 @@ pub fn install_ort_runtime_in(
                 "ONNX Runtime ZIP archive did not contain '{dylib_name}'"
             ))
         })?
+    } else if is_tgz {
+        extract_ort_dylib_from_tgz(&raw_bytes, MAX_ONNX_MODEL_BYTES)?
     } else {
         raw_bytes
     };
@@ -2040,6 +2173,231 @@ pub fn install_ort_runtime_in(
         byte_len: verified.byte_len,
         execution_providers: pixelogy_ort::compiled_execution_providers(),
     })
+}
+
+fn parse_tar_octal_or_base256(field: &[u8]) -> Result<u64, DesktopError> {
+    if field.is_empty() {
+        return Ok(0);
+    }
+    if (field[0] & 0x80) != 0 {
+        let mut val: u64 = u64::from(field[0] & 0x7f);
+        for &b in &field[1..] {
+            val = val
+                .checked_shl(8)
+                .ok_or_else(|| DesktopError::BadRequest("TAR entry size overflow".to_string()))?
+                | u64::from(b);
+        }
+        return Ok(val);
+    }
+    let s = std::str::from_utf8(field)
+        .map_err(|_| DesktopError::BadRequest("Invalid UTF-8 in TAR octal field".to_string()))?;
+    let trimmed = s.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(trimmed, 8)
+        .map_err(|_| DesktopError::BadRequest(format!("Invalid TAR octal number '{trimmed}'")))
+}
+
+fn tar_header_checksum_valid(hdr: &[u8; 512]) -> bool {
+    let Ok(expected) = parse_tar_octal_or_base256(&hdr[148..156]) else {
+        return false;
+    };
+    let mut sum: u64 = 0;
+    for (i, &b) in hdr.iter().enumerate() {
+        if (148..156).contains(&i) {
+            sum += u64::from(b' ');
+        } else {
+            sum += u64::from(b);
+        }
+    }
+    sum == expected
+}
+
+fn tar_cstr(field: &[u8]) -> String {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).to_string()
+}
+
+fn is_ort_shared_library_basename(basename: &str) -> bool {
+    basename == "libonnxruntime.dylib"
+        || (basename.starts_with("libonnxruntime.") && basename.ends_with(".dylib"))
+        || basename == "libonnxruntime.so"
+        || basename.starts_with("libonnxruntime.so.")
+        || basename == "onnxruntime.dll"
+}
+
+fn is_safe_tar_entry_path(entry_path: &str) -> bool {
+    if entry_path.is_empty()
+        || entry_path.starts_with('/')
+        || entry_path.contains('\\')
+        || entry_path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    !entry_path.split('/').any(|seg| seg == "..")
+}
+
+/// Clean-room `#![forbid(unsafe_code)]` bounded POSIX/USTAR `.tgz`/`.tar.gz` extractor for
+/// official ONNX Runtime shared libraries (`libonnxruntime.{dylib,so}*`).
+pub(crate) fn extract_ort_dylib_from_tgz(
+    tgz_bytes: &[u8],
+    max_bytes: u64,
+) -> Result<Vec<u8>, DesktopError> {
+    let max_stream_bytes = max_bytes.saturating_mul(2).max(64 * 1024 * 1024);
+    let mut dec = GzDecoder::new(Cursor::new(tgz_bytes)).take(max_stream_bytes.saturating_add(1));
+    let mut hdr = [0u8; 512];
+    let mut next_long_name: Option<String> = None;
+    let mut saw_symlink_match = false;
+    let mut zero_blocks = 0usize;
+
+    loop {
+        let mut read_so_far = 0usize;
+        while read_so_far < 512 {
+            let n = dec.read(&mut hdr[read_so_far..])?;
+            if n == 0 {
+                break;
+            }
+            read_so_far += n;
+        }
+        if read_so_far == 0 {
+            break;
+        }
+        if read_so_far < 512 {
+            return Err(DesktopError::BadRequest(
+                "Truncated TAR header inside ONNX Runtime .tgz archive".to_string(),
+            ));
+        }
+        if hdr.iter().all(|&b| b == 0) {
+            zero_blocks += 1;
+            if zero_blocks >= 2 {
+                break;
+            }
+            continue;
+        }
+        zero_blocks = 0;
+
+        if !tar_header_checksum_valid(&hdr) {
+            return Err(DesktopError::BadRequest(
+                "Invalid POSIX/USTAR TAR header checksum in ONNX Runtime .tgz archive".to_string(),
+            ));
+        }
+
+        let size = parse_tar_octal_or_base256(&hdr[124..136])?;
+        if size > max_bytes {
+            return Err(DesktopError::BadRequest(format!(
+                "TAR entry size ({size} bytes) exceeds maximum limit {max_bytes}"
+            )));
+        }
+        let padded_size = size
+            .checked_add(511)
+            .map(|v| (v / 512) * 512)
+            .ok_or_else(|| {
+                DesktopError::BadRequest("TAR entry padded size overflow".to_string())
+            })?;
+
+        let typeflag = hdr[156];
+        let name_part = tar_cstr(&hdr[0..100]);
+        let prefix_part = tar_cstr(&hdr[345..500]);
+        let raw_path = if let Some(long_name) = next_long_name.take() {
+            long_name
+        } else if !prefix_part.is_empty() {
+            format!("{prefix_part}/{name_part}")
+        } else {
+            name_part
+        };
+
+        if typeflag == b'L' {
+            if size > 16 * 1024 {
+                return Err(DesktopError::BadRequest(
+                    "TAR GNU LongName entry exceeds 16 KiB limit".to_string(),
+                ));
+            }
+            let mut name_buf = vec![0u8; size as usize];
+            dec.read_exact(&mut name_buf)?;
+            let pad = padded_size - size;
+            if pad > 0 {
+                std::io::copy(&mut dec.by_ref().take(pad), &mut std::io::sink())?;
+            }
+            let end = name_buf
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(name_buf.len());
+            next_long_name = Some(String::from_utf8_lossy(&name_buf[..end]).to_string());
+            continue;
+        }
+        if typeflag == b'x' || typeflag == b'g' {
+            if size > 64 * 1024 {
+                return Err(DesktopError::BadRequest(
+                    "TAR PAX extended header exceeds 64 KiB limit".to_string(),
+                ));
+            }
+            let mut pax_buf = vec![0u8; size as usize];
+            dec.read_exact(&mut pax_buf)?;
+            let pad = padded_size - size;
+            if pad > 0 {
+                std::io::copy(&mut dec.by_ref().take(pad), &mut std::io::sink())?;
+            }
+            if typeflag == b'x' {
+                if let Ok(pax_text) = std::str::from_utf8(&pax_buf) {
+                    for line in pax_text.lines() {
+                        if let Some((_, rest)) = line.split_once(' ') {
+                            if let Some(path_val) = rest.strip_prefix("path=") {
+                                next_long_name = Some(path_val.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        let basename = raw_path.rsplit('/').next().unwrap_or("");
+        if is_ort_shared_library_basename(basename) {
+            if !is_safe_tar_entry_path(&raw_path) {
+                return Err(DesktopError::BadRequest(format!(
+                    "Refusing unsafe TAR entry path '{raw_path}' in ONNX Runtime .tgz archive"
+                )));
+            }
+            if typeflag == b'1' || typeflag == b'2' {
+                saw_symlink_match = true;
+                if padded_size > 0 {
+                    std::io::copy(&mut dec.by_ref().take(padded_size), &mut std::io::sink())?;
+                }
+                continue;
+            }
+            if typeflag == b'0' || typeflag == b'\0' {
+                let mut out = Vec::with_capacity((size as usize).min(64 * 1024 * 1024));
+                dec.by_ref().take(size).read_to_end(&mut out)?;
+                if out.len() as u64 != size || out.len() as u64 > max_bytes {
+                    return Err(DesktopError::BadRequest(
+                        "Truncated or oversized ONNX Runtime shared library in .tgz archive"
+                            .to_string(),
+                    ));
+                }
+                return Ok(out);
+            }
+        }
+
+        if padded_size > 0 {
+            let skipped = std::io::copy(&mut dec.by_ref().take(padded_size), &mut std::io::sink())?;
+            if skipped != padded_size {
+                return Err(DesktopError::BadRequest(
+                    "Truncated TAR entry payload in ONNX Runtime .tgz archive".to_string(),
+                ));
+            }
+        }
+    }
+
+    if saw_symlink_match {
+        return Err(DesktopError::BadRequest(
+            "Refusing symlink/hardlink-only ONNX Runtime entry inside .tgz archive".to_string(),
+        ));
+    }
+    Err(DesktopError::BadRequest(
+        "ONNX Runtime .tgz archive did not contain a regular libonnxruntime.{dylib,so}* library"
+            .to_string(),
+    ))
 }
 
 fn load_verified_installed_model(
@@ -2652,13 +3010,16 @@ pub fn import_bioimageio_package_in(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let (yaml_str, embedded_onnx): (String, Option<Vec<u8>>) = if lower.ends_with(".zip") {
+    let (summary, embedded_onnx): (BioImageIoRdfSummary, Option<Vec<u8>>) = if lower
+        .ends_with(".zip")
+    {
         let zip_bytes =
             read_regular_file_bounded(path, MAX_ONNX_MODEL_BYTES, "BioImage.IO ZIP package")?;
         let mut archive = zip::ZipArchive::new(Cursor::new(&zip_bytes))
             .map_err(|e| DesktopError::BadRequest(format!("Invalid BioImage.IO ZIP: {e}")))?;
+
+        // Pass 1: reject traversal entries and read ONLY `rdf.yaml` (<= 1 MiB).
         let mut yaml_found = None;
-        let mut onnx_list: Vec<(String, Vec<u8>)> = Vec::new();
         for i in 0..archive.len() {
             let mut entry = archive
                 .by_index(i)
@@ -2673,70 +3034,149 @@ pub fn import_bioimageio_package_in(
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if fname == "rdf.yaml" || fname == "rdf.yml" || fname == "bioimageio.yaml" {
+            if yaml_found.is_none()
+                && (fname == "rdf.yaml" || fname == "rdf.yml" || fname == "bioimageio.yaml")
+            {
+                if entry.size() > MAX_ONNX_MANIFEST_BYTES {
+                    return Err(DesktopError::BadRequest(
+                        "BioImage.IO rdf.yaml exceeds 1 MiB limit".to_string(),
+                    ));
+                }
                 let mut buf = Vec::new();
                 entry
                     .by_ref()
-                    .take((2 * 1024 * 1024u64).saturating_add(1))
+                    .take(MAX_ONNX_MANIFEST_BYTES.saturating_add(1))
                     .read_to_end(&mut buf)?;
-                if buf.len() > 2 * 1024 * 1024 {
+                if buf.len() as u64 > MAX_ONNX_MANIFEST_BYTES {
                     return Err(DesktopError::BadRequest(
-                        "BioImage.IO rdf.yaml exceeds 2 MiB limit".to_string(),
+                        "BioImage.IO rdf.yaml exceeds 1 MiB limit".to_string(),
                     ));
                 }
                 yaml_found = Some(String::from_utf8(buf).map_err(|e| {
                     DesktopError::BadRequest(format!("BioImage.IO rdf.yaml is not UTF-8: {e}"))
                 })?);
-            } else if fname.ends_with(".onnx") {
-                let mut buf = Vec::new();
-                entry
-                    .by_ref()
-                    .take(MAX_ONNX_MODEL_BYTES.saturating_add(1))
-                    .read_to_end(&mut buf)?;
-                if buf.len() as u64 <= MAX_ONNX_MODEL_BYTES {
-                    onnx_list.push((enclosed.to_string_lossy().to_string(), buf));
-                }
             }
         }
         let yaml = yaml_found.ok_or_else(|| {
             DesktopError::BadRequest("BioImage.IO ZIP archive missing rdf.yaml".to_string())
         })?;
-        let probe = parse_bioimageio_rdf_yaml(&yaml, allow_research_only)?;
-        let matched = onnx_list
-            .into_iter()
-            .find(|(n, _)| {
-                n == &probe.onnx_source
-                    || Path::new(n).file_name() == Path::new(&probe.onnx_source).file_name()
-            })
-            .map(|(_, b)| b);
-        (yaml, matched)
+        let summary = parse_bioimageio_rdf_yaml(&yaml, allow_research_only)?;
+
+        // Pass 2: extract ONLY the single ONNX entry matching validated `summary.onnx_source`.
+        let mut matched = None;
+        if !summary.onnx_source.starts_with("https://") {
+            validate_bioimageio_relative_onnx_source(&summary.onnx_source)?;
+            let target_rel = Path::new(&summary.onnx_source);
+            for i in 0..archive.len() {
+                let mut entry = archive
+                    .by_index(i)
+                    .map_err(|e| DesktopError::ToolError(format!("ZIP read error: {e}")))?;
+                let Some(enclosed) = entry.enclosed_name() else {
+                    continue;
+                };
+                let mut stripped = enclosed.components();
+                let matches_entry = enclosed == target_rel
+                    || (stripped.next().is_some() && stripped.as_path() == target_rel);
+                if matches_entry {
+                    if entry.size() > MAX_ONNX_MODEL_BYTES {
+                        return Err(DesktopError::BadRequest(
+                            "ONNX file inside BioImage.IO ZIP exceeds 1 GiB limit".to_string(),
+                        ));
+                    }
+                    let mut buf = Vec::with_capacity(entry.size().min(64 * 1024 * 1024) as usize);
+                    entry
+                        .by_ref()
+                        .take(MAX_ONNX_MODEL_BYTES.saturating_add(1))
+                        .read_to_end(&mut buf)?;
+                    if buf.len() as u64 > MAX_ONNX_MODEL_BYTES {
+                        return Err(DesktopError::BadRequest(
+                            "ONNX file inside BioImage.IO ZIP exceeded 1 GiB limit during read"
+                                .to_string(),
+                        ));
+                    }
+                    matched = Some(buf);
+                    break;
+                }
+            }
+        }
+        (summary, matched)
     } else {
-        let raw = read_regular_file_bounded(path, 2 * 1024 * 1024, "BioImage.IO rdf.yaml")?;
+        let raw = read_regular_file_bounded(path, MAX_ONNX_MANIFEST_BYTES, "BioImage.IO rdf.yaml")?;
         let yaml = String::from_utf8(raw).map_err(|e| {
             DesktopError::BadRequest(format!("BioImage.IO rdf.yaml is not UTF-8: {e}"))
         })?;
-        (yaml, None)
+        let summary = parse_bioimageio_rdf_yaml(&yaml, allow_research_only)?;
+        (summary, None)
     };
 
-    let summary = parse_bioimageio_rdf_yaml(&yaml_str, allow_research_only)?;
     let mut installed = false;
     let mut installed_onnx_path = None;
     let mut installed_manifest_path = None;
 
     let candidate_onnx = if let Some(b) = embedded_onnx {
         Some(b)
-    } else if !summary.onnx_source.starts_with("http://")
-        && !summary.onnx_source.starts_with("https://")
-        && !summary.onnx_source.contains("..")
-    {
-        path.parent().and_then(|parent| {
-            read_regular_file_bounded(
-                &parent.join(&summary.onnx_source),
-                MAX_ONNX_MODEL_BYTES,
-                "BioImage.IO ONNX weights",
-            )
-            .ok()
-        })
+    } else if !summary.onnx_source.starts_with("https://") {
+        validate_bioimageio_relative_onnx_source(&summary.onnx_source)?;
+        if let Some(parent) = path.parent() {
+            let parent_meta = fs::symlink_metadata(parent)?;
+            if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+                return Err(DesktopError::BadRequest(format!(
+                    "Refusing symlink or non-directory BioImage.IO package parent '{}'",
+                    parent.display()
+                )));
+            }
+            let rel = Path::new(&summary.onnx_source);
+            let mut cur = parent.to_path_buf();
+            for comp in rel.components() {
+                match comp {
+                    std::path::Component::Normal(seg) => {
+                        cur.push(seg);
+                        if let Ok(m) = fs::symlink_metadata(&cur) {
+                            if m.file_type().is_symlink() {
+                                return Err(DesktopError::BadRequest(format!(
+                                    "Refusing symlink component '{}' inside BioImage.IO package",
+                                    cur.display()
+                                )));
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(DesktopError::BadRequest(format!(
+                            "Refusing non-relative BioImage.IO ONNX path '{}'",
+                            summary.onnx_source
+                        )));
+                    }
+                }
+            }
+            let candidate = parent.join(rel);
+            match fs::symlink_metadata(&candidate) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(DesktopError::BadRequest(format!(
+                            "Refusing symlink or non-regular BioImage.IO ONNX weights '{}'",
+                            candidate.display()
+                        )));
+                    }
+                    let canon_parent = fs::canonicalize(parent)?;
+                    let canon_target = fs::canonicalize(&candidate)?;
+                    if !canon_target.starts_with(&canon_parent) || canon_target == canon_parent {
+                        return Err(DesktopError::BadRequest(format!(
+                            "Refusing BioImage.IO ONNX path escaping package directory '{}'",
+                            candidate.display()
+                        )));
+                    }
+                    Some(read_regular_file_bounded(
+                        &canon_target,
+                        MAX_ONNX_MODEL_BYTES,
+                        "BioImage.IO ONNX weights",
+                    )?)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(DesktopError::Io(e)),
+            }
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -3797,6 +4237,152 @@ mod tests {
         assert_eq!(sp["n_obs"], 1);
         let gv = query_spatial_omics_gene_in(&visium, "TP53", Some("raw")).unwrap();
         assert_eq!(gv.values, vec![9.0]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn build_in_memory_tgz(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let mut tar = Vec::new();
+        for &(name, typeflag, payload) in entries {
+            let mut hdr = [0u8; 512];
+            let name_bytes = name.as_bytes();
+            assert!(name_bytes.len() <= 100);
+            hdr[..name_bytes.len()].copy_from_slice(name_bytes);
+            hdr[100..108].copy_from_slice(b"0000644\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            let size_oct = format!("{:011o}\0", payload.len());
+            hdr[124..136].copy_from_slice(size_oct.as_bytes());
+            hdr[136..148].copy_from_slice(b"00000000000\0");
+            hdr[148..156].copy_from_slice(b"        ");
+            hdr[156] = typeflag;
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            let chksum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+            let chk_oct = format!("{chksum:06o}\0 ");
+            hdr[148..156].copy_from_slice(chk_oct.as_bytes());
+            tar.extend_from_slice(&hdr);
+            tar.extend_from_slice(payload);
+            let rem = payload.len() % 512;
+            if rem != 0 {
+                tar.resize(tar.len() + (512 - rem), 0);
+            }
+        }
+        // Two 512-byte zero blocks terminate a POSIX/USTAR archive.
+        tar.resize(tar.len() + 1024, 0);
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&tar).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn desktop_redirect_part_rollback_tgz_ort_extract_and_bioimageio_traversal_guards() {
+        let base = temp_models_dir("p0_p1_regressions");
+        let models_dir = base.join("models");
+        fs::create_dir_all(&models_dir).unwrap();
+
+        // 1. [P0-2] Simulated 302 redirect body must NOT corrupt `.part` file!
+        let part_fresh = base.join("fresh.onnx.part");
+        // Fresh download (pre_len == 0): curl writes a 302 HTML redirect body into part_path
+        fs::write(
+            &part_fresh,
+            b"Found. Redirecting to https://cas-bridge.xethub.hf.co/obj",
+        )
+        .unwrap();
+        rollback_part_file_after_redirect(&part_fresh, 0).unwrap();
+        assert!(
+            !part_fresh.exists(),
+            "fresh .part file must be removed after 302 redirect body so hop 2 starts at byte 0"
+        );
+
+        // Resumed download (pre_len > 0): curl appends a 302 body onto valid prefix bytes
+        let part_resumed = base.join("resumed.onnx.part");
+        let valid_prefix = b"VALID_ONNX_PREFIX_BYTES_0123456789";
+        let mut corrupted = valid_prefix.to_vec();
+        corrupted.extend_from_slice(b"<html>302 Found</html>");
+        fs::write(&part_resumed, &corrupted).unwrap();
+        rollback_part_file_after_redirect(&part_resumed, valid_prefix.len() as u64).unwrap();
+        assert_eq!(
+            fs::read(&part_resumed).unwrap(),
+            valid_prefix,
+            "resumed .part file must be truncated back to exact pre_len after 302 redirect"
+        );
+
+        // Redirect allowlist accepts relative HF redirects and cdn-lfs-*.hf.co while rejecting evil hosts
+        let rel_next = resolve_redirect_url_against_prefixes(
+            "https://huggingface.co/jameshyojaelee/pixelogy-models/resolve/main/m.onnx",
+            "/api/resolve-cache/models/abc",
+            ALLOWED_MODEL_DOWNLOAD_PREFIXES,
+        )
+        .unwrap();
+        assert_eq!(
+            rel_next,
+            "https://huggingface.co/api/resolve-cache/models/abc"
+        );
+        assert!(resolve_redirect_url_against_prefixes(
+            "https://huggingface.co/jameshyojaelee/pixelogy-models/resolve/main/m.onnx",
+            "https://cdn-lfs-eu-1.hf.co/repos/abc",
+            ALLOWED_MODEL_DOWNLOAD_PREFIXES,
+        )
+        .is_ok());
+        assert!(resolve_redirect_url_against_prefixes(
+            "https://huggingface.co/jameshyojaelee/pixelogy-models/resolve/main/m.onnx",
+            "https://us.aws.cdn.hf.co/xet-bridge-us/abc/model.onnx",
+            ALLOWED_MODEL_DOWNLOAD_PREFIXES,
+        )
+        .is_ok());
+        assert!(resolve_redirect_url_against_prefixes(
+            "https://huggingface.co/jameshyojaelee/pixelogy-models/resolve/main/m.onnx",
+            "https://evil.example.com/payload.onnx",
+            ALLOWED_MODEL_DOWNLOAD_PREFIXES,
+        )
+        .is_err());
+
+        // 2. [P0-3] BioImage.IO rdf.yaml rejects `/etc/passwd` and `../secret.onnx`
+        let dummy_sha = hash_bytes_sha256(b"dummy");
+        for bad_src in ["/etc/passwd", "../secret.onnx"] {
+            let bad_rdf = base.join("bad_rdf.yaml");
+            fs::write(
+                &bad_rdf,
+                format!(
+                    "id: bad-trav\nname: Bad Trav\nlicense: MIT\ninputs:\n  - name: input\n    axes: bcyx\noutputs:\n  - name: output\n    axes: bcyx\nweights:\n  onnx:\n    source: \"{bad_src}\"\n    sha256: {dummy_sha}\n"
+                ),
+            )
+            .unwrap();
+            assert!(
+                import_bioimageio_package_in(&models_dir, &bad_rdf, false).is_err(),
+                "Desktop BioImage.IO importer must reject {bad_src}"
+            );
+        }
+
+        // 3. [P1-1] In-memory `.tgz` extracts regular `libonnxruntime.1.20.1.dylib` and skips symlink alias
+        let expected_dylib = b"\xCF\xFA\xED\xFEfake-macho-onnxruntime-1.20.1-dylib-payload-bytes";
+        let expected_sha = hash_bytes_sha256(expected_dylib);
+        let tgz = build_in_memory_tgz(&[
+            (
+                "onnxruntime-osx-arm64/README.md",
+                b'0',
+                b"Microsoft ONNX Runtime",
+            ),
+            ("onnxruntime-osx-arm64/lib/libonnxruntime.dylib", b'2', b""),
+            (
+                "onnxruntime-osx-arm64/lib/libonnxruntime.1.20.1.dylib",
+                b'0',
+                expected_dylib,
+            ),
+        ]);
+        let extracted = extract_ort_dylib_from_tgz(&tgz, MAX_ONNX_MODEL_BYTES).unwrap();
+        assert_eq!(extracted, expected_dylib);
+        assert_eq!(hash_bytes_sha256(&extracted), expected_sha);
+
+        // Symlink-only `.tgz` must be rejected
+        let sym_only_tgz =
+            build_in_memory_tgz(&[("onnxruntime-osx-arm64/lib/libonnxruntime.dylib", b'2', b"")]);
+        assert!(extract_ort_dylib_from_tgz(&sym_only_tgz, MAX_ONNX_MODEL_BYTES).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

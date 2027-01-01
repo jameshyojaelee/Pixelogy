@@ -536,7 +536,7 @@ function Subscriptions({ u, openLocal }: { u: Studio; openLocal: () => void }) {
                         ? 'e.g. claude-sonnet-5-5, claude-opus-5, claude-sonnet-4-5-20250929'
                         : configCli === 'codex'
                           ? 'e.g. gpt-5.4, gpt-5.3-codex'
-                          : 'e.g. gemini-4-neon, gemini-3.8-flash'
+                          : 'e.g. gemini-2.5-pro, gemini-2.5-flash'
                     }
                     value={selectedModel}
                     onChange={(e) => u.setCliModel(configCli, e.target.value)}

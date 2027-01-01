@@ -511,7 +511,7 @@ fn decode_nrrd_payload(
             Ok(out)
         }
         NrrdEncoding::Hex => {
-            let mut out = Vec::with_capacity(expected_bytes);
+            let mut out = Vec::with_capacity(expected_bytes.min(1024 * 1024));
             let mut hi: Option<u8> = None;
             for &b in skipped {
                 if b.is_ascii_whitespace() {
@@ -545,7 +545,7 @@ fn decode_nrrd_payload(
             let text = std::str::from_utf8(skipped).map_err(|_| {
                 CodecError::MalformedHeader("NRRD ASCII payload contains invalid UTF-8".to_string())
             })?;
-            let mut out = Vec::with_capacity(expected_bytes);
+            let mut out = Vec::with_capacity(expected_bytes.min(1024 * 1024));
             let mut count = 0usize;
             for tok in text.split_whitespace() {
                 if count >= total_elements {
