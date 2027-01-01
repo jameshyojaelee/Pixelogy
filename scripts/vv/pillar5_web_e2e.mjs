@@ -543,7 +543,7 @@ async function main() {
 
     // Check ROI Manager tab + ROI import/export controls + Export dialog button
     let roiTabOk = false;
-    const roiTab = page.locator('button').filter({ hasText: /^ROIs/ }).first();
+    const roiTab = page.locator('aside .tabs button').filter({ hasText: /^ROIs/ }).first();
     if (await roiTab.isVisible().catch(() => false)) {
       await roiTab.click().catch(() => {});
       await page.waitForTimeout(300);

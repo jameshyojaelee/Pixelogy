@@ -2,7 +2,7 @@
   <img src="assets/icon.svg" alt="Pixelogy" width="88" height="88" />
   <h1>Pixelogy</h1>
   <p><strong>Open-source image analysis for the wet lab — from Western blots to 3D confocal stacks, whole slides, and spatial omics.</strong><br/>
-  Pure-Rust desktop (<code>27.3 MiB</code> macOS app, <code>&lt; 35 MiB</code>, zero bundled ML weights), WebGPU browser Studio, Slurm HPC CLI, and 58-tool MCP server.</p>
+  Pure-Rust desktop (<code>31.9 MiB</code> macOS app, <code>&lt; 35 MiB</code>, zero bundled ML weights), WebGPU browser Studio, Slurm HPC CLI, and 58-tool MCP server.</p>
 
   <p>
     <a href="https://jameshyojaelee.github.io/Pixelogy/download/"><img src="assets/btn-download.svg" alt="Download Desktop" height="40" /></a>&nbsp;&nbsp;
@@ -18,7 +18,7 @@
   <p>
     <img src="https://img.shields.io/badge/release-v0.3.0-1d4ed8.svg" alt="Pixelogy v0.3.0" />
     <img src="https://img.shields.io/badge/license-MIT-1d4ed8.svg" alt="MIT License" />
-    <img src="https://img.shields.io/badge/macOS%20App-27.3%20MiB%20(%3C%2035%20MiB)-1d4ed8.svg" alt="macOS app 27.3 MiB" />
+    <img src="https://img.shields.io/badge/macOS%20App-31.9%20MiB%20(%3C%2035%20MiB)-1d4ed8.svg" alt="macOS app 31.9 MiB" />
     <img src="https://img.shields.io/badge/Codecs-36%20Bio%20Formats-0f766e.svg" alt="36 Bio Formats" />
     <img src="https://img.shields.io/badge/Model%20Zoo-16%20Verified%20ONNX-0f766e.svg" alt="16 Verified ONNX Packs" />
     <img src="https://img.shields.io/badge/MCP-58%20Tools%20%C2%B7%206%20Hosts-b45309.svg" alt="MCP 58 Tools · 6 AI Hosts" />
