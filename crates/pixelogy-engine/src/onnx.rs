@@ -2248,6 +2248,266 @@ mod native_runtime {
     use tract_onnx::prelude::*;
     use tract_onnx::tract_hir::infer::Factoid;
 
+    type TractRunnablePlan = std::sync::Arc<TypedRunnableModel>;
+
+    /// Pure-Rust, `#![forbid(unsafe_code)]` compiled single-shape `tract-onnx` NCHW execution
+    /// plan. Verifies SPDX + constant-time SHA-256 and parses/optimizes the ONNX graph ONCE
+    /// in [`CompiledTractNchwPlan::compile`], enabling fast repeated tile / Z-slice inference
+    /// without redundant hashing or graph re-compilation.
+    pub struct CompiledTractNchwPlan {
+        verified: VerifiedModelDigest,
+        shape: [usize; 4],
+        output_names: Vec<String>,
+        runnable: TractRunnablePlan,
+    }
+
+    impl std::fmt::Debug for CompiledTractNchwPlan {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("CompiledTractNchwPlan")
+                .field("verified", &self.verified)
+                .field("shape", &self.shape)
+                .field("output_names", &self.output_names)
+                .finish()
+        }
+    }
+
+    impl CompiledTractNchwPlan {
+        /// Verify model manifest + constant-time SHA-256 ONCE and compile/optimize a single-shape
+        /// `tract-onnx` runnable plan for NCHW `shape = [N, C, H, W]`.
+        pub fn compile(
+            model_bytes: &[u8],
+            manifest: &OnnxModelManifest,
+            shape: [usize; 4],
+        ) -> EngineResult<Self> {
+            let verified = verify_model_manifest_and_bytes(manifest, model_bytes)?;
+            let [n, c, h, w] = shape;
+            if n == 0 || c == 0 || h == 0 || w == 0 {
+                return Err(EngineError::InvalidInput(format!(
+                    "ONNX input shape must have all dimensions > 0, got {:?}",
+                    shape
+                )));
+            }
+            let nc = n.checked_mul(c).ok_or_else(|| {
+                EngineError::InvalidInput("ONNX batch*channels shape overflow".to_string())
+            })?;
+            if nc > MAX_ONNX_BATCH_CHANNELS {
+                return Err(EngineError::InvalidInput(format!(
+                    "ONNX batch*channels n*c={nc} exceeds maximum {MAX_ONNX_BATCH_CHANNELS}"
+                )));
+            }
+            let spatial_hw = h.checked_mul(w).ok_or_else(|| {
+                EngineError::InvalidInput("ONNX spatial shape overflow".to_string())
+            })?;
+            if spatial_hw > MAX_ONNX_TARGET_PIXELS {
+                return Err(EngineError::InvalidInput(format!(
+                    "ONNX spatial pixel count {spatial_hw} exceeds maximum {MAX_ONNX_TARGET_PIXELS}"
+                )));
+            }
+            let _expected_len = nc.checked_mul(spatial_hw).ok_or_else(|| {
+                EngineError::InvalidInput("ONNX input shape overflow".to_string())
+            })?;
+
+            let compile_res = catch_unwind(AssertUnwindSafe(
+                || -> EngineResult<(Vec<String>, TractRunnablePlan)> {
+                    let mut cursor = Cursor::new(model_bytes);
+                    let parsed = tract_onnx::onnx()
+                        .model_for_read(&mut cursor)
+                        .map_err(|e| {
+                            EngineError::InvalidInput(format!("Failed to parse ONNX graph: {e}"))
+                        })?;
+
+                    if parsed.inputs.len() != 1 {
+                        return Err(EngineError::InvalidInput(format!(
+                            "ONNX graph must declare exactly 1 input tensor, found {}",
+                            parsed.inputs.len()
+                        )));
+                    }
+                    if parsed.outputs.is_empty() {
+                        return Err(EngineError::InvalidInput(
+                            "ONNX graph declares 0 output tensors".to_string(),
+                        ));
+                    }
+
+                    let output_names: Vec<String> = parsed
+                        .outputs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, outlet)| {
+                            let name = parsed.node(outlet.node).name.clone();
+                            if name.is_empty() {
+                                format!("output_{i}")
+                            } else {
+                                name
+                            }
+                        })
+                        .collect();
+
+                    let runnable = parsed
+                        .with_input_fact(
+                            0,
+                            InferenceFact::dt_shape(f32::datum_type(), tvec!(n, c, h, w)),
+                        )
+                        .map_err(|e| {
+                            EngineError::InvalidInput(format!("ONNX input fact error: {e}"))
+                        })?
+                        .into_optimized()
+                        .map_err(|e| {
+                            EngineError::NumericalError(format!(
+                                "ONNX graph optimization failed: {e}"
+                            ))
+                        })?
+                        .into_runnable()
+                        .map_err(|e| {
+                            EngineError::NumericalError(format!(
+                                "ONNX runnable creation failed: {e}"
+                            ))
+                        })?;
+
+                    Ok((output_names, runnable))
+                },
+            ));
+
+            let (output_names, runnable) = match compile_res {
+                Ok(inner) => inner?,
+                Err(payload) => {
+                    return Err(EngineError::NumericalError(format!(
+                        "ONNX plan compilation trapped internal panic: {}",
+                        panic_payload_message(payload)
+                    )));
+                }
+            };
+
+            Ok(Self {
+                verified,
+                shape,
+                output_names,
+                runnable,
+            })
+        }
+
+        /// Cryptographic and SPDX verification seal produced at compile time.
+        pub fn verified(&self) -> &VerifiedModelDigest {
+            &self.verified
+        }
+
+        /// Fixed NCHW input shape `[N, C, H, W]` compiled into this plan.
+        pub fn shape(&self) -> [usize; 4] {
+            self.shape
+        }
+
+        /// Execute the pre-compiled plan on an exact-shape `f32` NCHW tensor (`catch_unwind` guarded).
+        pub fn run(&self, input_nchw: &[f32]) -> EngineResult<OnnxExecutionReport> {
+            let [n, c, h, w] = self.shape;
+            let expected_len = n
+                .checked_mul(c)
+                .and_then(|v| v.checked_mul(h))
+                .and_then(|v| v.checked_mul(w))
+                .ok_or_else(|| {
+                    EngineError::InvalidInput("ONNX input shape overflow".to_string())
+                })?;
+            if input_nchw.len() != expected_len {
+                return Err(EngineError::DimensionMismatch {
+                    expected: format!("{n}x{c}x{h}x{w} ({expected_len})"),
+                    actual: input_nchw.len().to_string(),
+                });
+            }
+
+            let exec_res = catch_unwind(AssertUnwindSafe(
+                || -> EngineResult<Vec<OnnxTensorOutput>> {
+                    let input_tensor =
+                        Tensor::from_shape(&self.shape, input_nchw).map_err(|e| {
+                            EngineError::InvalidInput(format!(
+                                "Failed to construct input tensor: {e}"
+                            ))
+                        })?;
+                    let raw_outputs =
+                        self.runnable.run(tvec!(input_tensor.into())).map_err(|e| {
+                            EngineError::NumericalError(format!("ONNX inference failed: {e}"))
+                        })?;
+
+                    let mut outputs = Vec::with_capacity(raw_outputs.len());
+                    for (idx, tv) in raw_outputs.into_iter().enumerate() {
+                        let f32_tensor = tv.cast_to::<f32>().map_err(|e| {
+                            EngineError::NumericalError(format!(
+                                "Failed to cast ONNX output tensor {idx} to f32: {e}"
+                            ))
+                        })?;
+                        let out_shape = f32_tensor.shape().to_vec();
+                        let plain = f32_tensor.try_as_plain_ram().map_err(|e| {
+                            EngineError::NumericalError(format!(
+                                "Failed to materialize ONNX output tensor {idx} in RAM: {e}"
+                            ))
+                        })?;
+                        let data = plain
+                            .as_slice::<f32>()
+                            .map_err(|e| {
+                                EngineError::NumericalError(format!(
+                                    "Failed to read ONNX output tensor {idx} slice: {e}"
+                                ))
+                            })?
+                            .to_vec();
+                        let name = self
+                            .output_names
+                            .get(idx)
+                            .cloned()
+                            .unwrap_or_else(|| format!("output_{idx}"));
+                        outputs.push(OnnxTensorOutput {
+                            name,
+                            shape: out_shape,
+                            data,
+                        });
+                    }
+                    Ok(outputs)
+                },
+            ));
+
+            let outputs = match exec_res {
+                Ok(inner) => inner?,
+                Err(payload) => {
+                    return Err(EngineError::NumericalError(format!(
+                        "ONNX runtime trapped internal panic: {}",
+                        panic_payload_message(payload)
+                    )));
+                }
+            };
+
+            Ok(OnnxExecutionReport {
+                verified: self.verified.clone(),
+                input_shape: self.shape.to_vec(),
+                outputs,
+            })
+        }
+
+        /// Execute the pre-compiled plan on an input whose spatial dimensions `(h, w)` are
+        /// `<= (plan_h, plan_w)`: reflect-pads smaller border tiles to `self.shape`, runs the
+        /// cached plan, and crops spatial output tensors back to `(h, w)`.
+        pub fn run_padded_and_crop(
+            &self,
+            input_nchw: &[f32],
+            actual_shape: [usize; 4],
+        ) -> EngineResult<OnnxExecutionReport> {
+            if actual_shape == self.shape {
+                return self.run(input_nchw);
+            }
+            let [an, ac, ah, aw] = actual_shape;
+            let [pn, pc, ph, pw] = self.shape;
+            if an != pn || ac != pc || ah == 0 || aw == 0 || ah > ph || aw > pw {
+                return Err(EngineError::DimensionMismatch {
+                    expected: format!("<= {pn}x{pc}x{ph}x{pw} with matching N,C"),
+                    actual: format!("{an}x{ac}x{ah}x{aw}"),
+                });
+            }
+            let padded = reflect_pad_nchw_2d(input_nchw, actual_shape, ph, pw)?;
+            let exec = self.run(&padded)?;
+            let cropped = crop_onnx_outputs_2d(exec.outputs, ah, aw, ph, pw, false);
+            Ok(OnnxExecutionReport {
+                verified: exec.verified,
+                input_shape: actual_shape.to_vec(),
+                outputs: cropped,
+            })
+        }
+    }
+
     fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
         if let Some(s) = payload.downcast_ref::<&str>() {
             (*s).to_string()
@@ -2661,7 +2921,7 @@ mod native_runtime {
     /// non-negative 8-bit/16-bit image intensities (`min >= 0 && max > 1.0`) are passed directly
     /// into a segmentation model, while leaving already-normalized `[0, 1]` images, negative
     /// logits/z-scores, and synthetic multi-channel passthrough tensors untouched.
-    fn maybe_normalize_nchw_input<'a>(
+    pub fn maybe_normalize_nchw_input<'a>(
         input_nchw: &'a [f32],
         shape: [usize; 4],
         p_low: f32,
@@ -2719,7 +2979,7 @@ mod native_runtime {
     }
 
     /// Reflect/edge-pad an NCHW `f32` tensor `[n, c, h, w]` to `[n, c, pad_h, pad_w]`.
-    fn reflect_pad_nchw_2d(
+    pub fn reflect_pad_nchw_2d(
         input_nchw: &[f32],
         shape: [usize; 4],
         pad_h: usize,
@@ -2793,7 +3053,7 @@ mod native_runtime {
     /// Crop spatial 2D output tensors matching `(pad_h / sy, pad_w / sx)` (including strided
     /// `grid=(2,2)` models and ambiguous `32x32` NHWC vs NCHW tensors) back to
     /// `(ceil(orig_h / sy), ceil(orig_w / sx))`.
-    pub(super) fn crop_onnx_outputs_2d(
+    pub fn crop_onnx_outputs_2d(
         outputs: Vec<OnnxTensorOutput>,
         orig_h: usize,
         orig_w: usize,
@@ -2976,7 +3236,7 @@ mod native_runtime {
     /// Execute a spatial 2D UNet/CNN ONNX model with automatic reflect/edge padding to
     /// multiples of 16 when `(H, W)` is not 16-aligned, cropping every spatial output tensor
     /// (including strided `grid=(2,2)` and NHWC tensors) back to `(H, W)`.
-    fn run_onnx_f32_nchw_auto_pad16(
+    pub fn run_onnx_f32_nchw_auto_pad16(
         model_bytes: &[u8],
         manifest: &OnnxModelManifest,
         input_nchw: &[f32],
@@ -3963,9 +4223,11 @@ mod native_runtime {
 
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
 pub use native_runtime::{
+    crop_onnx_outputs_2d, maybe_normalize_nchw_input, reflect_pad_nchw_2d,
     run_boundary_watershed_2d_onnx, run_image_to_image_2d_onnx, run_instanseg_2d_onnx,
-    run_microsam_onnx, run_onnx_f32_ncdhw, run_onnx_f32_nchw, run_onnx_segmentation_from_bytes,
-    run_spotiflow_2d_onnx, run_stardist_2d_onnx,
+    run_microsam_onnx, run_onnx_f32_ncdhw, run_onnx_f32_nchw, run_onnx_f32_nchw_auto_pad16,
+    run_onnx_segmentation_from_bytes, run_spotiflow_2d_onnx, run_stardist_2d_onnx,
+    CompiledTractNchwPlan,
 };
 
 // ---------------------------------------------------------------------------

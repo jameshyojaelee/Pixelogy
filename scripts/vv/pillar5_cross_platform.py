@@ -9,7 +9,7 @@ Verifies four independent cross-platform invariants on headless Linux/HPC:
      PLOS-PACE 8-bit LZW TIFF with sRGB ICC profile tag 34675, exact DPI, scale-bar
      rendered pixel metrology < 0.02 mm across 10 crop/aspect/journal presets, plus
      16-bit archival TIFF & Publication Package SHA-256 manifest reconciliation)
-  4. 51 MCP Tools x 3 Privacy Tiers (`open_local_default`, `metrics_only_redaction`,
+  4. 58 MCP Tools x 3 Privacy Tiers (`open_local_default`, `metrics_only_redaction`,
      `airgapped_local_only`) & Plugin Sandbox Vitest suites
 
 Usage:
@@ -1046,7 +1046,7 @@ def run_export_metrology(cli: Path, quick: bool = False) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 4. 51 MCP Tools x 3 Privacy Tiers & Plugin Sandbox
+# 4. 58 MCP Tools x 3 Privacy Tiers & Plugin Sandbox
 # ---------------------------------------------------------------------------
 
 def run_mcp_privacy_and_sandbox(quick: bool = False) -> dict[str, Any]:
@@ -1070,7 +1070,7 @@ def run_mcp_privacy_and_sandbox(quick: bool = False) -> dict[str, Any]:
 
     vitest_res = run_vitest_suite(suite_globs, timeout_s=420)
 
-    # 4B. Explicit Node harness across all 3 privacy tiers verifying 51 tools, live sentinel PHI path
+    # 4B. Explicit Node harness across all 3 privacy tiers verifying 58 tools, live sentinel PHI path
     #     loading & redaction (`sniff_format` + `inspect_image`), and `render_preview_png` pixel redaction
     mcp_dist = REPO_ROOT / "packages" / "mcp-server" / "dist" / "index.js"
     harness_res: dict[str, Any] = {"passed": False}
@@ -1217,7 +1217,7 @@ for (const tier of tiers) {{
     tierReports.push({{
       tier,
       tool_count: tools.length,
-      tool_count_exact_51: tools.length === 51,
+      tool_count_exact_58: tools.length === 58,
       sniff_recognized: sniffRecognized,
       sentinel_file_loaded: sentinelFileLoaded,
       asset_loaded: Boolean(assetId),
@@ -1231,7 +1231,7 @@ for (const tier of tiers) {{
       path_leak: pathLeak,
       leaked_path_tokens: restrictedTier ? leakedPathTokens : [],
       passed:
-        tools.length === 51 &&
+        tools.length === 58 &&
         sniffRecognized &&
         sentinelFileLoaded &&
         Boolean(assetId) &&
@@ -1316,7 +1316,7 @@ def run_pillar5(
         flush=True,
     )
 
-    print("  [4/4] 51 MCP tools x 3 privacy tiers & Plugin Sandbox suites ...", flush=True)
+    print("  [4/4] 58 MCP tools x 3 privacy tiers & Plugin Sandbox suites ...", flush=True)
     mcp_sandbox = run_mcp_privacy_and_sandbox(quick=quick)
     print(
         f"        {'PASS' if mcp_sandbox['passed'] else 'FAIL'} "
@@ -1372,7 +1372,7 @@ def run_pillar5(
             note=f"max scale-bar err {export_met['max_scale_bar_error_mm']} mm (< 0.02 mm)",
         ),
         make_check(
-            check_id="p5_mcp_51_tools_3_privacy_tiers_and_sandbox",
+            check_id="p5_mcp_58_tools_3_privacy_tiers_and_sandbox",
             domain="mcp_security",
             assay="mcp_privacy_plugin_sandbox",
             tier="T1",
@@ -1382,7 +1382,7 @@ def run_pillar5(
                 "vitest_passed": mcp_sandbox["vitest_suites"]["tests_passed"],
                 "vitest_total": mcp_sandbox["vitest_suites"]["tests_total"],
             },
-            tolerance="51 MCP tools across 3 privacy tiers, 0 pixel/path leaks, 100% sandbox & CLI tests passing",
+            tolerance="58 MCP tools across 3 privacy tiers, 0 pixel/path leaks, 100% sandbox & CLI tests passing",
             latency_ms=mcp_sandbox["vitest_suites"].get("latency_ms"),
             note=f"{mcp_sandbox['privacy_tier_harness'].get('tool_count', 0)} MCP tools across 3 privacy tiers + sandbox suites",
         ),

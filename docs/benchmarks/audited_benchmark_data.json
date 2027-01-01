@@ -1350,7 +1350,7 @@
         "WebGPU Browser Studio",
         "Linux/macOS/Windows Desktop",
         "Static Linux/Slurm HPC CLI (pixelogy-hpc)",
-        "51-tool MCP Server"
+        "58-tool MCP Server"
       ]
     },
     "loci_app": {

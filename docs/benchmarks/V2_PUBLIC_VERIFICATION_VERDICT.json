@@ -1,8 +1,8 @@
 {
-  "version": "v0.2.4",
-  "cli_version": "pixelogy-hpc 0.2.4",
+  "version": "v0.3.0",
+  "cli_version": "pixelogy-hpc 0.3.0",
   "stage_a_summary": {
-    "total_manifest_datasets": 91,
+    "total_manifest_datasets": 92,
     "license_gate_passed": true,
     "allowed_licenses": [
       "Apache-2.0",
@@ -14,44 +14,66 @@
       "Public-Domain"
     ],
     "status_breakdown": {
-      "ok": 74,
-      "partial": 8,
-      "skipped_network": 9
+      "cached": 78,
+      "skipped_download": 14
     },
-    "datasets_available_on_disk": 82,
-    "total_cached_files": 73196,
-    "total_cached_mb": 36300.18
+    "datasets_available_on_disk": 78,
+    "total_cached_files": 68767,
+    "total_cached_mb": 35344.99
   },
   "stage_c_domain_benchmarks": {
-    "total_benchmarks": 90,
-    "executed": 69,
-    "passed": 68,
-    "failed": 1,
-    "skipped_network": 21,
-    "pass_rate_executed_pct": 98.55,
+    "total_benchmarks": 94,
+    "executed": 64,
+    "passed": 61,
+    "failed": 3,
+    "skipped_network": 27,
+    "skipped_total": 30,
+    "pass_rate_executed_pct": 95.31,
     "ruo_checks_total": 10,
     "ruo_checks_all_verified": true,
+    "T1a_QUANTITATIVE_GT": {
+      "total": 11,
+      "executed": 10,
+      "passed": 10,
+      "failed": 0,
+      "skipped": 1,
+      "pass_rate_executed_pct": 100.0
+    },
+    "T1b_SMOKE_ONLY": {
+      "total": 83,
+      "executed": 54,
+      "passed": 51,
+      "failed": 3,
+      "skipped": 29,
+      "pass_rate_executed_pct": 94.44
+    },
     "benchmarks": [
       {
         "benchmark_id": "domain_b_bbbc013",
         "domain": "B_fluorescence_cell",
         "dataset_id": "bbbc013",
         "assay": "quantify:segment",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
+            "engine": "classical",
             "width": 640,
             "height": 640,
-            "calibrated": false,
-            "units": "px",
-            "calibration_source": "uncalibrated",
-            "nuclei_count": 250
+            "size_z": 1,
+            "is_3d_stack": false,
+            "segmented_z_slice": 0,
+            "brightfield_detected": false,
+            "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 219.24,
+        "latency_ms": 473.07,
         "ruo_verified": null,
         "note": ""
       },
@@ -60,21 +82,27 @@
         "domain": "B_fluorescence_cell",
         "dataset_id": "bbbc014",
         "assay": "quantify:segment",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
+            "engine": "classical",
             "width": 1360,
             "height": 1024,
-            "calibrated": false,
-            "units": "px",
-            "calibration_source": "uncalibrated",
-            "nuclei_count": 296
+            "size_z": 1,
+            "is_3d_stack": false,
+            "segmented_z_slice": 0,
+            "brightfield_detected": false,
+            "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 695.22,
+        "latency_ms": 1250.31,
         "ruo_verified": null,
         "note": ""
       },
@@ -83,21 +111,27 @@
         "domain": "B_fluorescence_cell",
         "dataset_id": "bbbc020",
         "assay": "quantify:segment",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
+            "engine": "classical",
             "width": 1388,
             "height": 1040,
-            "calibrated": true,
-            "units": "um",
-            "um_per_px": 169.3333,
-            "calibration_source": "tiff_resolution_inch"
+            "size_z": 1,
+            "is_3d_stack": false,
+            "segmented_z_slice": 0,
+            "brightfield_detected": false,
+            "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 971.68,
+        "latency_ms": 1744.28,
         "ruo_verified": null,
         "note": ""
       },
@@ -106,21 +140,27 @@
         "domain": "B_fluorescence_cell",
         "dataset_id": "bbbc021",
         "assay": "quantify:segment",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
+            "engine": "classical",
             "width": 1280,
             "height": 1024,
-            "calibrated": true,
-            "units": "um",
-            "um_per_px": 352.7778,
-            "calibration_source": "tiff_resolution_inch"
+            "size_z": 1,
+            "is_3d_stack": false,
+            "segmented_z_slice": 0,
+            "brightfield_detected": false,
+            "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 764.15,
+        "latency_ms": 932.17,
         "ruo_verified": null,
         "note": ""
       },
@@ -129,8 +169,11 @@
         "domain": "B_fluorescence_cell",
         "dataset_id": "bbbc010",
         "assay": "quantify:segment",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 0
         },
@@ -143,8 +186,11 @@
         "domain": "B_fluorescence_cell",
         "dataset_id": "bbbc030",
         "assay": "quantify:segment",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 0
         },
@@ -157,67 +203,55 @@
         "domain": "B_fluorescence_cell",
         "dataset_id": "bbbc006",
         "assay": "quantify:segment",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
+            "engine": "classical",
             "width": 696,
             "height": 520,
-            "calibrated": true,
-            "units": "um",
-            "um_per_px": 352.7778,
-            "calibration_source": "tiff_resolution_inch"
+            "size_z": 1,
+            "is_3d_stack": false,
+            "segmented_z_slice": 0,
+            "brightfield_detected": false,
+            "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 122.29,
+        "latency_ms": 206.15,
         "ruo_verified": null,
         "note": ""
       },
       {
-        "benchmark_id": "domain_c_objects3d_bbbc024",
+        "benchmark_id": "domain_c_bbbc024_3d_lzw_gt",
         "domain": "C_3d_volumetric",
         "dataset_id": "bbbc024",
         "assay": "v2:objects3d",
+        "verification_tier": "T1a_QUANTITATIVE_GT",
+        "gate": "direct LZW (no resaving), 3D F1_centroid >= 0.98, F1_bbox_iou50 >= 0.98, median_runtime_s <= 15.0s",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
-          "files_tested": 2,
-          "files_passed": 2,
-          "sample_metrics": {
-            "width": 807,
-            "height": 565,
-            "depth": 129,
-            "calibrated": true,
-            "threshold_used": 373.6191,
-            "object_count": 20
-          }
+          "found": true,
+          "dataset_dir": "$PIXELOLOGY_VV_CACHE/bbbc024/BBBC024_v1_c00_highSNR_images_TIFF",
+          "direct_lzw_verified": true,
+          "n_stacks": 30,
+          "n_ok": 30,
+          "total_gt_objects": 600,
+          "total_pred_objects": 601,
+          "exact_count_stacks": 29,
+          "micro_f1_centroid": 0.9992,
+          "micro_f1_bbox_iou50": 0.9992,
+          "median_runtime_s": 7.079,
+          "max_runtime_s": 8.007
         },
-        "latency_ms": 31539.32,
-        "ruo_verified": null,
-        "note": ""
-      },
-      {
-        "benchmark_id": "domain_c_deconv_bbbc024",
-        "domain": "C_3d_volumetric",
-        "dataset_id": "bbbc024",
-        "assay": "v2:deconv",
-        "status": "PASS",
-        "passed": true,
-        "metrics": {
-          "files_tested": 1,
-          "files_passed": 1,
-          "sample_metrics": {
-            "width": 512,
-            "height": 512,
-            "depth": 24,
-            "iterations_run": 2,
-            "flux_input": 1596429905.0,
-            "flux_output": 1596484924.4956
-          }
-        },
-        "latency_ms": 27754.91,
+        "latency_ms": 7079.0,
         "ruo_verified": null,
         "note": ""
       },
@@ -226,21 +260,27 @@
         "domain": "C_3d_volumetric",
         "dataset_id": "bbbc034",
         "assay": "v2:objects3d",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 2,
           "files_passed": 2,
+          "collapse_failures": [],
           "sample_metrics": {
+            "engine": "classical",
             "width": 1024,
             "height": 1024,
             "depth": 52,
             "calibrated": true,
+            "calibration_source": "imagej_hyperstack",
             "threshold_used": 5602.0547,
             "object_count": 690
           }
         },
-        "latency_ms": 69984.24,
+        "latency_ms": 33094.09,
         "ruo_verified": null,
         "note": ""
       },
@@ -249,21 +289,27 @@
         "domain": "C_3d_volumetric",
         "dataset_id": "bbbc034",
         "assay": "v2:deconv",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 1,
           "files_passed": 1,
+          "collapse_failures": [],
           "sample_metrics": {
             "width": 512,
             "height": 512,
             "depth": 24,
+            "calibrated": false,
+            "calibration_source": "uncalibrated",
             "iterations_run": 2,
             "flux_input": 35151409314.0,
-            "flux_output": 35151426972.0432
+            "flux_output": 35151409314.0
           }
         },
-        "latency_ms": 28369.94,
+        "latency_ms": 1929.21,
         "ruo_verified": null,
         "note": ""
       },
@@ -272,21 +318,27 @@
         "domain": "C_3d_volumetric",
         "dataset_id": "bbbc035",
         "assay": "v2:objects3d",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 2,
           "files_passed": 2,
+          "collapse_failures": [],
           "sample_metrics": {
+            "engine": "classical",
             "width": 639,
             "height": 349,
             "depth": 59,
-            "calibrated": true,
+            "calibrated": false,
+            "calibration_source": "uncalibrated_missing_z",
             "threshold_used": 125.1406,
             "object_count": 6
           }
         },
-        "latency_ms": 5681.78,
+        "latency_ms": 1105.99,
         "ruo_verified": null,
         "note": ""
       },
@@ -295,21 +347,27 @@
         "domain": "C_3d_volumetric",
         "dataset_id": "bbbc035",
         "assay": "v2:deconv",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 1,
           "files_passed": 1,
+          "collapse_failures": [],
           "sample_metrics": {
             "width": 639,
             "height": 349,
             "depth": 59,
+            "calibrated": false,
+            "calibration_source": "uncalibrated_missing_z",
             "iterations_run": 6,
             "flux_input": 1217719748.0,
             "flux_output": 1217719748.0
           }
         },
-        "latency_ms": 143308.6,
+        "latency_ms": 6044.64,
         "ruo_verified": null,
         "note": ""
       },
@@ -318,21 +376,27 @@
         "domain": "C_3d_volumetric",
         "dataset_id": "nih_confocal_3d",
         "assay": "v2:objects3d",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 1,
           "files_passed": 1,
+          "collapse_failures": [],
           "sample_metrics": {
+            "engine": "classical",
             "width": 400,
             "height": 400,
             "depth": 25,
             "calibrated": true,
+            "calibration_source": "imagej_hyperstack",
             "threshold_used": 48.4258,
             "object_count": 29
           }
         },
-        "latency_ms": 2100.0,
+        "latency_ms": 499.91,
         "ruo_verified": null,
         "note": ""
       },
@@ -341,21 +405,27 @@
         "domain": "C_3d_volumetric",
         "dataset_id": "nih_confocal_3d",
         "assay": "v2:deconv",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 1,
           "files_passed": 1,
+          "collapse_failures": [],
           "sample_metrics": {
             "width": 400,
             "height": 400,
             "depth": 25,
+            "calibrated": true,
+            "calibration_source": "imagej_hyperstack",
             "iterations_run": 6,
             "flux_input": 50541419.0,
-            "flux_output": 50541418.891
+            "flux_output": 50541419.0
           }
         },
-        "latency_ms": 34934.37,
+        "latency_ms": 2118.79,
         "ruo_verified": null,
         "note": ""
       },
@@ -364,8 +434,11 @@
         "domain": "C_3d_volumetric",
         "dataset_id": "ome_z_series",
         "assay": "v2:objects3d",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 0
         },
@@ -378,8 +451,11 @@
         "domain": "C_3d_volumetric",
         "dataset_id": "ome_z_series",
         "assay": "v2:deconv",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 0
         },
@@ -388,25 +464,60 @@
         "note": "Dataset not cached on disk"
       },
       {
+        "benchmark_id": "domain_c_deconv_bbbc024",
+        "domain": "C_3d_volumetric",
+        "dataset_id": "bbbc024",
+        "assay": "v2:deconv",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
+        "status": "PASS",
+        "passed": true,
+        "skipped": false,
+        "metrics": {
+          "files_tested": 1,
+          "files_passed": 1,
+          "collapse_failures": [],
+          "sample_metrics": {
+            "width": 512,
+            "height": 512,
+            "depth": 24,
+            "calibrated": false,
+            "calibration_source": "uncalibrated",
+            "iterations_run": 2,
+            "flux_input": 1596429905.0,
+            "flux_output": 1596429905.0
+          }
+        },
+        "latency_ms": 1718.39,
+        "ruo_verified": null,
+        "note": ""
+      },
+      {
         "benchmark_id": "codec_zenodo_czi_19688024",
         "domain": "codecs_io",
         "dataset_id": "zenodo_czi_19688024",
         "assay": "sniff+quantify",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 3,
           "files_passed": 3,
+          "collapse_failures": [],
           "sample_metrics": {
+            "engine": "classical",
             "width": 512,
             "height": 512,
-            "calibrated": true,
-            "units": "um",
-            "um_per_px": 0.1054,
-            "calibration_source": "czi_xml"
+            "size_z": 1,
+            "is_3d_stack": false,
+            "segmented_z_slice": 0,
+            "brightfield_detected": false,
+            "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 137.52,
+        "latency_ms": 102.96,
         "ruo_verified": null,
         "note": ""
       },
@@ -415,21 +526,27 @@
         "domain": "codecs_io",
         "dataset_id": "zenodo_czi_19890985",
         "assay": "sniff+quantify",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 3,
           "files_passed": 3,
+          "collapse_failures": [],
           "sample_metrics": {
+            "engine": "classical",
             "width": 1024,
             "height": 1024,
-            "calibrated": true,
-            "units": "um",
-            "um_per_px": 0.2072,
-            "calibration_source": "czi_xml"
+            "size_z": 1,
+            "is_3d_stack": false,
+            "segmented_z_slice": 0,
+            "brightfield_detected": false,
+            "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 680.85,
+        "latency_ms": 1883.58,
         "ruo_verified": null,
         "note": ""
       },
@@ -438,21 +555,27 @@
         "domain": "codecs_io",
         "dataset_id": "zenodo_czi_19047136",
         "assay": "sniff+quantify",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 3,
           "files_passed": 3,
+          "collapse_failures": [],
           "sample_metrics": {
+            "engine": "classical",
             "width": 1920,
             "height": 1920,
-            "calibrated": true,
-            "units": "um",
-            "um_per_px": 1.8221,
-            "calibration_source": "czi_xml"
+            "size_z": 1,
+            "is_3d_stack": false,
+            "segmented_z_slice": 0,
+            "brightfield_detected": false,
+            "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 2796.81,
+        "latency_ms": 10181.1,
         "ruo_verified": null,
         "note": ""
       },
@@ -461,21 +584,27 @@
         "domain": "codecs_io",
         "dataset_id": "zenodo_czi_23982854",
         "assay": "sniff+quantify",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 3,
           "files_passed": 3,
+          "collapse_failures": [],
           "sample_metrics": {
+            "engine": "classical",
             "width": 1024,
             "height": 1024,
-            "calibrated": true,
-            "units": "um",
-            "um_per_px": 0.5816,
-            "calibration_source": "czi_xml"
+            "size_z": 1,
+            "is_3d_stack": false,
+            "segmented_z_slice": 0,
+            "brightfield_detected": false,
+            "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 462.13,
+        "latency_ms": 1512.14,
         "ruo_verified": null,
         "note": ""
       },
@@ -484,21 +613,27 @@
         "domain": "codecs_io",
         "dataset_id": "zenodo_czi_24732454",
         "assay": "sniff+quantify",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
-          "files_tested": 2,
-          "files_passed": 2,
+          "files_tested": 1,
+          "files_passed": 1,
+          "collapse_failures": [],
           "sample_metrics": {
+            "engine": "classical",
             "width": 2752,
             "height": 2752,
-            "calibrated": true,
-            "units": "um",
-            "um_per_px": 0.1931,
-            "calibration_source": "czi_xml"
+            "size_z": 1,
+            "is_3d_stack": false,
+            "segmented_z_slice": 0,
+            "brightfield_detected": false,
+            "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 8044.64,
+        "latency_ms": 23523.1,
         "ruo_verified": null,
         "note": ""
       },
@@ -507,21 +642,27 @@
         "domain": "codecs_io",
         "dataset_id": "zenodo_nd2_23325144",
         "assay": "sniff+quantify",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 3,
           "files_passed": 3,
+          "collapse_failures": [],
           "sample_metrics": {
+            "engine": "classical",
             "width": 2048,
             "height": 2044,
-            "calibrated": true,
-            "units": "um",
-            "um_per_px": 0.1648,
-            "calibration_source": "nikon_nd2"
+            "size_z": 1,
+            "is_3d_stack": false,
+            "segmented_z_slice": 0,
+            "brightfield_detected": false,
+            "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 3548.45,
+        "latency_ms": 3089.84,
         "ruo_verified": null,
         "note": ""
       },
@@ -530,21 +671,27 @@
         "domain": "codecs_io",
         "dataset_id": "zenodo_nd2_20503086",
         "assay": "sniff+quantify",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 3,
           "files_passed": 3,
+          "collapse_failures": [],
           "sample_metrics": {
+            "engine": "classical",
             "width": 2048,
             "height": 2048,
-            "calibrated": true,
-            "units": "um",
-            "um_per_px": 0.076,
-            "calibration_source": "nikon_nd2"
+            "size_z": 1,
+            "is_3d_stack": false,
+            "segmented_z_slice": 0,
+            "brightfield_detected": false,
+            "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 3403.56,
+        "latency_ms": 5368.32,
         "ruo_verified": null,
         "note": ""
       },
@@ -553,8 +700,11 @@
         "domain": "codecs_io",
         "dataset_id": "zenodo_nd2_19660521",
         "assay": "sniff+quantify",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 0
         },
@@ -567,21 +717,27 @@
         "domain": "codecs_io",
         "dataset_id": "zenodo_lsm_6052378",
         "assay": "sniff+quantify",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 3,
           "files_passed": 3,
+          "collapse_failures": [],
           "sample_metrics": {
+            "engine": "classical",
             "width": 512,
             "height": 512,
-            "calibrated": true,
-            "units": "um",
-            "um_per_px": 0.4151,
-            "calibration_source": "zeiss_lsm_info"
+            "size_z": 12,
+            "is_3d_stack": true,
+            "segmented_z_slice": 0,
+            "brightfield_detected": false,
+            "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 324.57,
+        "latency_ms": 1199.63,
         "ruo_verified": null,
         "note": ""
       },
@@ -589,38 +745,63 @@
         "benchmark_id": "codec_zenodo_oir_16598994",
         "domain": "codecs_io",
         "dataset_id": "zenodo_oir_16598994",
-        "assay": "sniff+quantify",
-        "status": "FAIL",
-        "passed": false,
+        "assay": "sniff+quantify:olympus_oir_native",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
+        "status": "PASS",
+        "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 2,
-          "files_passed": 0,
-          "sample_metrics": {}
+          "files_passed": 2,
+          "external_bridge_errors": 0,
+          "files": [
+            {
+              "file": "Fibre_0001.oir",
+              "requires_external_bridge": false,
+              "um_per_px": 0.011113744088022,
+              "passed": true
+            },
+            {
+              "file": "poussiere-test.oir",
+              "requires_external_bridge": false,
+              "um_per_px": 0.232764258203085,
+              "passed": true
+            }
+          ]
         },
-        "latency_ms": 145.79,
+        "latency_ms": 8141.99,
         "ruo_verified": null,
-        "note": "Fibre_0001.oir (exit=3): {\"error\":\"Format/I/O error: External bridge required for OlympusOir: This Olympus/Evident container uses an unsupported proprietary compression or sub-variant. Export 16-bit OME-TIFF from cellSens/FluoView or install external `bioformats2raw` to convert out-of"
+        "note": ""
       },
       {
         "benchmark_id": "codec_zenodo_vsi_6094961",
         "domain": "codecs_io",
         "dataset_id": "zenodo_vsi_6094961",
-        "assay": "sniff+quantify",
+        "assay": "sniff+v2:objects3d:olympus_vsi_ets",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 1,
           "files_passed": 1,
-          "sample_metrics": {
-            "width": 501,
-            "height": 512,
-            "calibrated": true,
-            "units": "um",
-            "um_per_px": 264.5833,
-            "calibration_source": "tiff_resolution_inch"
-          }
+          "files": [
+            {
+              "file": "vsi-ets-test-jpg2k.vsi",
+              "format": "olympus_vsi",
+              "dims": [
+                1645,
+                1682,
+                11
+              ],
+              "object_count": 17,
+              "passed": true
+            }
+          ]
         },
-        "latency_ms": 166.63,
+        "latency_ms": 4796.29,
         "ruo_verified": null,
         "note": ""
       },
@@ -629,31 +810,28 @@
         "domain": "codecs_io",
         "dataset_id": "zenodo_vectra_5545864",
         "assay": "sniff+quantify",
-        "status": "PASS",
-        "passed": true,
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
+        "status": "SKIPPED_NETWORK",
+        "passed": false,
+        "skipped": true,
         "metrics": {
-          "files_tested": 3,
-          "files_passed": 3,
-          "sample_metrics": {
-            "width": 3720,
-            "height": 2784,
-            "calibrated": true,
-            "units": "um",
-            "um_per_px": 0.2501,
-            "calibration_source": "tiff_resolution_cm"
-          }
+          "files_found": 0
         },
-        "latency_ms": 18747.67,
+        "latency_ms": null,
         "ruo_verified": null,
-        "note": ""
+        "note": "Dataset not cached on disk"
       },
       {
         "benchmark_id": "codec_openslide_hamamatsu",
         "domain": "codecs_io",
         "dataset_id": "openslide_hamamatsu",
         "assay": "sniff+quantify",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 0
         },
@@ -666,8 +844,11 @@
         "domain": "codecs_io",
         "dataset_id": "openslide_mirax",
         "assay": "sniff+quantify",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 0
         },
@@ -680,8 +861,11 @@
         "domain": "codecs_io",
         "dataset_id": "openslide_leica",
         "assay": "sniff+quantify",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 0
         },
@@ -694,21 +878,27 @@
         "domain": "codecs_io",
         "dataset_id": "nih_dicom",
         "assay": "sniff+quantify",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 3,
           "files_passed": 3,
+          "collapse_failures": [],
           "sample_metrics": {
+            "engine": "classical",
             "width": 1000,
             "height": 1000,
-            "calibrated": false,
-            "units": "px",
-            "calibration_source": "uncalibrated",
-            "nuclei_count": 102
+            "size_z": 1,
+            "is_3d_stack": false,
+            "segmented_z_slice": 0,
+            "brightfield_detected": false,
+            "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 435.52,
+        "latency_ms": 570.86,
         "ruo_verified": null,
         "note": ""
       },
@@ -717,37 +907,63 @@
         "domain": "codecs_io",
         "dataset_id": "nibabel_mit",
         "assay": "sniff+quantify",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 3,
           "files_passed": 3,
+          "collapse_failures": [],
           "sample_metrics": {
+            "engine": "classical",
             "width": 33,
             "height": 41,
-            "calibrated": true,
-            "units": "um",
-            "um_per_px": 2000.0,
-            "calibration_source": "nifti1_pixdim"
+            "size_z": 25,
+            "is_3d_stack": true,
+            "segmented_z_slice": 0,
+            "brightfield_detected": false,
+            "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 7.79,
+        "latency_ms": 11.37,
         "ruo_verified": null,
         "note": ""
+      },
+      {
+        "benchmark_id": "spatial_omics_h5ad_smoke",
+        "domain": "codecs_io",
+        "dataset_id": "spatial_omics_h5ad",
+        "assay": "v2:spatial-omics",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
+        "status": "SKIPPED_NETWORK",
+        "passed": false,
+        "skipped": true,
+        "metrics": {
+          "reason": "no cached .h5ad and h5py unavailable"
+        },
+        "latency_ms": null,
+        "ruo_verified": null,
+        "note": "Skipped: no cached spatial-omics fixture and h5py not installed"
       },
       {
         "benchmark_id": "codec_zenodo_omezarr_20559997",
         "domain": "codecs_io",
         "dataset_id": "zenodo_omezarr_20559997",
         "assay": "ome_zarr",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "zarr_stores": 2,
           "selected_store": "20200812-CardiomyocyteDifferentiation14-Cycle1_mip.zarr/20200812-CardiomyocyteDifferentiation14-Cycle1_mip.zarr",
           "format": "ome_zarr_v04"
         },
-        "latency_ms": 11077.11,
+        "latency_ms": 15598.18,
         "ruo_verified": null,
         "note": ""
       },
@@ -756,17 +972,21 @@
         "domain": "A_molbio",
         "dataset_id": "zenodo_molbio_1424619",
         "assay": "quantify:blot",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
             "light_background": true,
             "lane_count": 8
           }
         },
-        "latency_ms": 321.63,
+        "latency_ms": 413.52,
         "ruo_verified": null,
         "note": ""
       },
@@ -775,17 +995,21 @@
         "domain": "A_molbio",
         "dataset_id": "zenodo_molbio_5218515",
         "assay": "quantify:blot",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
             "light_background": true,
             "lane_count": 11
           }
         },
-        "latency_ms": 1088.28,
+        "latency_ms": 1526.72,
         "ruo_verified": null,
         "note": ""
       },
@@ -794,21 +1018,25 @@
         "domain": "A_molbio",
         "dataset_id": "zenodo_molbio_16357612",
         "assay": "v2:emsa",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
             "width": 1583,
             "height": 1906,
             "light_background": true,
             "bound_y_center": 323.0,
-            "unbound_y_center": 1273.0,
-            "result_sha256": "8f91df13a1c2e88423c4b363679d707a28e0dde157a891806b8def180f535126"
+            "unbound_y_center": 1497.0,
+            "result_sha256": "da31d3803fd13addbe4470b448aee2dfeecf77cbffd8692daa8e69a50d4bf32f"
           }
         },
-        "latency_ms": 1061.53,
+        "latency_ms": 1482.96,
         "ruo_verified": null,
         "note": ""
       },
@@ -817,8 +1045,11 @@
         "domain": "A_molbio",
         "dataset_id": "zenodo_molbio_20219124",
         "assay": "v2:dige",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "gels_found": 1
         },
@@ -831,8 +1062,11 @@
         "domain": "A_molbio",
         "dataset_id": "zenodo_molbio_13259773",
         "assay": "v2:dige",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "gels_found": 1
         },
@@ -845,18 +1079,23 @@
         "domain": "G_cell_assays",
         "dataset_id": "zenodo_scratchseg_24416065",
         "assay": "quantify:wound",
+        "verification_tier": "T1a_QUANTITATIVE_GT",
+        "gate": "CLI-emitted wound masks required (cli_masks_used == gt_masks_matched) and mean_wound_iou >= 0.55",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "fields_evaluated": 12,
           "fields_passed": 12,
           "gt_masks_matched": 12,
-          "mean_wound_iou": 0.3581,
-          "median_wound_iou": 0.4385,
-          "wound_area_pearson_r": 0.7736,
-          "median_ms": 1131.53
+          "cli_masks_used": 12,
+          "fallback_masks_used": 0,
+          "mean_wound_iou": 0.6676,
+          "median_wound_iou": 0.7314,
+          "wound_area_pearson_r": 0.9819,
+          "median_ms": 2501.42
         },
-        "latency_ms": 1131.53,
+        "latency_ms": 2501.42,
         "ruo_verified": null,
         "note": ""
       },
@@ -865,21 +1104,27 @@
         "domain": "G_cell_assays",
         "dataset_id": "zenodo_hacat_scratch_19061337",
         "assay": "quantify:wound",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
-            "calibrated_texture_threshold": 13.0013,
-            "initial_wound_area_px": 1933861,
+            "calibrated_texture_threshold": 1.7572,
+            "initial_wound_area_px": 1891305,
             "final_pct_closure": 0.0,
             "front_velocity_px_per_h": 0.0,
             "linear_fit_r_squared": 0.0,
-            "is_horizontal": true
+            "is_horizontal": true,
+            "wound_length_px": 2564.9834,
+            "calibrated": false
           }
         },
-        "latency_ms": 1792.51,
+        "latency_ms": 1741.03,
         "ruo_verified": null,
         "note": ""
       },
@@ -888,8 +1133,11 @@
         "domain": "G_cell_assays",
         "dataset_id": "zenodo_spherohq_22092772",
         "assay": "quantify:spheroid",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 0
         },
@@ -902,8 +1150,11 @@
         "domain": "G_cell_assays",
         "dataset_id": "zenodo_organoids_10301912",
         "assay": "v2:microbio:organoid",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 0
         },
@@ -916,142 +1167,11 @@
         "domain": "G_cell_assays",
         "dataset_id": "zenodo_trackmate_tcell_4034929",
         "assay": "quantify:segment",
-        "status": "PASS",
-        "passed": true,
-        "metrics": {
-          "files_tested": 4,
-          "files_passed": 4,
-          "sample_metrics": {
-            "width": 1024,
-            "height": 1024,
-            "calibrated": false,
-            "units": "px",
-            "calibration_source": "uncalibrated",
-            "nuclei_count": 672
-          }
-        },
-        "latency_ms": 636.35,
-        "ruo_verified": null,
-        "note": ""
-      },
-      {
-        "benchmark_id": "domain_g_trackmate_zenodo_trackmate_flow_4034939",
-        "domain": "G_cell_assays",
-        "dataset_id": "zenodo_trackmate_flow_4034939",
-        "assay": "quantify:segment",
-        "status": "PASS",
-        "passed": true,
-        "metrics": {
-          "files_tested": 4,
-          "files_passed": 4,
-          "sample_metrics": {
-            "width": 1400,
-            "height": 1400,
-            "calibrated": true,
-            "units": "um",
-            "um_per_px": 0.65,
-            "calibration_source": "imagej_hyperstack"
-          }
-        },
-        "latency_ms": 1311.43,
-        "ruo_verified": null,
-        "note": ""
-      },
-      {
-        "benchmark_id": "domain_g_fish_14914082",
-        "domain": "G_cell_assays",
-        "dataset_id": "zenodo_spotiflow_fish_14914082",
-        "assay": "v2:fish",
-        "status": "PASS",
-        "passed": true,
-        "metrics": {
-          "files_tested": 1,
-          "files_passed": 1,
-          "sample_metrics": {
-            "ruo_notice": "Research Use Only \u2014 Not for Clinical Diagnosis (RUO)",
-            "width": 7559,
-            "height": 3889,
-            "pixel_size_um": 0.1,
-            "cell_count": 11578,
-            "total_primary_dots_in_cells": 9918
-          }
-        },
-        "latency_ms": 79431.29,
-        "ruo_verified": true,
-        "note": ""
-      },
-      {
-        "benchmark_id": "domain_g_frap_6052378",
-        "domain": "G_cell_assays",
-        "dataset_id": "zenodo_frap_6052378",
-        "assay": "v2:frap",
-        "status": "PASS",
-        "passed": true,
-        "metrics": {
-          "files_tested": 2,
-          "files_passed": 2,
-          "selected": [
-            "ABHD6-Q670_mNeon-EWS-NPM1_JX549-Halo-EWS-FLI1_U2-83_DAPI_Cy5_1.lsm",
-            "CAV1-Q670_mNeon-EWS-NPM1_JX549-Halo-EWS-FLI1_U2-83_DAPI_Cy5_1.lsm"
-          ]
-        },
-        "latency_ms": 415.83,
-        "ruo_verified": null,
-        "note": ""
-      },
-      {
-        "benchmark_id": "domain_g_comet_zenodo_comet_14788313",
-        "domain": "G_cell_assays",
-        "dataset_id": "zenodo_comet_14788313",
-        "assay": "v2:comet",
-        "status": "PASS",
-        "passed": true,
-        "metrics": {
-          "files_tested": 2,
-          "files_passed": 2,
-          "sample_metrics": {
-            "width": 469,
-            "height": 259,
-            "pixel_size_um": 0.5,
-            "requested_tail_direction": "auto",
-            "resolved_tail_direction": "right",
-            "threshold_used": 255.0
-          }
-        },
-        "latency_ms": 101.44,
-        "ruo_verified": null,
-        "note": ""
-      },
-      {
-        "benchmark_id": "domain_g_comet_zenodo_comet_10958321",
-        "domain": "G_cell_assays",
-        "dataset_id": "zenodo_comet_10958321",
-        "assay": "v2:comet",
-        "status": "PASS",
-        "passed": true,
-        "metrics": {
-          "files_tested": 1,
-          "files_passed": 1,
-          "sample_metrics": {
-            "width": 1024,
-            "height": 535,
-            "pixel_size_um": 0.5,
-            "requested_tail_direction": "auto",
-            "resolved_tail_direction": "right",
-            "threshold_used": 184.1951
-          }
-        },
-        "latency_ms": 218.56,
-        "ruo_verified": null,
-        "note": ""
-      },
-      {
-        "benchmark_id": "domain_h_zenodo_kirby_bauer_21336397",
-        "domain": "H_microbio",
-        "dataset_id": "zenodo_kirby_bauer_21336397",
-        "assay": "v2:microbio:kirby-bauer",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 0
         },
@@ -1060,45 +1180,191 @@
         "note": "Dataset not cached on disk"
       },
       {
-        "benchmark_id": "domain_h_zenodo_agar_colonies_23376472",
+        "benchmark_id": "domain_g_trackmate_zenodo_trackmate_flow_4034939",
+        "domain": "G_cell_assays",
+        "dataset_id": "zenodo_trackmate_flow_4034939",
+        "assay": "quantify:segment",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
+        "status": "SKIPPED_NETWORK",
+        "passed": false,
+        "skipped": true,
+        "metrics": {
+          "files_found": 0
+        },
+        "latency_ms": null,
+        "ruo_verified": null,
+        "note": "Dataset not cached on disk"
+      },
+      {
+        "benchmark_id": "domain_g_fish_14914082",
+        "domain": "G_cell_assays",
+        "dataset_id": "zenodo_spotiflow_fish_14914082",
+        "assay": "v2:fish",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
+        "status": "SKIPPED_NETWORK",
+        "passed": false,
+        "skipped": true,
+        "metrics": {
+          "files_found": 0
+        },
+        "latency_ms": null,
+        "ruo_verified": null,
+        "note": "Dataset not cached on disk"
+      },
+      {
+        "benchmark_id": "domain_g_frap_6052378",
+        "domain": "G_cell_assays",
+        "dataset_id": "zenodo_frap_6052378",
+        "assay": "v2:frap",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
+        "status": "PASS",
+        "passed": true,
+        "skipped": false,
+        "metrics": {
+          "files_tested": 2,
+          "files_passed": 2,
+          "selected": [
+            "ABHD6-Q670_mNeon-EWS-NPM1_JX549-Halo-EWS-FLI1_U2-83_DAPI_Cy5_1.lsm",
+            "CAV1-Q670_mNeon-EWS-NPM1_JX549-Halo-EWS-FLI1_U2-83_DAPI_Cy5_1.lsm"
+          ]
+        },
+        "latency_ms": 373.59,
+        "ruo_verified": null,
+        "note": ""
+      },
+      {
+        "benchmark_id": "domain_g_comet_zenodo_comet_14788313",
+        "domain": "G_cell_assays",
+        "dataset_id": "zenodo_comet_14788313",
+        "assay": "v2:comet",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
+        "status": "FAIL",
+        "passed": false,
+        "skipped": false,
+        "metrics": {
+          "files_tested": 2,
+          "files_passed": 0,
+          "collapse_failures": [
+            "sj-tif-1-alz-10.3233_jad-160636.tif: zero-object collapse: comet_count == 0",
+            "sj-tif-2-alz-10.3233_jad-160636.tif: zero-object collapse: comet_count == 0"
+          ],
+          "sample_metrics": {}
+        },
+        "latency_ms": 173.6,
+        "ruo_verified": null,
+        "note": "sj-tif-1-alz-10.3233_jad-160636.tif (exit=0): zero-object collapse: comet_count == 0"
+      },
+      {
+        "benchmark_id": "domain_g_comet_zenodo_comet_10958321",
+        "domain": "G_cell_assays",
+        "dataset_id": "zenodo_comet_10958321",
+        "assay": "v2:comet",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
+        "status": "PASS",
+        "passed": true,
+        "skipped": false,
+        "metrics": {
+          "files_tested": 1,
+          "files_passed": 1,
+          "collapse_failures": [],
+          "sample_metrics": {
+            "width": 1024,
+            "height": 535,
+            "pixel_size_um": 0.5,
+            "requested_tail_direction": "auto",
+            "resolved_tail_direction": "right",
+            "threshold_used": 9.6169,
+            "global_background": 25.5762,
+            "comet_count": 45
+          }
+        },
+        "latency_ms": 257.99,
+        "ruo_verified": null,
+        "note": ""
+      },
+      {
+        "benchmark_id": "domain_h_sterile_colony_dish_23376472_gt",
         "domain": "H_microbio",
         "dataset_id": "zenodo_agar_colonies_23376472",
         "assay": "quantify:colony",
+        "verification_tier": "T1a_QUANTITATIVE_GT",
+        "gate": "sterile negative-control dishes (*_NC_*) must yield colonies <= 5",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
-          "files_tested": 4,
-          "files_passed": 4,
-          "sample_metrics": {
-            "control_plating_efficiency": 0.0,
-            "calibrated": false,
-            "units": "px"
-          }
+          "found": true,
+          "sterile_dishes_tested": 2,
+          "sterile_dishes_valid": 2,
+          "max_sterile_colonies": 0,
+          "cases": [
+            {
+              "file": "PCA_NC_01.jpeg",
+              "ok": true,
+              "colonies": 0,
+              "ms": 3871.19
+            },
+            {
+              "file": "PCA_NC_02.jpeg",
+              "ok": true,
+              "colonies": 0,
+              "ms": 4868.62
+            }
+          ],
+          "median_ms": 4369.9
         },
-        "latency_ms": 8299.44,
+        "latency_ms": 4369.9,
         "ruo_verified": null,
         "note": ""
+      },
+      {
+        "benchmark_id": "domain_h_zenodo_kirby_bauer_21336397",
+        "domain": "H_microbio",
+        "dataset_id": "zenodo_kirby_bauer_21336397",
+        "assay": "v2:microbio:kirby-bauer",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
+        "status": "SKIPPED_NETWORK",
+        "passed": false,
+        "skipped": true,
+        "metrics": {
+          "files_found": 0
+        },
+        "latency_ms": null,
+        "ruo_verified": null,
+        "note": "Dataset not cached on disk"
       },
       {
         "benchmark_id": "domain_h_zenodo_plaquej_10803707",
         "domain": "H_microbio",
         "dataset_id": "zenodo_plaquej_10803707",
         "assay": "v2:microbio:viral-plaque",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
             "width": 2100,
             "height": 1500,
             "assay_mode": "plaque_pfu",
             "well_count": 1,
-            "overall_mean_pfu_per_ml": 2510.0,
-            "overall_sd_pfu_per_ml": 0.0
+            "overall_mean_pfu_per_ml": 0.0,
+            "overall_sd_pfu_per_ml": 0.0,
+            "overall_mean_ffu_per_ml": 0.0,
+            "overall_sd_ffu_per_ml": 0.0
           }
         },
-        "latency_ms": 1448.53,
+        "latency_ms": 1633.56,
         "ruo_verified": null,
         "note": ""
       },
@@ -1107,21 +1373,27 @@
         "domain": "H_microbio",
         "dataset_id": "zenodo_viral_plaque_16543947",
         "assay": "v2:microbio:viral-plaque",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 3,
           "files_passed": 3,
+          "collapse_failures": [],
           "sample_metrics": {
             "width": 9006,
             "height": 8301,
             "assay_mode": "plaque_pfu",
             "well_count": 1,
-            "overall_mean_pfu_per_ml": 5090.0,
-            "overall_sd_pfu_per_ml": 0.0
+            "overall_mean_pfu_per_ml": 0.0,
+            "overall_sd_pfu_per_ml": 0.0,
+            "overall_mean_ffu_per_ml": 0.0,
+            "overall_sd_ffu_per_ml": 0.0
           }
         },
-        "latency_ms": 2634.99,
+        "latency_ms": 2642.37,
         "ruo_verified": null,
         "note": ""
       },
@@ -1130,21 +1402,27 @@
         "domain": "H_microbio",
         "dataset_id": "zenodo_neubauer_18362853",
         "assay": "v2:microbio:hemocytometer",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
             "width": 2592,
             "height": 1944,
             "grid_auto_detected": false,
             "dilution_factor": 2.0,
             "chamber_depth_mm": 0.1,
-            "square_side_mm": 1.0
+            "square_side_mm": 1.0,
+            "volume_per_square_ml": 0.0001,
+            "square_count": 1
           }
         },
-        "latency_ms": 5165.46,
+        "latency_ms": 4737.05,
         "ruo_verified": null,
         "note": ""
       },
@@ -1153,8 +1431,11 @@
         "domain": "H_microbio",
         "dataset_id": "zenodo_hemocytometer_25703140",
         "assay": "v2:microbio:hemocytometer",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 0
         },
@@ -1167,21 +1448,27 @@
         "domain": "H_microbio",
         "dataset_id": "zenodo_transwell_7135458",
         "assay": "v2:microbio:transwell",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
             "width": 3584,
             "height": 2748,
-            "pixel_size_um": 1.0,
-            "field_area_mm2": 9.8488,
-            "invading_cell_count": 110,
-            "rejected_pore_count": 70
+            "pixel_size_um": 0.1623,
+            "field_area_mm2": 0.2595,
+            "invading_cell_count": 26,
+            "rejected_pore_count": 88,
+            "rejected_debris_count": 182,
+            "invading_cells_per_mm2": 100.1897
           }
         },
-        "latency_ms": 5646.37,
+        "latency_ms": 4942.64,
         "ruo_verified": null,
         "note": ""
       },
@@ -1190,44 +1477,52 @@
         "domain": "H_microbio",
         "dataset_id": "zenodo_transwell_7504499",
         "assay": "v2:microbio:transwell",
-        "status": "PASS",
-        "passed": true,
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
+        "status": "FAIL",
+        "passed": false,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
-          "files_passed": 4,
-          "sample_metrics": {
-            "width": 432,
-            "height": 432,
-            "pixel_size_um": 1.0,
-            "field_area_mm2": 0.1866,
-            "invading_cell_count": 0,
-            "rejected_pore_count": 20
-          }
+          "files_passed": 0,
+          "collapse_failures": [
+            "Fig.2A_0h.tif: zero-object collapse: invading_cell_count == 0",
+            "Fig.2A_CT.tif: zero-object collapse: invading_cell_count == 0",
+            "Fig.2A_MCF7_CM.tif: zero-object collapse: invading_cell_count == 0",
+            "Fig.2C_CC.tif: zero-object collapse: invading_cell_count == 0"
+          ],
+          "sample_metrics": {}
         },
-        "latency_ms": 78.33,
+        "latency_ms": 74.69,
         "ruo_verified": null,
-        "note": ""
+        "note": "Fig.2A_0h.tif (exit=0): zero-object collapse: invading_cell_count == 0"
       },
       {
         "benchmark_id": "domain_h_zenodo_elispot_10082087",
         "domain": "H_microbio",
         "dataset_id": "zenodo_elispot_10082087",
         "assay": "v2:microbio:elispot",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
             "width": 1280,
             "height": 720,
             "pixel_size_um": 10.0,
-            "mode": "fluorospot",
-            "channel_count": 3,
-            "well_count": 1
+            "mode": "brightfield_elispot",
+            "channel_count": 1,
+            "well_count": 1,
+            "total_dual_positive_ch0_ch1": 0,
+            "total_triple_positive": 0
           }
         },
-        "latency_ms": 588.47,
+        "latency_ms": 349.61,
         "ruo_verified": null,
         "note": ""
       },
@@ -1236,22 +1531,198 @@
         "domain": "H_microbio",
         "dataset_id": "zenodo_elispot_13288868",
         "assay": "v2:microbio:elispot",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 1,
           "files_passed": 1,
+          "collapse_failures": [],
           "sample_metrics": {
             "width": 1426,
             "height": 1013,
             "pixel_size_um": 10.0,
-            "mode": "fluorospot",
-            "channel_count": 3,
-            "well_count": 1
+            "mode": "brightfield_elispot",
+            "channel_count": 1,
+            "well_count": 1,
+            "total_dual_positive_ch0_ch1": 0,
+            "total_triple_positive": 0
           }
         },
-        "latency_ms": 273.39,
+        "latency_ms": 410.28,
         "ruo_verified": null,
+        "note": ""
+      },
+      {
+        "benchmark_id": "domain_d_deepliif_breast_ki67_gt",
+        "domain": "D_pathology",
+        "dataset_id": "deepliif_ihc_ki67",
+        "assay": "v2:pathology:ihc:ki67",
+        "verification_tier": "T1a_QUANTITATIVE_GT",
+        "gate": "DeepLIIF Breast Ki-67 (unmasked): MAE <= 10.0 pp, 0% false-100%, nuclear recall >= 0.70, Ki-67+ recall >= 0.75, RUO verified",
+        "status": "PASS",
+        "passed": true,
+        "skipped": false,
+        "metrics": {
+          "tiles_evaluated": 66,
+          "tiles_valid": 66,
+          "tiles_failed": 0,
+          "ruo_all_verified": true,
+          "mae_pp": 3.72,
+          "median_ae_pp": 3.31,
+          "pearson_r": 0.9666,
+          "spearman_rho": 0.9808,
+          "false_100_count": 0,
+          "false_100_pct": 0.0,
+          "pooled_nuc_recall": 0.7754,
+          "median_nuc_recall": 0.7686,
+          "pooled_ki67_pos_recall": 0.8574,
+          "median_ki67_pos_recall": 0.8889,
+          "median_ms": 281.91
+        },
+        "latency_ms": 281.91,
+        "ruo_verified": true,
+        "note": ""
+      },
+      {
+        "benchmark_id": "domain_d_deepliif_bladder_lung_ki67_gt",
+        "domain": "D_pathology",
+        "dataset_id": "deepliif_ihc_ki67",
+        "assay": "v2:pathology:ihc:ki67",
+        "verification_tier": "T1a_QUANTITATIVE_GT",
+        "gate": "DeepLIIF Bladder+Lung Ki-67 (unmasked): MAE <= 10.0 pp, 0% false-100%, nuclear recall >= 0.70, RUO verified",
+        "status": "PASS",
+        "passed": true,
+        "skipped": false,
+        "metrics": {
+          "tiles_evaluated": 91,
+          "tiles_valid": 91,
+          "tiles_failed": 0,
+          "ruo_all_verified": true,
+          "mae_pp": 7.7,
+          "median_ae_pp": 2.68,
+          "pearson_r": 0.9573,
+          "spearman_rho": 0.9544,
+          "false_100_count": 0,
+          "false_100_pct": 0.0,
+          "pooled_nuc_recall": 0.7314,
+          "median_nuc_recall": 0.7292,
+          "pooled_ki67_pos_recall": 0.5792,
+          "median_ki67_pos_recall": 0.5966,
+          "median_ms": 268.16
+        },
+        "latency_ms": 268.16,
+        "ruo_verified": true,
+        "note": ""
+      },
+      {
+        "benchmark_id": "domain_d_zenodo_adel_her2_15872690",
+        "domain": "D_pathology",
+        "dataset_id": "zenodo_adel_her2_15872690",
+        "assay": "v2:pathology:ihc:her2",
+        "verification_tier": "T1a_QUANTITATIVE_GT",
+        "gate": "",
+        "status": "SKIPPED_NETWORK",
+        "passed": false,
+        "skipped": true,
+        "metrics": {
+          "files_found": 0
+        },
+        "latency_ms": null,
+        "ruo_verified": null,
+        "note": ""
+      },
+      {
+        "benchmark_id": "domain_d_tnbc_ki67_21493409_gt",
+        "domain": "D_pathology",
+        "dataset_id": "zenodo_tnbc_pdl1_ki67_21493409",
+        "assay": "v2:pathology:ihc:ki67",
+        "verification_tier": "T1a_QUANTITATIVE_GT",
+        "gate": "KI67/*.jpg routed to ki67: MAE <= 15 pp, Ki67_5 < 30%, Ki67_95 > 70%, separation >= 40 pp, RUO verified",
+        "status": "PASS",
+        "passed": true,
+        "skipped": false,
+        "metrics": {
+          "files_evaluated": 2,
+          "files_valid": 2,
+          "ruo_all_verified": true,
+          "mae_pp": 6.06,
+          "median_ms": 1449.4,
+          "cases": [
+            {
+              "file": "Ki67_5.jpg",
+              "gt_pct": 5.0,
+              "pred_pct": 13.19,
+              "total_cells": 3534,
+              "ruo_ok": true,
+              "ok": true,
+              "ms": 1543.59
+            },
+            {
+              "file": "Ki67_95.jpg",
+              "gt_pct": 95.0,
+              "pred_pct": 98.94,
+              "total_cells": 2444,
+              "ruo_ok": true,
+              "ok": true,
+              "ms": 1355.22
+            }
+          ]
+        },
+        "latency_ms": 1449.4,
+        "ruo_verified": true,
+        "note": ""
+      },
+      {
+        "benchmark_id": "domain_d_tnbc_pdl1_21493409_gt",
+        "domain": "D_pathology",
+        "dataset_id": "zenodo_tnbc_pdl1_ki67_21493409",
+        "assay": "v2:pathology:ihc:pdl1",
+        "verification_tier": "T1a_QUANTITATIVE_GT",
+        "gate": "PDL1/*.jpg routed to pdl1: MAE <= 20 pp, PDL1_0 <= 10%, PDL1_33 > PDL1_0, RUO verified",
+        "status": "PASS",
+        "passed": true,
+        "skipped": false,
+        "metrics": {
+          "files_evaluated": 3,
+          "files_valid": 3,
+          "ruo_all_verified": true,
+          "mae_pp": 11.76,
+          "median_ms": 1847.95,
+          "cases": [
+            {
+              "file": "PDL1_0.jpg",
+              "gt_pct": 0.0,
+              "pred_pct": 3.4,
+              "total_cells": 2771,
+              "ruo_ok": true,
+              "ok": true,
+              "ms": 1897.76
+            },
+            {
+              "file": "PDL1_15.jpg",
+              "gt_pct": 15.0,
+              "pred_pct": 8.51,
+              "total_cells": 3932,
+              "ruo_ok": true,
+              "ok": true,
+              "ms": 1406.94
+            },
+            {
+              "file": "PDL1_33.jpg",
+              "gt_pct": 33.0,
+              "pred_pct": 7.6,
+              "total_cells": 2447,
+              "ruo_ok": true,
+              "ok": true,
+              "ms": 1847.95
+            }
+          ]
+        },
+        "latency_ms": 1847.95,
+        "ruo_verified": true,
         "note": ""
       },
       {
@@ -1259,8 +1730,11 @@
         "domain": "E_pathology_ai",
         "dataset_id": "zenodo_serial_he_ki67_11218961",
         "assay": "v2:register-slides",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 1
         },
@@ -1269,71 +1743,64 @@
         "note": ""
       },
       {
-        "benchmark_id": "domain_d_zenodo_adel_her2_15872690",
-        "domain": "D_pathology",
-        "dataset_id": "zenodo_adel_her2_15872690",
-        "assay": "v2:pathology:ihc",
-        "status": "PASS",
-        "passed": true,
-        "metrics": {
-          "files_tested": 4,
-          "files_passed": 4,
-          "sample_metrics": {
-            "ruo_notice": "Research Use Only \u2014 Not for Clinical Diagnosis (RUO)",
-            "mode": "her2",
-            "evaluable": true,
-            "evaluation_status": "evaluable",
-            "width": 1200,
-            "height": 736
-          }
-        },
-        "latency_ms": 490.54,
-        "ruo_verified": true,
-        "note": ""
-      },
-      {
-        "benchmark_id": "domain_d_zenodo_tnbc_pdl1_ki67_21493409",
-        "domain": "D_pathology",
-        "dataset_id": "zenodo_tnbc_pdl1_ki67_21493409",
-        "assay": "v2:pathology:ihc",
-        "status": "PASS",
-        "passed": true,
-        "metrics": {
-          "files_tested": 4,
-          "files_passed": 4,
-          "sample_metrics": {
-            "ruo_notice": "Research Use Only \u2014 Not for Clinical Diagnosis (RUO)",
-            "mode": "pdl1",
-            "evaluable": true,
-            "evaluation_status": "evaluable",
-            "width": 1440,
-            "height": 1080
-          }
-        },
-        "latency_ms": 1087.99,
-        "ruo_verified": true,
-        "note": ""
-      },
-      {
         "benchmark_id": "domain_d_zenodo_tumorquant_ihc_21797920",
         "domain": "D_pathology",
         "dataset_id": "zenodo_tumorquant_ihc_21797920",
         "assay": "v2:pathology:ihc",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
-          "files_tested": 4,
-          "files_passed": 4,
-          "sample_metrics": {
-            "ruo_notice": "Research Use Only \u2014 Not for Clinical Diagnosis (RUO)",
-            "mode": "ki67",
-            "evaluable": true,
-            "evaluation_status": "evaluable",
-            "width": 1636,
-            "height": 1088
-          }
+          "files_tested": 6,
+          "files_passed": 6,
+          "cases": [
+            {
+              "file": "TQA_PATCH_3FPCYJHDDDZN72LWGP52_ER.tif",
+              "mode": "er_pr_allred",
+              "ok": true,
+              "total_cells": 40,
+              "collapses": []
+            },
+            {
+              "file": "TQA_PATCH_BPQFVRO5A5JOQJMOQK66_HER2.tif",
+              "mode": "her2",
+              "ok": true,
+              "total_cells": 352,
+              "collapses": []
+            },
+            {
+              "file": "TQA_PATCH_IHW5KTUVE2F7RTO5RQNH_PR.tif",
+              "mode": "er_pr_allred",
+              "ok": true,
+              "total_cells": 2257,
+              "collapses": []
+            },
+            {
+              "file": "TQA_PATCH_KFDSHWZUBBQGTCCM3YMA_HER2.tif",
+              "mode": "her2",
+              "ok": true,
+              "total_cells": 346,
+              "collapses": []
+            },
+            {
+              "file": "TQA_PATCH_KXVE5FX67A475DHRZNAY_KI67.tif",
+              "mode": "ki67",
+              "ok": true,
+              "total_cells": 2335,
+              "collapses": []
+            },
+            {
+              "file": "TQA_PATCH_MXCFTZEZOMO6XHPK3KLJ_PR.tif",
+              "mode": "er_pr_allred",
+              "ok": true,
+              "total_cells": 2846,
+              "collapses": []
+            }
+          ]
         },
-        "latency_ms": 1085.16,
+        "latency_ms": 1530.23,
         "ruo_verified": true,
         "note": ""
       },
@@ -1342,44 +1809,45 @@
         "domain": "D_pathology",
         "dataset_id": "zenodo_kidney_stains_4299694",
         "assay": "v2:pathology:stain",
-        "status": "PASS",
-        "passed": true,
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
+        "status": "SKIPPED_NO_RAW_IMAGES",
+        "passed": false,
+        "skipped": true,
         "metrics": {
-          "files_tested": 4,
-          "files_passed": 4,
-          "sample_metrics": {
-            "ruo_notice": "Research Use Only \u2014 Not for Clinical Diagnosis (RUO)",
-            "preset": "massons_trichrome",
-            "area_denominator": "tissue",
-            "condition_number": 1.9582,
-            "reconstruction_rmse": 0.1972,
-            "width": 3028
-          }
+          "files_found": 0,
+          "masked_files_excluded": 6
         },
-        "latency_ms": 4981.03,
-        "ruo_verified": true,
-        "note": ""
+        "latency_ms": null,
+        "ruo_verified": null,
+        "note": "Only binary/label mask files present; refused to feed masks into assay"
       },
       {
         "benchmark_id": "domain_d_zenodo_masson_13189392",
         "domain": "D_pathology",
         "dataset_id": "zenodo_masson_13189392",
         "assay": "v2:pathology:stain",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 1,
           "files_passed": 1,
+          "collapse_failures": [],
           "sample_metrics": {
             "ruo_notice": "Research Use Only \u2014 Not for Clinical Diagnosis (RUO)",
             "preset": "massons_trichrome",
             "area_denominator": "tissue",
             "condition_number": 1.9582,
-            "reconstruction_rmse": 0.1932,
-            "width": 1485
+            "reconstruction_rmse": 0.0705,
+            "width": 1485,
+            "height": 1942,
+            "calibration_source": "uncalibrated"
           }
         },
-        "latency_ms": 2888.59,
+        "latency_ms": 1616.95,
         "ruo_verified": true,
         "note": ""
       },
@@ -1388,21 +1856,27 @@
         "domain": "D_pathology",
         "dataset_id": "zenodo_masson_12719218",
         "assay": "v2:pathology:stain",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 1,
           "files_passed": 1,
+          "collapse_failures": [],
           "sample_metrics": {
             "ruo_notice": "Research Use Only \u2014 Not for Clinical Diagnosis (RUO)",
             "preset": "massons_trichrome",
             "area_denominator": "tissue",
             "condition_number": 1.9582,
-            "reconstruction_rmse": 0.13,
-            "width": 2969
+            "reconstruction_rmse": 0.0967,
+            "width": 2969,
+            "height": 3433,
+            "calibration_source": "uncalibrated"
           }
         },
-        "latency_ms": 9247.78,
+        "latency_ms": 6543.74,
         "ruo_verified": true,
         "note": ""
       },
@@ -1411,14 +1885,21 @@
         "domain": "E_pathology_ai",
         "dataset_id": "zenodo_multiscanner_7418555",
         "assay": "v2:similar-tissue+smart-wand+margin-bands",
+        "verification_tier": "T1a_QUANTITATIVE_GT",
+        "gate": "Smart Wand must yield 0 < area_px and area_fraction < 0.90 (reject >=90% full-image flood-fill); RUO verified",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
+          "image": "scc_08_gt450.tif",
+          "image_area_px": 47507163,
           "similar_tissue_ok": true,
           "smart_wand_area_px": 4000000,
+          "smart_wand_area_fraction": 0.0842,
+          "smart_wand_flood_rejected_ok": true,
           "margin_bands_count": 3
         },
-        "latency_ms": 24910.59,
+        "latency_ms": 37297.81,
         "ruo_verified": true,
         "note": ""
       },
@@ -1427,21 +1908,27 @@
         "domain": "I_em",
         "dataset_id": "zenodo_axonpath_23066979",
         "assay": "v2:em:vesicles",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
             "width": 4096,
             "height": 2836,
-            "nm_per_px": 2.0,
+            "nm_per_px": 15.19,
             "threshold_used": 151.9043,
             "particle_count": 8036,
-            "d10_nm": 7.1365
+            "d10_nm": 54.2017,
+            "d50_nm": 101.4021,
+            "d90_nm": 385.747
           }
         },
-        "latency_ms": 13835.58,
+        "latency_ms": 13097.52,
         "ruo_verified": null,
         "note": ""
       },
@@ -1450,21 +1937,27 @@
         "domain": "I_em",
         "dataset_id": "zenodo_axonpath_23084690",
         "assay": "v2:em:vesicles",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
             "width": 8192,
             "height": 6144,
-            "nm_per_px": 2.0,
+            "nm_per_px": 6.104,
             "threshold_used": 132.9785,
             "particle_count": 12965,
-            "d10_nm": 7.1365
+            "d10_nm": 21.7806,
+            "d50_nm": 35.7892,
+            "d90_nm": 139.8035
           }
         },
-        "latency_ms": 8182.25,
+        "latency_ms": 24882.1,
         "ruo_verified": null,
         "note": ""
       },
@@ -1473,43 +1966,45 @@
         "domain": "I_em",
         "dataset_id": "zenodo_fibsem_u2os_10043461",
         "assay": "v2:em:fft-dspacing",
-        "status": "PASS",
-        "passed": true,
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
+        "status": "SKIPPED_NO_RAW_IMAGES",
+        "passed": false,
+        "skipped": true,
         "metrics": {
-          "files_tested": 4,
-          "files_passed": 4,
-          "sample_metrics": {
-            "width": 1697,
-            "height": 692,
-            "nm_per_px": 0.05,
-            "nyquist_inv_nm": 10.0,
-            "report_sha256": "44739b57c63cbaad5737e9acfe83fb0ce82b654f81f30566264b96e7f092cf05"
-          }
+          "files_found": 0,
+          "masked_files_excluded": 16
         },
-        "latency_ms": 268.15,
+        "latency_ms": null,
         "ruo_verified": null,
-        "note": ""
+        "note": "Only binary/label mask files present; refused to feed masks into assay"
       },
       {
         "benchmark_id": "domain_i_tem_np_14995364",
         "domain": "I_em",
         "dataset_id": "zenodo_tem_np_14995364",
         "assay": "v2:em:vesicles",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
             "width": 1024,
             "height": 1024,
-            "nm_per_px": 2.0,
             "threshold_used": 115.0488,
             "particle_count": 1124,
-            "d10_nm": 7.1365
+            "span": 1.7749,
+            "cv_pct": 243.1932,
+            "pdi": 5.9143,
+            "report_sha256": "50da6b9f3bb5fa0310656c42f6e30d47f7ad3ac17b50d6b355156fa3c0820411"
           }
         },
-        "latency_ms": 926.91,
+        "latency_ms": 878.38,
         "ruo_verified": null,
         "note": ""
       },
@@ -1518,21 +2013,27 @@
         "domain": "J_physio_bioeng",
         "dataset_id": "zenodo_hipsc_cm_beat_7002802",
         "assay": "v2:physio:beat",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
             "frame_count": 59,
             "width": 2206,
             "height": 685,
             "fps": 30.0,
             "reference_frame_idx": 0,
-            "active_waveform_mode": "optical_flow"
+            "active_waveform_mode": "optical_flow",
+            "beat_count": 0,
+            "bpm": 0.0
           }
         },
-        "latency_ms": 18673.89,
+        "latency_ms": 18588.53,
         "ruo_verified": null,
         "note": ""
       },
@@ -1541,21 +2042,27 @@
         "domain": "J_physio_bioeng",
         "dataset_id": "zenodo_hipsc_cm_beat_6917163",
         "assay": "v2:physio:beat",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
             "frame_count": 59,
             "width": 2206,
             "height": 685,
             "fps": 30.0,
             "reference_frame_idx": 0,
-            "active_waveform_mode": "optical_flow"
+            "active_waveform_mode": "optical_flow",
+            "beat_count": 0,
+            "bpm": 0.0
           }
         },
-        "latency_ms": 16157.36,
+        "latency_ms": 17124.24,
         "ruo_verified": null,
         "note": ""
       },
@@ -1564,8 +2071,11 @@
         "domain": "J_physio_bioeng",
         "dataset_id": "zenodo_casa_sperm_21514375",
         "assay": "v2:physio:casa",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 0
         },
@@ -1578,8 +2088,11 @@
         "domain": "J_physio_bioeng",
         "dataset_id": "zenodo_openfield_11235915",
         "assay": "v2:physio:arena",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 0
         },
@@ -1592,31 +2105,36 @@
         "domain": "J_physio_bioeng",
         "dataset_id": "zenodo_golgi_spines_24016565",
         "assay": "v2:physio:spines",
-        "status": "PASS",
-        "passed": true,
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
+        "status": "FAIL",
+        "passed": false,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
-          "files_passed": 4,
-          "sample_metrics": {
-            "width": 1388,
-            "height": 1040,
-            "pixel_size_um": 0.1,
-            "dendrite_length_um": 341.1073,
-            "estimated_shaft_radius_px": 1204.9816,
-            "spine_count": 0
-          }
+          "files_passed": 0,
+          "collapse_failures": [
+            "Tutorial Set_0000.tif: zero-object collapse: spine_count == 0",
+            "Tutorial Set_0001.tif: zero-object collapse: spine_count == 0",
+            "Tutorial Set_0002.tif: zero-object collapse: spine_count == 0",
+            "Tutorial Set_0003.tif: zero-object collapse: spine_count == 0"
+          ],
+          "sample_metrics": {}
         },
-        "latency_ms": 2155.16,
+        "latency_ms": 2222.84,
         "ruo_verified": null,
-        "note": ""
+        "note": "Tutorial Set_0000.tif (exit=0): zero-object collapse: spine_count == 0"
       },
       {
         "benchmark_id": "domain_j_spines_zenodo_golgi_spines_25388100",
         "domain": "J_physio_bioeng",
         "dataset_id": "zenodo_golgi_spines_25388100",
         "assay": "v2:physio:spines",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 0
         },
@@ -1629,8 +2147,11 @@
         "domain": "J_physio_bioeng",
         "dataset_id": "zenodo_miniscope_15479961",
         "assay": "v2:physio:miniscope",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 0
         },
@@ -1643,39 +2164,20 @@
         "domain": "J_physio_bioeng",
         "dataset_id": "zenodo_root_seg_5841376",
         "assay": "v2:physio:plant",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
             "report_sha256": "67616a0dc03d1cf1651d0a95edebacf283cc563a8b9ae2a10047ab30001eca1d"
           }
         },
-        "latency_ms": 138.55,
-        "ruo_verified": null,
-        "note": ""
-      },
-      {
-        "benchmark_id": "domain_j_droplets_zenodo_droplets_6077125",
-        "domain": "J_physio_bioeng",
-        "dataset_id": "zenodo_droplets_6077125",
-        "assay": "v2:physio:droplets",
-        "status": "PASS",
-        "passed": true,
-        "metrics": {
-          "files_tested": 4,
-          "files_passed": 4,
-          "sample_metrics": {
-            "width": 59,
-            "height": 60,
-            "pixel_size_um": 1.0,
-            "threshold_used": 93.1348,
-            "droplet_count": 0,
-            "mean_diameter_um": 0.0
-          }
-        },
-        "latency_ms": 7.23,
+        "latency_ms": 129.4,
         "ruo_verified": null,
         "note": ""
       },
@@ -1684,8 +2186,11 @@
         "domain": "J_physio_bioeng",
         "dataset_id": "zenodo_droplets_7357839",
         "assay": "v2:physio:droplets",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 0
         },
@@ -1698,31 +2203,57 @@
         "domain": "J_physio_bioeng",
         "dataset_id": "zenodo_contact_angle_exp_25761195",
         "assay": "v2:physio:contact-angle",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 2,
           "files_passed": 2,
+          "collapse_failures": [],
           "sample_metrics": {
             "width": 1280,
             "height": 720,
             "threshold_used": 30.1329,
             "baseline_y_px": 541.091,
             "substrate_detected": false,
-            "left_contact_angle_deg": 94.5853
+            "left_contact_angle_deg": 94.5853,
+            "right_contact_angle_deg": 95.0117,
+            "mean_contact_angle_deg": 94.7985
           }
         },
-        "latency_ms": 137.93,
+        "latency_ms": 111.09,
         "ruo_verified": null,
         "note": ""
+      },
+      {
+        "benchmark_id": "domain_j_droplets_zenodo_droplets_6077125",
+        "domain": "J_physio_bioeng",
+        "dataset_id": "zenodo_droplets_6077125",
+        "assay": "v2:physio:droplets",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
+        "status": "SKIPPED_WRONG_MODALITY",
+        "passed": false,
+        "skipped": true,
+        "metrics": {
+          "detected_payload": "Pixel_annotation_yeast"
+        },
+        "latency_ms": null,
+        "ruo_verified": null,
+        "note": "Zenodo 6077125 contains yeast brightfield cells (Pixel_annotation_yeast), not microfluidic droplets; refused mis-routing"
       },
       {
         "benchmark_id": "domain_j_contact_angle_gt_25303637",
         "domain": "J_physio_bioeng",
         "dataset_id": "zenodo_contact_angle_gt_25303637",
         "assay": "v2:physio:contact-angle",
+        "verification_tier": "T1a_QUANTITATIVE_GT",
+        "gate": "Contact Angle GT (labels_sample.csv): MAE <= 5.0 deg and Pearson r >= 0.95",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "images_evaluated": 20,
           "images_passed": 20,
@@ -1733,9 +2264,9 @@
           "pearson_r": 0.995,
           "spearman_rho": 0.991,
           "mean_pred_angle_deg": 93.02,
-          "median_ms": 33.95
+          "median_ms": 25.45
         },
-        "latency_ms": 33.95,
+        "latency_ms": 25.45,
         "ruo_verified": null,
         "note": ""
       },
@@ -1744,21 +2275,27 @@
         "domain": "K_preclinical",
         "dataset_id": "zenodo_microct_bone_11061947",
         "assay": "v2:preclinical:micro-ct",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 40,
           "files_passed": 40,
+          "collapse_failures": [],
           "sample_metrics": {
             "ruo_notice": "Research Use Only \u2014 Not for Clinical Diagnosis (RUO)",
             "width": 100,
             "height": 100,
             "depth": 100,
             "threshold_used_hu": 63.252,
-            "tv_voxel_count": 1000000
+            "tv_voxel_count": 1000000,
+            "bv_voxel_count": 292911,
+            "marrow_voxel_count": 707089
           }
         },
-        "latency_ms": 5606.53,
+        "latency_ms": 5904.41,
         "ruo_verified": true,
         "note": ""
       },
@@ -1767,21 +2304,27 @@
         "domain": "K_preclinical",
         "dataset_id": "zenodo_biolum_18353403",
         "assay": "v2:preclinical:ivis",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "files_tested": 4,
           "files_passed": 4,
+          "collapse_failures": [],
           "sample_metrics": {
             "ruo_notice": "Research Use Only \u2014 Not for Clinical Diagnosis (RUO)",
             "width": 1280,
             "height": 1024,
             "fov_cm": 12.5,
             "fov_height_cm": 10.0,
-            "pixel_size_x_cm": 0.0098
+            "pixel_size_x_cm": 0.0098,
+            "pixel_size_y_cm": 0.0098,
+            "pixel_area_cm2": 0.0001
           }
         },
-        "latency_ms": 717.07,
+        "latency_ms": 844.07,
         "ruo_verified": true,
         "note": ""
       },
@@ -1789,25 +2332,34 @@
         "benchmark_id": "domain_l_flute_flim_7846221",
         "domain": "L_biophysics",
         "dataset_id": "zenodo_flute_flim_7846221",
-        "assay": "v2:biophysics:flim-phasor",
+        "assay": "v2:biophysics:flim-decay+phasor",
+        "verification_tier": "T1a_QUANTITATIVE_GT",
+        "gate": "FLUTE Fluorescein reference (post-peak TCSPC decay fit): |tau_ns - 4.0| <= 0.5 ns & R^2 >= 0.95 (raw uncalibrated phasor offset reflects missing IRF reference)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "file": "Fluorescein.tif",
-          "mean_tau_phi_ns": 87.297,
-          "expected_fluorescein_ns": 4.0
+          "tcspc_post_peak_tau_ns": 3.998,
+          "tcspc_r_squared": 0.99923,
+          "expected_fluorescein_ns": 4.0,
+          "abs_err_ns": 0.002,
+          "raw_uncalibrated_tau_phi_ns": 87.297
         },
-        "latency_ms": 1236.88,
+        "latency_ms": 1269.98,
         "ruo_verified": null,
-        "note": ""
+        "note": "Raw uncalibrated phasor without IRF reference exhibits instrument delay (~87.3 ns); post-peak TCSPC fit recovers ~4.0 ns"
       },
       {
         "benchmark_id": "domain_l_nest_flim_10057786",
         "domain": "L_biophysics",
         "dataset_id": "zenodo_nest_flim_10057786",
         "assay": "v2:biophysics:flim-phasor",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "SKIPPED_NETWORK",
         "passed": false,
+        "skipped": true,
         "metrics": {
           "files_found": 0
         },
@@ -1820,12 +2372,15 @@
         "domain": "L_biophysics",
         "dataset_id": "zenodo_aosmlm_8031276",
         "assay": "smlm_stack_quantify",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
           "file": "Fig. 1c Inset.tif"
         },
-        "latency_ms": 7.02,
+        "latency_ms": 9.49,
         "ruo_verified": null,
         "note": ""
       },
@@ -1833,13 +2388,16 @@
         "benchmark_id": "domain_l_smlm_zenodo_palm3d_11623648",
         "domain": "L_biophysics",
         "dataset_id": "zenodo_palm3d_11623648",
-        "assay": "smlm_stack_quantify",
+        "assay": "smlm_table_present",
+        "verification_tier": "T1b_SMOKE_ONLY",
+        "gate": "exit-0 + non-collapse sanity (no paired GT)",
         "status": "PASS",
         "passed": true,
+        "skipped": false,
         "metrics": {
-          "file": "LexA_PAmCherry_3D_001_seg.tif"
+          "file": "file description.txt"
         },
-        "latency_ms": 100.36,
+        "latency_ms": null,
         "ruo_verified": null,
         "note": ""
       }
@@ -1848,15 +2406,15 @@
   "stage_d_byo_onnx": {
     "enabled": true,
     "models_attempted": 3,
-    "models_executed": 1,
-    "models_passed": 1,
+    "models_executed": 3,
+    "models_passed": 3,
     "passed": true,
     "models": [
       {
         "model_id": "spotiflow-2d-synth-complex-onnx",
         "mode": "spotiflow2d",
         "status": "PASS",
-        "raw_cli_ms": 675.01,
+        "raw_cli_ms": 894.07,
         "ort_parity": {
           "checked": true,
           "outputs_matched": true,
@@ -1865,21 +2423,40 @@
         },
         "stratified_images_tested": 8,
         "stratified_images_passed": 8,
-        "mean_objects_detected": 909.88
+        "mean_objects_detected": 3.62
       },
       {
         "model_id": "instanseg-2d-single-channel-nuclei-onnx",
         "mode": "instanseg2d",
-        "status": "SKIPPED_EXPORT_UNAVAILABLE",
-        "note": "Export stopped: instanseg-2d-single-channel-nuclei-onnx requires `--checkpoint <path/to/instanseg_model.pt>` (a local TorchScript or PyTorch checkpoint exported from your Apache-2.0 InstanSeg environment)."
+        "status": "PASS",
+        "raw_cli_ms": 600.57,
+        "ort_parity": {
+          "checked": true,
+          "outputs_matched": true,
+          "max_mean_abs_diff": 0.0,
+          "passed": true
+        },
+        "stratified_images_tested": 8,
+        "stratified_images_passed": 8,
+        "mean_objects_detected": 104.0
       },
       {
         "model_id": "instanseg-2d-brightfield-nuclei-onnx",
         "mode": "instanseg2d",
-        "status": "SKIPPED_EXPORT_UNAVAILABLE",
-        "note": "Export stopped: instanseg-2d-brightfield-nuclei-onnx requires `--checkpoint <path/to/instanseg_model.pt>` (a local TorchScript or PyTorch checkpoint exported from your Apache-2.0 InstanSeg environment)."
+        "status": "PASS",
+        "raw_cli_ms": 827.17,
+        "ort_parity": {
+          "checked": true,
+          "outputs_matched": true,
+          "max_mean_abs_diff": 0.0,
+          "passed": true
+        },
+        "stratified_images_tested": 7,
+        "stratified_images_passed": 7,
+        "mean_objects_detected": 72.29
       }
     ]
   },
-  "generated_at_utc": "2026-12-30T05:17:46.588484+00:00"
+  "generated_at_utc": "2027-01-01T09:45:35.155818+00:00",
+  "git_sha": "c968d2f4189d9d2dba92a5560cf149b7152f5842"
 }

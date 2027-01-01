@@ -68,13 +68,13 @@ Display brightness, contrast, and LUT changes never alter underlying pixel measu
 
 ## Native Codecs, Verified Model Zoo & Portable Studies
 
-- **36 bio-imaging formats (`35` native zero-Java + `1` Leica `.scn` WSI bridge):** TIFF/BigTIFF, OME-TIFF, OME-Zarr (v0.4/v0.5), ImageJ TIFF/`.roi`/`.zip`, PNG/JPEG/GIF/`.bmp`, Zeiss `.czi`/`.lsm`, Nikon `.nd2`, Leica `.lif`, Bio-Rad `.scn`, Aperio `.svs`, Hamamatsu `.ndpi`, 3DHISTECH `.mrxs`, Akoya `.qptiff`, Cytiva `.gel`, LI-COR, Olympus `.vsi`/`.oib` & **native `REF_LSM0` `.oir`**, DICOM, NIfTI, AVI, plus new pure-Rust **HDF5**, **Imaris `.ims`**, **`.nrrd`**, **10x Visium CytAssist**, **AnnData `.h5ad`**, and **SpatialData `.zarr`**.
-- **16 verified ONNX packs on [Hugging Face](https://huggingface.co/jameshyojaelee/pixelogy-models)** (immutable commit `9a3455f9`, **`8` first-party MIT + `8` permissive upstream**; zero bundled weights keeping the app `< 35 MiB`), plus optional SHA-256-verified `pixelogy-ort` GPU acceleration (CoreML / DirectML / CUDA) and BioImage.IO `rdf.yaml` import — see the [Model Zoo & ONNX guide](docs/BYO_ONNX_EXPORT_GUIDE.md).
+- **36 bio-imaging formats (`35` native zero-Java + `1` Leica `.scn` WSI bridge):** TIFF/BigTIFF, OME-TIFF, OME-Zarr (v0.4/v0.5), ImageJ TIFF/`.roi`/`.zip`, PNG/JPEG/GIF/`.bmp`, Zeiss `.czi`/`.lsm`, Nikon `.nd2`, Leica `.lif`, Bio-Rad `.scn`, Aperio `.svs`, Hamamatsu `.ndpi`, 3DHISTECH `.mrxs`, Akoya `.qptiff`, Cytiva `.gel`, LI-COR, Olympus `.vsi`/`.oib` & **native `REF_LSM0` `.oir`** (`368 / 368` = `100.0%` real cached bio-imaging files decoded cleanly), DICOM, NIfTI, AVI, plus new pure-Rust **HDF5**, **Imaris `.ims`**, **`.nrrd`**, **10x Visium CytAssist**, **AnnData `.h5ad`**, and **SpatialData `.zarr`**.
+- **16 verified ONNX packs on [Hugging Face](https://huggingface.co/jameshyojaelee/pixelogy-models)** (pinned at immutable commit `9a3455f9e03124e1d53ecef528d6839fa35ae121`, **`8` first-party MIT + `8` permissive upstream**; zero bundled weights keeping the app `< 35 MiB`), plus optional SHA-256-verified `pixelogy-ort` GPU acceleration (CoreML / DirectML / CUDA) and BioImage.IO `rdf.yaml` import — see the [Model Zoo & ONNX guide](docs/BYO_ONNX_EXPORT_GUIDE.md).
 - **Reproducible outputs:** 1-click channel-strip & zoom-inset figure composer, uncropped journal Source Data PDFs, Fiji `.roi`/`.zip` & QuPath `.geojson` interop, Python (`scikit-image`) & ImageJ `.ijm` code ejection, and cryptographically verified `.pixelogy-study` bundles (+ Python/R SDK).
 
 ## Benchmarks
 
-Evaluated locally on strict zero-leakage held-out public splits (`1` CPU thread, zero borrowed literature numbers). Full methodology and tables live in [`audited_benchmark_data.json`](docs/benchmarks/audited_benchmark_data.json), [`PUBLIC_DATASET_VERIFICATION.md`](docs/PUBLIC_DATASET_VERIFICATION.md), and [`VALIDATION_MATRIX.md`](docs/VALIDATION_MATRIX.md).
+Evaluated locally on strict zero-leakage held-out public splits (`1` CPU thread, zero borrowed literature numbers), backed by our 7-pillar V&V suite (**`203 / 205` executed checks PASS = `99.02%`**, `5 / 7` pillars PASS, `6` skipped uncached; `0` panics, `0` NaN/Inf). Full methodology, known limits, and tables live in [`VV_MASTER_VERDICT.json`](docs/benchmarks/VV_MASTER_VERDICT.json), [`audited_benchmark_data.json`](docs/benchmarks/audited_benchmark_data.json), [`PUBLIC_DATASET_VERIFICATION.md`](docs/PUBLIC_DATASET_VERIFICATION.md), and [`VALIDATION_MATRIX.md`](docs/VALIDATION_MATRIX.md).
 
 <p align="center">
   <img src="docs/benchmarks/pixelogy-accuracy-benchmarks.png" alt="Pixelogy v0.3.0 Classical and MIT Neural models vs StarDist, Cellpose, QuPath, SimpleITK, and scikit-image across held-out 2D nuclei, DeepLIIF Ki-67 IHC (RUO), and crowded BBBC024 3D volumes" width="100%" /><br/>
@@ -85,7 +85,7 @@ Evaluated locally on strict zero-leakage held-out public splits (`1` CPU thread,
 
 <p align="center">
   <img src="docs/benchmarks/pixelogy-forensics-and-speed.png" alt="Pixelogy vs pHash, OpenCV ORB+RANSAC, and scikit-image SSIM on 453 manuscript figures, plus 10 single-task 1-thread CPU speedups including 3D FFT RL deconvolution" width="100%" /><br/>
-  <sub>Local manuscript forensics (238 clean + 215 manipulated figures: <code>0.0%</code> FPR, <code>94.9%</code> recall, <code>12/12</code> blot splices) and 10 single-task 1-thread CPU speedups (<code>1.03×–42.8×</code>, including 3D FFT RL deconvolution at <code>1.31×–1.50×</code> vs. <code>scikit-image</code>).</sub>
+  <sub>Local manuscript forensics (238 clean + 215 manipulated figures: <code>0.0%</code> FPR, <code>94.9%</code> recall, <code>12/12</code> blot splices) and all <code>10/10</code> single-task 1-thread CPU speedups green (<code>1.03×–42.8×</code>, including 3D FFT RL deconvolution at <code>1.50×</code> CLI / <code>1.36×</code> in-proc for 20-iter and <code>1.31×</code> CLI / <code>1.17×</code> in-proc for 10-iter vs. <code>scikit-image</code>).</sub>
 </p>
 
 <p align="center">

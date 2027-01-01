@@ -9,13 +9,13 @@
 use crate::exit_codes::{CliError, EXIT_INTEGRITY_BLOCKER, EXIT_OK};
 use crate::models_cli::{
     default_models_dir, execute_onnx_ncdhw_with_backend, execute_onnx_nchw_with_backend,
-    import_bioimageio_package_cli, install_ort_runtime_cli, is_model_installed_locally,
-    list_catalog_and_installed_models, parse_all_onnx_task_name, pull_model_cli,
-    remove_installed_model_cli, resolve_and_verify_model_for_assay, run_all_onnx_task_cli,
-    run_neural_gel_bands_2d, run_neural_nuclei_25d_volume, run_neural_nuclei_2d_tiled,
-    run_neural_nuclei_3d_volume, run_neural_restore_2d_tiled, run_neural_restore_3d_tiled,
-    run_neural_scratch_frame_2d, verify_installed_model_cli, AnalysisEngine, OnnxBackendChoice,
-    DEFAULT_ORT_VERSION,
+    execute_onnx_nchw_with_backend_auto_pad16, import_bioimageio_package_cli,
+    install_ort_runtime_cli, is_model_installed_locally, list_catalog_and_installed_models,
+    parse_all_onnx_task_name, pull_model_cli, remove_installed_model_cli,
+    resolve_and_verify_model_for_assay, run_all_onnx_task_cli, run_neural_gel_bands_2d,
+    run_neural_nuclei_25d_volume, run_neural_nuclei_2d_tiled, run_neural_nuclei_3d_volume,
+    run_neural_restore_2d_tiled, run_neural_restore_3d_tiled, run_neural_scratch_frame_2d,
+    verify_installed_model_cli, AnalysisEngine, OnnxBackendChoice, DEFAULT_ORT_VERSION,
 };
 use crate::quantify::{
     check_wsi_downsample_guard, extract_channel_planes_at,
@@ -2856,10 +2856,17 @@ pub fn run_v2_command_with_options(
                     models_dir.as_deref(),
                 )?;
                 let sp2: Spotiflow2DParams = parse_json_arg_or_default(params.as_deref())?;
-                let (used_backend, verified, outs) = execute_onnx_nchw_with_backend(
+                let prepared = pixelogy_engine::onnx::maybe_normalize_nchw_input(
+                    &primary_f32,
+                    [1, 1, h, w],
+                    1.0,
+                    99.8,
+                    3,
+                )?;
+                let (used_backend, verified, outs) = execute_onnx_nchw_with_backend_auto_pad16(
                     &loaded.model_bytes,
                     &loaded.manifest,
-                    &primary_f32,
+                    &prepared,
                     [1, 1, h, w],
                     backend,
                     None,

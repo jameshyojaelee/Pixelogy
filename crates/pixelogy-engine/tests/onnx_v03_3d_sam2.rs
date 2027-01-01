@@ -6,10 +6,11 @@ use pixelogy_engine::error::EngineError;
 use pixelogy_engine::onnx::{
     blend_image_to_image_tiles_3d, decode_nuclei_3d_boundary_offset, decode_sam2_prompt,
     decode_spotiflow_3d, flow_to_vector_3d, fuse_ortho_probabilities_3d, parse_bioimageio_rdf_yaml,
-    plan_overlap_tiles_3d, run_onnx_f32_ncdhw, segment_3d_25d_ortho_stitch,
-    stitch_tile_instances_3d, ImageToImageTile3d, Nuclei3dBoundaryOffsetParams, OnnxModelManifest,
-    OnnxSegmentationTask, OrthoStitchParams, Sam2PromptBox, Sam2PromptParams, Sam2PromptPoint,
-    Spotiflow3dParams, TileInstanceLabels3d, MAX_ONNX_3D_VOXELS,
+    plan_overlap_tiles_3d, run_onnx_f32_ncdhw, run_onnx_f32_nchw, run_onnx_f32_nchw_auto_pad16,
+    segment_3d_25d_ortho_stitch, stitch_tile_instances_3d, CompiledTractNchwPlan,
+    ImageToImageTile3d, Nuclei3dBoundaryOffsetParams, OnnxModelManifest, OnnxSegmentationTask,
+    OrthoStitchParams, Sam2PromptBox, Sam2PromptParams, Sam2PromptPoint, Spotiflow3dParams,
+    TileInstanceLabels3d, MAX_ONNX_3D_VOXELS,
 };
 use pixelogy_engine::provenance::hash_bytes_sha256;
 use std::collections::BTreeSet;
@@ -913,4 +914,96 @@ fn native_5d_ncdhw_execution_and_oom_malformed_guards() {
         corrupt_err,
         EngineError::InvalidInput(_) | EngineError::NumericalError(_)
     ));
+}
+
+// ---------------------------------------------------------------------------
+// 9. CompiledTractNchwPlan Reuse Parity & Non-Multiple-of-16 Auto-Pad16
+// ---------------------------------------------------------------------------
+
+fn build_4d_dynamic_identity_onnx(channels: i64) -> Vec<u8> {
+    fn pb_vi_dyn_hw(name: &str, channels: i64) -> Vec<u8> {
+        let mut shape = Vec::new();
+        for d in [1i64, channels] {
+            let mut dim = Vec::new();
+            pb_int64(&mut dim, 1, d);
+            pb_bytes(&mut shape, 1, &dim);
+        }
+        for sym in ["H", "W"] {
+            let mut dim = Vec::new();
+            pb_str(&mut dim, 2, sym); // dim_param
+            pb_bytes(&mut shape, 1, &dim);
+        }
+        let mut tt = Vec::new();
+        pb_int64(&mut tt, 1, 1); // FLOAT
+        pb_bytes(&mut tt, 2, &shape);
+        let mut tp = Vec::new();
+        pb_bytes(&mut tp, 1, &tt);
+        let mut vi = Vec::new();
+        pb_str(&mut vi, 1, name);
+        pb_bytes(&mut vi, 2, &tp);
+        vi
+    }
+
+    let id_node = pb_node(&["input"], &["output"], "identity_4d_dyn", "Identity", &[]);
+    let mut graph = Vec::new();
+    pb_bytes(&mut graph, 1, &id_node);
+    pb_str(&mut graph, 2, "identity_nchw_dyn");
+    pb_bytes(&mut graph, 11, &pb_vi_dyn_hw("input", channels));
+    pb_bytes(&mut graph, 12, &pb_vi_dyn_hw("output", channels));
+    pb_model(&graph, 13)
+}
+
+#[test]
+fn compiled_tract_nchw_plan_reuse_and_auto_pad16_bit_identical() {
+    let model = build_4d_dynamic_identity_onnx(1);
+    let manifest = permissive_manifest("identity-4d-dyn", &model);
+
+    // 1. CompiledTractNchwPlan reuse produces bit-identical outputs to `run_onnx_f32_nchw`
+    let shape16 = [1usize, 1, 16, 16];
+    let plan = CompiledTractNchwPlan::compile(&model, &manifest, shape16).expect("compile plan");
+    assert_eq!(plan.shape(), shape16);
+    assert_eq!(plan.verified().model_id, "identity-4d-dyn");
+
+    for seed in 0..3usize {
+        let input: Vec<f32> = (0..256)
+            .map(|i| ((i + seed * 37) as f32) * 0.03125 - 1.5)
+            .collect();
+        let ref_rep = run_onnx_f32_nchw(&model, &manifest, &input, shape16).expect("ref run");
+        let cached_rep = plan.run(&input).expect("cached plan run");
+        assert_eq!(cached_rep.outputs.len(), ref_rep.outputs.len());
+        assert_eq!(cached_rep.outputs[0].shape, ref_rep.outputs[0].shape);
+        let ref_bits: Vec<u32> = ref_rep.outputs[0]
+            .data
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let cached_bits: Vec<u32> = cached_rep.outputs[0]
+            .data
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(cached_bits, ref_bits, "cached plan must be bit-identical");
+    }
+
+    // 2. Border tile smaller than compiled plan (11x13 <= 16x16) pads & crops back bit-identically
+    let small_shape = [1usize, 1, 11, 13];
+    let small_in: Vec<f32> = (0..(11 * 13)).map(|i| (i as f32) * 0.25).collect();
+    let crop_rep = plan
+        .run_padded_and_crop(&small_in, small_shape)
+        .expect("padded border tile run");
+    assert_eq!(crop_rep.input_shape, small_shape.to_vec());
+    assert_eq!(crop_rep.outputs[0].shape, small_shape.to_vec());
+    assert_eq!(crop_rep.outputs[0].data, small_in);
+
+    // 3. Public `run_onnx_f32_nchw_auto_pad16` handles non-multiple-of-16 input cleanly
+    let auto_rep = run_onnx_f32_nchw_auto_pad16(&model, &manifest, &small_in, small_shape)
+        .expect("auto_pad16");
+    assert_eq!(auto_rep.input_shape, small_shape.to_vec());
+    assert_eq!(auto_rep.outputs[0].shape, small_shape.to_vec());
+    assert_eq!(auto_rep.outputs[0].data, small_in);
+
+    // 4. Tampered manifest SHA-256 is rejected at compile time
+    let mut bad_manifest = manifest.clone();
+    bad_manifest.expected_sha256 = Some("0".repeat(64));
+    assert!(CompiledTractNchwPlan::compile(&model, &bad_manifest, shape16).is_err());
 }

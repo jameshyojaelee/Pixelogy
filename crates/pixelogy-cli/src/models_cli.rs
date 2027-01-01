@@ -6,24 +6,26 @@ use crate::exit_codes::{CliError, EXIT_INTEGRITY_BLOCKER, EXIT_OK};
 use clap::ValueEnum;
 use pixelogy_engine::onnx::{
     blend_image_to_image_tiles, blend_image_to_image_tiles_3d, constant_time_eq,
-    decode_boundary_watershed_2d, decode_boundary_watershed_2d_with_interior, decode_instanseg_2d,
-    decode_microsam_mask, decode_nuclei_3d_boundary_offset, decode_sam2_prompt,
-    decode_spotiflow_2d_with_params, decode_spotiflow_3d, decode_stardist_2d,
-    estimate_snr_delta_db, is_safe_model_id, normalize_nchw_percentile, parse_bioimageio_rdf_yaml,
-    plan_overlap_tiles, plan_overlap_tiles_3d, run_onnx_f32_ncdhw, run_onnx_f32_nchw,
-    segment_3d_25d_ortho_stitch, stitch_tile_instances, stitch_tile_instances_3d,
-    validate_model_manifest, verify_model_manifest_and_bytes, BioImageIoRdfSummary,
-    BoundaryWatershed2DParams, ImageToImageTile, ImageToImageTile3d, InstanSeg2DParams,
-    MicroSamParams, Nuclei3dBoundaryOffsetParams, OnnxModelManifest, OnnxSegmentationParams,
-    OnnxSegmentationTask, OnnxTensorOutput, OrthoStitchParams, Sam2PromptParams, Spotiflow2DParams,
-    Spotiflow3dParams, StarDist2DParams, TileInstanceLabels, TileInstanceLabels3d,
-    VerifiedModelDigest,
+    crop_onnx_outputs_2d, decode_boundary_watershed_2d, decode_boundary_watershed_2d_with_interior,
+    decode_instanseg_2d, decode_microsam_mask, decode_nuclei_3d_boundary_offset,
+    decode_sam2_prompt, decode_spotiflow_2d_with_params, decode_spotiflow_3d, decode_stardist_2d,
+    estimate_snr_delta_db, is_safe_model_id, maybe_normalize_nchw_input, normalize_nchw_percentile,
+    parse_bioimageio_rdf_yaml, plan_overlap_tiles, plan_overlap_tiles_3d, reflect_pad_nchw_2d,
+    run_onnx_f32_ncdhw, run_onnx_f32_nchw, segment_3d_25d_ortho_stitch, stitch_tile_instances,
+    stitch_tile_instances_3d, validate_model_manifest, verify_model_manifest_and_bytes,
+    BioImageIoRdfSummary, BoundaryWatershed2DParams, CompiledTractNchwPlan, ImageToImageTile,
+    ImageToImageTile3d, InstanSeg2DParams, MicroSamParams, Nuclei3dBoundaryOffsetParams,
+    OnnxModelManifest, OnnxSegmentationParams, OnnxSegmentationTask, OnnxTensorOutput,
+    OrthoStitchParams, Sam2PromptParams, Spotiflow2DParams, Spotiflow3dParams, StarDist2DParams,
+    TileInstanceLabels, TileInstanceLabels3d, VerifiedModelDigest, MAX_ONNX_3D_VOXELS,
+    MAX_ONNX_BATCH_CHANNELS,
 };
 use pixelogy_engine::provenance::{bytes_to_hex, hash_bytes_sha256};
 use pixelogy_ort::{
     default_runtimes_dir as ort_default_runtimes_dir, platform_ort_dylib_candidates,
     probe_ort_runtime, verify_ort_runtime_in_dir, NamedInputTensor, OrtSessionPool,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -1771,6 +1773,99 @@ pub fn execute_onnx_nchw_with_backend(
     Ok(("tract-onnx".to_string(), report.verified, report.outputs))
 }
 
+/// Check whether ONNX execution will attempt verified `pixelogy-ort` rather than going directly
+/// to built-in pure-Rust `tract-onnx`.
+fn resolve_use_ort_backend(backend: OnnxBackendChoice, runtimes_dir: Option<&Path>) -> bool {
+    if !matches!(backend, OnnxBackendChoice::Auto | OnnxBackendChoice::Ort) {
+        return false;
+    }
+    let rt_dir = runtimes_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(ort_default_runtimes_dir);
+    let status = probe_ort_runtime(Some(&rt_dir));
+    status.available && status.verified
+}
+
+/// Compile a single-shape `CompiledTractNchwPlan` for a fixed 16-aligned tile shape
+/// `[1, c, ceil16(max_th), ceil16(max_tw)]` ONCE before looping over tiles/Z-slices,
+/// falling back cleanly to exact `[1, c, max_th, max_tw]` for fixed-shape models.
+fn compile_tract_tile_plan(
+    model_bytes: &[u8],
+    manifest: &OnnxModelManifest,
+    c: usize,
+    max_th: usize,
+    max_tw: usize,
+) -> Result<CompiledTractNchwPlan, CliError> {
+    let plan_h = if max_th % 16 == 0 {
+        max_th
+    } else {
+        max_th.div_ceil(16) * 16
+    };
+    let plan_w = if max_tw % 16 == 0 {
+        max_tw
+    } else {
+        max_tw.div_ceil(16) * 16
+    };
+    match CompiledTractNchwPlan::compile(model_bytes, manifest, [1, c, plan_h, plan_w]) {
+        Ok(plan) => Ok(plan),
+        Err(first_err) if (plan_h, plan_w) != (max_th, max_tw) => {
+            CompiledTractNchwPlan::compile(model_bytes, manifest, [1, c, max_th, max_tw])
+                .map_err(|_| CliError::from(first_err))
+        }
+        Err(err) => Err(CliError::from(err)),
+    }
+}
+
+/// Execute a verified 2D U-Net/CNN ONNX model on a 4D `[N, C, H, W]` tensor with automatic
+/// reflect/edge padding to multiples of 16 when `(H, W)` is not 16-aligned, cropping spatial
+/// output tensors back to `(H, W)` after execution. Falls back to exact-shape execution for
+/// fixed-shape graphs that reject padded dimensions.
+pub fn execute_onnx_nchw_with_backend_auto_pad16(
+    model_bytes: &[u8],
+    manifest: &OnnxModelManifest,
+    input_nchw: &[f32],
+    shape: [usize; 4],
+    backend: OnnxBackendChoice,
+    runtimes_dir: Option<&Path>,
+) -> Result<(String, VerifiedModelDigest, Vec<OnnxTensorOutput>), CliError> {
+    let [n, c, h, w] = shape;
+    if h == 0 || w == 0 || (h % 16 == 0 && w % 16 == 0) {
+        return execute_onnx_nchw_with_backend(
+            model_bytes,
+            manifest,
+            input_nchw,
+            shape,
+            backend,
+            runtimes_dir,
+        );
+    }
+    let pad_h = h.div_ceil(16) * 16;
+    let pad_w = w.div_ceil(16) * 16;
+    let padded = reflect_pad_nchw_2d(input_nchw, shape, pad_h, pad_w)?;
+    match execute_onnx_nchw_with_backend(
+        model_bytes,
+        manifest,
+        &padded,
+        [n, c, pad_h, pad_w],
+        backend,
+        runtimes_dir,
+    ) {
+        Ok((used_backend, verified, outs)) => {
+            let cropped = crop_onnx_outputs_2d(outs, h, w, pad_h, pad_w, false);
+            Ok((used_backend, verified, cropped))
+        }
+        Err(CliError::IntegrityBlocker(msg)) => Err(CliError::IntegrityBlocker(msg)),
+        Err(_) => execute_onnx_nchw_with_backend(
+            model_bytes,
+            manifest,
+            input_nchw,
+            shape,
+            backend,
+            runtimes_dir,
+        ),
+    }
+}
+
 /// Execute a verified ONNX model on a 5D `[N, C, D, H, W]` tensor using `--backend auto|ort|tract`.
 pub fn execute_onnx_ncdhw_with_backend(
     model_bytes: &[u8],
@@ -1860,6 +1955,29 @@ fn decode_2d_nuclei_from_outputs(
         CliError::FormatOrIo("ONNX nuclei model returned zero output tensors".to_string())
     })?;
     let hw = h * w;
+    // First-party Pixelogy 2D nuclei/cell models and upstream InstanSeg models emit a single
+    // 4-channel `[1, 4, H, W]` (or 8-channel dual-head `[1, 8, H, W]`) tensor encoding
+    // `[seed_prob, offset_y, offset_x, sigma]` -> decode via pure-Rust `decode_instanseg_2d`.
+    if outputs.len() == 1
+        && out0.shape.len() == 4
+        && (out0.shape[1] == 4 || out0.shape[1] == 8)
+        && out0.data.len() >= 4 * hw
+    {
+        let inst_params = InstanSeg2DParams {
+            min_area_px: params.min_area_px,
+            ..InstanSeg2DParams::default()
+        };
+        let res = decode_instanseg_2d(
+            &out0.data[0..hw],
+            &out0.data[hw..2 * hw],
+            &out0.data[2 * hw..3 * hw],
+            &out0.data[3 * hw..4 * hw],
+            h,
+            w,
+            &inst_params,
+        )?;
+        return Ok((res.labels, res.object_count));
+    }
     if outputs.len() >= 3
         && outputs[0].data.len() >= hw
         && outputs[1].data.len() >= hw
@@ -1970,14 +2088,40 @@ pub fn run_all_onnx_task_cli(
                 input_shape[2],
                 input_shape[3],
             ];
-            let (used_backend, verified, outputs) = execute_onnx_nchw_with_backend(
-                model_bytes,
-                manifest,
-                input_data,
-                shape4,
-                backend,
-                runtimes_dir,
-            )?;
+            let prepared = match task {
+                OnnxSegmentationTask::Spotiflow2d | OnnxSegmentationTask::StarDist2d => {
+                    maybe_normalize_nchw_input(input_data, shape4, 1.0, 99.8, 3)?
+                }
+                OnnxSegmentationTask::InstanSeg2d => maybe_normalize_nchw_input(
+                    input_data,
+                    shape4,
+                    0.1,
+                    99.9,
+                    MAX_ONNX_BATCH_CHANNELS,
+                )?,
+                OnnxSegmentationTask::BoundaryWatershed2d => {
+                    maybe_normalize_nchw_input(input_data, shape4, 0.1, 99.9, 3)?
+                }
+                _ => std::borrow::Cow::Borrowed(input_data),
+            };
+            let (used_backend, verified, outputs) = match task {
+                OnnxSegmentationTask::MicroSamMask => execute_onnx_nchw_with_backend(
+                    model_bytes,
+                    manifest,
+                    &prepared,
+                    shape4,
+                    backend,
+                    runtimes_dir,
+                )?,
+                _ => execute_onnx_nchw_with_backend_auto_pad16(
+                    model_bytes,
+                    manifest,
+                    &prepared,
+                    shape4,
+                    backend,
+                    runtimes_dir,
+                )?,
+            };
             let h = shape4[2];
             let w = shape4[3];
             match task {
@@ -2250,8 +2394,15 @@ pub fn run_all_onnx_task_cli(
                 .unwrap_or_default();
             let hw = h * w;
             let mut xy_labels = Vec::with_capacity(d * hw);
-            let mut used_backend = String::new();
+            let mut used_backend = "tract-onnx".to_string();
             let mut verified_out: Option<VerifiedModelDigest> = None;
+            let tract_plan = if !resolve_use_ort_backend(backend, runtimes_dir) {
+                let plan = compile_tract_tile_plan(model_bytes, manifest, c, h, w)?;
+                verified_out = Some(plan.verified().clone());
+                Some(plan)
+            } else {
+                None
+            };
 
             for z in 0..d {
                 let mut slice_nchw = Vec::with_capacity(c * hw);
@@ -2259,16 +2410,21 @@ pub fn run_all_onnx_task_cli(
                     let offset = (ch * d + z) * hw;
                     slice_nchw.extend_from_slice(&input_data[offset..offset + hw]);
                 }
-                let (b, v, outs) = execute_onnx_nchw_with_backend(
-                    model_bytes,
-                    manifest,
-                    &slice_nchw,
-                    [1, c, h, w],
-                    backend,
-                    runtimes_dir,
-                )?;
-                used_backend = b;
-                verified_out = Some(v);
+                let outs = if let Some(ref plan) = tract_plan {
+                    plan.run_padded_and_crop(&slice_nchw, [1, c, h, w])?.outputs
+                } else {
+                    let (b, v, o) = execute_onnx_nchw_with_backend_auto_pad16(
+                        model_bytes,
+                        manifest,
+                        &slice_nchw,
+                        [1, c, h, w],
+                        backend,
+                        runtimes_dir,
+                    )?;
+                    used_backend = b;
+                    verified_out = Some(v);
+                    o
+                };
                 let (labels, _) = decode_2d_nuclei_from_outputs(&outs, h, w, &bw_params)?;
                 xy_labels.extend_from_slice(&labels);
             }
@@ -2558,7 +2714,7 @@ pub fn run_all_onnx_task_cli(
                 .as_ref()
                 .and_then(|v| v.get("prob_thresh").and_then(|x| x.as_f64()))
                 .unwrap_or(0.5) as f32;
-            let (used_backend, verified, outputs) = execute_onnx_nchw_with_backend(
+            let (used_backend, verified, outputs) = execute_onnx_nchw_with_backend_auto_pad16(
                 model_bytes,
                 manifest,
                 input_data,
@@ -2606,7 +2762,7 @@ pub fn run_all_onnx_task_cli(
                 .as_ref()
                 .and_then(|v| v.get("prob_thresh").and_then(|x| x.as_f64()))
                 .unwrap_or(0.5) as f32;
-            let (used_backend, verified, outputs) = execute_onnx_nchw_with_backend(
+            let (used_backend, verified, outputs) = execute_onnx_nchw_with_backend_auto_pad16(
                 model_bytes,
                 manifest,
                 input_data,
@@ -2648,7 +2804,7 @@ pub fn run_all_onnx_task_cli(
                 input_shape[2],
                 input_shape[3],
             ];
-            let (used_backend, verified, outputs) = execute_onnx_nchw_with_backend(
+            let (used_backend, verified, outputs) = execute_onnx_nchw_with_backend_auto_pad16(
                 model_bytes,
                 manifest,
                 input_data,
@@ -2844,9 +3000,10 @@ pub struct NeuralNuclei2dOutput {
     pub tile_count: usize,
 }
 
-/// Tiled 2D neural nuclei segmentation for fluorescence (`C=1`) or brightfield RGB (`C=3`) planes.
+/// Internal tiled 2D neural nuclei segmentation sharing an optional pre-compiled
+/// `CompiledTractNchwPlan` across Z-slices to eliminate redundant hashing & graph compilation.
 #[allow(clippy::too_many_arguments)]
-pub fn run_neural_nuclei_2d_tiled(
+fn run_neural_nuclei_2d_tiled_with_plan(
     channels_f32: &[Vec<f32>],
     width: usize,
     height: usize,
@@ -2854,6 +3011,7 @@ pub fn run_neural_nuclei_2d_tiled(
     backend: OnnxBackendChoice,
     runtimes_dir: Option<&Path>,
     min_area_px: Option<usize>,
+    cached_plan: Option<&CompiledTractNchwPlan>,
 ) -> Result<NeuralNuclei2dOutput, CliError> {
     let c = channels_f32.len();
     if c == 0 {
@@ -2872,10 +3030,28 @@ pub fn run_neural_nuclei_2d_tiled(
     let overlap = if width > 512 || height > 512 { 32 } else { 0 };
     let specs = plan_overlap_tiles(height, width, tile_size, overlap)?;
 
-    let mut tile_outputs = Vec::with_capacity(specs.len());
-    let mut used_backend = "tract-onnx".to_string();
+    let local_plan = if cached_plan.is_none() && !resolve_use_ort_backend(backend, runtimes_dir) {
+        let max_th = specs
+            .iter()
+            .map(|s| s.height)
+            .max()
+            .unwrap_or(height)
+            .max(1);
+        let max_tw = specs.iter().map(|s| s.width).max().unwrap_or(width).max(1);
+        Some(compile_tract_tile_plan(
+            &model.model_bytes,
+            &model.manifest,
+            c,
+            max_th,
+            max_tw,
+        )?)
+    } else {
+        None
+    };
+    let active_plan = cached_plan.or(local_plan.as_ref());
 
-    for spec in &specs {
+    let run_one_tile =
+        |spec: &pixelogy_engine::onnx::OverlapTileSpec| -> Result<(String, TileInstanceLabels), CliError> {
         let th = spec.height;
         let tw = spec.width;
         let mut nchw = Vec::with_capacity(c * th * tw);
@@ -2886,20 +3062,50 @@ pub fn run_neural_nuclei_2d_tiled(
             }
         }
         let norm_nchw = normalize_nchw_percentile(&nchw, [1, c, th, tw], 0.1, 99.9).unwrap_or(nchw);
-        let (b, _v, outs) = execute_onnx_nchw_with_backend(
-            &model.model_bytes,
-            &model.manifest,
-            &norm_nchw,
-            [1, c, th, tw],
-            backend,
-            runtimes_dir,
-        )?;
-        used_backend = b;
+        let (tile_backend, outs) = if let Some(plan) = active_plan {
+            (
+                "tract-onnx".to_string(),
+                plan.run_padded_and_crop(&norm_nchw, [1, c, th, tw])?
+                    .outputs,
+            )
+        } else {
+            let (b, _v, o) = execute_onnx_nchw_with_backend_auto_pad16(
+                &model.model_bytes,
+                &model.manifest,
+                &norm_nchw,
+                [1, c, th, tw],
+                backend,
+                runtimes_dir,
+            )?;
+            (b, o)
+        };
         let (tile_labels, _) = decode_2d_nuclei_from_outputs(&outs, th, tw, &bw_params)?;
-        tile_outputs.push(TileInstanceLabels {
-            tile: spec.clone(),
-            labels: tile_labels,
-        });
+        Ok((
+            tile_backend,
+            TileInstanceLabels {
+                tile: spec.clone(),
+                labels: tile_labels,
+            },
+        ))
+    };
+
+    let tile_pairs: Vec<(String, TileInstanceLabels)> =
+        if cached_plan.is_none() && active_plan.is_some() && specs.len() > 1 {
+            specs
+                .par_iter()
+                .map(run_one_tile)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            specs
+                .iter()
+                .map(run_one_tile)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+    let mut used_backend = "tract-onnx".to_string();
+    let mut tile_outputs = Vec::with_capacity(tile_pairs.len());
+    for (b, t) in tile_pairs {
+        used_backend = b;
+        tile_outputs.push(t);
     }
 
     let stitched = if tile_outputs.len() == 1
@@ -2924,8 +3130,32 @@ pub fn run_neural_nuclei_2d_tiled(
     })
 }
 
-/// 2.5D ortho-stitched 3D neural nuclei segmentation: runs 2D neural nuclei per Z-slice then
-/// stitches across Z with `segment_3d_25d_ortho_stitch`.
+/// Tiled 2D neural nuclei segmentation for fluorescence (`C=1`) or brightfield RGB (`C=3`) planes.
+#[allow(clippy::too_many_arguments)]
+pub fn run_neural_nuclei_2d_tiled(
+    channels_f32: &[Vec<f32>],
+    width: usize,
+    height: usize,
+    model: &LoadedVerifiedModel,
+    backend: OnnxBackendChoice,
+    runtimes_dir: Option<&Path>,
+    min_area_px: Option<usize>,
+) -> Result<NeuralNuclei2dOutput, CliError> {
+    run_neural_nuclei_2d_tiled_with_plan(
+        channels_f32,
+        width,
+        height,
+        model,
+        backend,
+        runtimes_dir,
+        min_area_px,
+        None,
+    )
+}
+
+/// 2.5D ortho-stitched 3D neural nuclei segmentation: compiles ONE `CompiledTractNchwPlan` for the
+/// fixed padded tile shape before looping over Z-slices and tiles, then stitches across Z with
+/// `segment_3d_25d_ortho_stitch`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_neural_nuclei_25d_volume(
     vol_f32: &[f32],
@@ -2938,21 +3168,78 @@ pub fn run_neural_nuclei_25d_volume(
     stitch_params: &OrthoStitchParams,
 ) -> Result<(Vec<u32>, u32, String), CliError> {
     let hw = width * height;
-    let mut xy_labels = Vec::with_capacity(depth * hw);
+    let total_voxels = depth.checked_mul(hw).ok_or_else(|| {
+        CliError::UsageOrSchema("2.5D stitch volume dimensions overflow".to_string())
+    })?;
+    if total_voxels > MAX_ONNX_3D_VOXELS {
+        return Err(CliError::UsageOrSchema(format!(
+            "2.5D stitch volume {depth}x{height}x{width} ({total_voxels} voxels) exceeds maximum {MAX_ONNX_3D_VOXELS}"
+        )));
+    }
+    let mut xy_labels = Vec::with_capacity(total_voxels);
     let mut used_backend = "tract-onnx".to_string();
-    for z in 0..depth {
-        let slice = vol_f32[z * hw..(z + 1) * hw].to_vec();
-        let res = run_neural_nuclei_2d_tiled(
-            &[slice],
-            width,
-            height,
-            model,
-            backend,
-            runtimes_dir,
-            None,
-        )?;
-        used_backend = res.backend;
-        xy_labels.extend_from_slice(&res.labels);
+
+    let shared_plan = if !resolve_use_ort_backend(backend, runtimes_dir) {
+        let tile_size = 512usize.min(width.max(height).max(1));
+        let overlap = if width > 512 || height > 512 { 32 } else { 0 };
+        let specs = plan_overlap_tiles(height, width, tile_size, overlap)?;
+        let max_th = specs
+            .iter()
+            .map(|s| s.height)
+            .max()
+            .unwrap_or(height)
+            .max(1);
+        let max_tw = specs.iter().map(|s| s.width).max().unwrap_or(width).max(1);
+        Some(compile_tract_tile_plan(
+            &model.model_bytes,
+            &model.manifest,
+            1,
+            max_th,
+            max_tw,
+        )?)
+    } else {
+        None
+    };
+
+    let slice_results: Vec<(String, Vec<u32>)> = if let Some(ref plan) = shared_plan {
+        (0..depth)
+            .into_par_iter()
+            .map(|z| {
+                let slice = vol_f32[z * hw..(z + 1) * hw].to_vec();
+                let res = run_neural_nuclei_2d_tiled_with_plan(
+                    &[slice],
+                    width,
+                    height,
+                    model,
+                    backend,
+                    runtimes_dir,
+                    None,
+                    Some(plan),
+                )?;
+                Ok((res.backend, res.labels))
+            })
+            .collect::<Result<Vec<_>, CliError>>()?
+    } else {
+        let mut out = Vec::with_capacity(depth);
+        for z in 0..depth {
+            let slice = vol_f32[z * hw..(z + 1) * hw].to_vec();
+            let res = run_neural_nuclei_2d_tiled_with_plan(
+                &[slice],
+                width,
+                height,
+                model,
+                backend,
+                runtimes_dir,
+                None,
+                None,
+            )?;
+            out.push((res.backend, res.labels));
+        }
+        out
+    };
+    for (b, lbls) in slice_results {
+        used_backend = b;
+        xy_labels.extend_from_slice(&lbls);
     }
     let stitched =
         segment_3d_25d_ortho_stitch(&xy_labels, None, None, depth, height, width, stitch_params)?;
@@ -3069,7 +3356,7 @@ pub fn run_neural_scratch_frame_2d(
 ) -> Result<(Vec<u8>, String), CliError> {
     let norm = normalize_nchw_percentile(frame_f32, [1, 1, height, width], 0.1, 99.9)
         .unwrap_or_else(|_| frame_f32.to_vec());
-    let (used_backend, _v, outs) = execute_onnx_nchw_with_backend(
+    let (used_backend, _v, outs) = execute_onnx_nchw_with_backend_auto_pad16(
         &model.model_bytes,
         &model.manifest,
         &norm,
@@ -3099,7 +3386,7 @@ pub fn run_neural_gel_bands_2d(
 ) -> Result<(Vec<f32>, String), CliError> {
     let norm = normalize_nchw_percentile(plane_f32, [1, 1, height, width], 0.1, 99.9)
         .unwrap_or_else(|_| plane_f32.to_vec());
-    let (used_backend, _v, outs) = execute_onnx_nchw_with_backend(
+    let (used_backend, _v, outs) = execute_onnx_nchw_with_backend_auto_pad16(
         &model.model_bytes,
         &model.manifest,
         &norm,
@@ -3113,7 +3400,9 @@ pub fn run_neural_gel_bands_2d(
     Ok((extract_2d_prob_plane(out0, height, width), used_backend))
 }
 
-/// Tiled 2D neural restoration (`image_to_image_2d` or `virtual_stain_2d`) with Hann blending.
+/// Tiled 2D neural restoration (`image_to_image_2d` or `virtual_stain_2d`) with Hann blending,
+/// automatic `[0, 1]` percentile scaling/unscaling for raw 8-bit/16-bit/float32 fluorescence
+/// intensities, and cached single-shape `CompiledTractNchwPlan` execution.
 pub fn run_neural_restore_2d_tiled(
     plane_f32: &[f32],
     width: usize,
@@ -3122,43 +3411,150 @@ pub fn run_neural_restore_2d_tiled(
     backend: OnnxBackendChoice,
     runtimes_dir: Option<&Path>,
 ) -> Result<(Vec<f32>, f64, String), CliError> {
+    // Normalize raw non-negative intensities (> 1.0) into [0, 1] using whole-plane (0.1, 99.9)
+    // percentiles so tiled denoiser seams match consistently, then rescale back to physical units.
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in plane_f32 {
+        if v.is_finite() {
+            if v < min_v {
+                min_v = v;
+            }
+            if v > max_v {
+                max_v = v;
+            }
+        }
+    }
+    let (scaled_plane, rescale_params): (std::borrow::Cow<'_, [f32]>, Option<(f32, f32)>) =
+        if min_v.is_finite() && max_v.is_finite() && min_v >= 0.0 && max_v > 1.0 {
+            let mut finite: Vec<f32> = plane_f32
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .collect();
+            finite.sort_by(f32::total_cmp);
+            let n = finite.len();
+            let q = |pct: f64| -> f32 {
+                if n <= 1 {
+                    return finite.first().copied().unwrap_or(0.0);
+                }
+                let pos = (pct / 100.0) * ((n - 1) as f64);
+                let lo_i = pos.floor() as usize;
+                let hi_i = (lo_i + 1).min(n - 1);
+                let frac = (pos - (lo_i as f64)) as f32;
+                finite[lo_i] + frac * (finite[hi_i] - finite[lo_i])
+            };
+            let mut lo = q(0.1);
+            let mut hi = q(99.9);
+            if hi - lo <= 1e-6 {
+                lo = min_v;
+                hi = max_v;
+            }
+            let span = (hi - lo).max(1e-6);
+            let norm: Vec<f32> = plane_f32
+                .iter()
+                .map(|&v| {
+                    if v.is_finite() {
+                        ((v - lo) / span).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            (std::borrow::Cow::Owned(norm), Some((lo, span)))
+        } else {
+            (std::borrow::Cow::Borrowed(plane_f32), None)
+        };
+
     let tile_size = 512usize.min(width.max(height).max(1));
     let overlap = if width > 512 || height > 512 { 32 } else { 0 };
     let specs = plan_overlap_tiles(height, width, tile_size, overlap)?;
-    let mut tiles = Vec::with_capacity(specs.len());
-    let mut used_backend = "tract-onnx".to_string();
 
-    for spec in &specs {
+    let tract_plan = if !resolve_use_ort_backend(backend, runtimes_dir) {
+        let max_th = specs
+            .iter()
+            .map(|s| s.height)
+            .max()
+            .unwrap_or(height)
+            .max(1);
+        let max_tw = specs.iter().map(|s| s.width).max().unwrap_or(width).max(1);
+        Some(compile_tract_tile_plan(
+            &model.model_bytes,
+            &model.manifest,
+            1,
+            max_th,
+            max_tw,
+        )?)
+    } else {
+        None
+    };
+
+    let run_restore_tile =
+        |spec: &pixelogy_engine::onnx::OverlapTileSpec| -> Result<(String, ImageToImageTile), CliError> {
         let (th, tw) = (spec.height, spec.width);
         let mut patch = Vec::with_capacity(th * tw);
         for y in 0..th {
             let row = (spec.y0 + y) * width + spec.x0;
-            patch.extend_from_slice(&plane_f32[row..row + tw]);
+            patch.extend_from_slice(&scaled_plane[row..row + tw]);
         }
-        let (b, _v, outs) = execute_onnx_nchw_with_backend(
-            &model.model_bytes,
-            &model.manifest,
-            &patch,
-            [1, 1, th, tw],
-            backend,
-            runtimes_dir,
-        )?;
-        used_backend = b;
+        let (tile_backend, outs) = if let Some(ref plan) = tract_plan {
+            (
+                "tract-onnx".to_string(),
+                plan.run_padded_and_crop(&patch, [1, 1, th, tw])?.outputs,
+            )
+        } else {
+            let (b, _v, o) = execute_onnx_nchw_with_backend_auto_pad16(
+                &model.model_bytes,
+                &model.manifest,
+                &patch,
+                [1, 1, th, tw],
+                backend,
+                runtimes_dir,
+            )?;
+            (b, o)
+        };
         let out0 = outs.first().ok_or_else(|| {
             CliError::FormatOrIo("Restoration 2D model returned zero outputs".to_string())
         })?;
-        tiles.push(ImageToImageTile {
-            tile: spec.clone(),
-            plane: out0.data.iter().take(th * tw).copied().collect(),
-        });
+        Ok((
+            tile_backend,
+            ImageToImageTile {
+                tile: spec.clone(),
+                plane: out0.data.iter().take(th * tw).copied().collect(),
+            },
+        ))
+    };
+
+    let restore_pairs: Vec<(String, ImageToImageTile)> = if tract_plan.is_some() && specs.len() > 1
+    {
+        specs
+            .par_iter()
+            .map(run_restore_tile)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        specs
+            .iter()
+            .map(run_restore_tile)
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut used_backend = "tract-onnx".to_string();
+    let mut tiles = Vec::with_capacity(restore_pairs.len());
+    for (b, t) in restore_pairs {
+        used_backend = b;
+        tiles.push(t);
     }
 
-    let restored =
+    let mut restored =
         if tiles.len() == 1 && tiles[0].tile.height == height && tiles[0].tile.width == width {
             tiles.remove(0).plane
         } else {
             blend_image_to_image_tiles(&tiles, height, width)?
         };
+    if let Some((lo, span)) = rescale_params {
+        for v in &mut restored {
+            *v = (*v) * span + lo;
+        }
+    }
     let snr_delta = estimate_snr_delta_db(plane_f32, &restored, height, width);
     Ok((restored, snr_delta, used_backend))
 }

@@ -1079,3 +1079,183 @@ fn test_study_subcommands_and_spatial_omics_and_deconv_threads() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Minimal dynamic-spatial `[1, C, H, W]` ONNX Identity graph (`dim_param` H, W) that accepts
+/// any padded 16-aligned spatial shape.
+fn build_dynamic_4d_identity_onnx(channels: i64) -> Vec<u8> {
+    fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+    }
+    fn pb_tag(out: &mut Vec<u8>, field: u32, wire: u32) {
+        pb_varint(out, ((field as u64) << 3) | (wire as u64));
+    }
+    fn pb_bytes(out: &mut Vec<u8>, field: u32, data: &[u8]) {
+        pb_tag(out, field, 2);
+        pb_varint(out, data.len() as u64);
+        out.extend_from_slice(data);
+    }
+    fn pb_int64(out: &mut Vec<u8>, field: u32, v: i64) {
+        pb_tag(out, field, 0);
+        pb_varint(out, v as u64);
+    }
+    fn pb_vi_dyn(name: &str, channels: i64) -> Vec<u8> {
+        let mut shape = Vec::new();
+        for d in [1i64, channels] {
+            let mut dim = Vec::new();
+            pb_int64(&mut dim, 1, d);
+            pb_bytes(&mut shape, 1, &dim);
+        }
+        for sym in ["H", "W"] {
+            let mut dim = Vec::new();
+            pb_bytes(&mut dim, 2, sym.as_bytes());
+            pb_bytes(&mut shape, 1, &dim);
+        }
+        let mut tt = Vec::new();
+        pb_int64(&mut tt, 1, 1);
+        pb_bytes(&mut tt, 2, &shape);
+        let mut tp = Vec::new();
+        pb_bytes(&mut tp, 1, &tt);
+        let mut vi = Vec::new();
+        pb_bytes(&mut vi, 1, name.as_bytes());
+        pb_bytes(&mut vi, 2, &tp);
+        vi
+    }
+    let mut node = Vec::new();
+    pb_bytes(&mut node, 1, b"input");
+    pb_bytes(&mut node, 2, b"output");
+    pb_bytes(&mut node, 3, b"id_dyn");
+    pb_bytes(&mut node, 4, b"Identity");
+
+    let mut graph = Vec::new();
+    pb_bytes(&mut graph, 1, &node);
+    pb_bytes(&mut graph, 2, b"identity_dyn_graph");
+    pb_bytes(&mut graph, 11, &pb_vi_dyn("input", channels));
+    pb_bytes(&mut graph, 12, &pb_vi_dyn("output", channels));
+
+    let mut opset = Vec::new();
+    pb_bytes(&mut opset, 1, b"");
+    pb_int64(&mut opset, 2, 13);
+
+    let mut model = Vec::new();
+    pb_int64(&mut model, 1, 7);
+    pb_bytes(&mut model, 7, &graph);
+    pb_bytes(&mut model, 8, &opset);
+    model
+}
+
+#[test]
+fn test_v2_onnx_run_auto_pad16_non_multiple_of_16_and_cached_25d_plan() {
+    let tmp = unique_temp_dir("autopad16_tilecache");
+    let models_dir = tmp.join("models");
+    std::fs::create_dir_all(&models_dir).unwrap();
+
+    // Non-multiple-of-16 image (25 x 19)
+    let w = 25usize;
+    let h = 19usize;
+    let mut px = vec![10u8; w * h];
+    for y in 6..13 {
+        for x in 8..17 {
+            px[y * w + x] = 220;
+        }
+    }
+    let img_path = tmp.join("non_mult16_25x19.tif");
+    let tiff = encode_tiff_u8(w as u32, h as u32, 1, &px, Some("non16")).unwrap();
+    std::fs::write(&img_path, tiff).unwrap();
+
+    let dyn_bytes = build_dynamic_4d_identity_onnx(1);
+    let dyn_sha = hash_bytes_sha256(&dyn_bytes);
+    let model_path = models_dir.join("pixelogy-nuclei-2d-fluo.onnx");
+    let manifest_path = models_dir.join("pixelogy-nuclei-2d-fluo.manifest.json");
+    let manifest = serde_json::json!({
+        "id": "pixelogy-nuclei-2d-fluo",
+        "name": "Synthetic Dynamic 4D Identity",
+        "version": "0.3.0",
+        "license": "MIT License",
+        "spdx_id": "MIT",
+        "commercial_safe": true,
+        "expected_sha256": dyn_sha,
+        "size_mb": 0.01,
+        "tasks": ["image_to_image_2d", "boundary_watershed_2d", "scratch_wound_2d"],
+        "training_datasets": ["Synthetic CC0 verification data"],
+        "citation": "Pixelogy Auto-Pad16 Regression Test",
+        "source_url": PIXELOGY_MODELS_HF_BASE,
+    });
+    std::fs::write(&model_path, &dyn_bytes).unwrap();
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // 1. `v2 onnx-run` on non-multiple-of-16 TIFF auto-pads to 32x32 and crops back to 25x19
+    for mode in [
+        "image-to-image-2d",
+        "scratch-wound-2d",
+        "boundary-watershed-2d",
+    ] {
+        let out = Command::new(hpc_bin())
+            .args([
+                "v2",
+                "--json",
+                "onnx-run",
+                "--model",
+                model_path.to_str().unwrap(),
+                "--manifest",
+                manifest_path.to_str().unwrap(),
+                "--input",
+                img_path.to_str().unwrap(),
+                "--mode",
+                mode,
+                "--backend",
+                "tract",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(EXIT_OK),
+            "mode={mode} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["result"]["width"], w);
+        assert_eq!(j["result"]["height"], h);
+    }
+
+    // 2. `quantify --mode segment --engine neural` uses compiled single-shape plan on 25x19 TIFF
+    let seg_out = Command::new(hpc_bin())
+        .args([
+            "quantify",
+            img_path.to_str().unwrap(),
+            "--mode",
+            "segment",
+            "--engine",
+            "neural",
+            "--models-dir",
+            models_dir.to_str().unwrap(),
+            "--backend",
+            "tract",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        seg_out.status.code(),
+        Some(EXIT_OK),
+        "stderr: {}",
+        String::from_utf8_lossy(&seg_out.stderr)
+    );
+    let sj: serde_json::Value = serde_json::from_slice(&seg_out.stdout).unwrap();
+    assert_eq!(sj["metrics"]["engine"], "neural");
+    assert_eq!(sj["metrics"]["neural"]["backend"], "tract-onnx");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
