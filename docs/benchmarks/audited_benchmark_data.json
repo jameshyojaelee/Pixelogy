@@ -1,59 +1,166 @@
 {
-  "schema_version": "pixelogy-competitor-benchmarks-v2",
-  "generated_utc": "2026-12-31T16:00:00Z",
-  "pixelogy_version": "0.2.4",
-  "pixelogy_git_commit": "dc7b9d5",
+  "schema_version": "pixelogy-competitor-benchmarks-v3",
+  "generated_utc": "2027-01-01T05:10:03Z",
+  "pixelogy_version": "0.3.0",
+  "pixelogy_git_commit": "761d9d9",
   "hardware": "Linux x86_64 CPU (1 thread)",
-  "protocol_summary": "All competitors evaluated locally on identical public cohorts with 1 CPU thread and zero borrowed literature values. Histology/IHC modules are Research Use Only (RUO).",
+  "protocol_summary": "100% locally measured on identical public datasets with strict zero-leakage held-out splits, 1 CPU thread per run, and zero borrowed literature values. Histology/IHC modules are Research Use Only (RUO).",
   "nuclei_2d": {
-    "total_images": 923,
+    "protocol": "Strict zero-leakage held-out evaluation splits (BBBC039 eval n=39 across 30 untouched wells, BBBC038 stage1_test fluo n=53, BBBC038 held-out H&E n=23). 1 CPU thread timing on matched BBBC038 fluorescence timing subsets (n=20 / n=50). Blank-well FP measured on untouched empty wells F13_s7, L01_s2, L10_s6.",
+    "total_held_out_images": 115,
     "timing_subset_matched_n": 20,
     "timing_subset_full_n": 50,
-    "timing_cohort": "BBBC038v1 train fluorescence",
+    "timing_cohort": "BBBC038v1 train fluorescence (timing-only subset)",
     "cohorts": [
-      {"key": "bbbc039_fluo", "label": "BBBC039 fluo (n=200)", "short": "BBBC039 fluo", "n": 200},
-      {"key": "bbbc038_train_fluo", "label": "BBBC038 train fluo (n=549)", "short": "BBBC038 train", "n": 549},
-      {"key": "bbbc038_test_fluo", "label": "BBBC038 test fluo (n=53)", "short": "BBBC038 test", "n": 53},
-      {"key": "bbbc038_he", "label": "BBBC038 H&E (n=121)", "short": "BBBC038 H&E", "n": 121}
+      {
+        "key": "bbbc039_eval",
+        "label": "BBBC039 held-out fluo (n=39, 30 wells)",
+        "short": "BBBC039 eval",
+        "n": 39
+      },
+      {
+        "key": "bbbc038_stage1_test_fluo",
+        "label": "BBBC038 stage1_test fluo (n=53)",
+        "short": "BBBC038 test",
+        "n": 53
+      },
+      {
+        "key": "bbbc038_he_eval",
+        "label": "BBBC038 held-out H&E (n=23)",
+        "short": "BBBC038 H&E eval",
+        "n": 23
+      }
+    ],
+    "bbbc039_full_200_classical_reference": {
+      "n": 200,
+      "ap50": 0.8618,
+      "pq": 0.8447,
+      "f1_50": 0.9224,
+      "pearson_r": 0.9824,
+      "note": "Pixelogy 0.3.0 Classical evaluated on full BBBC039 (n=200) reference cohort."
+    },
+    "tract_vs_ort_parity_checks": [
+      {
+        "model_id": "pixelogy-nuclei-2d-fluo",
+        "ort_count": 137,
+        "tract_cli_count": 137,
+        "abs_diff": 0
+      },
+      {
+        "model_id": "pixelogy-nuclei-2d-brightfield",
+        "ort_count": 33,
+        "tract_cli_count": 33,
+        "abs_diff": 0
+      },
+      {
+        "model_id": "instanseg-2d-single-channel-nuclei-onnx",
+        "ort_count": 128,
+        "tract_cli_count": 128,
+        "abs_diff": 0
+      }
     ],
     "methods": [
       {
-        "id": "pixelogy",
-        "label": "Pixelogy",
-        "version": "0.2.4",
+        "id": "pixelogy_classical",
+        "label": "Pixelogy 0.3.0 Classical",
+        "version": "0.3.0",
         "is_hero": true,
-        "model": "Deterministic Rust watershed (zero bundled ML)",
-        "timing_n20_ms": 62.2,
-        "timing_n50_ms": 69.0,
-        "cpu_n20_ms": 55.0,
+        "engine": "classical_rust",
+        "model": "Deterministic Rust watershed (zero ML weights)",
+        "timing_n20_ms": 63.22,
+        "timing_n50_ms": 61.8,
+        "cpu_n20_ms": 50.0,
         "cpu_n50_ms": 50.0,
-        "peak_rss_mb": 100.26,
-        "peak_rss_gb": 0.10,
-        "median_rss_mb": 20.44,
+        "peak_rss_mb": 100.94,
+        "median_rss_mb": 20.8,
+        "peak_rss_gb": 0.1,
         "blank_well_fp": 0,
         "ap50": {
-          "bbbc039_fluo": 0.8618,
-          "bbbc038_train_fluo": 0.7931,
-          "bbbc038_test_fluo": 0.6639,
-          "bbbc038_he": 0.4907
+          "bbbc039_eval": 0.8511,
+          "bbbc038_stage1_test_fluo": 0.6639,
+          "bbbc038_he_eval": 0.5526
         },
         "pq": {
-          "bbbc039_fluo": 0.8447,
-          "bbbc038_train_fluo": 0.7447,
-          "bbbc038_test_fluo": 0.6135,
-          "bbbc038_he": 0.4729
+          "bbbc039_eval": 0.836,
+          "bbbc038_stage1_test_fluo": 0.6135,
+          "bbbc038_he_eval": 0.51
         },
         "f1_50": {
-          "bbbc039_fluo": 0.9224,
-          "bbbc038_train_fluo": 0.8685,
-          "bbbc038_test_fluo": 0.7588,
-          "bbbc038_he": 0.6383
+          "bbbc039_eval": 0.9169,
+          "bbbc038_stage1_test_fluo": 0.7588,
+          "bbbc038_he_eval": 0.6906
         },
         "pearson_r": {
-          "bbbc039_fluo": 0.9824,
-          "bbbc038_train_fluo": 0.9187,
-          "bbbc038_test_fluo": 0.9791,
-          "bbbc038_he": 0.9368
+          "bbbc039_eval": 0.9873,
+          "bbbc038_stage1_test_fluo": 0.9791,
+          "bbbc038_he_eval": 0.9745
+        }
+      },
+      {
+        "id": "pixelogy_neural",
+        "label": "Pixelogy 0.3.0 Neural (MIT)",
+        "version": "0.3.0",
+        "is_hero": true,
+        "engine": "neural_onnx_track_a",
+        "model": "pixelogy-nuclei-2d-fluo / pixelogy-nuclei-2d-brightfield (FP32 ONNX, MIT)",
+        "timing_n20_ms": 340.64,
+        "timing_n50_ms": 251.18,
+        "cpu_n20_ms": 340.61,
+        "cpu_n50_ms": 251.15,
+        "peak_rss_mb": 480.1,
+        "median_rss_mb": 197.71,
+        "peak_rss_gb": 0.47,
+        "ort_cpu_1t_timing": {
+          "model_load_ms": 39.38,
+          "timing_n20_ms": 340.64,
+          "timing_n50_ms": 251.18,
+          "cpu_n20_ms": 340.61,
+          "cpu_n50_ms": 251.15,
+          "peak_rss_mb": 2701.24
+        },
+        "tract_cli_1t_timing": {
+          "timing_n20_ms": 1490.05,
+          "cpu_n20_ms": 1480.0,
+          "peak_rss_mb": 480.1,
+          "median_rss_mb": 197.71
+        },
+        "blank_well_fp": 0,
+        "ap50": {
+          "bbbc039_eval": 0.8911,
+          "bbbc038_stage1_test_fluo": 0.7182,
+          "bbbc038_he_eval": 0.6291
+        },
+        "pq": {
+          "bbbc039_eval": 0.8461,
+          "bbbc038_stage1_test_fluo": 0.6751,
+          "bbbc038_he_eval": 0.5763
+        },
+        "f1_50": {
+          "bbbc039_eval": 0.9415,
+          "bbbc038_stage1_test_fluo": 0.8167,
+          "bbbc038_he_eval": 0.7523
+        },
+        "pearson_r": {
+          "bbbc039_eval": 0.991,
+          "bbbc038_stage1_test_fluo": 0.9819,
+          "bbbc038_he_eval": 0.989
+        },
+        "he_default_thresholds_0_50": {
+          "seed_threshold": 0.5,
+          "cluster_threshold": 0.5,
+          "ap50": 0.5664,
+          "pq": 0.5527,
+          "f1_50": 0.7127,
+          "pearson_r": 0.8851
+        },
+        "he_train_calibrated_thresholds": {
+          "seed_threshold": 0.35,
+          "cluster_threshold": 0.4,
+          "calibrated_on": "BBBC038 H&E train split only (zero held-out tuning)",
+          "ap50": 0.6291,
+          "pq": 0.5763,
+          "f1_50": 0.7523,
+          "pearson_r": 0.989
         }
       },
       {
@@ -67,31 +174,27 @@
         "cpu_n20_ms": 367.6,
         "cpu_n50_ms": 283.6,
         "peak_rss_mb": 997.26,
-        "peak_rss_gb": 1.00,
+        "peak_rss_gb": 1.0,
         "blank_well_fp": 1,
         "ap50": {
-          "bbbc039_fluo": 0.9034,
-          "bbbc038_train_fluo": 0.8482,
-          "bbbc038_test_fluo": 0.7766,
-          "bbbc038_he": 0.4827
+          "bbbc039_eval": 0.9096,
+          "bbbc038_stage1_test_fluo": 0.7766,
+          "bbbc038_he_eval": 0.4886
         },
         "pq": {
-          "bbbc039_fluo": 0.8610,
-          "bbbc038_train_fluo": 0.7844,
-          "bbbc038_test_fluo": 0.7172,
-          "bbbc038_he": 0.5075
+          "bbbc039_eval": 0.8628,
+          "bbbc038_stage1_test_fluo": 0.7172,
+          "bbbc038_he_eval": 0.5093
         },
         "f1_50": {
-          "bbbc039_fluo": 0.9451,
-          "bbbc038_train_fluo": 0.9093,
-          "bbbc038_test_fluo": 0.8625,
-          "bbbc038_he": 0.6391
+          "bbbc039_eval": 0.9519,
+          "bbbc038_stage1_test_fluo": 0.8625,
+          "bbbc038_he_eval": 0.6406
         },
         "pearson_r": {
-          "bbbc039_fluo": 0.9852,
-          "bbbc038_train_fluo": 0.9878,
-          "bbbc038_test_fluo": 0.9929,
-          "bbbc038_he": 0.9558
+          "bbbc039_eval": 0.9908,
+          "bbbc038_stage1_test_fluo": 0.9929,
+          "bbbc038_he_eval": 0.9656
         }
       },
       {
@@ -99,7 +202,7 @@
         "label": "Cellpose 3.1.1.3 (cyto3)",
         "version": "3.1.1.3",
         "is_hero": false,
-        "model": "cyto3 auto-diameter (PyTorch 2.16.0+cpu)",
+        "model": "cyto3 auto-diameter (PyTorch CPU)",
         "timing_n20_ms": 13429.4,
         "timing_n50_ms": null,
         "cpu_n20_ms": 13502.8,
@@ -108,28 +211,24 @@
         "peak_rss_gb": 2.26,
         "blank_well_fp": 0,
         "ap50": {
-          "bbbc039_fluo": 0.9235,
-          "bbbc038_train_fluo": 0.8604,
-          "bbbc038_test_fluo": 0.7912,
-          "bbbc038_he": 0.7758
+          "bbbc039_eval": 0.9207,
+          "bbbc038_stage1_test_fluo": 0.7912,
+          "bbbc038_he_eval": 0.7663
         },
         "pq": {
-          "bbbc039_fluo": 0.8926,
-          "bbbc038_train_fluo": 0.8055,
-          "bbbc038_test_fluo": 0.7072,
-          "bbbc038_he": 0.7115
+          "bbbc039_eval": 0.8874,
+          "bbbc038_stage1_test_fluo": 0.7072,
+          "bbbc038_he_eval": 0.7065
         },
         "f1_50": {
-          "bbbc039_fluo": 0.9591,
-          "bbbc038_train_fluo": 0.9141,
-          "bbbc038_test_fluo": 0.8610,
-          "bbbc038_he": 0.8660
+          "bbbc039_eval": 0.9579,
+          "bbbc038_stage1_test_fluo": 0.861,
+          "bbbc038_he_eval": 0.8599
         },
         "pearson_r": {
-          "bbbc039_fluo": 0.9925,
-          "bbbc038_train_fluo": 0.9901,
-          "bbbc038_test_fluo": 0.9909,
-          "bbbc038_he": 0.9728
+          "bbbc039_eval": 0.9913,
+          "bbbc038_stage1_test_fluo": 0.9909,
+          "bbbc038_he_eval": 0.9797
         }
       },
       {
@@ -146,29 +245,72 @@
         "peak_rss_gb": 0.21,
         "blank_well_fp": 379,
         "ap50": {
-          "bbbc039_fluo": 0.6436,
-          "bbbc038_train_fluo": 0.6713,
-          "bbbc038_test_fluo": 0.5295,
-          "bbbc038_he": 0.3264
+          "bbbc039_eval": 0.6187,
+          "bbbc038_stage1_test_fluo": 0.5317,
+          "bbbc038_he_eval": 0.3009
         },
         "pq": {
-          "bbbc039_fluo": 0.6697,
-          "bbbc038_train_fluo": 0.6499,
-          "bbbc038_test_fluo": 0.5094,
-          "bbbc038_he": 0.3476
+          "bbbc039_eval": 0.6482,
+          "bbbc038_stage1_test_fluo": 0.5108,
+          "bbbc038_he_eval": 0.3228
         },
         "f1_50": {
-          "bbbc039_fluo": 0.7722,
-          "bbbc038_train_fluo": 0.7816,
-          "bbbc038_test_fluo": 0.6403,
-          "bbbc038_he": 0.4596
+          "bbbc039_eval": 0.7486,
+          "bbbc038_stage1_test_fluo": 0.6421,
+          "bbbc038_he_eval": 0.4283
         },
         "pearson_r": {
-          "bbbc039_fluo": 0.8638,
-          "bbbc038_train_fluo": 0.8627,
-          "bbbc038_test_fluo": 0.9636,
-          "bbbc038_he": 0.6968
+          "bbbc039_eval": 0.7813,
+          "bbbc038_stage1_test_fluo": 0.9636,
+          "bbbc038_he_eval": 0.6769
         }
+      },
+      {
+        "id": "instanseg_track_b_onnx",
+        "label": "InstanSeg 2D ONNX (Track B Model Zoo)",
+        "version": "1.0.0",
+        "is_hero": false,
+        "engine": "neural_onnx_track_b",
+        "model": "instanseg-2d-single-channel-nuclei-onnx / instanseg-2d-brightfield-nuclei-onnx (Apache-2.0)",
+        "timing_n20_ms": 689.98,
+        "timing_n50_ms": 502.5,
+        "ort_cpu_1t_timing": {
+          "model_load_ms": 72.55,
+          "timing_n20_ms": 689.98,
+          "timing_n50_ms": 502.5,
+          "cpu_n20_ms": 689.89,
+          "cpu_n50_ms": 502.27,
+          "peak_rss_mb": 1392.83
+        },
+        "tract_cli_1t_timing": {
+          "timing_n20_ms": 2055.15,
+          "cpu_n20_ms": 2040.0,
+          "peak_rss_mb": 585.55,
+          "median_rss_mb": 230.4
+        },
+        "peak_rss_mb": 585.55,
+        "blank_well_fp": 0,
+        "ap50": {
+          "bbbc039_eval": 0.0,
+          "bbbc038_stage1_test_fluo": 0.0,
+          "bbbc038_he_eval": 0.0
+        },
+        "pq": {
+          "bbbc039_eval": 0.0001,
+          "bbbc038_stage1_test_fluo": 0.0,
+          "bbbc038_he_eval": 0.0
+        },
+        "f1_50": {
+          "bbbc039_eval": 0.0001,
+          "bbbc038_stage1_test_fluo": 0.0,
+          "bbbc038_he_eval": 0.0
+        },
+        "pearson_r": {
+          "bbbc039_eval": 0.9671,
+          "bbbc038_stage1_test_fluo": 0.9833,
+          "bbbc038_he_eval": 0.9451
+        },
+        "known_limitation_note": "Exported Track B ONNX adapter maps upstream InstanSeg pixel-bandwidth channels to narrow sigma (~1-2 px), yielding strong nucleus seed counts and exact 0-diff ORT vs tract-onnx CLI parity under Rust default min_area_px=4 (BBBC039 eval r=0.9671, 5461 vs 5206 GT; BBBC038 stage1_test fluo r=0.9833, 2856 vs 3083 GT; BBBC038 H&E r=0.9451, 1320 vs 1052 GT; 0 blank-well FPs), but under-radiused ~5-10 px mask cores yield AP@0.5=0.0 under decode_instanseg_2d. Use Track A MIT Pixelogy models for calibrated full-mask instance segmentation."
       }
     ],
     "cellpose_v4_cpu_probe_note": "Cellpose 4.3 (cpsam_v2, ViT-L SAM backbone) was probed on a CPU-only Broadwell x86_64 node (no GPU, no AVX-512 BF16): default use_bfloat16=True stalled >286 s on a 256x256 image; use_bfloat16=False took 67.38 s (256x256) and 66.39 s (360x360) on 1 CPU thread. Full 923-image CPU benchmarking therefore used Cellpose 3.1.1.3 (cyto3)."
@@ -176,31 +318,60 @@
   "ki67_ihc": {
     "dataset": "DeepLIIF",
     "ruo": true,
-    "breast_n": 451,
+    "bc_validation_n": 66,
+    "breast_combined_classical_n": 451,
     "bladder_lung_n": 91,
     "timing_subset_n": 50,
     "methods": [
       {
-        "id": "pixelogy",
-        "label": "Pixelogy",
-        "version": "0.2.4",
+        "id": "pixelogy_classical",
+        "label": "Pixelogy 0.3.0 Classical",
+        "version": "0.3.0",
         "is_hero": true,
         "breast_mae_pp": 4.93,
         "breast_median_ae_pp": 3.69,
         "breast_pearson_r": 0.9629,
         "breast_spearman_rho": 0.9707,
         "breast_false_100_pct": 0.0,
-        "breast_nuclear_recall": 0.7500,
+        "breast_nuclear_recall": 0.75,
         "breast_ki67_pos_recall": 0.8333,
-        "bladder_lung_mae_pp": 7.70,
+        "bladder_lung_mae_pp": 7.7,
         "bladder_lung_median_ae_pp": 2.68,
         "bladder_lung_pearson_r": 0.9573,
         "bladder_lung_spearman_rho": 0.9544,
-        "median_ms_per_tile": 258.77,
-        "end_to_end_ms_per_tile": 278.66,
+        "median_ms_per_tile": 244.31,
+        "end_to_end_ms_per_tile": 308.67,
         "timing_protocol": "fresh CLI process per tile",
-        "max_rss_kb": 56416,
-        "ram_label": "56 MB"
+        "max_rss_kb": 57364,
+        "ram_label": "56 MB",
+        "bc_val_mae_pp": 3.72,
+        "bc_val_median_ae_pp": 3.31,
+        "bc_val_pearson_r": 0.9666
+      },
+      {
+        "id": "pixelogy_neural",
+        "label": "Pixelogy 0.3.0 Neural (MIT)",
+        "version": "0.3.0",
+        "is_hero": true,
+        "model": "pixelogy-nuclei-2d-brightfield (v2 pathology --assay ihc --engine neural, tract-onnx)",
+        "bc_val_mae_pp": 7.64,
+        "bc_val_median_ae_pp": 5.14,
+        "bc_val_pearson_r": 0.9842,
+        "bc_val_spearman_rho": 0.9742,
+        "bc_val_false_100_pct": 0.0,
+        "bc_val_nuclear_recall": 0.8404,
+        "bc_val_ki67_pos_recall": 0.9309,
+        "bladder_lung_mae_pp": 4.99,
+        "bladder_lung_median_ae_pp": 1.64,
+        "bladder_lung_pearson_r": 0.9782,
+        "bladder_lung_spearman_rho": 0.9779,
+        "bladder_lung_nuclear_recall": 0.7339,
+        "median_ms_per_tile": 3439.83,
+        "end_to_end_ms_per_tile": 3660.3,
+        "timing_protocol": "fresh CLI process per tile (built-in tract-onnx 1T CPU, n=20)",
+        "max_rss_kb": 479840,
+        "ram_label": "469 MB",
+        "zero_leakage_note": "Evaluated strictly on held-out bc_validation (n=66) and cross-organ validation bladder/lung (n=91); never evaluated on bc_train (used in brightfield model training)."
       },
       {
         "id": "qupath_hematoxylin_od",
@@ -213,7 +384,7 @@
         "breast_spearman_rho": 0.9354,
         "breast_false_100_pct": 0.67,
         "breast_nuclear_recall": 0.5907,
-        "breast_ki67_pos_recall": 0.7500,
+        "breast_ki67_pos_recall": 0.75,
         "bladder_lung_mae_pp": 8.57,
         "bladder_lung_median_ae_pp": 6.22,
         "bladder_lung_pearson_r": 0.9302,
@@ -222,7 +393,10 @@
         "end_to_end_ms_per_tile": 512.08,
         "timing_protocol": "single JVM warm steady-state",
         "max_rss_kb": 1543908,
-        "ram_label": "1.54 GB"
+        "ram_label": "1.54 GB",
+        "bc_val_mae_pp": 28.16,
+        "bc_val_median_ae_pp": 29.18,
+        "bc_val_pearson_r": 0.9637
       },
       {
         "id": "qupath_od_sum",
@@ -235,7 +409,7 @@
         "breast_spearman_rho": 0.9292,
         "breast_false_100_pct": 0.22,
         "breast_nuclear_recall": 0.6941,
-        "breast_ki67_pos_recall": 0.8750,
+        "breast_ki67_pos_recall": 0.875,
         "bladder_lung_mae_pp": 6.36,
         "bladder_lung_median_ae_pp": 3.64,
         "bladder_lung_pearson_r": 0.9608,
@@ -244,20 +418,23 @@
         "end_to_end_ms_per_tile": 545.82,
         "timing_protocol": "single JVM warm steady-state",
         "max_rss_kb": 1582324,
-        "ram_label": "1.58 GB"
+        "ram_label": "1.58 GB",
+        "bc_val_mae_pp": 28.73,
+        "bc_val_median_ae_pp": 29.26,
+        "bc_val_pearson_r": 0.9513
       },
       {
         "id": "stardist_dab",
         "label": "StarDist + DAB",
         "version": "0.9.2",
         "is_hero": false,
-        "breast_mae_pp": 23.70,
+        "breast_mae_pp": 23.7,
         "breast_median_ae_pp": 23.11,
         "breast_pearson_r": 0.9037,
-        "breast_spearman_rho": 0.9030,
+        "breast_spearman_rho": 0.903,
         "breast_false_100_pct": 11.53,
         "breast_nuclear_recall": 0.4118,
-        "breast_ki67_pos_recall": 0.6000,
+        "breast_ki67_pos_recall": 0.6,
         "bladder_lung_mae_pp": 7.09,
         "bladder_lung_median_ae_pp": 3.93,
         "bladder_lung_pearson_r": 0.9676,
@@ -266,7 +443,10 @@
         "end_to_end_ms_per_tile": 859.58,
         "timing_protocol": "single Python process warm steady-state",
         "max_rss_kb": 825976,
-        "ram_label": "826 MB"
+        "ram_label": "826 MB",
+        "bc_val_mae_pp": 28.44,
+        "bc_val_median_ae_pp": 28.64,
+        "bc_val_pearson_r": 0.9742
       },
       {
         "id": "skimage_hematoxylin",
@@ -288,7 +468,10 @@
         "end_to_end_ms_per_tile": 97.45,
         "timing_protocol": "single Python process warm steady-state",
         "max_rss_kb": 129264,
-        "ram_label": "129 MB"
+        "ram_label": "129 MB",
+        "bc_val_mae_pp": 63.3,
+        "bc_val_median_ae_pp": 64.96,
+        "bc_val_pearson_r": 0.4587
       },
       {
         "id": "skimage_od_sum",
@@ -297,7 +480,7 @@
         "is_hero": false,
         "breast_mae_pp": 70.08,
         "breast_median_ae_pp": 74.49,
-        "breast_pearson_r": 0.1170,
+        "breast_pearson_r": 0.117,
         "breast_spearman_rho": -0.0267,
         "breast_false_100_pct": 90.02,
         "breast_nuclear_recall": 0.2109,
@@ -310,64 +493,394 @@
         "end_to_end_ms_per_tile": 93.96,
         "timing_protocol": "single Python process warm steady-state",
         "max_rss_kb": 126796,
-        "ram_label": "127 MB"
+        "ram_label": "127 MB",
+        "bc_val_mae_pp": 75.34,
+        "bc_val_median_ae_pp": 75.68,
+        "bc_val_pearson_r": null
       }
     ],
-    "cross_organ_note": "On Cross-Organ Bladder/Lung (n=91), QuPath 0.5.1 (OD sum) achieves lower MAE (6.36 pp vs Pixelogy 7.70 pp), while Pixelogy achieves the lowest median AE (2.68 pp vs 3.64 pp)."
+    "cross_organ_note": "On Cross-Organ Bladder/Lung (n=91), Pixelogy 0.3.0 Neural achieves the lowest MAE (4.99 pp) and lowest median AE (1.64 pp) across all evaluated methods, outperforming QuPath 0.5.1 OD sum (6.36 pp), StarDist + DAB (7.09 pp), scikit-image (7.05 pp), and Pixelogy Classical (7.70 pp). On held-out Breast Validation (n=66), Pixelogy Classical achieves 3.72 pp MAE while Pixelogy Neural achieves 7.64 pp MAE with the highest correlation (r=0.9842) and nuclear recall (84.0%)."
   },
-  "vol3d_bbbc024": {
-    "dataset": "BBBC024 c00_highSNR (simulated 3D LZW TIFF phantoms, T2)",
-    "shape_zyx": [129, 565, 807],
-    "voxels_per_stack": 58818195,
-    "n_stacks_accuracy": 30,
-    "n_stacks_timing": 10,
+  "vol3d_crowded_bbbc024": {
+    "dataset": "BBBC024 zero-leakage held-out 35 stacks (c00/c25/c50/c75 highSNR + c75 lowSNR, aligned image-labels_*.tif GT) + real wet-lab BBBC034 hiPSC Hoechst",
+    "shape_zyx_native": [
+      129,
+      565,
+      807
+    ],
+    "voxels_per_stack_native": 58818195,
+    "n_stacks_held_out": 35,
+    "tier_counts": {
+      "c00_highSNR": 5,
+      "c25_highSNR": 8,
+      "c50_highSNR": 9,
+      "c75_highSNR": 8,
+      "c75_lowSNR": 5
+    },
     "methods": [
       {
-        "id": "pixelogy",
-        "label": "Pixelogy",
-        "version": "0.2.4",
+        "id": "pixelogy_neural_3d",
+        "label": "Pixelogy 0.3.0 Native Neural 3D (MIT)",
+        "version": "0.3.0",
         "is_hero": true,
-        "wall_s_median": 8.2835,
-        "cpu_s_median": 8.25,
-        "slowdown_vs_pixelogy": 1.0,
-        "rss_mb_median": 1047.78,
-        "rss_gb": 1.02,
-        "centroid_f1": 0.9992,
-        "bbox_iou50_f1": 0.9992,
-        "exact_count_stacks": 29,
-        "total_stacks": 30
+        "wall_s_median_1t": 123.744,
+        "cpu_s_median_1t": 123.749,
+        "slowdown_vs_pixelogy_classical": 13.719,
+        "rss_mb_median": 1683.3,
+        "rss_gb": 1.64,
+        "overall_35_stacks": {
+          "n_stacks": 35,
+          "total_gt": 700,
+          "total_pred": 700,
+          "exact_count_stacks": 35,
+          "exact_count_rate": 1.0,
+          "centroid_f1": 1.0,
+          "bbox_iou50_f1": 1.0,
+          "mask_iou50_f1": 1.0,
+          "mask_iou75_f1": 1.0
+        },
+        "per_tier": {
+          "c00_highSNR": {
+            "n_stacks": 5,
+            "total_gt": 100,
+            "total_pred": 100,
+            "exact_count_stacks": 5,
+            "exact_count_rate": 1.0,
+            "centroid_f1": 1.0,
+            "bbox_iou50_f1": 1.0,
+            "mask_iou50_f1": 1.0,
+            "mask_iou75_f1": 1.0
+          },
+          "c25_highSNR": {
+            "n_stacks": 8,
+            "total_gt": 160,
+            "total_pred": 160,
+            "exact_count_stacks": 8,
+            "exact_count_rate": 1.0,
+            "centroid_f1": 1.0,
+            "bbox_iou50_f1": 1.0,
+            "mask_iou50_f1": 1.0,
+            "mask_iou75_f1": 1.0
+          },
+          "c50_highSNR": {
+            "n_stacks": 9,
+            "total_gt": 180,
+            "total_pred": 180,
+            "exact_count_stacks": 9,
+            "exact_count_rate": 1.0,
+            "centroid_f1": 1.0,
+            "bbox_iou50_f1": 1.0,
+            "mask_iou50_f1": 1.0,
+            "mask_iou75_f1": 1.0
+          },
+          "c75_highSNR": {
+            "n_stacks": 8,
+            "total_gt": 160,
+            "total_pred": 160,
+            "exact_count_stacks": 8,
+            "exact_count_rate": 1.0,
+            "centroid_f1": 1.0,
+            "bbox_iou50_f1": 1.0,
+            "mask_iou50_f1": 1.0,
+            "mask_iou75_f1": 1.0
+          },
+          "c75_lowSNR": {
+            "n_stacks": 5,
+            "total_gt": 100,
+            "total_pred": 100,
+            "exact_count_stacks": 5,
+            "exact_count_rate": 1.0,
+            "centroid_f1": 1.0,
+            "bbox_iou50_f1": 1.0,
+            "mask_iou50_f1": 1.0,
+            "mask_iou75_f1": 1.0
+          }
+        }
       },
       {
-        "id": "skimage_scipy",
-        "label": "scikit-image + scipy",
-        "version": "0.26.0 / 1.17.1",
-        "is_hero": false,
-        "wall_s_median": 20.9393,
-        "cpu_s_median": 20.92,
-        "slowdown_vs_pixelogy": 2.528,
-        "rss_mb_median": 2990.34,
-        "rss_gb": 2.92,
-        "centroid_f1": 0.9740,
-        "bbox_iou50_f1": 0.9724,
-        "exact_count_stacks": 7,
-        "total_stacks": 30
+        "id": "pixelogy_classical",
+        "label": "Pixelogy 0.3.0 Classical 3D",
+        "version": "0.3.0",
+        "is_hero": true,
+        "wall_s_median_1t": 9.02,
+        "cpu_s_median_1t": 9.0,
+        "slowdown_vs_pixelogy_classical": 1.0,
+        "rss_mb_median": 1246.96,
+        "rss_gb": 1.22,
+        "overall_35_stacks": {
+          "n_stacks": 35,
+          "total_gt": 700,
+          "total_pred": 700,
+          "exact_count_stacks": 26,
+          "exact_count_rate": 0.7429,
+          "centroid_f1": 0.9914,
+          "bbox_iou50_f1": 0.9829
+        },
+        "per_tier": {
+          "c00_highSNR": {
+            "n_stacks": 5,
+            "total_gt": 100,
+            "total_pred": 100,
+            "exact_count_stacks": 5,
+            "exact_count_rate": 1.0,
+            "centroid_f1": 1.0,
+            "bbox_iou50_f1": 1.0
+          },
+          "c25_highSNR": {
+            "n_stacks": 8,
+            "total_gt": 160,
+            "total_pred": 159,
+            "exact_count_stacks": 7,
+            "exact_count_rate": 0.875,
+            "centroid_f1": 0.9969,
+            "bbox_iou50_f1": 0.9906
+          },
+          "c50_highSNR": {
+            "n_stacks": 9,
+            "total_gt": 180,
+            "total_pred": 180,
+            "exact_count_stacks": 7,
+            "exact_count_rate": 0.7778,
+            "centroid_f1": 0.9944,
+            "bbox_iou50_f1": 0.9889
+          },
+          "c75_highSNR": {
+            "n_stacks": 8,
+            "total_gt": 160,
+            "total_pred": 158,
+            "exact_count_stacks": 6,
+            "exact_count_rate": 0.75,
+            "centroid_f1": 0.9937,
+            "bbox_iou50_f1": 0.9811
+          },
+          "c75_lowSNR": {
+            "n_stacks": 5,
+            "total_gt": 100,
+            "total_pred": 103,
+            "exact_count_stacks": 1,
+            "exact_count_rate": 0.2,
+            "centroid_f1": 0.9655,
+            "bbox_iou50_f1": 0.9458
+          }
+        }
       },
       {
         "id": "simpleitk",
         "label": "SimpleITK 2.6.0",
         "version": "2.6.0",
         "is_hero": false,
-        "wall_s_median": 62.6731,
-        "cpu_s_median": 62.62,
-        "slowdown_vs_pixelogy": 7.566,
+        "wall_s_median_1t": 52.045,
+        "cpu_s_median_1t": 51.93,
+        "slowdown_vs_pixelogy_classical": 5.77,
         "rss_mb_median": 2221.61,
         "rss_gb": 2.17,
-        "centroid_f1": 1.0000,
-        "bbox_iou50_f1": 1.0000,
-        "exact_count_stacks": 30,
-        "total_stacks": 30
+        "overall_35_stacks": {
+          "n_stacks": 35,
+          "total_gt": 700,
+          "total_pred": 697,
+          "exact_count_stacks": 33,
+          "exact_count_rate": 0.9429,
+          "centroid_f1": 0.9979,
+          "bbox_iou50_f1": 0.9936
+        },
+        "per_tier": {
+          "c00_highSNR": {
+            "n_stacks": 5,
+            "total_gt": 100,
+            "total_pred": 100,
+            "exact_count_stacks": 5,
+            "exact_count_rate": 1.0,
+            "centroid_f1": 1.0,
+            "bbox_iou50_f1": 1.0
+          },
+          "c25_highSNR": {
+            "n_stacks": 8,
+            "total_gt": 160,
+            "total_pred": 159,
+            "exact_count_stacks": 7,
+            "exact_count_rate": 0.875,
+            "centroid_f1": 0.9969,
+            "bbox_iou50_f1": 0.9906
+          },
+          "c50_highSNR": {
+            "n_stacks": 9,
+            "total_gt": 180,
+            "total_pred": 180,
+            "exact_count_stacks": 9,
+            "exact_count_rate": 1.0,
+            "centroid_f1": 1.0,
+            "bbox_iou50_f1": 1.0
+          },
+          "c75_highSNR": {
+            "n_stacks": 8,
+            "total_gt": 160,
+            "total_pred": 160,
+            "exact_count_stacks": 8,
+            "exact_count_rate": 1.0,
+            "centroid_f1": 1.0,
+            "bbox_iou50_f1": 1.0
+          },
+          "c75_lowSNR": {
+            "n_stacks": 5,
+            "total_gt": 100,
+            "total_pred": 98,
+            "exact_count_stacks": 4,
+            "exact_count_rate": 0.8,
+            "centroid_f1": 0.9899,
+            "bbox_iou50_f1": 0.9697
+          }
+        }
+      },
+      {
+        "id": "skimage_scipy",
+        "label": "scikit-image 0.26.0 + scipy 1.17.1",
+        "version": "0.26.0 / 1.17.1",
+        "is_hero": false,
+        "wall_s_median_1t": 17.21,
+        "cpu_s_median_1t": 17.2,
+        "slowdown_vs_pixelogy_classical": 1.908,
+        "rss_mb_median": 2990.33,
+        "rss_gb": 2.92,
+        "overall_35_stacks": {
+          "n_stacks": 35,
+          "total_gt": 700,
+          "total_pred": 772,
+          "exact_count_stacks": 7,
+          "exact_count_rate": 0.2,
+          "centroid_f1": 0.9511,
+          "bbox_iou50_f1": 0.9497
+        },
+        "per_tier": {
+          "c00_highSNR": {
+            "n_stacks": 5,
+            "total_gt": 100,
+            "total_pred": 106,
+            "exact_count_stacks": 0,
+            "exact_count_rate": 0.0,
+            "centroid_f1": 0.9709,
+            "bbox_iou50_f1": 0.9709
+          },
+          "c25_highSNR": {
+            "n_stacks": 8,
+            "total_gt": 160,
+            "total_pred": 171,
+            "exact_count_stacks": 1,
+            "exact_count_rate": 0.125,
+            "centroid_f1": 0.9668,
+            "bbox_iou50_f1": 0.9668
+          },
+          "c50_highSNR": {
+            "n_stacks": 9,
+            "total_gt": 180,
+            "total_pred": 187,
+            "exact_count_stacks": 5,
+            "exact_count_rate": 0.5556,
+            "centroid_f1": 0.9809,
+            "bbox_iou50_f1": 0.9809
+          },
+          "c75_highSNR": {
+            "n_stacks": 8,
+            "total_gt": 160,
+            "total_pred": 169,
+            "exact_count_stacks": 1,
+            "exact_count_rate": 0.125,
+            "centroid_f1": 0.9726,
+            "bbox_iou50_f1": 0.9726
+          },
+          "c75_lowSNR": {
+            "n_stacks": 5,
+            "total_gt": 100,
+            "total_pred": 139,
+            "exact_count_stacks": 0,
+            "exact_count_rate": 0.0,
+            "centroid_f1": 0.8368,
+            "bbox_iou50_f1": 0.8285
+          }
+        }
       }
-    ]
+    ],
+    "bbbc034_real_hipsc_hoechst": {
+      "colony_center_C=5_Hoechst": {
+        "shape_zyx": [
+          75,
+          624,
+          924
+        ],
+        "classical_3d_instances": 6382,
+        "classical_3d_wall_s": 8.856,
+        "neural_3d_instances": 115,
+        "neural_3d_ort_cpu_1t_wall_s": 154.679
+      },
+      "edge_C=5_Hoechst": {
+        "shape_zyx": [
+          70,
+          624,
+          924
+        ],
+        "classical_3d_instances": 899,
+        "classical_3d_wall_s": 7.9041,
+        "neural_3d_instances": 37,
+        "neural_3d_ort_cpu_1t_wall_s": 147.834
+      }
+    },
+    "legacy_c00_30stack_reference": {
+      "dataset": "BBBC024 c00_highSNR (simulated 3D LZW TIFF phantoms, T2)",
+      "shape_zyx": [
+        129,
+        565,
+        807
+      ],
+      "voxels_per_stack": 58818195,
+      "n_stacks_accuracy": 30,
+      "n_stacks_timing": 10,
+      "methods": [
+        {
+          "id": "pixelogy",
+          "label": "Pixelogy",
+          "version": "0.3.0",
+          "is_hero": true,
+          "wall_s_median": 8.2835,
+          "cpu_s_median": 8.25,
+          "slowdown_vs_pixelogy": 1.0,
+          "rss_mb_median": 1047.78,
+          "rss_gb": 1.02,
+          "centroid_f1": 0.9992,
+          "bbox_iou50_f1": 0.9992,
+          "exact_count_stacks": 29,
+          "total_stacks": 30
+        },
+        {
+          "id": "skimage_scipy",
+          "label": "scikit-image + scipy",
+          "version": "0.26.0 / 1.17.1",
+          "is_hero": false,
+          "wall_s_median": 20.9393,
+          "cpu_s_median": 20.92,
+          "slowdown_vs_pixelogy": 2.528,
+          "rss_mb_median": 2990.34,
+          "rss_gb": 2.92,
+          "centroid_f1": 0.974,
+          "bbox_iou50_f1": 0.9724,
+          "exact_count_stacks": 7,
+          "total_stacks": 30
+        },
+        {
+          "id": "simpleitk",
+          "label": "SimpleITK 2.6.0",
+          "version": "2.6.0",
+          "is_hero": false,
+          "wall_s_median": 62.6731,
+          "cpu_s_median": 62.62,
+          "slowdown_vs_pixelogy": 7.566,
+          "rss_mb_median": 2221.61,
+          "rss_gb": 2.17,
+          "centroid_f1": 1.0,
+          "bbox_iou50_f1": 1.0,
+          "exact_count_stacks": 30,
+          "total_stacks": 30
+        }
+      ]
+    }
   },
   "forensics": {
     "clean_total": 238,
@@ -378,7 +891,7 @@
       {
         "id": "pixelogy",
         "label": "Pixelogy",
-        "version": "0.2.4",
+        "version": "0.3.0",
         "is_hero": true,
         "clean_fp": 0,
         "clean_total": 238,
@@ -389,10 +902,30 @@
         "splice_tp": 12,
         "splice_total": 12,
         "cohorts": {
-          "three_panel_zero_gutter": {"clean_fp": 0, "clean_total": 30, "tp": 56, "pos_total": 56},
-          "multipanel_mixed_modality": {"clean_fp": 0, "clean_total": 60, "tp": 111, "pos_total": 118, "splice_tp": 12, "splice_total": 12},
-          "adversarial_transforms": {"clean_fp": 0, "clean_total": 28, "tp": 37, "pos_total": 41},
-          "lossless_unmodified_120": {"clean_fp": 0, "clean_total": 120}
+          "three_panel_zero_gutter": {
+            "clean_fp": 0,
+            "clean_total": 30,
+            "tp": 56,
+            "pos_total": 56
+          },
+          "multipanel_mixed_modality": {
+            "clean_fp": 0,
+            "clean_total": 60,
+            "tp": 111,
+            "pos_total": 118,
+            "splice_tp": 12,
+            "splice_total": 12
+          },
+          "adversarial_transforms": {
+            "clean_fp": 0,
+            "clean_total": 28,
+            "tp": 37,
+            "pos_total": 41
+          },
+          "lossless_unmodified_120": {
+            "clean_fp": 0,
+            "clean_total": 120
+          }
         }
       },
       {
@@ -410,10 +943,30 @@
         "splice_tp": 0,
         "splice_total": 12,
         "cohorts": {
-          "three_panel_zero_gutter": {"clean_fp": 0, "clean_total": 30, "tp": 40, "pos_total": 56},
-          "multipanel_mixed_modality": {"clean_fp": 0, "clean_total": 60, "tp": 76, "pos_total": 118, "splice_tp": 0, "splice_total": 12},
-          "adversarial_transforms": {"clean_fp": 6, "clean_total": 28, "tp": 9, "pos_total": 41},
-          "lossless_unmodified_120": {"clean_fp": 0, "clean_total": 120}
+          "three_panel_zero_gutter": {
+            "clean_fp": 0,
+            "clean_total": 30,
+            "tp": 40,
+            "pos_total": 56
+          },
+          "multipanel_mixed_modality": {
+            "clean_fp": 0,
+            "clean_total": 60,
+            "tp": 76,
+            "pos_total": 118,
+            "splice_tp": 0,
+            "splice_total": 12
+          },
+          "adversarial_transforms": {
+            "clean_fp": 6,
+            "clean_total": 28,
+            "tp": 9,
+            "pos_total": 41
+          },
+          "lossless_unmodified_120": {
+            "clean_fp": 0,
+            "clean_total": 120
+          }
         }
       },
       {
@@ -431,10 +984,30 @@
         "splice_tp": 0,
         "splice_total": 12,
         "cohorts": {
-          "three_panel_zero_gutter": {"clean_fp": 0, "clean_total": 30, "tp": 30, "pos_total": 56},
-          "multipanel_mixed_modality": {"clean_fp": 1, "clean_total": 60, "tp": 62, "pos_total": 118, "splice_tp": 0, "splice_total": 12},
-          "adversarial_transforms": {"clean_fp": 6, "clean_total": 28, "tp": 19, "pos_total": 41},
-          "lossless_unmodified_120": {"clean_fp": 0, "clean_total": 120}
+          "three_panel_zero_gutter": {
+            "clean_fp": 0,
+            "clean_total": 30,
+            "tp": 30,
+            "pos_total": 56
+          },
+          "multipanel_mixed_modality": {
+            "clean_fp": 1,
+            "clean_total": 60,
+            "tp": 62,
+            "pos_total": 118,
+            "splice_tp": 0,
+            "splice_total": 12
+          },
+          "adversarial_transforms": {
+            "clean_fp": 6,
+            "clean_total": 28,
+            "tp": 19,
+            "pos_total": 41
+          },
+          "lossless_unmodified_120": {
+            "clean_fp": 0,
+            "clean_total": 120
+          }
         }
       },
       {
@@ -453,16 +1026,55 @@
         "splice_total": 12,
         "has_incidental_splice_note": true,
         "cohorts": {
-          "three_panel_zero_gutter": {"clean_fp": 0, "clean_total": 30, "tp": 39, "pos_total": 56},
-          "multipanel_mixed_modality": {"clean_fp": 4, "clean_total": 60, "tp": 73, "pos_total": 118, "splice_tp": 4, "splice_total": 12},
-          "adversarial_transforms": {"clean_fp": 1, "clean_total": 28, "tp": 4, "pos_total": 41},
-          "lossless_unmodified_120": {"clean_fp": 4, "clean_total": 120}
+          "three_panel_zero_gutter": {
+            "clean_fp": 0,
+            "clean_total": 30,
+            "tp": 39,
+            "pos_total": 56
+          },
+          "multipanel_mixed_modality": {
+            "clean_fp": 4,
+            "clean_total": 60,
+            "tp": 73,
+            "pos_total": 118,
+            "splice_tp": 4,
+            "splice_total": 12
+          },
+          "adversarial_transforms": {
+            "clean_fp": 1,
+            "clean_total": 28,
+            "tp": 4,
+            "pos_total": 41
+          },
+          "lossless_unmodified_120": {
+            "clean_fp": 4,
+            "clean_total": 120
+          }
         }
       }
-    ]
+    ],
+    "v030_live_regression_spot_check": {
+      "pixelogy_version": "0.3.0",
+      "zero_regressions_verified": true,
+      "cohorts_reverified_live": {
+        "three_panel_zero_gutter": {
+          "clean_fp": 0,
+          "clean_total": 30,
+          "pos_tp": 56,
+          "pos_total": 56
+        },
+        "adversarial_transforms": {
+          "clean_fp": 0,
+          "clean_total": 28,
+          "pos_tp": 37,
+          "pos_total": 41
+        }
+      }
+    }
   },
   "single_task_cpu_speedups": {
-    "protocol": "1 CPU thread per run (1 warmup + 3 warm repeats, median wall time; 3D RL Deconv CPU-pinned via taskset).",
+    "protocol": "1 CPU thread per run (1 warmup + 3 warm repeats, median wall time). In v0.3.0, 3D RL Deconvolution uses pure-Rust 3D FFT and honors --threads 1 directly without taskset.",
+    "all_green_cli_speedup": true,
     "tasks": [
       {
         "id": "curve_fit_frap",
@@ -474,7 +1086,7 @@
         "pixelogy_ms": 22.0,
         "ref_cli_ms": 940.79,
         "ref_inproc_ms": 7.83,
-        "parity_short": "t½ 0.0% err",
+        "parity_short": "t\u00bd 0.0% err",
         "time_short": "22 ms vs 0.94 s"
       },
       {
@@ -500,7 +1112,7 @@
         "pixelogy_ms": 178.78,
         "ref_cli_ms": 2132.17,
         "ref_inproc_ms": 208.25,
-        "parity_short": "|Δr|=1.1e-16",
+        "parity_short": "|\u0394r|=1.1e-16",
         "time_short": "0.18 s vs 2.13 s"
       },
       {
@@ -539,7 +1151,7 @@
         "pixelogy_ms": 734.17,
         "ref_cli_ms": 2465.96,
         "ref_inproc_ms": 608.33,
-        "parity_short": "|ΔFG|=0.06 pp",
+        "parity_short": "|\u0394FG|=0.06 pp",
         "time_short": "0.73 s vs 2.47 s"
       },
       {
@@ -556,6 +1168,42 @@
         "time_short": "8.28 s vs 20.9 s"
       },
       {
+        "id": "deconv_3d_rl_20",
+        "label": "3D RL Deconv 20-iter (skimage)",
+        "ref_library": "scikit-image 0.26.0",
+        "cli_speedup": 1.498,
+        "inproc_speedup": 1.359,
+        "is_e2e_only": false,
+        "pixelogy_ms": 11845.96,
+        "ref_cli_ms": 17741.19,
+        "ref_inproc_ms": 16104.52,
+        "pixelogy_rss_mb": 372.52,
+        "ref_cli_rss_mb": 551.55,
+        "interior_pearson_r": 0.9999073,
+        "flux_rel_err": 6.4162527862763335e-12,
+        "parity_short": "r=0.99991, flux<1e-06",
+        "time_short": "11.85 s vs 17.74 s",
+        "note": "v0.3.0 3D FFT RL deconvolution (20 iterations, 25x400x400 confocal stack, native --threads 1)."
+      },
+      {
+        "id": "deconv_3d_rl_10",
+        "label": "3D RL Deconv 10-iter (skimage)",
+        "ref_library": "scikit-image 0.26.0",
+        "cli_speedup": 1.312,
+        "inproc_speedup": 1.172,
+        "is_e2e_only": false,
+        "pixelogy_ms": 6744.56,
+        "ref_cli_ms": 8851.37,
+        "ref_inproc_ms": 7902.05,
+        "pixelogy_rss_mb": 372.46,
+        "ref_cli_rss_mb": 551.5,
+        "interior_pearson_r": 0.9999899,
+        "flux_rel_err": 5.278707553638081e-11,
+        "parity_short": "r=0.99999, flux<1e-06",
+        "time_short": "6.74 s vs 8.85 s",
+        "note": "v0.3.0 3D FFT RL deconvolution with native --threads 1 enforcement (no taskset; 99-100% single-core CPU)."
+      },
+      {
         "id": "hdab_stain_unmixing",
         "label": "H-DAB Unmix (skimage)",
         "ref_library": "scikit-image 0.26.0",
@@ -567,20 +1215,6 @@
         "ref_inproc_ms": 90.42,
         "parity_short": "0.0% OD err",
         "time_short": "0.45 s vs 0.46 s"
-      },
-      {
-        "id": "deconv_3d_rl",
-        "label": "3D RL Deconv (skimage)",
-        "ref_library": "scikit-image 0.26.0",
-        "cli_speedup": 0.356,
-        "inproc_speedup": 0.316,
-        "is_e2e_only": false,
-        "pixelogy_ms": 47195.48,
-        "ref_cli_ms": 16794.95,
-        "ref_inproc_ms": 14891.26,
-        "parity_short": "r = 0.99999",
-        "time_short": "47.2 s vs 16.8 s",
-        "note": "CPU-pinned via taskset because deconv.rs available_parallelism fallback bypasses --threads 1."
       }
     ],
     "excluded_scope_mismatched": [
@@ -598,5 +1232,219 @@
         "reason": "pixelogy-hpc audit performs full-pixel decode + SHA-256 + BLAKE3 hashing + 11 integrity checks, whereas czifile/nd2/tifffile perform decode-only (0.0 mean relative error across all four files: .czi 354 ms vs 731 ms CLI / 12 ms in-proc; .nd2 730 ms vs 367 ms CLI / 29 ms in-proc; 2D LZW 28 ms vs 263 ms CLI / 9.6 ms in-proc; 3D LZW 3.61 s vs 1.33 s CLI / 1.10 s in-proc)."
       }
     ]
+  },
+  "specialist_models": {
+    "pixelogy_scratch_2d": {
+      "provenance_tier": "pixelogy_mit_first_party",
+      "spdx_id": "MIT",
+      "dataset": "ScratchSeg held-out (n=92, 384x384)",
+      "neural_iou": 0.9132,
+      "neural_dice": 0.9141,
+      "classical_pixelogy_iou_n12_reference": 0.3581,
+      "classical_local_variance_iou_n92_live": 0.3189,
+      "iou_gain_vs_classical_pp": 55.51,
+      "ort_cpu_1t_ms_median": 314.56
+    },
+    "pixelogy_denoise_2d": {
+      "provenance_tier": "pixelogy_mit_first_party",
+      "spdx_id": "MIT",
+      "dataset": "BBBC039 held-out (n=39, standard Poisson-Gaussian noise)",
+      "noisy_psnr_db": 21.286,
+      "denoised_psnr_db": 34.494,
+      "psnr_gain_db": 13.208,
+      "noisy_ssim": 0.3961,
+      "denoised_ssim": 0.9482,
+      "ssim_gain": 0.5521,
+      "heavy_noise_psnr_gain_db": 14.663,
+      "ort_cpu_1t_ms_median_256": 301.38
+    },
+    "pixelogy_gel_bands_2d": {
+      "provenance_tier": "pixelogy_mit_first_party",
+      "spdx_id": "MIT",
+      "dataset": "Synthetic gel held-out (n=40)",
+      "f1_50": 0.9967,
+      "band_count_mae": 0.275,
+      "ort_cpu_1t_ms_median_256": 138.51
+    },
+    "pixelogy_virtual_dapi_2d": {
+      "provenance_tier": "pixelogy_mit_first_party",
+      "spdx_id": "MIT",
+      "dataset": "DeepLIIF bc_validation (n=66)",
+      "psnr_db": 21.842,
+      "pearson_r": 0.8678,
+      "ort_cpu_1t_ms_median_256": 139.7
+    },
+    "meta_sam2_hvit_tiny_onnx": {
+      "provenance_tier": "permissive_verified_upstream",
+      "spdx_id": "Apache-2.0",
+      "dataset": "20 held-out nuclei box prompts (10 BBBC039 fluo + 10 BBBC038 H&E)",
+      "n_nuclei_total": 20,
+      "n_bbbc039_fluo": 10,
+      "n_bbbc038_he": 10,
+      "mean_box_prompt_iou": 0.9104,
+      "median_box_prompt_iou": 0.9312,
+      "bbbc039_fluo_mean_iou": 0.9494,
+      "bbbc038_he_mean_iou": 0.8714,
+      "encoder_1t_cpu_ms_median": 4752.32,
+      "decoder_1t_cpu_ms_median": 82.55
+    },
+    "spotiflow_2d_synth_complex_onnx": {
+      "provenance_tier": "permissive_verified_upstream",
+      "spdx_id": "BSD-3-Clause",
+      "dataset": "20 synthetic diffraction-limited 2D puncta fields (128x128)",
+      "n_fields": 20,
+      "field_shape_hw": [
+        128,
+        128
+      ],
+      "total_gt_spots": 782,
+      "total_pred_spots": 826,
+      "precision": 0.9467,
+      "recall": 1.0,
+      "f1": 0.9726,
+      "localization_rmse_px": 0.5668,
+      "ort_cpu_1t_ms_median": 106.61,
+      "tract_cli_1t_ms_median": 1095.64
+    }
+  },
+  "workbench_comparison": {
+    "pixelogy_0_3_0": {
+      "label": "Pixelogy 0.3.0",
+      "license": "MIT",
+      "installer_size_macos_mib": 27.3,
+      "installer_size_label": "27.3 MiB macOS app (no bundled JVM or Python runtime)",
+      "recognized_bio_formats": 36,
+      "native_codecs_without_java": 35,
+      "tier1_native_codecs": 27,
+      "tier2_native_codecs": 8,
+      "tier3_external_bridge_codecs": 1,
+      "native_proprietary_microscopy": [
+        ".czi",
+        ".nd2",
+        ".lsm",
+        ".lif",
+        ".ims",
+        ".vsi",
+        ".oib",
+        ".oir",
+        ".svs",
+        ".ndpi",
+        ".mrxs",
+        ".qptiff",
+        ".gel",
+        ".scn (Bio-Rad)",
+        "OME-Zarr v0.4/v0.5",
+        "SpatialData Zarr",
+        "AnnData .h5ad",
+        "10x Visium CytAssist",
+        "DICOM",
+        "NIfTI",
+        "NRRD"
+      ],
+      "java_required": false,
+      "hosted_verified_onnx_packs": 16,
+      "track_a_mit_first_party_packs": 8,
+      "track_b_permissive_upstream_packs": 8,
+      "universal_bioimageio_importer": true,
+      "deployment_targets": [
+        "WebGPU Browser Studio",
+        "Linux/macOS/Windows Desktop",
+        "Static Linux/Slurm HPC CLI (pixelogy-hpc)",
+        "51-tool MCP Server"
+      ]
+    },
+    "loci_app": {
+      "label": "loci-app",
+      "installer_size_mb_range": [
+        492,
+        506
+      ],
+      "installer_size_label": "492-506 MB",
+      "native_codecs_without_java_approx": 12,
+      "java_bioformats_required_for": [
+        "Nikon .nd2",
+        "most Zeiss .czi",
+        "Leica .lif"
+      ],
+      "hosted_verified_onnx_packs": 0,
+      "universal_bioimageio_importer": false,
+      "deployment_targets": [
+        "Desktop (macOS/Windows)"
+      ]
+    }
+  },
+  "qualitative_assets": {
+    "01_bbbc038_he_dense": {
+      "cohort": "bbbc038_he_eval",
+      "image_id": "f952cc65376009cfad8249e53b9b2c0daaa3553e897096337d143c625c2df886",
+      "crop_xywh": [
+        64,
+        0,
+        256,
+        256
+      ],
+      "full_gt_count": 151,
+      "full_classical_count": 104,
+      "full_neural_count": 157
+    },
+    "02_bbbc039_fluo_crowded": {
+      "cohort": "bbbc039_eval",
+      "image_id": "IXMtest_K12_s7_w12A7857A5-3C92-4A08-8E81-2CA8A99F67AE",
+      "crop_xywh": [
+        217,
+        0,
+        256,
+        256
+      ],
+      "full_gt_count": 231,
+      "full_classical_count": 220,
+      "full_neural_count": 229
+    },
+    "03_vol3d_crowded_bbbc024_034": {
+      "bbbc024_id": "c75_highSNR_0006",
+      "bbbc024_gt_count": 20,
+      "bbbc024_neural_count": 20,
+      "bbbc024_classical_ds_count": 21,
+      "bbbc034_id": "colony_center_C=5_Hoechst",
+      "bbbc034_neural_count": 115,
+      "bbbc034_downsampled_shape_zyx": [
+        75,
+        156,
+        231
+      ]
+    },
+    "04_sam2_interactive_prompt": {
+      "image_id": "1a11552569160f0b1ea10bedbd628ce6c14f29edec5092034c2309c556df833e",
+      "iou": 0.9212,
+      "pred_iou_score": 0.9648,
+      "box_local_xyxy": [
+        80,
+        80,
+        106,
+        108
+      ]
+    },
+    "05_denoise_and_scratch": {
+      "denoise_psnr_in_db": 22.92,
+      "denoise_psnr_out_db": 33.94,
+      "scratch_id": "miapaca2/test_MiaPaca-2_E01_D5_003",
+      "scratch_neural_iou": 0.9874,
+      "scratch_classical_iou": 0.4881
+    },
+    "06_spatial_visium_overlay": {
+      "n_spots": 483,
+      "genes": [
+        "EPCAM",
+        "ERBB2",
+        "MKI67",
+        "CD3D",
+        "PTPRC",
+        "COL1A1"
+      ],
+      "image_shape_hw": [
+        512,
+        512
+      ]
+    }
   }
 }
