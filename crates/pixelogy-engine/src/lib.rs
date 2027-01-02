@@ -42,6 +42,7 @@ pub mod skeleton;
 pub mod spatial;
 pub mod stitching;
 pub mod study;
+pub mod tiled_executor;
 pub mod tracking;
 pub mod uncertainty;
 pub mod vesselness;
