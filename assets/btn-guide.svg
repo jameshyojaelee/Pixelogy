@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="204" height="40" viewBox="0 0 204 40" role="img" aria-labelledby="pixelogy-guide">
+  <title id="pixelogy-guide">Interactive Guide Book: optical labs, 16 verified ONNX packs, and CLI/MCP</title>
+  <defs>
+    <linearGradient id="guide-surface" x2="1" y2=".3">
+      <stop stop-color="#142342"/>
+      <stop offset="1" stop-color="#1A3A6E"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="203" height="39" rx="19.5" fill="url(#guide-surface)" stroke="#5B8AD4"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75">
+    <path d="M14.5 12.5h6.2a2.8 2.8 0 0 1 2.8 2.8v11.9a2.2 2.2 0 0 0-2.2-1.8h-6.8z" stroke="#93C5FD"/>
+    <path d="M32.5 12.5h-6.2a2.8 2.8 0 0 0-2.8 2.8v11.9a2.2 2.2 0 0 1 2.2-1.8h6.8z" stroke="#E0F2FE"/>
+    <circle cx="28" cy="18.5" r="1.4" fill="#7DD3FC" stroke="none"/>
+  </g>
+  <text x="43" y="18.2" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" letter-spacing="-0.2">Interactive Guide</text>
+  <text x="43" y="30.6" fill="#B8D8FF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.1" font-weight="500">optical labs · 16 ONNX</text>
+  <path d="m183.5 23.2 6.4-6.4m-5 0h5v5" fill="none" stroke="#93C5FD" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

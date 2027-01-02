@@ -6,8 +6,9 @@
 
   <p>
     <a href="https://jameshyojaelee.github.io/Pixelogy/download/"><img src="assets/btn-download.svg" alt="Download Desktop" height="40" /></a>&nbsp;&nbsp;
-    <a href="#cli-and-ai-agents"><img src="assets/btn-cli.svg" alt="CLI &amp; MCP Setup" height="40" /></a>&nbsp;&nbsp;
-    <a href="https://jameshyojaelee.github.io/Pixelogy/"><img src="assets/btn-web.svg" alt="Launch Web Studio" height="40" /></a>
+    <a href="https://jameshyojaelee.github.io/Pixelogy/"><img src="assets/btn-web.svg" alt="Launch Web Studio" height="40" /></a>&nbsp;&nbsp;
+    <a href="https://jameshyojaelee.github.io/Pixelogy/guide/"><img src="assets/btn-guide.svg" alt="Interactive Guide Book" height="40" /></a>&nbsp;&nbsp;
+    <a href="#cli-and-ai-agents"><img src="assets/btn-cli.svg" alt="CLI &amp; MCP Setup" height="40" /></a>
   </p>
 
   <picture>
