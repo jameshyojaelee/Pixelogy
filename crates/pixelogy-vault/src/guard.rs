@@ -195,7 +195,10 @@ impl VaultIndex {
         let mut total_candidates_verified = 0usize;
 
         for draft in drafts {
-            if draft.width < 16 || draft.height < 16 || draft.grayscale.len() < draft.width * draft.height {
+            if draft.width < 16
+                || draft.height < 16
+                || draft.grayscale.len() < draft.width * draft.height
+            {
                 continue;
             }
 
@@ -216,11 +219,14 @@ impl VaultIndex {
                     p64_all[di] = dihedral_phash64(fp.phash64, t);
                     lf24_all[di] = dihedral_lowfreq24(fp.lowfreq24, t);
                 }
-                by_scale.entry(fp.scale).or_default().push(DraftTileDihedral {
-                    scale: fp.scale,
-                    phash64: p64_all,
-                    lowfreq24: lf24_all,
-                });
+                by_scale
+                    .entry(fp.scale)
+                    .or_default()
+                    .push(DraftTileDihedral {
+                        scale: fp.scale,
+                        phash64: p64_all,
+                        lowfreq24: lf24_all,
+                    });
             }
 
             let mut candidates: Vec<CandidateScore> = Vec::new();
@@ -306,8 +312,7 @@ impl VaultIndex {
                 let rec = &self.records[cand.entry_idx];
                 total_candidates_verified += 1;
 
-                let (vault_pixels, vw, vh, scale_applied) =
-                    reconstruct_vault_plane(entry, rec)?;
+                let (vault_pixels, vw, vh, scale_applied) = reconstruct_vault_plane(entry, rec)?;
                 if vw < 16 || vh < 16 {
                     continue;
                 }
@@ -339,18 +344,18 @@ impl VaultIndex {
                 let mut found_for_candidate = false;
 
                 for m in report.matches {
-                    let (v_bbox_raw, d_bbox_raw, transform) =
-                        if m.source_panel_id == vault_panel_key
-                            && m.target_panel_id == draft_panel_key
-                        {
-                            (m.source_bbox, m.target_bbox, m.transform)
-                        } else if m.source_panel_id == draft_panel_key
-                            && m.target_panel_id == vault_panel_key
-                        {
-                            (m.target_bbox, m.source_bbox, m.transform.inverse())
-                        } else {
-                            continue;
-                        };
+                    let (v_bbox_raw, d_bbox_raw, transform) = if m.source_panel_id
+                        == vault_panel_key
+                        && m.target_panel_id == draft_panel_key
+                    {
+                        (m.source_bbox, m.target_bbox, m.transform)
+                    } else if m.source_panel_id == draft_panel_key
+                        && m.target_panel_id == vault_panel_key
+                    {
+                        (m.target_bbox, m.source_bbox, m.transform.inverse())
+                    } else {
+                        continue;
+                    };
 
                     let inv_scale = if scale_applied > 1e-6 {
                         1.0 / scale_applied

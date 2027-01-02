@@ -73,7 +73,9 @@ impl VaultBinaryRecord {
     pub fn decompress_preview(&self, expected_len: usize) -> Result<Vec<u8>, VaultError> {
         let limit = (expected_len as u64).saturating_add(1);
         let mut dec = ZlibDecoder::new(self.preview_zlib.as_slice()).take(limit);
-        let mut out = Vec::with_capacity(expected_len.min(self.preview_zlib.len().saturating_mul(16).max(64)));
+        let mut out = Vec::with_capacity(
+            expected_len.min(self.preview_zlib.len().saturating_mul(16).max(64)),
+        );
         dec.read_to_end(&mut out)?;
         if out.len() != expected_len {
             return Err(VaultError::CorruptStore(format!(
@@ -99,9 +101,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     }
     let tmp_name = format!(
         ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("vault"),
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("vault"),
         std::process::id()
     );
     let tmp_path = path.with_file_name(tmp_name);

@@ -30,9 +30,7 @@ pub use kernels::fft3d_rl::{
 pub use kernels::hessian3d_frangi::{
     run_hessian3d_frangi_cpu, Hessian3dFrangiConfig, Hessian3dFrangiOutput,
 };
-pub use kernels::optflow_reg::{
-    run_optflow_reg_cpu, OptFlowConfig, OptFlowMethod, OptFlowOutput,
-};
+pub use kernels::optflow_reg::{run_optflow_reg_cpu, OptFlowConfig, OptFlowMethod, OptFlowOutput};
 pub use shaders::{
     validate_all_compute_shaders, validate_wgsl_shader, ShaderDescriptor, ShaderValidationReport,
     ValidatedEntryPoint, ALL_COMPUTE_SHADERS, BASIC_SHADING_WGSL, FFT3D_RL_WGSL,
@@ -258,7 +256,8 @@ mod tests {
         assert!(!OPTFLOW_REG_WGSL.is_empty());
 
         // Negative test: invalid WGSL must be rejected cleanly by naga.
-        let bad = validate_wgsl_shader("broken", "@compute fn bad() { let x: f32 = 1u; }", &["bad"]);
+        let bad =
+            validate_wgsl_shader("broken", "@compute fn bad() { let x: f32 = 1u; }", &["bad"]);
         assert!(bad.is_err());
     }
 

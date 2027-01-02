@@ -58,8 +58,7 @@ use pixelogy_engine::surfaces3d::{
 };
 use pixelogy_engine::tiled_executor::{HaloTileConfig, TileGridPlan};
 use pixelogy_engine::tma::{
-    dearray_tma_slide, join_tma_clinical_map, TmaClinicalRecord, TmaDearrayParams,
-    TmaDearrayResult,
+    dearray_tma_slide, join_tma_clinical_map, TmaClinicalRecord, TmaDearrayParams, TmaDearrayResult,
 };
 use pixelogy_engine::tracking::{
     apply_lineage_edit, link_lineage_4d, LineageEdit, LineageForest, LineageTrackingParams,
@@ -133,9 +132,8 @@ pub fn fit_and_predict_fewshot_wasm(
         &cfg.feature_config,
     )
     .map_err(to_js_err)?;
-    let adapter =
-        fit_fewshot_adapter(&features, labels, height, width, None, &cfg.fit_config)
-            .map_err(to_js_err)?;
+    let adapter = fit_fewshot_adapter(&features, labels, height, width, None, &cfg.fit_config)
+        .map_err(to_js_err)?;
     let prediction =
         predict_fewshot_adapter(&adapter, &features, &cfg.predict_config).map_err(to_js_err)?;
     serde_json::to_string(&serde_json::json!({
@@ -156,8 +154,8 @@ struct ProposePromptsWasmRequest {
 #[wasm_bindgen]
 pub fn propose_prompts_by_example_wasm(request_json: &str) -> Result<String, JsValue> {
     let req: ProposePromptsWasmRequest = serde_json::from_str(request_json).map_err(to_js_err)?;
-    let res =
-        propose_prompts_by_example(&req.embedding, &req.exemplar, &req.config).map_err(to_js_err)?;
+    let res = propose_prompts_by_example(&req.embedding, &req.exemplar, &req.config)
+        .map_err(to_js_err)?;
     serde_json::to_string(&res).map_err(to_js_err)
 }
 
@@ -593,13 +591,9 @@ fn default_seed_u64() -> u64 {
 pub fn spatial_contact_enrichment_wasm(request_json: &str) -> Result<String, JsValue> {
     let req: ContactEnrichmentWasmRequest =
         serde_json::from_str(request_json).map_err(to_js_err)?;
-    let res = neighborhood_contact_enrichment(
-        &req.cells,
-        req.radius_um,
-        req.n_permutations,
-        req.seed,
-    )
-    .map_err(to_js_err)?;
+    let res =
+        neighborhood_contact_enrichment(&req.cells, req.radius_um, req.n_permutations, req.seed)
+            .map_err(to_js_err)?;
     serde_json::to_string(&res).map_err(to_js_err)
 }
 
@@ -676,7 +670,8 @@ struct ClemFitWarp2dWasmRequest {
 #[wasm_bindgen]
 pub fn fit_and_warp_clem_tps_2d_wasm(request_json: &str) -> Result<String, JsValue> {
     let req: ClemFitWarp2dWasmRequest = serde_json::from_str(request_json).map_err(to_js_err)?;
-    let tps = fit_tps_2d(&req.src_points, &req.dst_points, req.regularization).map_err(to_js_err)?;
+    let tps =
+        fit_tps_2d(&req.src_points, &req.dst_points, req.regularization).map_err(to_js_err)?;
     let warped = if req.query_points.is_empty() {
         Vec::new()
     } else {
@@ -769,8 +764,8 @@ pub fn quantify_qpi_dry_mass_wasm(request_json: &str) -> Result<String, JsValue>
             labels: &f.labels,
         })
         .collect();
-    let report = quantify_qpi_dry_mass(&borrowed, req.width, req.height, &req.config)
-        .map_err(to_js_err)?;
+    let report =
+        quantify_qpi_dry_mass(&borrowed, req.width, req.height, &req.config).map_err(to_js_err)?;
     serde_json::to_string(&serde_json::json!({
         "report": report,
         "ruo_notice": QPI_RUO_NOTICE,
@@ -863,8 +858,7 @@ pub fn estimate_acquisition_profile_wasm(
 #[wasm_bindgen]
 pub fn audit_assay_sensitivity_wasm(spec_json: &str) -> Result<String, JsValue> {
     let spec: AssaySensitivitySpec = serde_json::from_str(spec_json).map_err(to_js_err)?;
-    let report =
-        audit_assay_sensitivity(&spec, baseline_threshold_evaluator).map_err(to_js_err)?;
+    let report = audit_assay_sensitivity(&spec, baseline_threshold_evaluator).map_err(to_js_err)?;
     serde_json::to_string(&report).map_err(to_js_err)
 }
 

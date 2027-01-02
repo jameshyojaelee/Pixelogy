@@ -513,8 +513,7 @@ pub fn compute_boundary_entropy_per_instance(
                 } else if st.core_px + st.depth2_px >= 2 {
                     st.interior_min_depth = 2;
                     st.interior_count = st.core_px + st.depth2_px;
-                    st.interior_mean =
-                        st.depth2plus_prob_sum.total() / (st.interior_count as f64);
+                    st.interior_mean = st.depth2plus_prob_sum.total() / (st.interior_count as f64);
                 } else {
                     st.interior_min_depth = 1;
                     st.interior_count = st.total_px;
@@ -681,7 +680,12 @@ pub fn compute_morphology_anomaly(
     width: usize,
     height: usize,
 ) -> EngineResult<BTreeMap<u32, MorphologyAnomaly>> {
-    compute_morphology_anomaly_with_config(labels, width, height, &MorphologyAnomalyConfig::default())
+    compute_morphology_anomaly_with_config(
+        labels,
+        width,
+        height,
+        &MorphologyAnomalyConfig::default(),
+    )
 }
 
 /// Configurable variant of [`compute_morphology_anomaly`].
@@ -1295,11 +1299,14 @@ impl TriageSessionSummary {
         decision: TriageDecision,
         policy: &FewShotTriggerPolicy,
     ) -> EngineResult<()> {
-        let item = queue.iter().find(|it| it.label_id == label_id).ok_or_else(|| {
-            EngineError::InvalidInput(format!(
-                "label_id {label_id} not found in active triage queue"
-            ))
-        })?;
+        let item = queue
+            .iter()
+            .find(|it| it.label_id == label_id)
+            .ok_or_else(|| {
+                EngineError::InvalidInput(format!(
+                    "label_id {label_id} not found in active triage queue"
+                ))
+            })?;
         self.record_decision(label_id, decision, item.uncertainty_score, policy)
     }
 
@@ -1340,15 +1347,14 @@ impl TriageSessionSummary {
         if total_mass > 1e-12 {
             self.resolved_uncertainty_fraction =
                 (self.resolved_uncertainty_mass / total_mass).clamp(0.0, 1.0);
-            self.estimated_cohort_error_reduction =
-                (corrected_mass / total_mass).clamp(0.0, 1.0);
+            self.estimated_cohort_error_reduction = (corrected_mass / total_mass).clamp(0.0, 1.0);
         } else if self.total_cohort_instances > 0 {
-            self.resolved_uncertainty_fraction =
-                ((self.reviewed_count as f64) / (self.total_cohort_instances as f64))
-                    .clamp(0.0, 1.0);
-            self.estimated_cohort_error_reduction =
-                ((counts.corrections() as f64) / (self.total_cohort_instances as f64))
-                    .clamp(0.0, 1.0);
+            self.resolved_uncertainty_fraction = ((self.reviewed_count as f64)
+                / (self.total_cohort_instances as f64))
+                .clamp(0.0, 1.0);
+            self.estimated_cohort_error_reduction = ((counts.corrections() as f64)
+                / (self.total_cohort_instances as f64))
+                .clamp(0.0, 1.0);
         } else {
             self.resolved_uncertainty_fraction = 0.0;
             self.estimated_cohort_error_reduction = 0.0;
@@ -1402,10 +1408,7 @@ impl TriageSessionSummary {
                 ));
             }
             if !frac_ok {
-                missing.push(format!(
-                    "resolved uncertainty >= {:.0}%",
-                    frac_req * 100.0
-                ));
+                missing.push(format!("resolved uncertainty >= {:.0}%", frac_req * 100.0));
             }
             self.few_shot_readiness_reason = format!(
                 "Need {} before triggering 2-second few-shot adaptation",
@@ -1481,7 +1484,11 @@ pub fn build_triage_queue(
     }
 
     let w_tta = if has_tta { config.weight_tta } else { 0.0 };
-    let w_bnd = if has_prob { config.weight_boundary } else { 0.0 };
+    let w_bnd = if has_prob {
+        config.weight_boundary
+    } else {
+        0.0
+    };
     let w_morph = config.weight_morphology;
     let w_sum = w_tta + w_bnd + w_morph;
     if w_sum <= 0.0 {
@@ -1504,11 +1511,9 @@ pub fn build_triage_queue(
         let boundary_score = bnd_entry.map_or(0.0, |b| b.combined_score);
         let morph_score = morph.normalized_score;
 
-        let uncertainty_score = ((w_tta * tta_disagreement
-            + w_bnd * boundary_score
-            + w_morph * morph_score)
-            / w_sum)
-            .clamp(0.0, 1.0);
+        let uncertainty_score =
+            ((w_tta * tta_disagreement + w_bnd * boundary_score + w_morph * morph_score) / w_sum)
+                .clamp(0.0, 1.0);
 
         let mut reason_tags = morph.reason_tags.clone();
         let mut suggested_action = morph.suggested_action;
@@ -1926,9 +1931,8 @@ mod tests {
         assert!(c1.boundary_entropy < 0.10);
         assert!(c1.interior_variance < 1e-6);
 
-        let queue =
-            build_triage_queue(&labels, &[], Some(&prob), w, h, &TriageConfig::default())
-                .expect("queue");
+        let queue = build_triage_queue(&labels, &[], Some(&prob), w, h, &TriageConfig::default())
+            .expect("queue");
         assert_eq!(queue.items[0].label_id, 4);
         assert!(queue.items[0].boundary_entropy > 0.70);
         assert!(queue.items[0].uncertainty_score > queue.items[1].uncertainty_score + 0.30);
@@ -2024,16 +2028,17 @@ mod tests {
             .record_decision_from_queue(&res.items, 22, TriageDecision::Delete, policy)
             .unwrap();
         let err_after_3 = res.session_summary.estimated_cohort_error_reduction;
-        assert!(err_after_3 > 0.50, "expected >50% error reduction, got {err_after_3}");
+        assert!(
+            err_after_3 > 0.50,
+            "expected >50% error reduction, got {err_after_3}"
+        );
         assert!(!res.session_summary.few_shot_adaptation_ready);
 
         // Accept a clean cell: error reduction should NOT falsely increase, reviewed goes to 4
         res.session_summary
             .record_decision_from_queue(&res.items, 1, TriageDecision::Accept, policy)
             .unwrap();
-        assert!(
-            (res.session_summary.estimated_cohort_error_reduction - err_after_3).abs() < 1e-12
-        );
+        assert!((res.session_summary.estimated_cohort_error_reduction - err_after_3).abs() < 1e-12);
         assert!(!res.session_summary.few_shot_adaptation_ready);
 
         // Delete the 2nd debris fragment -> 5 reviewed, 4 corrections -> few-shot ready!

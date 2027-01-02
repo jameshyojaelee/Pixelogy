@@ -1937,11 +1937,7 @@ fn derive_blinding_salt(
     *h.finalize().as_bytes()
 }
 
-fn derive_blinding_subkeys(
-    passphrase_or_key: &str,
-    salt: &[u8; 32],
-    seed: u64,
-) -> BlindingSubkeys {
+fn derive_blinding_subkeys(passphrase_or_key: &str, salt: &[u8; 32], seed: u64) -> BlindingSubkeys {
     let mut ikm = Vec::with_capacity(passphrase_or_key.len() + 48);
     ikm.extend_from_slice(&(passphrase_or_key.len() as u64).to_le_bytes());
     ikm.extend_from_slice(passphrase_or_key.as_bytes());
@@ -2463,10 +2459,12 @@ pub fn select_objective_representative_fovs(
     let mut condition_summaries = Vec::with_capacity(by_condition.len());
     for (condition, recs) in by_condition {
         let cond_vals: Vec<f64> = recs.iter().map(|r| r.primary_metric_value).collect();
-        let condition_median = median_f64(&cond_vals)
-            .ok_or_else(|| EngineError::NumericalError("failed to compute condition median".into()))?;
+        let condition_median = median_f64(&cond_vals).ok_or_else(|| {
+            EngineError::NumericalError("failed to compute condition median".into())
+        })?;
         let condition_mad_sigma = mad_sigma_f64(&cond_vals).unwrap_or(0.0);
-        let (condition_mean, condition_std) = mean_std_f64(&cond_vals).unwrap_or((condition_median, 0.0));
+        let (condition_mean, condition_std) =
+            mean_std_f64(&cond_vals).unwrap_or((condition_median, 0.0));
         let cond_scale = condition_mad_sigma.max(REPRESENTATIVE_SCALE_EPS);
 
         // Per-biological-replicate summaries
@@ -2506,8 +2504,8 @@ pub fn select_objective_representative_fovs(
                 let abs_dev = det_fabs(r.primary_metric_value - condition_median);
                 let robust_z = abs_dev / cond_scale;
                 let (rep_med, rep_mad) = rep_stats_map[r.biological_replicate_id.as_str()];
-                let rep_z =
-                    det_fabs(r.primary_metric_value - rep_med) / rep_mad.max(REPRESENTATIVE_SCALE_EPS);
+                let rep_z = det_fabs(r.primary_metric_value - rep_med)
+                    / rep_mad.max(REPRESENTATIVE_SCALE_EPS);
                 let pct = empirical_midrank_percentile(&cond_vals, r.primary_metric_value);
                 RankedFovRecord {
                     rank: 0,
@@ -2583,7 +2581,9 @@ pub fn audit_selected_representative(
             .find(|r| r.fov_id == selected_fov_id)
         {
             let classical_z_score = if cond.condition_std > REPRESENTATIVE_SCALE_EPS {
-                Some(det_fabs(found.primary_metric_value - cond.condition_mean) / cond.condition_std)
+                Some(
+                    det_fabs(found.primary_metric_value - cond.condition_mean) / cond.condition_std,
+                )
             } else {
                 None
             };
@@ -4080,11 +4080,7 @@ mod tests {
         // Total ratings = 12: cat 0 has 6 (p0 = 0.5), cat 1 has 6 (p1 = 0.5) -> P_e = 0.5
         // P_bar = (1 + 1 + 1/3 + 1/3) / 4 = 2/3
         // kappa = (2/3 - 1/2) / (1 - 1/2) = (1/6) / (1/2) = 1/3
-        let fleiss_3raters = vec![
-            vec![0, 1, 0, 1],
-            vec![0, 1, 1, 1],
-            vec![0, 1, 0, 0],
-        ];
+        let fleiss_3raters = vec![vec![0, 1, 0, 1], vec![0, 1, 1, 1], vec![0, 1, 0, 0]];
 
         // 3. Pairwise mask Dice & IoU across 3 raters
         //    Mask A: 4 foreground pixels [1, 1, 1, 1, 0, 0]
@@ -4166,12 +4162,8 @@ mod tests {
     #[test]
     fn study_manifest_v1_backwards_compatibility_with_blinding_and_crdt() {
         // Legacy pixelogy-study-v1 JSON without blinding_state or annotation_log deserializes cleanly
-        let mut legacy = StudyManifest::new(
-            "legacy_study_01",
-            "Legacy Study",
-            "2026-01-01T00:00:00Z",
-        )
-        .unwrap();
+        let mut legacy =
+            StudyManifest::new("legacy_study_01", "Legacy Study", "2026-01-01T00:00:00Z").unwrap();
         legacy.provenance_root_sha256 = compute_study_provenance_root(&legacy);
         let json = serde_json::to_string(&legacy).unwrap();
         assert!(!json.contains("blinding_state"));
@@ -4183,9 +4175,8 @@ mod tests {
 
         // Attaching valid blinding_state + annotation_log validates cleanly and seals into root
         let mut upgraded = parsed.clone();
-        upgraded.blinding_state = Some(
-            blind_study(&demo_blinding_samples(), "manifest-key", 99).unwrap(),
-        );
+        upgraded.blinding_state =
+            Some(blind_study(&demo_blinding_samples(), "manifest-key", 99).unwrap());
         let mut log = AnnotationOpLog::new("legacy_study_01").unwrap();
         log.append_op(
             "op_1",

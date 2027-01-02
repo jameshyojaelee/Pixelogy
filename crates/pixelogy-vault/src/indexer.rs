@@ -4,9 +4,7 @@ use crate::embedding::{
 };
 use crate::error::VaultError;
 use crate::phash::{extract_multiscale_tile_fingerprints, DEFAULT_PHASH_SCALES};
-use crate::store::{
-    load_vault_store, save_vault_store, VaultBinaryRecord, VaultEntryMetadata,
-};
+use crate::store::{load_vault_store, save_vault_store, VaultBinaryRecord, VaultEntryMetadata};
 use pixelogy_codecs::types::{DecodedImage, DetectedFormat};
 use pixelogy_codecs::{decode_path, sniff_path};
 use pixelogy_engine::histogram::{detect_saturation, SaturationSeverity};
@@ -152,8 +150,8 @@ impl VaultIndex {
                 }
             };
 
-            let rel_posix = posix_relative(&canonical_root, &canon_path)
-                .unwrap_or_else(|| path_str.clone());
+            let rel_posix =
+                posix_relative(&canonical_root, &canon_path).unwrap_or_else(|| path_str.clone());
             let (file_sha256, file_blake3) = if is_dir_store {
                 // For directory stores (OME-Zarr / MRXS), derive file digest from pixel provenance.
                 let prov = hash_decoded_image(&decoded);
@@ -318,13 +316,8 @@ fn build_entry_and_record(
     let (global_emb, patches) = extract_vault_embeddings_from_plane(&gray, gw, gh);
 
     let (prev_gray, prev_w, prev_h, prev_scale) = build_working_preview(&gray, gw, gh);
-    let tile_fingerprints = extract_multiscale_tile_fingerprints(
-        &prev_gray,
-        prev_w,
-        prev_h,
-        &DEFAULT_PHASH_SCALES,
-        3,
-    );
+    let tile_fingerprints =
+        extract_multiscale_tile_fingerprints(&prev_gray, prev_w, prev_h, &DEFAULT_PHASH_SCALES, 3);
     let preview_u8 = quantize_preview_u8(&prev_gray);
     let preview_zlib = VaultBinaryRecord::compress_preview(&preview_u8)?;
 

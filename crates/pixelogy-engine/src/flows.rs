@@ -862,6 +862,7 @@ pub fn compute_flow_error_2d(
 /// Compute per-instance 3D Cellpose flow MSE
 /// (`mean((pred_z - target_z)^2 + (pred_y - target_y)^2 + (pred_x - target_x)^2)`)
 /// comparing predicted 3D flows against anisotropic heat-diffusion reference flows computed from `labels`.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_flow_error_3d(
     labels: &[u32],
     flow_z: &[f32],
@@ -964,6 +965,7 @@ fn sample_flow_2d(
 
 /// Integrate active 2D foreground pixels along `(flow_y, flow_x)` using RK2 midpoint or Euler.
 /// Returns the converged integer bin indices (`by * width + bx`) for each active pixel.
+#[allow(clippy::too_many_arguments)]
 fn integrate_flows_2d(
     active_indices: &[usize],
     flow_y: &[f32],
@@ -1709,6 +1711,7 @@ fn integrate_flows_3d(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn for_each_neighbor_3d<F: FnMut(usize)>(
     z: usize,
     y: usize,
@@ -2862,7 +2865,7 @@ mod tests {
         assert!(decode_gradient_flows_2d(&zeros[..n - 1], &zeros, &zeros, h, w, &params).is_err());
         assert!(decode_gradient_flows_2d(&[], &[], &[], 0, w, &params).is_err());
         assert!(compute_target_flows_3d(&[], 0, 4, 4, 1.0).is_err());
-        assert!(compute_target_flows_3d(&vec![0u32; 16], 2, 2, 4, 0.0).is_err());
+        assert!(compute_target_flows_3d(&[0u32; 16], 2, 2, 4, 0.0).is_err());
     }
 
     #[test]

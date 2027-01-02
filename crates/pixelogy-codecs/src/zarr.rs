@@ -1079,8 +1079,12 @@ pub trait ZarrByteStore: Send + Sync {
     /// Read the byte range `[start, start + len)` from `key`, or `Ok(None)` if missing.
     ///
     /// Returns `Err(CodecError::OutOfBounds)` if `start + len` exceeds the object length.
-    fn get_byte_range(&self, key: &str, start: u64, len: u64)
-        -> Result<Option<Vec<u8>>, CodecError>;
+    fn get_byte_range(
+        &self,
+        key: &str,
+        start: u64,
+        len: u64,
+    ) -> Result<Option<Vec<u8>>, CodecError>;
 
     /// Return the total byte size of `key`, or `Ok(None)` if missing.
     fn byte_len(&self, key: &str) -> Result<Option<u64>, CodecError> {
@@ -1152,9 +1156,10 @@ fn zarr_byte_store_get_partial_many<'a, S: ZarrByteStore + ?Sized>(
                     return Ok(None);
                 };
                 if offset > total {
-                    return Err(
-                        zarrs_storage::byte_range::InvalidByteRangeError::new(range, total).into(),
-                    );
+                    return Err(zarrs_storage::byte_range::InvalidByteRangeError::new(
+                        range, total,
+                    )
+                    .into());
                 }
                 store
                     .get_byte_range(key_str, offset, total - offset)
@@ -1191,7 +1196,10 @@ impl<S: ZarrByteStore + 'static> ZarrByteStoreAdapter<S> {
 }
 
 impl<S: ZarrByteStore + 'static> ReadableStorageTraits for ZarrByteStoreAdapter<S> {
-    fn get(&self, key: &StoreKey) -> Result<zarrs_storage::MaybeBytes, zarrs_storage::StorageError> {
+    fn get(
+        &self,
+        key: &StoreKey,
+    ) -> Result<zarrs_storage::MaybeBytes, zarrs_storage::StorageError> {
         self.inner
             .get_bytes(key.as_str())
             .map(|opt| opt.map(Into::into))
@@ -1348,7 +1356,10 @@ impl ZarrByteStore for InMemoryZarrStore {
 }
 
 impl ReadableStorageTraits for InMemoryZarrStore {
-    fn get(&self, key: &StoreKey) -> Result<zarrs_storage::MaybeBytes, zarrs_storage::StorageError> {
+    fn get(
+        &self,
+        key: &StoreKey,
+    ) -> Result<zarrs_storage::MaybeBytes, zarrs_storage::StorageError> {
         self.get_bytes(key.as_str())
             .map(|opt| opt.map(Into::into))
             .map_err(codec_err_to_storage_err)
@@ -1363,7 +1374,8 @@ impl ReadableStorageTraits for InMemoryZarrStore {
     }
 
     fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, zarrs_storage::StorageError> {
-        self.byte_len(key.as_str()).map_err(codec_err_to_storage_err)
+        self.byte_len(key.as_str())
+            .map_err(codec_err_to_storage_err)
     }
 
     fn supports_get_partial(&self) -> bool {
@@ -1519,7 +1531,10 @@ impl ZarrByteStore for LocalFsZarrStore {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ReadableStorageTraits for LocalFsZarrStore {
-    fn get(&self, key: &StoreKey) -> Result<zarrs_storage::MaybeBytes, zarrs_storage::StorageError> {
+    fn get(
+        &self,
+        key: &StoreKey,
+    ) -> Result<zarrs_storage::MaybeBytes, zarrs_storage::StorageError> {
         self.get_bytes(key.as_str())
             .map(|opt| opt.map(Into::into))
             .map_err(codec_err_to_storage_err)
@@ -1583,7 +1598,8 @@ impl ReadableStorageTraits for LocalFsZarrStore {
     }
 
     fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, zarrs_storage::StorageError> {
-        self.byte_len(key.as_str()).map_err(codec_err_to_storage_err)
+        self.byte_len(key.as_str())
+            .map_err(codec_err_to_storage_err)
     }
 
     fn supports_get_partial(&self) -> bool {
@@ -1928,7 +1944,10 @@ impl<S: ZarrByteStore> ZarrByteStore for LruCachedZarrStore<S> {
 }
 
 impl<S: ZarrByteStore + 'static> ReadableStorageTraits for LruCachedZarrStore<S> {
-    fn get(&self, key: &StoreKey) -> Result<zarrs_storage::MaybeBytes, zarrs_storage::StorageError> {
+    fn get(
+        &self,
+        key: &StoreKey,
+    ) -> Result<zarrs_storage::MaybeBytes, zarrs_storage::StorageError> {
         self.get_bytes(key.as_str())
             .map(|opt| opt.map(Into::into))
             .map_err(codec_err_to_storage_err)
@@ -1943,7 +1962,8 @@ impl<S: ZarrByteStore + 'static> ReadableStorageTraits for LruCachedZarrStore<S>
     }
 
     fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, zarrs_storage::StorageError> {
-        self.byte_len(key.as_str()).map_err(codec_err_to_storage_err)
+        self.byte_len(key.as_str())
+            .map_err(codec_err_to_storage_err)
     }
 
     fn supports_get_partial(&self) -> bool {
@@ -2122,9 +2142,9 @@ impl ParsedHttpUrl {
         }
 
         let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
-            let (ipv6, tail) = after_bracket.split_once(']').ok_or_else(|| {
-                CodecError::Zarr(format!("Malformed IPv6 host in URL: {raw:?}"))
-            })?;
+            let (ipv6, tail) = after_bracket
+                .split_once(']')
+                .ok_or_else(|| CodecError::Zarr(format!("Malformed IPv6 host in URL: {raw:?}")))?;
             let port = if let Some(p_str) = tail.strip_prefix(':') {
                 p_str
                     .parse::<u16>()
@@ -2763,7 +2783,10 @@ impl ZarrByteStore for HttpRangeZarrStore {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ReadableStorageTraits for HttpRangeZarrStore {
-    fn get(&self, key: &StoreKey) -> Result<zarrs_storage::MaybeBytes, zarrs_storage::StorageError> {
+    fn get(
+        &self,
+        key: &StoreKey,
+    ) -> Result<zarrs_storage::MaybeBytes, zarrs_storage::StorageError> {
         self.get_bytes(key.as_str())
             .map(|opt| opt.map(Into::into))
             .map_err(codec_err_to_storage_err)
@@ -2778,7 +2801,8 @@ impl ReadableStorageTraits for HttpRangeZarrStore {
     }
 
     fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, zarrs_storage::StorageError> {
-        self.byte_len(key.as_str()).map_err(codec_err_to_storage_err)
+        self.byte_len(key.as_str())
+            .map_err(codec_err_to_storage_err)
     }
 
     fn supports_get_partial(&self) -> bool {
@@ -2981,7 +3005,9 @@ impl ShardingIndexedConfig {
     /// Parse `sharding_indexed` configuration from a Zarr v3 array `zarr.json` document.
     ///
     /// Returns `Ok(None)` if the array does not use the `sharding_indexed` codec.
-    pub fn from_zarr_v3_metadata(zarr_json: &serde_json::Value) -> Result<Option<Self>, CodecError> {
+    pub fn from_zarr_v3_metadata(
+        zarr_json: &serde_json::Value,
+    ) -> Result<Option<Self>, CodecError> {
         let Some(codecs) = zarr_json.get("codecs").and_then(|v| v.as_array()) else {
             return Ok(None);
         };
@@ -3010,9 +3036,9 @@ impl ShardingIndexedConfig {
             })
             .collect::<Result<_, _>>()?;
 
-        let cfg = sharding_codec
-            .get("configuration")
-            .ok_or_else(|| CodecError::Zarr("sharding_indexed missing configuration".to_string()))?;
+        let cfg = sharding_codec.get("configuration").ok_or_else(|| {
+            CodecError::Zarr("sharding_indexed missing configuration".to_string())
+        })?;
 
         let inner_chunk_shape: Vec<u64> = cfg
             .get("chunk_shape")
@@ -3707,17 +3733,26 @@ mod tests {
         // Cap at 64 bytes: fits at most two 24-byte chunks (48B), never three (72B).
         let cached = LruCachedZarrStore::new(counting, 64);
 
-        assert_eq!(cached.get_bytes("chunk/0").unwrap().unwrap(), vec![10u8; 24]);
+        assert_eq!(
+            cached.get_bytes("chunk/0").unwrap().unwrap(),
+            vec![10u8; 24]
+        );
         assert_eq!(cached.cached_bytes(), 24);
         assert_eq!(cached.misses(), 1);
         assert_eq!(cached.hits(), 0);
 
-        assert_eq!(cached.get_bytes("chunk/1").unwrap().unwrap(), vec![11u8; 24]);
+        assert_eq!(
+            cached.get_bytes("chunk/1").unwrap().unwrap(),
+            vec![11u8; 24]
+        );
         assert_eq!(cached.cached_bytes(), 48);
         assert_eq!(cached.misses(), 2);
 
         // Touch chunk/0 -> cache hit, makes chunk/0 MRU and chunk/1 LRU.
-        assert_eq!(cached.get_bytes("chunk/0").unwrap().unwrap(), vec![10u8; 24]);
+        assert_eq!(
+            cached.get_bytes("chunk/0").unwrap().unwrap(),
+            vec![10u8; 24]
+        );
         assert_eq!(cached.hits(), 1);
         assert_eq!(cached.cached_bytes(), 48);
 
@@ -3730,18 +3765,27 @@ mod tests {
         assert!(cached.inner().range_gets().is_empty());
 
         // Fetch chunk/2 (24B) -> would be 72B > 64B -> must evict LRU chunk/1.
-        assert_eq!(cached.get_bytes("chunk/2").unwrap().unwrap(), vec![12u8; 24]);
+        assert_eq!(
+            cached.get_bytes("chunk/2").unwrap().unwrap(),
+            vec![12u8; 24]
+        );
         assert!(cached.cached_bytes() <= 64);
         assert_eq!(cached.cached_bytes(), 48);
         assert_eq!(cached.evictions(), 1);
 
         // chunk/0 is still cached (hit), chunk/1 was evicted (miss).
         let hits_before = cached.hits();
-        assert_eq!(cached.get_bytes("chunk/0").unwrap().unwrap(), vec![10u8; 24]);
+        assert_eq!(
+            cached.get_bytes("chunk/0").unwrap().unwrap(),
+            vec![10u8; 24]
+        );
         assert_eq!(cached.hits(), hits_before + 1);
 
         let misses_before = cached.misses();
-        assert_eq!(cached.get_bytes("chunk/1").unwrap().unwrap(), vec![11u8; 24]);
+        assert_eq!(
+            cached.get_bytes("chunk/1").unwrap().unwrap(),
+            vec![11u8; 24]
+        );
         assert_eq!(cached.misses(), misses_before + 1);
         assert!(cached.cached_bytes() <= 64);
         assert!(cached.evictions() >= 2);
@@ -4066,14 +4110,10 @@ mod tests {
         // 1) Direct range-based inner chunk decoding for inner coords (c=1, cy=1, cx=0)
         //    covering c=1, y=2..4, x=0..2 -> indices 16 + [8, 9, 12, 13] = [24, 25, 28, 29]
         let counting = CountingZarrStore::new(mem);
-        let decoded_bytes = decode_sharded_inner_chunk_bytes(
-            &counting,
-            "0/c/0/0/0",
-            &config,
-            &[1, 1, 0],
-        )
-        .unwrap()
-        .expect("inner chunk should be present");
+        let decoded_bytes =
+            decode_sharded_inner_chunk_bytes(&counting, "0/c/0/0/0", &config, &[1, 1, 0])
+                .unwrap()
+                .expect("inner chunk should be present");
         let vals: Vec<u16> = decoded_bytes
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
@@ -4193,9 +4233,11 @@ mod tests {
         }
 
         // S3 URL also hard-refuses under default (airgapped) policy.
-        let s3_store =
-            HttpRangeZarrStore::new("s3://my-bio-bucket/organoid.zarr", NetworkAccessPolicy::default())
-                .unwrap();
+        let s3_store = HttpRangeZarrStore::new(
+            "s3://my-bio-bucket/organoid.zarr",
+            NetworkAccessPolicy::default(),
+        )
+        .unwrap();
         assert_eq!(s3_store.resolved_host(), "my-bio-bucket.s3.amazonaws.com");
         assert!(s3_store
             .get_bytes("zarr.json")
@@ -4280,10 +4322,11 @@ mod tests {
                                 }
                             }
                         }
-                        log_bg
-                            .lock()
-                            .unwrap()
-                            .push((method.clone(), path.clone(), range_hdr.clone()));
+                        log_bg.lock().unwrap().push((
+                            method.clone(),
+                            path.clone(),
+                            range_hdr.clone(),
+                        ));
 
                         if let Some(blob) = backing_bg.get(&path) {
                             if method == "HEAD" {

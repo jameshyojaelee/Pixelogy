@@ -349,8 +349,7 @@ pub fn compute_morphology_embedding_from_plane(
     let mut grad_mags = Vec::with_capacity((W - 2) * (H - 2));
     for y in 1..(H - 1) {
         for x in 1..(W - 1) {
-            let gx = -img[(y - 1) * W + (x - 1)]
-                + img[(y - 1) * W + (x + 1)]
+            let gx = -img[(y - 1) * W + (x - 1)] + img[(y - 1) * W + (x + 1)]
                 - 2.0 * img[y * W + (x - 1)]
                 + 2.0 * img[y * W + (x + 1)]
                 - img[(y + 1) * W + (x - 1)]
@@ -422,7 +421,7 @@ pub fn compute_morphology_embedding_from_plane(
                 - img[(y + 1) * W + x]
                 - img[y * W + (x - 1)]
                 - img[y * W + (x + 1)])
-            .abs();
+                .abs();
             lap.push(l);
         }
     }

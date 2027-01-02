@@ -66,7 +66,10 @@ pub(crate) fn decode_hex_32(hex: &str, field: &'static str) -> VerifyResult<[u8;
     if bytes.len() != 32 {
         return Err(VerifyError::InvalidHex {
             field,
-            detail: format!("expected 32 bytes (64 hex chars), got {} bytes", bytes.len()),
+            detail: format!(
+                "expected 32 bytes (64 hex chars), got {} bytes",
+                bytes.len()
+            ),
         });
     }
     let mut arr = [0u8; 32];
@@ -221,7 +224,10 @@ pub fn canonical_signing_payload(receipt: &VerifiedFigureReceipt) -> VerifyResul
         &mut out,
         receipt.manuscript_scanner_verdict.status.as_canonical_str(),
     );
-    push_str(&mut out, &receipt.manuscript_scanner_verdict.scanner_version);
+    push_str(
+        &mut out,
+        &receipt.manuscript_scanner_verdict.scanner_version,
+    );
     out.extend_from_slice(
         &(receipt.manuscript_scanner_verdict.findings_count as u64).to_le_bytes(),
     );

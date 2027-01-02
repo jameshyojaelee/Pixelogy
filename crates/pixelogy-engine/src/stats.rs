@@ -222,7 +222,7 @@ fn normal_ppf_unchecked(p: f64) -> f64 {
         -3.969_683_028_665_376e1,
         2.209_460_984_245_205e2,
         -2.759_285_104_469_687e2,
-        1.383_577_518_672_690e2,
+        1.383_577_518_672_69e2,
         -3.066_479_806_614_716e1,
         2.506_628_277_459_239e0,
     ];
@@ -771,7 +771,10 @@ pub fn build_superplot_summary(
         });
     }
 
-    let n_shared_bio_ids = bio_id_condition_counts.values().filter(|&&c| c >= 2).count();
+    let n_shared_bio_ids = bio_id_condition_counts
+        .values()
+        .filter(|&&c| c >= 2)
+        .count();
     if grouped.len() >= 2 && n_shared_bio_ids >= 2 {
         flags.push(PseudoreplicationFlag {
             kind: PseudoreplicationFlagKind::PairedReplicatesDetected,
@@ -1522,8 +1525,8 @@ fn compute_satterthwaite_df(
 
     let det = i_uu * i_ee - i_ue * i_ue;
     let df_satt = if det > 1e-300 && sigma_e_sq > 1e-30 {
-        let quad = (i_ee * grad_u * grad_u - 2.0 * i_ue * grad_u * grad_e + i_uu * grad_e * grad_e)
-            / det;
+        let quad =
+            (i_ee * grad_u * grad_u - 2.0 * i_ue * grad_u * grad_e + i_uu * grad_e * grad_e) / det;
         if quad > 1e-300 && quad.is_finite() {
             (2.0 * var_beta * var_beta / quad).clamp(df_min, df_max)
         } else {
@@ -1681,7 +1684,8 @@ pub fn fit_random_intercept_lme(
         grid.sort_by(f64::total_cmp);
         grid.dedup_by(|a, b| det_fabs(*a - *b) < 1e-14);
 
-        let obj_fn = |r: f64| evaluate_lme_profile(&clusters, ssw_total, n_total, r, method).objective;
+        let obj_fn =
+            |r: f64| evaluate_lme_profile(&clusters, ssw_total, n_total, r, method).objective;
 
         let mut best_idx = 0usize;
         let mut best_val = f64::INFINITY;
@@ -1693,7 +1697,11 @@ pub fn fit_random_intercept_lme(
             }
         }
 
-        let lo = if best_idx > 0 { grid[best_idx - 1] } else { 0.0 };
+        let lo = if best_idx > 0 {
+            grid[best_idx - 1]
+        } else {
+            0.0
+        };
         let hi = if best_idx + 1 < grid.len() {
             grid[best_idx + 1]
         } else {
@@ -1764,7 +1772,7 @@ pub fn fit_random_intercept_lme(
         icc,
         log_likelihood: log_lik,
         deviance: eval.objective,
-        boundary_singular: boundary_singular,
+        boundary_singular,
         guard: superplot.guard,
     })
 }
@@ -1806,9 +1814,7 @@ fn hedges_j_factor(df: f64) -> f64 {
     if df > 200.0 {
         return 1.0 - 3.0 / (4.0 * df - 1.0);
     }
-    det_exp(
-        libm::lgamma(0.5 * df) - 0.5 * det_ln(0.5 * df) - libm::lgamma(0.5 * (df - 1.0)),
-    )
+    det_exp(libm::lgamma(0.5 * df) - 0.5 * det_ln(0.5 * df) - libm::lgamma(0.5 * (df - 1.0)))
 }
 
 /// Compute Hedges' g, Cliff's delta, mean difference, fold-change, and 95% CIs
@@ -1919,14 +1925,18 @@ pub fn compute_effect_sizes(control: &[f64], treatment: &[f64]) -> EngineResult<
         let denom = (1.0 - d2) * (1.0 - d2) + z2 * var_delta;
         if denom > 1e-15 {
             let num_center = delta - delta * d2;
-            let rad = z_crit * det_sqrt(var_delta * (1.0 - d2) * (1.0 - d2) + 0.25 * z2 * var_delta * var_delta);
+            let rad = z_crit
+                * det_sqrt(var_delta * (1.0 - d2) * (1.0 - d2) + 0.25 * z2 * var_delta * var_delta);
             // Fall back to symmetric if extreme
             let lo = ((num_center - rad) / denom).clamp(-1.0, 1.0);
             let hi = ((num_center + rad) / denom).clamp(-1.0, 1.0);
             if lo <= delta && delta <= hi {
                 (lo, hi)
             } else {
-                ((delta - z_crit * se_delta).clamp(-1.0, 1.0), (delta + z_crit * se_delta).clamp(-1.0, 1.0))
+                (
+                    (delta - z_crit * se_delta).clamp(-1.0, 1.0),
+                    (delta + z_crit * se_delta).clamp(-1.0, 1.0),
+                )
             }
         } else {
             (
@@ -2093,7 +2103,8 @@ pub fn compare_conditions_hierarchical(
     } else {
         None
     };
-    let paired_on_replicates = paired_t_test_hierarchical(&filtered, control_condition, treatment_condition).ok();
+    let paired_on_replicates =
+        paired_t_test_hierarchical(&filtered, control_condition, treatment_condition).ok();
     let permutation_on_replicates = if !ctrl.is_empty() && !treat.is_empty() {
         Some(permutation_test(&ctrl, &treat, 50_000, 10_000, seed)?)
     } else {
@@ -2147,7 +2158,9 @@ mod tests {
         // Known critical values for two-sided alpha = 0.05
         assert!((student_t_two_sided_p(12.706_204_736_432_095, 1.0).unwrap() - 0.05).abs() < 1e-11);
         assert!((student_t_two_sided_p(4.302_652_729_911_275, 2.0).unwrap() - 0.05).abs() < 1e-11);
-        assert!((student_t_two_sided_p(2.228_138_851_964_938_5, 10.0).unwrap() - 0.05).abs() < 1e-11);
+        assert!(
+            (student_t_two_sided_p(2.228_138_851_964_938_5, 10.0).unwrap() - 0.05).abs() < 1e-11
+        );
         assert!((student_t_two_sided_p(1.959_963_984_540_054, 1e9).unwrap() - 0.05).abs() < 1e-9);
 
         // Quantile roundtrip accuracy across df
@@ -2213,7 +2226,13 @@ mod tests {
         assert!(mc1.p_value < 0.05);
 
         // Paired exact sign-flip test: n = 5 all positive => 2 / 32 = 0.0625
-        let paired_perm = paired_permutation_test(&[1.0, 2.0, 3.0, 4.0, 5.0], &[2.0, 4.0, 6.0, 8.0, 10.0], 1000, 7).unwrap();
+        let paired_perm = paired_permutation_test(
+            &[1.0, 2.0, 3.0, 4.0, 5.0],
+            &[2.0, 4.0, 6.0, 8.0, 10.0],
+            1000,
+            7,
+        )
+        .unwrap();
         assert!(paired_perm.is_exact);
         assert_eq!(paired_perm.n_permutations, 32);
         assert!((paired_perm.p_value - 2.0 / 32.0).abs() < 1e-12);
@@ -2407,18 +2426,29 @@ mod tests {
         let mut obs = Vec::new();
         for (i, &m) in [10.0, 12.0, 14.0].iter().enumerate() {
             for (k, &d) in devs.iter().enumerate() {
-                obs.push(HierarchicalObservation::new("ctrl", format!("c{i}"), m + d).with_object(format!("o{k}")));
+                obs.push(
+                    HierarchicalObservation::new("ctrl", format!("c{i}"), m + d)
+                        .with_object(format!("o{k}")),
+                );
             }
         }
         for (i, &m) in [16.0, 18.0, 20.0].iter().enumerate() {
             for (k, &d) in devs.iter().enumerate() {
-                obs.push(HierarchicalObservation::new("treat", format!("t{i}"), m + d).with_object(format!("o{k}")));
+                obs.push(
+                    HierarchicalObservation::new("treat", format!("t{i}"), m + d)
+                        .with_object(format!("o{k}")),
+                );
             }
         }
-        let fit = fit_random_intercept_lme(&obs, "ctrl", "treat", LmeEstimationMethod::Reml).unwrap();
+        let fit =
+            fit_random_intercept_lme(&obs, "ctrl", "treat", LmeEstimationMethod::Reml).unwrap();
         assert!((fit.intercept - 12.0).abs() < 1e-10);
         assert!((fit.fixed_effect - 6.0).abs() < 1e-10);
-        assert!((fit.var_cell - 2.5).abs() < 1e-8, "var_cell={}", fit.var_cell);
+        assert!(
+            (fit.var_cell - 2.5).abs() < 1e-8,
+            "var_cell={}",
+            fit.var_cell
+        );
         assert!((fit.var_rep - 3.5).abs() < 1e-8, "var_rep={}", fit.var_rep);
         assert!((fit.icc - 7.0 / 12.0).abs() < 1e-8, "icc={}", fit.icc);
         assert!((fit.se_fixed_effect - det_sqrt(8.0 / 3.0)).abs() < 1e-8);
@@ -2434,12 +2464,20 @@ mod tests {
                 let u = 1.5 * next_normal_f64(&mut rng);
                 for c in 0..sz {
                     let y = 10.0 + shift + u + 1.0 * next_normal_f64(&mut rng);
-                    unbal.push(HierarchicalObservation::new(cond, format!("{cond}_{r}"), y).with_object(format!("{c}")));
+                    unbal.push(
+                        HierarchicalObservation::new(cond, format!("{cond}_{r}"), y)
+                            .with_object(format!("{c}")),
+                    );
                 }
             }
         }
-        let ufit = fit_random_intercept_lme(&unbal, "ctrl", "treat", LmeEstimationMethod::Reml).unwrap();
-        assert!(ufit.df_satterthwaite >= 4.0 && ufit.df_satterthwaite <= 8.0, "df={}", ufit.df_satterthwaite);
+        let ufit =
+            fit_random_intercept_lme(&unbal, "ctrl", "treat", LmeEstimationMethod::Reml).unwrap();
+        assert!(
+            ufit.df_satterthwaite >= 4.0 && ufit.df_satterthwaite <= 8.0,
+            "df={}",
+            ufit.df_satterthwaite
+        );
         assert!(ufit.p_value.is_finite() && (0.0..=1.0).contains(&ufit.p_value));
     }
 

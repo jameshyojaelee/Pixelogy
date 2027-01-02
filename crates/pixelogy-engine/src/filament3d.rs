@@ -744,7 +744,8 @@ fn finalize_filament_tree(
     let mut tort_den = NeumaierSum::new();
 
     for start in 0..n {
-        let is_branch_origin = nodes[start].parent_idx.is_none() || nodes[start].children.len() >= 2;
+        let is_branch_origin =
+            nodes[start].parent_idx.is_none() || nodes[start].children.len() >= 2;
         if !is_branch_origin {
             continue;
         }
@@ -898,7 +899,11 @@ pub fn trace_filaments_3d(
                 alive: true,
             })
             .collect();
-        return Ok(finalize_filament_tree(roots, params.min_branch_length_um, 0));
+        return Ok(finalize_filament_tree(
+            roots,
+            params.min_branch_length_um,
+            0,
+        ));
     }
 
     let polarity = if params.bright_tubes {
@@ -1693,11 +1698,14 @@ mod tests {
 
         let margin = radius_um + 2.0 * dx.max(dy).max(dz);
         let min_x = (det_floor((p0[0].min(p1[0]) - margin) / dx) as isize).max(0) as usize;
-        let max_x = (det_ceil((p0[0].max(p1[0]) + margin) / dx) as isize).min((w - 1) as isize) as usize;
+        let max_x =
+            (det_ceil((p0[0].max(p1[0]) + margin) / dx) as isize).min((w - 1) as isize) as usize;
         let min_y = (det_floor((p0[1].min(p1[1]) - margin) / dy) as isize).max(0) as usize;
-        let max_y = (det_ceil((p0[1].max(p1[1]) + margin) / dy) as isize).min((h - 1) as isize) as usize;
+        let max_y =
+            (det_ceil((p0[1].max(p1[1]) + margin) / dy) as isize).min((h - 1) as isize) as usize;
         let min_z = (det_floor((p0[2].min(p1[2]) - margin) / dz) as isize).max(0) as usize;
-        let max_z = (det_ceil((p0[2].max(p1[2]) + margin) / dz) as isize).min((d - 1) as isize) as usize;
+        let max_z =
+            (det_ceil((p0[2].max(p1[2]) + margin) / dz) as isize).min((d - 1) as isize) as usize;
 
         for z in min_z..=max_z {
             let pz = (z as f64) * dz;
@@ -1723,7 +1731,10 @@ mod tests {
                         intensity * (1.0 - 0.35 * (frac * frac) as f32)
                     } else if dist <= radius_um + 1.2 {
                         let tail = (dist - radius_um) / 1.2;
-                        intensity * 0.65 * ((1.0 - tail).max(0.0) as f32) * ((1.0 - tail).max(0.0) as f32)
+                        intensity
+                            * 0.65
+                            * ((1.0 - tail).max(0.0) as f32)
+                            * ((1.0 - tail).max(0.0) as f32)
                     } else {
                         0.0
                     };
@@ -1779,10 +1790,17 @@ mod tests {
             "expected exactly 2 daughter tips, got {}",
             tree.terminal_indices.len()
         );
-        assert_eq!(tree.branches.len(), 3, "Y-tree must decompose into 3 branches");
+        assert_eq!(
+            tree.branches.len(),
+            3,
+            "Y-tree must decompose into 3 branches"
+        );
 
         // Exact Horton–Strahler and centrifugal branch orders!
-        assert_eq!(tree.max_strahler_order, 2, "Y-tree max Strahler order must be 2");
+        assert_eq!(
+            tree.max_strahler_order, 2,
+            "Y-tree max Strahler order must be 2"
+        );
         assert_eq!(
             tree.max_centrifugal_order, 2,
             "Y-tree max centrifugal order must be 2"
@@ -1828,8 +1846,14 @@ mod tests {
         let radii = [6.0, 10.0, 20.0, 26.0, 40.0];
         let sholl = compute_sholl_3d(&tree, &radii).expect("3D Sholl");
         assert_eq!(sholl.bins.len(), radii.len());
-        assert_eq!(sholl.bins[0].intersections, 1, "r=6 um should cross trunk once");
-        assert_eq!(sholl.bins[1].intersections, 1, "r=10 um should cross trunk once");
+        assert_eq!(
+            sholl.bins[0].intersections, 1,
+            "r=6 um should cross trunk once"
+        );
+        assert_eq!(
+            sholl.bins[1].intersections, 1,
+            "r=10 um should cross trunk once"
+        );
         assert_eq!(
             sholl.bins[2].intersections, 2,
             "r=20 um should cross both Y daughters"

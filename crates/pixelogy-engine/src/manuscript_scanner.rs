@@ -2852,7 +2852,8 @@ fn patch_is_periodic_1d_pattern(p: &[f64], w: usize, h: usize) -> bool {
                         let sr = y * bw;
                         let dr = y * hp_w;
                         for x in 1..(bw - 1) {
-                            v[dr + (x - 1)] = buf[sr + x] - 0.5 * (buf[sr + x - 1] + buf[sr + x + 1]);
+                            v[dr + (x - 1)] =
+                                buf[sr + x] - 0.5 * (buf[sr + x - 1] + buf[sr + x + 1]);
                         }
                     }
                     v
@@ -8530,8 +8531,7 @@ fn detect_vertical_seams_1d(
             }
             if mad_noise_triggered {
                 let periodic_mad_scale = mad_grid8_ln_mad.max(0.12);
-                let periodic_mad_z =
-                    (ln_mad_ratio_arr[x] - med_grid8_ln_mad) / periodic_mad_scale;
+                let periodic_mad_z = (ln_mad_ratio_arr[x] - med_grid8_ln_mad) / periodic_mad_scale;
                 if periodic_mad_z < 4.5 {
                     mad_noise_triggered = false;
                 }
@@ -8550,9 +8550,9 @@ fn detect_vertical_seams_1d(
             let mut q_exact_peaks = 0usize;
             for q in 0..4 {
                 let mut q_max = 0.0_f64;
-                for c in win_q_lo..=win_q_hi {
-                    if q_abs_med[c][q] > q_max {
-                        q_max = q_abs_med[c][q];
+                for col in q_abs_med.iter().take(win_q_hi + 1).skip(win_q_lo) {
+                    if col[q] > q_max {
+                        q_max = col[q];
                     }
                 }
                 if q_max > 0.0 && q_abs_med[x][q] >= q_peak_tol * q_max {
@@ -8939,9 +8939,9 @@ mod tests {
             }
         }
         let mut cos_tab = [[0.0_f64; 8]; 8];
-        for k in 0..8 {
-            for n in 0..8 {
-                cos_tab[k][n] = det_cos(((2 * n + 1) * k) as f64 * PI / 16.0);
+        for (k, row) in cos_tab.iter_mut().enumerate() {
+            for (n, slot) in row.iter_mut().enumerate() {
+                *slot = det_cos(((2 * n + 1) * k) as f64 * PI / 16.0);
             }
         }
         let alpha = |k: usize| if k == 0 { 1.0 / SQRT_2 } else { 1.0 };
@@ -8955,11 +8955,11 @@ mod tests {
         while by < h {
             let mut bx = 0usize;
             while bx < w {
-                for dy in 0..8 {
+                for (dy, row) in block.iter_mut().enumerate() {
                     let sy = (by + dy).min(h - 1);
-                    for dx in 0..8 {
+                    for (dx, slot) in row.iter_mut().enumerate() {
                         let sx = (bx + dx).min(w - 1);
-                        block[dy][dx] = img[sy * w + sx] - 128.0;
+                        *slot = img[sy * w + sx] - 128.0;
                     }
                 }
                 // Forward 2D DCT (separable)
@@ -8993,6 +8993,7 @@ mod tests {
                         tmp[v][x] = 0.5 * s;
                     }
                 }
+                #[allow(clippy::needless_range_loop)]
                 for dy in 0..8 {
                     let sy = by + dy;
                     if sy >= h {
@@ -9025,9 +9026,8 @@ mod tests {
         let mut grad = clean.clone();
         for y in 0..h {
             for x in 0..w {
-                grad[y * w + x] =
-                    (grad[y * w + x] + 0.35 * (x as f64) - 0.25 * (y as f64) - 20.0)
-                        .clamp(0.0, 255.0);
+                grad[y * w + x] = (grad[y * w + x] + 0.35 * (x as f64) - 0.25 * (y as f64) - 20.0)
+                    .clamp(0.0, 255.0);
             }
         }
 
@@ -9094,8 +9094,11 @@ mod tests {
                     };
                 }
             }
-            for &(q_opt, q_tag) in &[(None, "lossless"), (Some(70u32), "q70"), (Some(50u32), "q50")]
-            {
+            for &(q_opt, q_tag) in &[
+                (None, "lossless"),
+                (Some(70u32), "q70"),
+                (Some(50u32), "q50"),
+            ] {
                 let img = match q_opt {
                     Some(q) => simulate_jpeg_8x8_quantize(&v_spliced, w, h, q),
                     None => v_spliced.clone(),
@@ -9130,9 +9133,14 @@ mod tests {
             }
         }
         let h_q70 = simulate_jpeg_8x8_quantize(&h_spliced, w, h, 70);
-        let h_seams =
-            detect_blot_splice_seams(&h_q70, w, h, "h_ongrid_64_q70", &SpliceSeamParams::default())
-                .unwrap();
+        let h_seams = detect_blot_splice_seams(
+            &h_q70,
+            w,
+            h,
+            "h_ongrid_64_q70",
+            &SpliceSeamParams::default(),
+        )
+        .unwrap();
         assert!(
             h_seams
                 .iter()

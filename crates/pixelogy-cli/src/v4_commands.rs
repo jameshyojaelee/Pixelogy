@@ -12,8 +12,8 @@ use pixelogy_codecs::zarr::{
 };
 use pixelogy_engine::calibration::{
     audit_acquisition_qc, build_microscope_health_passport, calibrate_from_beads_3d,
-    estimate_single_image_gain, AcquisitionChannelInput, AcquisitionQcConfig, BeadCalibrationConfig,
-    BeadChannelInput, PassportMetadata, SingleImageGainConfig,
+    estimate_single_image_gain, AcquisitionChannelInput, AcquisitionQcConfig,
+    BeadCalibrationConfig, BeadChannelInput, PassportMetadata, SingleImageGainConfig,
 };
 use pixelogy_engine::clem::{
     compute_clem_loocv_uncertainty, compute_clem_loocv_uncertainty_3d, fit_tps_2d, fit_tps_3d,
@@ -41,6 +41,7 @@ use pixelogy_engine::lightsheet::{
     register_multiview_beads_3d, BeadPoint3d, BeadRegistrationParams, FusionParams,
     FusionWeightMode, Transform3d, Volume3d,
 };
+use pixelogy_engine::provenance::{hash_bytes_blake3, hash_bytes_sha256};
 use pixelogy_engine::qpi::{
     aggregate_virtual_stain_uncertainty, quantify_qpi_dry_mass, QpiDryMassConfig, QpiFrameInput,
     VirtualStainUncertaintyConfig, QPI_RUO_NOTICE, VIRTUAL_STAIN_RUO_NOTICE,
@@ -69,13 +70,14 @@ use pixelogy_engine::study::{
     StudyBlindingState,
 };
 use pixelogy_engine::surfaces3d::{
-    classify_spots_relative_to_surfaces, compute_surface_to_surface_distances, export_mesh_gltf_json,
-    export_mesh_obj, extract_label_surface_mesh_3d, extract_surface_mesh_3d,
+    classify_spots_relative_to_surfaces, compute_surface_to_surface_distances,
+    export_mesh_gltf_json, export_mesh_obj, extract_label_surface_mesh_3d, extract_surface_mesh_3d,
 };
-use pixelogy_engine::tiled_executor::{HaloTileConfig, HaloTiledExecutor, SliceTileSource, TileGridPlan, VecTileSink};
+use pixelogy_engine::tiled_executor::{
+    HaloTileConfig, HaloTiledExecutor, SliceTileSource, TileGridPlan, VecTileSink,
+};
 use pixelogy_engine::tma::{
-    dearray_tma_slide, join_tma_clinical_map, TmaClinicalRecord, TmaDearrayParams,
-    TmaDearrayResult,
+    dearray_tma_slide, join_tma_clinical_map, TmaClinicalRecord, TmaDearrayParams, TmaDearrayResult,
 };
 use pixelogy_engine::tracking::{
     apply_lineage_edit, detect_calcium_peaks, estimate_and_correct_drift_3d_with_params,
@@ -88,7 +90,6 @@ use pixelogy_export::reviewer_sandbox::{
     CellMeasurementRow, LabelMaskInput, ProvenanceLedgerMetadata, RawChannelPixels,
     RawChannelPlane, ReviewerLutId, ReviewerSandboxInput,
 };
-use pixelogy_engine::provenance::{hash_bytes_blake3, hash_bytes_sha256};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -1267,7 +1268,10 @@ fn load_json_arg<T: DeserializeOwned>(raw_or_path: &str) -> Result<T, CliError> 
     }
     let path = Path::new(trimmed);
     let text = fs::read_to_string(path).map_err(|e| {
-        CliError::FormatOrIo(format!("failed to read JSON input '{}': {e}", path.display()))
+        CliError::FormatOrIo(format!(
+            "failed to read JSON input '{}': {e}",
+            path.display()
+        ))
     })?;
     serde_json::from_str(&text).map_err(CliError::from)
 }
@@ -1329,7 +1333,9 @@ fn format_v4_human(out: &V4CommandOutput) -> String {
             "total_instances={} selected={} mean_uncertainty={:.4}",
             out.result["total_instances"].as_u64().unwrap_or(0),
             out.result["items"].as_array().map(Vec::len).unwrap_or(0),
-            out.result["mean_cohort_uncertainty"].as_f64().unwrap_or(0.0)
+            out.result["mean_cohort_uncertainty"]
+                .as_f64()
+                .unwrap_or(0.0)
         ),
         "dag" => format!(
             "valid={} recipe_sha256={}",
@@ -1351,8 +1357,9 @@ fn format_v4_human(out: &V4CommandOutput) -> String {
             "pseudoreplication_safe={}",
             out.result["pseudoreplication_guard"]["is_valid"]
                 .as_bool()
-                .or_else(|| out.result["superplot"]["pseudoreplication_guard"]["is_valid"]
-                    .as_bool())
+                .or_else(
+                    || out.result["superplot"]["pseudoreplication_guard"]["is_valid"].as_bool()
+                )
                 .unwrap_or(true)
         ),
         "verify-figure" => format!(
@@ -1461,10 +1468,14 @@ fn inspect_verified_figure_bytes(bytes: &[u8], hint: Option<&str>) -> serde_json
             Some(s[start..end].trim().to_string())
         }),
         "pdf" => std::str::from_utf8(bytes).ok().and_then(|s| {
-            s.lines()
-                .find_map(|line| line.strip_prefix(PDF_RECEIPT_MARKER).map(|r| r.trim().to_string()))
+            s.lines().find_map(|line| {
+                line.strip_prefix(PDF_RECEIPT_MARKER)
+                    .map(|r| r.trim().to_string())
+            })
         }),
-        "json_receipt" => std::str::from_utf8(bytes).ok().map(|s| s.trim().to_string()),
+        "json_receipt" => std::str::from_utf8(bytes)
+            .ok()
+            .map(|s| s.trim().to_string()),
         _ => None,
     };
 
@@ -1563,7 +1574,7 @@ pub fn execute_v4_command(cmd: V4Command) -> Result<V4CommandOutput, CliError> {
                 Ok(V4CommandOutput {
                     engine: "fewshot".to_string(),
                     action: Some("evaluate".to_string()),
-                    result: serde_json::to_value(&res)?,
+                    result: serde_json::to_value(res)?,
                     ruo_notice: None,
                 })
             }
@@ -1725,16 +1736,13 @@ pub fn execute_v4_command(cmd: V4Command) -> Result<V4CommandOutput, CliError> {
                 let source = SliceTileSource::new(&req.volume, req.volume_shape_zyx)?;
                 let mut sink = VecTileSink::<u32>::new(req.volume_shape_zyx)?;
                 let thr = req.threshold;
-                let report = exec.execute_instance_segmentation(
-                    &source,
-                    &mut sink,
-                    |_spec, tile_vals| {
+                let report =
+                    exec.execute_instance_segmentation(&source, &mut sink, |_spec, tile_vals| {
                         Ok(tile_vals
                             .iter()
                             .map(|&v| if v > thr { 1u32 } else { 0u32 })
                             .collect())
-                    },
-                )?;
+                    })?;
                 Ok(V4CommandOutput {
                     engine: "tiled".to_string(),
                     action: Some("stitch-labels".to_string()),
@@ -1790,8 +1798,7 @@ pub fn execute_v4_command(cmd: V4Command) -> Result<V4CommandOutput, CliError> {
         V4Command::Lightsheet { action } => match action {
             LightsheetAction::RegisterBeads { input } => {
                 let req: LightsheetRegisterInput = load_json_arg(&input)?;
-                let res =
-                    register_multiview_beads_3d(&req.ref_beads, &req.mov_beads, &req.params)?;
+                let res = register_multiview_beads_3d(&req.ref_beads, &req.mov_beads, &req.params)?;
                 Ok(V4CommandOutput {
                     engine: "lightsheet".to_string(),
                     action: Some("register-beads".to_string()),
@@ -1937,8 +1944,7 @@ pub fn execute_v4_command(cmd: V4Command) -> Result<V4CommandOutput, CliError> {
         V4Command::Track4d { action } => match action {
             Track4dAction::Lineage { input } => {
                 let req: LineageTrackInput = load_json_arg(&input)?;
-                let forest =
-                    link_lineage_4d(&req.frames, &req.params, req.edge_scores.as_ref())?;
+                let forest = link_lineage_4d(&req.frames, &req.params, req.edge_scores.as_ref())?;
                 Ok(V4CommandOutput {
                     engine: "track4d".to_string(),
                     action: Some("lineage".to_string()),
@@ -2091,9 +2097,7 @@ pub fn execute_v4_command(cmd: V4Command) -> Result<V4CommandOutput, CliError> {
                         plane.height as usize,
                         plane.samples_per_pixel,
                     );
-                    let pitch = um_per_px
-                        .or(img.calibration.size_x)
-                        .unwrap_or(10.0);
+                    let pitch = um_per_px.or(img.calibration.size_x).unwrap_or(10.0);
                     let cfg: TmaDearrayParams = load_optional_json_default(params.as_deref())?;
                     dearray_tma_slide(
                         &gray,
@@ -2215,8 +2219,7 @@ pub fn execute_v4_command(cmd: V4Command) -> Result<V4CommandOutput, CliError> {
                         labels: &f.labels,
                     })
                     .collect();
-                let report =
-                    quantify_qpi_dry_mass(&borrowed, req.width, req.height, &req.config)?;
+                let report = quantify_qpi_dry_mass(&borrowed, req.width, req.height, &req.config)?;
                 Ok(V4CommandOutput {
                     engine: "qpi".to_string(),
                     action: Some("dry-mass".to_string()),
@@ -2227,12 +2230,8 @@ pub fn execute_v4_command(cmd: V4Command) -> Result<V4CommandOutput, CliError> {
             QpiAction::VirtualStainUncertainty { input } => {
                 let req: VirtualStainInput = load_json_arg(&input)?;
                 let refs: Vec<&[f64]> = req.passes.iter().map(Vec::as_slice).collect();
-                let report = aggregate_virtual_stain_uncertainty(
-                    &refs,
-                    req.width,
-                    req.height,
-                    &req.config,
-                )?;
+                let report =
+                    aggregate_virtual_stain_uncertainty(&refs, req.width, req.height, &req.config)?;
                 Ok(V4CommandOutput {
                     engine: "qpi".to_string(),
                     action: Some("virtual-stain-uncertainty".to_string()),
@@ -2571,11 +2570,8 @@ pub fn execute_v4_command(cmd: V4Command) -> Result<V4CommandOutput, CliError> {
                                 let bytes = fs::read(idx_path)?;
                                 let idx =
                                     ShardIndex::parse(&bytes, &chunks_per_shard, cfg.index_crc32c)?;
-                                let present_count = idx
-                                    .entries
-                                    .iter()
-                                    .filter(|e| !e.is_empty())
-                                    .count();
+                                let present_count =
+                                    idx.entries.iter().filter(|e| !e.is_empty()).count();
                                 Some(serde_json::json!({
                                     "total_entries": idx.entries.len(),
                                     "present_chunks": present_count,
@@ -2754,7 +2750,13 @@ mod tests {
         .to_string();
         let blinded = run_json(&["v4", "blinding", "blind", &blind_in]);
         assert_eq!(blinded["engine"], "blinding");
-        assert_eq!(blinded["result"]["blinded_samples"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            blinded["result"]["blinded_samples"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
 
         let state_str = serde_json::to_string(&blinded["result"]).unwrap();
         let validated = run_json(&["v4", "blinding", "validate", &state_str]);
@@ -2873,7 +2875,10 @@ mod tests {
         assert_eq!(dag_val["result"]["validation"]["valid"], true);
 
         let slurm = run_json(&["v4", "dag", "export-slurm", &recipe_str]);
-        assert!(slurm["result"]["script"].as_str().unwrap().contains("#!/usr/bin/env bash"));
+        assert!(slurm["result"]["script"]
+            .as_str()
+            .unwrap()
+            .contains("#!/usr/bin/env bash"));
 
         let zarr_meta = serde_json::json!({
             "zarr_format": 3,
@@ -2897,10 +2902,14 @@ mod tests {
         .to_string();
         let shard = run_json(&["v4", "zarr-shard", "inspect", &zarr_meta]);
         assert_eq!(shard["result"]["sharded"], true);
-        assert_eq!(shard["result"]["chunks_per_shard"], serde_json::json!([4, 4]));
+        assert_eq!(
+            shard["result"]["chunks_per_shard"],
+            serde_json::json!([4, 4])
+        );
 
         // Reviewer sandbox export + verify
-        let tmp = std::env::temp_dir().join(format!("pixelogy_cli_v4_sandbox_{}", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("pixelogy_cli_v4_sandbox_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let sandbox_in = serde_json::json!({
             "figure_title": "CLI Sandbox Test",
@@ -2973,7 +2982,10 @@ mod tests {
         .to_string();
         let qpi = run_json(&["v4", "qpi", "dry-mass", &qpi_in]);
         assert_eq!(qpi["engine"], "qpi");
-        assert!(qpi["ruo_notice"].as_str().unwrap().contains("Research Use Only"));
+        assert!(qpi["ruo_notice"]
+            .as_str()
+            .unwrap()
+            .contains("Research Use Only"));
 
         // Baysor reassign
         let baysor_in = serde_json::json!({

@@ -571,21 +571,16 @@ impl CellCompartment {
 }
 
 /// Consensus aggregation strategy for collapsing single-cell features into per-well profiles.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileAggregationMethod {
     /// Per-feature median across cells in a well (Cell Painting / pycytominer standard).
+    #[default]
     Median,
     /// Per-feature arithmetic mean across cells in a well.
     Mean,
     /// Symmetric trimmed mean dropping `trim_fraction` in `[0.0, 0.49]` from each tail.
     TrimmedMean { trim_fraction: f64 },
-}
-
-impl Default for ProfileAggregationMethod {
-    fn default() -> Self {
-        Self::Median
-    }
 }
 
 /// Single-cell multi-compartment feature observation (morphology, intensity, texture,
@@ -1764,21 +1759,16 @@ pub fn compute_perturbation_map(
 // ---------------------------------------------------------------------------
 
 /// Distance metric measuring phenotypic deviation from DMSO controls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MorphologicalDistanceMetric {
     /// Regularized Mahalanobis distance `sqrt((x - mu)^T (Sigma_dmso + reg*I)^(-1) (x - mu))`.
+    #[default]
     Mahalanobis,
     /// Cosine phenotypic distance relative to DMSO controls (`[0, 2]`).
     Cosine,
     /// Euclidean distance `||x - mu_dmso||_2`.
     Euclidean,
-}
-
-impl Default for MorphologicalDistanceMetric {
-    fn default() -> Self {
-        Self::Mahalanobis
-    }
 }
 
 /// Separation of on-target viable bioactivity from cytotoxicity.
@@ -1942,8 +1932,14 @@ pub fn eval_hill_4pl(
     if ec50 <= 0.0 || !ec50.is_finite() || hill_slope <= 0.0 || !hill_slope.is_finite() {
         return if increasing { bottom } else { top };
     }
-    let (y, _, _) =
-        eval_hill_4pl_internal(dose, det_ln(ec50), det_ln(hill_slope), bottom, top, increasing);
+    let (y, _, _) = eval_hill_4pl_internal(
+        dose,
+        det_ln(ec50),
+        det_ln(hill_slope),
+        bottom,
+        top,
+        increasing,
+    );
     y
 }
 
@@ -2009,7 +2005,7 @@ fn fit_hill_4pl_with_grid(
     let mean_y = mean_y_acc.total() / (n_pts as f64);
 
     // Unidentifiable flat or under-determined curve
-    let has_zero = doses.iter().any(|&d| d == 0.0);
+    let has_zero = doses.contains(&0.0);
     let distinct_total = distinct_pos.len() + usize::from(has_zero);
     if distinct_pos.len() < 2 || distinct_total < 3 || y_span <= 1e-6 {
         let mut rss = NeumaierSum::new();
@@ -2185,8 +2181,8 @@ fn fit_hill_4pl_with_grid(
                 let mut cand = par;
                 cand[0] = (par[0] + delta[0].clamp(-2.0, 2.0)).clamp(ln_ec50_lo, ln_ec50_hi);
                 cand[1] = (par[1] + delta[1].clamp(-1.0, 1.0)).clamp(ln_hill_lo, ln_hill_hi);
-                cand[2] = (par[2] + delta[2].clamp(-step_y_cap, step_y_cap))
-                    .clamp(bottom_lo, bottom_hi);
+                cand[2] =
+                    (par[2] + delta[2].clamp(-step_y_cap, step_y_cap)).clamp(bottom_lo, bottom_hi);
                 cand[3] = (par[3] + delta[3].clamp(-step_y_cap, step_y_cap))
                     .clamp(cand[2] + 1e-6 * y_span.max(1.0), top_hi);
 
@@ -2377,7 +2373,10 @@ pub fn compute_morphological_dose_response(
     let (mu_dmso, cov_dmso) = compute_mean_and_covariance(&ctrl_rows, dim);
     let (raw_ev, u, _, _) = jacobi_symmetric_eigen(&cov_dmso, dim, 100)?;
     let reg = config.covariance_regularization;
-    let inv_ev: Vec<f64> = raw_ev.into_iter().map(|ev| 1.0 / (ev.max(0.0) + reg)).collect();
+    let inv_ev: Vec<f64> = raw_ev
+        .into_iter()
+        .map(|ev| 1.0 / (ev.max(0.0) + reg))
+        .collect();
 
     let mut precision = vec![0.0_f64; dim * dim];
     for i in 0..dim {
@@ -2463,7 +2462,8 @@ pub fn compute_morphological_dose_response(
     let dmso_distance_mad_sigma = mad_sigma_f64(&ctrl_dists).unwrap_or(0.0);
     let active_distance_threshold = config.phenotypic_activity_threshold.unwrap_or_else(|| {
         let p95 = percentile_f64(&ctrl_dists, 95.0).unwrap_or(dmso_distance_median);
-        let mad_cut = dmso_distance_median + config.activity_mad_multiplier * dmso_distance_mad_sigma;
+        let mad_cut =
+            dmso_distance_median + config.activity_mad_multiplier * dmso_distance_mad_sigma;
         mad_cut.max(p95 + 1e-6)
     });
 
@@ -2582,12 +2582,12 @@ pub fn compute_morphological_dose_response(
         }
 
         // Optional vehicle anchor at dose = 0.0 when perturbation has positive doses but no 0-dose well
-        let has_zero_phen = phen_doses.iter().any(|&d| d == 0.0);
+        let has_zero_phen = phen_doses.contains(&0.0);
         if config.include_dmso_zero_dose && !phen_doses.is_empty() && !has_zero_phen {
             phen_doses.push(0.0);
             phen_resps.push(dmso_distance_median);
         }
-        let has_zero_viab = viab_doses.iter().any(|&d| d == 0.0);
+        let has_zero_viab = viab_doses.contains(&0.0);
         if config.include_dmso_zero_dose && !viab_doses.is_empty() && !has_zero_viab {
             viab_doses.push(0.0);
             viab_resps.push(1.0);
@@ -2667,13 +2667,17 @@ pub fn compute_morphological_dose_response(
             row_titles.push(format!("{d}"));
             col_dose.push(Some(*d));
             col_obs_dist.push(mean_std_f64(dists).map(|(m, _)| m));
-            col_fit_dist.push(phenotypic_fit.as_ref().map(|f| {
-                eval_hill_4pl(*d, f.bottom, f.top, f.ec50, f.hill_slope, f.increasing)
-            }));
+            col_fit_dist.push(
+                phenotypic_fit.as_ref().map(|f| {
+                    eval_hill_4pl(*d, f.bottom, f.top, f.ec50, f.hill_slope, f.increasing)
+                }),
+            );
             col_obs_viab.push(mean_std_f64(viabs).map(|(m, _)| m));
-            col_fit_viab.push(viability_fit.as_ref().map(|f| {
-                eval_hill_4pl(*d, f.bottom, f.top, f.ec50, f.hill_slope, f.increasing)
-            }));
+            col_fit_viab.push(
+                viability_fit.as_ref().map(|f| {
+                    eval_hill_4pl(*d, f.bottom, f.top, f.ec50, f.hill_slope, f.increasing)
+                }),
+            );
         }
 
         let sigcurve_table = SigCurveTable {
@@ -2747,19 +2751,14 @@ pub fn compute_morphological_dose_response(
 // ---------------------------------------------------------------------------
 
 /// Ranking metric for local morphological atlas lookup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AtlasSimilarityMetric {
+    #[default]
     Cosine,
     Pearson,
     /// Arithmetic mean of cosine similarity and Pearson correlation.
     CombinedMean,
-}
-
-impl Default for AtlasSimilarityMetric {
-    fn default() -> Self {
-        Self::Cosine
-    }
 }
 
 /// Reference perturbation entry in a local morphological atlas (e.g. JUMP-CP compact index).
@@ -3085,11 +3084,8 @@ mod tests {
         let d = 5usize;
         // Symmetric positive-definite test matrix with strong off-diagonal correlation
         let sym = vec![
-            4.2, 1.8, -0.7, 0.9, 0.4,
-            1.8, 3.5, 1.1, -0.3, 0.6,
-            -0.7, 1.1, 2.8, 0.8, -0.5,
-            0.9, -0.3, 0.8, 2.1, 0.7,
-            0.4, 0.6, -0.5, 0.7, 1.9,
+            4.2, 1.8, -0.7, 0.9, 0.4, 1.8, 3.5, 1.1, -0.3, 0.6, -0.7, 1.1, 2.8, 0.8, -0.5, 0.9,
+            -0.3, 0.8, 2.1, 0.7, 0.4, 0.6, -0.5, 0.7, 1.9,
         ];
         let (evals, u, sweeps, max_off) = jacobi_symmetric_eigen(&sym, d, 100).unwrap();
         assert!(sweeps > 0 && sweeps <= 100);
@@ -3135,8 +3131,14 @@ mod tests {
         // Plate 1 DMSO well A1: 40 cells
         for i in 0..40 {
             let mut comps = BTreeMap::new();
-            comps.insert(CellCompartment::Nucleus, vec![10.0 + (i as f64) * 0.1, 20.0]);
-            comps.insert(CellCompartment::Cytoplasm, vec![50.0, 60.0 + (i as f64) * 0.2]);
+            comps.insert(
+                CellCompartment::Nucleus,
+                vec![10.0 + (i as f64) * 0.1, 20.0],
+            );
+            comps.insert(
+                CellCompartment::Cytoplasm,
+                vec![50.0, 60.0 + (i as f64) * 0.2],
+            );
             comps.insert(CellCompartment::Ring, vec![5.0]);
             comps.insert(CellCompartment::DeepEmbedding, vec![0.1, -0.2, 0.3]);
             cells.push(SingleCellFeatures {
@@ -3151,8 +3153,14 @@ mod tests {
         // Plate 1 DMSO well A2: 40 cells
         for i in 0..40 {
             let mut comps = BTreeMap::new();
-            comps.insert(CellCompartment::Nucleus, vec![10.5 + (i as f64) * 0.1, 20.5]);
-            comps.insert(CellCompartment::Cytoplasm, vec![51.0, 60.5 + (i as f64) * 0.2]);
+            comps.insert(
+                CellCompartment::Nucleus,
+                vec![10.5 + (i as f64) * 0.1, 20.5],
+            );
+            comps.insert(
+                CellCompartment::Cytoplasm,
+                vec![51.0, 60.5 + (i as f64) * 0.2],
+            );
             comps.insert(CellCompartment::Ring, vec![5.2]);
             comps.insert(CellCompartment::DeepEmbedding, vec![0.12, -0.18, 0.31]);
             cells.push(SingleCellFeatures {
@@ -3241,8 +3249,9 @@ mod tests {
             let tech_factor = 4.5 * crate::math::next_normal_f64(&mut rng);
             let mut feats = vec![0.0_f64; dim];
             for j in 0..9 {
-                let base =
-                    signal[j] + tech_factor * nuisance_dir[j] + 0.35 * crate::math::next_normal_f64(&mut rng);
+                let base = signal[j]
+                    + tech_factor * nuisance_dir[j]
+                    + 0.35 * crate::math::next_normal_f64(&mut rng);
                 feats[j] = plate_offsets[plate_idx][j] + plate_scales[plate_idx][j] * base;
             }
             // Feature 9 is constant zero-variance (must be pruned!)
@@ -3536,7 +3545,7 @@ mod tests {
 
         // Pure cytotoxic compound: kills cells (cell_count = 16 -> viability 0.08)
         let mut tox_feats = mu.clone();
-        tox_feats[1] += 20.0 * det_sqrt(cov[1 * dim + 1] + reg);
+        tox_feats[1] += 20.0 * det_sqrt(cov[dim + 1] + reg);
         wells.push(WellProfile {
             plate_id: "P1".into(),
             well_id: "C1".into(),
@@ -3621,7 +3630,11 @@ mod tests {
             pfit.ec50,
             true_ec50
         );
-        assert!(pfit.r_squared > 0.99, "R^2 should be > 0.99, got {}", pfit.r_squared);
+        assert!(
+            pfit.r_squared > 0.99,
+            "R^2 should be > 0.99, got {}",
+            pfit.r_squared
+        );
 
         let si = drug_pert
             .selectivity_index

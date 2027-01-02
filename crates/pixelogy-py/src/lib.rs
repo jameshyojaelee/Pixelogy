@@ -27,9 +27,7 @@ use pixelogy_engine::microscopy::{
     auto_threshold, connected_components_2d, segment_nuclei_watershed, voronoi_cytoplasmic_rings,
     NucleiWatershedParams, ThresholdMethod,
 };
-use pixelogy_engine::objects3d::{
-    hash_u32_labels_sha256, segment_and_measure_3d, Objects3dParams,
-};
+use pixelogy_engine::objects3d::{hash_u32_labels_sha256, segment_and_measure_3d, Objects3dParams};
 use pixelogy_engine::provenance::{hash_bytes_blake3, hash_bytes_sha256, hash_decoded_image};
 use pixelogy_engine::study::{
     save_study_atomic, verify_study_integrity, StudyBundle, StudyCalibration, StudyManifest,
@@ -377,7 +375,11 @@ fn decoded_image_to_numpy(
                 if let $variant(src) = &plane.pixels {
                     if spp == 1 {
                         let base = ((plane.t * size_c + plane.c) * size_z + plane.z) * plane_stride;
-                        if copy_w == width && copy_w == pw && copy_h == height && src.len() >= plane_stride {
+                        if copy_w == width
+                            && copy_w == pw
+                            && copy_h == height
+                            && src.len() >= plane_stride
+                        {
                             out[base..base + plane_stride].copy_from_slice(&src[..plane_stride]);
                         } else {
                             for y in 0..copy_h {
@@ -394,7 +396,8 @@ fn decoded_image_to_numpy(
                             if c_idx >= size_c {
                                 continue;
                             }
-                            let base = ((plane.t * size_c + c_idx) * size_z + plane.z) * plane_stride;
+                            let base =
+                                ((plane.t * size_c + c_idx) * size_z + plane.z) * plane_stride;
                             for y in 0..copy_h {
                                 let d_row = base + y * width;
                                 let s_row = y * pw * spp;
@@ -490,11 +493,15 @@ fn decoded_image_to_gray_f64(img: &DecodedImage) -> Result<(usize, usize, Vec<f6
         // Rec. 709 luminance from interleaved RGB(A)
         for i in 0..n {
             let base = i * spp;
-            gray[i] = 0.2126 * read_val(base)
-                + 0.7152 * read_val(base + 1)
-                + 0.0722 * read_val(base + 2);
+            gray[i] =
+                0.2126 * read_val(base) + 0.7152 * read_val(base + 1) + 0.0722 * read_val(base + 2);
         }
-    } else if spp == 1 && img.planes.len() >= 3 && img.size_c >= 3 && img.size_z == 1 && img.size_t == 1 {
+    } else if spp == 1
+        && img.planes.len() >= 3
+        && img.size_c >= 3
+        && img.size_z == 1
+        && img.size_t == 1
+    {
         // Multi-plane RGB fallback if planes 0,1,2 correspond to channels 0,1,2
         let p0 = &img.planes[0].pixels;
         let p1 = &img.planes[1].pixels;
@@ -1295,8 +1302,8 @@ fn scan_manuscript_arrays(
             Ok(s) => s.to_vec(),
             Err(_) => arr.as_array().iter().copied().collect(),
         };
-        let mut p = ManuscriptPanelInput::new(panel_id, w, h, pixels)
-            .with_splice_check(check_splice_seams);
+        let mut p =
+            ManuscriptPanelInput::new(panel_id, w, h, pixels).with_splice_check(check_splice_seams);
         if let Some(f) = folder {
             p = p.with_folder(f);
         }
@@ -1343,8 +1350,8 @@ fn write_tiff_u8(
         Ok(s) => s.to_vec(),
         Err(_) => data.as_array().iter().copied().collect(),
     };
-    let bytes = encode_tiff_u8(w as u32, h as u32, spp as u16, &buf, description)
-        .map_err(map_codec_err)?;
+    let bytes =
+        encode_tiff_u8(w as u32, h as u32, spp as u16, &buf, description).map_err(map_codec_err)?;
     std::fs::write(path, bytes).map_err(|e| PyIOError::new_err(e.to_string()))?;
     Ok(())
 }
@@ -1428,8 +1435,7 @@ fn create_study_bundle(
     mask_id: Option<&str>,
     description: Option<&str>,
 ) -> PyResult<String> {
-    let mut manifest =
-        StudyManifest::new(study_id, title, created_utc).map_err(map_engine_err)?;
+    let mut manifest = StudyManifest::new(study_id, title, created_utc).map_err(map_engine_err)?;
     if let Some(desc) = description {
         manifest.description = desc.to_string();
     }

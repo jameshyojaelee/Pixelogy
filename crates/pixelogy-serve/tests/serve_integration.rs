@@ -26,9 +26,8 @@ async fn send_raw_http(
     extra_headers: &[(&str, &str)],
 ) -> RawHttpResponse {
     let mut stream = TcpStream::connect(addr).await.expect("connect to server");
-    let mut req = format!(
-        "{method} {path_and_query} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n"
-    );
+    let mut req =
+        format!("{method} {path_and_query} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
     for (k, v) in extra_headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -197,7 +196,10 @@ async fn integration_auth_traversal_catalog_pyramid_and_zarr_range() {
         .iter()
         .find(|a| a.format == DetectedFormat::Tiff)
         .expect("TIFF asset present");
-    assert_eq!(tiff_asset.relative_path, "exp_2027_confocal/nuclei_dapi.tif");
+    assert_eq!(
+        tiff_asset.relative_path,
+        "exp_2027_confocal/nuclei_dapi.tif"
+    );
     let zarr_asset = catalog
         .assets
         .iter()
@@ -276,7 +278,10 @@ async fn integration_auth_traversal_catalog_pyramid_and_zarr_range() {
         Some("application/octet-stream")
     );
     assert_eq!(
-        tile_miss.headers.get("x-pixelogy-width").map(String::as_str),
+        tile_miss
+            .headers
+            .get("x-pixelogy-width")
+            .map(String::as_str),
         Some("32")
     );
     assert_eq!(
@@ -294,7 +299,10 @@ async fn integration_auth_traversal_catalog_pyramid_and_zarr_range() {
         Some("1")
     );
     assert_eq!(
-        tile_miss.headers.get("x-pixelogy-dtype").map(String::as_str),
+        tile_miss
+            .headers
+            .get("x-pixelogy-dtype")
+            .map(String::as_str),
         Some("uint16")
     );
     assert_eq!(
@@ -319,7 +327,10 @@ async fn integration_auth_traversal_catalog_pyramid_and_zarr_range() {
         Some(tiff_asset.asset_id.as_str())
     );
     assert_eq!(
-        tile_miss.headers.get("x-pixelogy-level").map(String::as_str),
+        tile_miss
+            .headers
+            .get("x-pixelogy-level")
+            .map(String::as_str),
         Some("0")
     );
     assert_eq!(
@@ -330,7 +341,10 @@ async fn integration_auth_traversal_catalog_pyramid_and_zarr_range() {
         Some("1.000000")
     );
     assert_eq!(
-        tile_miss.headers.get("x-pixelogy-cache").map(String::as_str),
+        tile_miss
+            .headers
+            .get("x-pixelogy-cache")
+            .map(String::as_str),
         Some("MISS")
     );
     assert_eq!(tile_miss.body.len(), 32 * 32 * 2);
@@ -401,10 +415,7 @@ async fn integration_auth_traversal_catalog_pyramid_and_zarr_range() {
     .await;
     assert_eq!(zarr_range.status, 206);
     assert_eq!(
-        zarr_range
-            .headers
-            .get("content-range")
-            .map(String::as_str),
+        zarr_range.headers.get("content-range").map(String::as_str),
         Some("bytes 16-47/256")
     );
     assert_eq!(zarr_range.body, expected_chunk[16..=47]);

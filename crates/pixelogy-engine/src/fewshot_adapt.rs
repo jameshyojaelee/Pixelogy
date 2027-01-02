@@ -34,8 +34,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{EngineError, EngineResult};
 use crate::math::{
-    det_ceil, det_cos, det_exp, det_fabs, det_floor, det_hypot, det_round, det_sin,
-    det_sqrt, deterministic_rng, deterministic_shuffle, NeumaierSum, PI, TAU,
+    det_ceil, det_cos, det_exp, det_fabs, det_floor, det_hypot, det_round, det_sin, det_sqrt,
+    deterministic_rng, deterministic_shuffle, NeumaierSum, PI, TAU,
 };
 use crate::provenance::bytes_to_hex;
 
@@ -77,12 +77,7 @@ pub struct DenseFeatureMap {
 
 impl DenseFeatureMap {
     /// Construct and validate a dense `[channels, height, width]` feature map.
-    pub fn new(
-        channels: usize,
-        height: usize,
-        width: usize,
-        data: Vec<f32>,
-    ) -> EngineResult<Self> {
+    pub fn new(channels: usize, height: usize, width: usize, data: Vec<f32>) -> EngineResult<Self> {
         let map = Self {
             channels,
             height,
@@ -158,12 +153,7 @@ impl DenseFeatureMap {
                 actual: self.channel_names.len().to_string(),
             });
         }
-        if let Some((idx, v)) = self
-            .data
-            .iter()
-            .enumerate()
-            .find(|(_, v)| !v.is_finite())
-        {
+        if let Some((idx, v)) = self.data.iter().enumerate().find(|(_, v)| !v.is_finite()) {
             return Err(EngineError::NumericalError(format!(
                 "DenseFeatureMap contains non-finite value {v} at index {idx}"
             )));
@@ -483,10 +473,8 @@ pub fn extract_lightweight_multiscale_features(
                 // out_im =  tx_re * hy_im + tx_im * hy_re
                 convolve_1d_vertical(&tmp_a, height, width, &hy_re, &mut aux_a);
                 convolve_1d_vertical(&tmp_b, height, width, &hy_im, &mut aux_b);
-                for ((re, &im_term), &blur_v) in aux_a
-                    .iter_mut()
-                    .zip(aux_b.iter())
-                    .zip(blur_buf.iter())
+                for ((re, &im_term), &blur_v) in
+                    aux_a.iter_mut().zip(aux_b.iter()).zip(blur_buf.iter())
                 {
                     *re = (*re - im_term) - dc_gain * blur_v;
                 }
@@ -496,10 +484,7 @@ pub fn extract_lightweight_multiscale_features(
                 let mut im_part = vec![0.0_f64; hw];
                 convolve_1d_vertical(&tmp_a, height, width, &hy_im, &mut im_part);
                 convolve_1d_vertical(&tmp_b, height, width, &hy_re, &mut aux_b);
-                for (dst, (&re, &im1)) in aux_b
-                    .iter_mut()
-                    .zip(aux_a.iter().zip(im_part.iter()))
-                {
+                for (dst, (&re, &im1)) in aux_b.iter_mut().zip(aux_a.iter().zip(im_part.iter())) {
                     let im2 = *dst;
                     *dst = det_hypot(re, im1 + im2);
                 }
@@ -690,9 +675,8 @@ impl FewShotAdapterArtifact {
         hasher.update(canonical_f64_bits(self.train_stats.train_fg_f1).to_le_bytes());
         hasher.update(canonical_f64_bits(self.train_stats.train_boundary_f1).to_le_bytes());
         hasher.update(canonical_f64_bits(self.train_stats.train_flow_cosine).to_le_bytes());
-        hasher.update(
-            canonical_f64_bits(self.train_stats.cholesky_relative_residual).to_le_bytes(),
-        );
+        hasher
+            .update(canonical_f64_bits(self.train_stats.cholesky_relative_residual).to_le_bytes());
         hasher.update(canonical_f64_bits(self.train_stats.ridge_lambda).to_le_bytes());
         hasher.update((self.train_stats.metadata.len() as u64).to_le_bytes());
         for (k, v) in &self.train_stats.metadata {
@@ -771,8 +755,9 @@ impl FewShotAdapterArtifact {
 
     /// Deserialize from JSON and immediately verify schema & SHA-256 integrity.
     pub fn from_json(json: &str) -> EngineResult<Self> {
-        let artifact: Self = serde_json::from_str(json)
-            .map_err(|e| EngineError::InvalidInput(format!("adapter deserialization failed: {e}")))?;
+        let artifact: Self = serde_json::from_str(json).map_err(|e| {
+            EngineError::InvalidInput(format!("adapter deserialization failed: {e}"))
+        })?;
         artifact.verify_integrity()?;
         Ok(artifact)
     }
@@ -1019,16 +1004,14 @@ pub fn fit_fewshot_adapter(
             let lbl = aligned_labels[idx];
             if lbl > 0 {
                 dist_to_fg[idx] = 0;
-                let mut border = false;
-                if y == 0 || aligned_labels[idx - wf] != lbl {
-                    border = true;
-                } else if y + 1 == hf || aligned_labels[idx + wf] != lbl {
-                    border = true;
-                } else if x == 0 || aligned_labels[idx - 1] != lbl {
-                    border = true;
-                } else if x + 1 == wf || aligned_labels[idx + 1] != lbl {
-                    border = true;
-                }
+                let border = y == 0
+                    || aligned_labels[idx - wf] != lbl
+                    || y + 1 == hf
+                    || aligned_labels[idx + wf] != lbl
+                    || x == 0
+                    || aligned_labels[idx - 1] != lbl
+                    || x + 1 == wf
+                    || aligned_labels[idx + 1] != lbl;
                 if border {
                     is_boundary[idx] = true;
                     bfs_q.push_back(idx);
@@ -1095,8 +1078,12 @@ pub fn fit_fewshot_adapter(
     let fg_budget = config.max_train_samples / 2;
     let bg_budget = config.max_train_samples - fg_budget;
 
-    let (sel_interior, sel_boundary) =
-        subsample_two_strata(&mut interior_fg_idx, &mut boundary_fg_idx, fg_budget, &mut rng);
+    let (sel_interior, sel_boundary) = subsample_two_strata(
+        &mut interior_fg_idx,
+        &mut boundary_fg_idx,
+        fg_budget,
+        &mut rng,
+    );
     let (sel_hard_neg, sel_far_bg) = subsample_two_strata_weighted(
         &mut hard_neg_bg_idx,
         &mut far_bg_idx,
@@ -1298,8 +1285,7 @@ pub fn fit_fewshot_adapter(
         let mut s1 = y_mean[1];
         let mut s2 = y_mean[2];
         let mut s3 = y_mean[3];
-        for c in 0..d {
-            let x_val = row[c];
+        for (c, &x_val) in row.iter().enumerate().take(d) {
             let base = c * ADAPTER_OUTPUT_CHANNELS;
             s0 += x_val * w_std[base];
             s1 += x_val * w_std[base + 1];
@@ -1355,7 +1341,10 @@ pub fn fit_fewshot_adapter(
     let mut metadata = BTreeMap::new();
     metadata.insert("solver".to_string(), "cholesky_ridge_f64".to_string());
     metadata.insert("feature_grid".to_string(), format!("{hf}x{wf}"));
-    metadata.insert("label_grid".to_string(), format!("{label_height}x{label_width}"));
+    metadata.insert(
+        "label_grid".to_string(),
+        format!("{label_height}x{label_width}"),
+    );
 
     let mut artifact = FewShotAdapterArtifact {
         schema_version: ADAPTER_SCHEMA_VERSION.to_string(),
@@ -2377,12 +2366,7 @@ fn compute_flow_cosine(
 
 /// Compute an interior centroid for instance `lbl` (snapping to closest interior pixel
 /// if the geometric center falls outside a concave cell).
-fn compute_instance_center(
-    pixels: &[usize],
-    width: usize,
-    labels: &[u32],
-    lbl: u32,
-) -> (f64, f64) {
+fn compute_instance_center(pixels: &[usize], width: usize, labels: &[u32], lbl: u32) -> (f64, f64) {
     let mut sy = NeumaierSum::new();
     let mut sx = NeumaierSum::new();
     for &idx in pixels {
@@ -2919,14 +2903,14 @@ fn edt_1d(f: &[f64], d: &mut [f64], v: &mut [usize], z: &mut [f64]) {
     }
 
     let mut k_eval = 0usize;
-    for q in 0..n {
+    for (q, d_q) in d.iter_mut().enumerate().take(n) {
         let qf = q as f64;
         while z[k_eval + 1] < qf {
             k_eval += 1;
         }
         let vk = v[k_eval];
         let diff = qf - (vk as f64);
-        d[q] = (diff * diff + f[vk]).min(1.0e20);
+        *d_q = (diff * diff + f[vk]).min(1.0e20);
     }
 }
 
@@ -2939,10 +2923,10 @@ fn gaussian_kernel_1d(sigma: f64) -> Vec<f64> {
     let mut k = vec![0.0_f64; 2 * radius + 1];
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
     let mut sum = NeumaierSum::new();
-    for i in 0..k.len() {
+    for (i, slot) in k.iter_mut().enumerate() {
         let x = (i as isize - radius as isize) as f64;
         let v = det_exp(-x * x * inv_2s2);
-        k[i] = v;
+        *slot = v;
         sum.add(v);
     }
     let total = sum.total();
@@ -2958,10 +2942,10 @@ fn gaussian_d1_kernel_1d(sigma: f64) -> Vec<f64> {
     let inv_2s2 = 1.0 / (2.0 * s2);
     let mut g = vec![0.0_f64; 2 * radius + 1];
     let mut g_sum = NeumaierSum::new();
-    for i in 0..g.len() {
+    for (i, slot) in g.iter_mut().enumerate() {
         let x = (i as isize - radius as isize) as f64;
         let v = det_exp(-x * x * inv_2s2);
-        g[i] = v;
+        *slot = v;
         g_sum.add(v);
     }
     let norm = g_sum.total();
@@ -2981,10 +2965,10 @@ fn gaussian_d2_kernel_1d(sigma: f64) -> Vec<f64> {
     let inv_2s2 = 1.0 / (2.0 * s2);
     let mut g = vec![0.0_f64; 2 * radius + 1];
     let mut g_sum = NeumaierSum::new();
-    for i in 0..g.len() {
+    for (i, slot) in g.iter_mut().enumerate() {
         let x = (i as isize - radius as isize) as f64;
         let v = det_exp(-x * x * inv_2s2);
-        g[i] = v;
+        *slot = v;
         g_sum.add(v);
     }
     let norm = g_sum.total();
@@ -3010,10 +2994,10 @@ fn gabor_1d_kernels(sigma: f64, k_freq: f64) -> (Vec<f64>, Vec<f64>, f64) {
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
     let mut g = vec![0.0_f64; len];
     let mut g_sum = NeumaierSum::new();
-    for i in 0..len {
+    for (i, slot) in g.iter_mut().enumerate().take(len) {
         let x = (i as isize - radius as isize) as f64;
         let v = det_exp(-x * x * inv_2s2);
-        g[i] = v;
+        *slot = v;
         g_sum.add(v);
     }
     let norm = g_sum.total();
@@ -3032,7 +3016,13 @@ fn gabor_1d_kernels(sigma: f64, k_freq: f64) -> (Vec<f64>, Vec<f64>, f64) {
     (k_re, k_im, sum_re.total())
 }
 
-fn convolve_1d_horizontal(src: &[f64], height: usize, width: usize, kernel: &[f64], dst: &mut [f64]) {
+fn convolve_1d_horizontal(
+    src: &[f64],
+    height: usize,
+    width: usize,
+    kernel: &[f64],
+    dst: &mut [f64],
+) {
     let radius = (kernel.len() / 2) as isize;
     let w_isize = width as isize;
     for y in 0..height {
@@ -3301,7 +3291,8 @@ mod tests {
                         if d <= rad {
                             let idx = y * width + x;
                             let w = det_exp(-0.5 * (d / (0.65 * rad)) * (d / (0.65 * rad)));
-                            pixels[idx] = (f64::from(pixels[idx]) - 0.30 * w).clamp(0.0, 1.0) as f32;
+                            pixels[idx] =
+                                (f64::from(pixels[idx]) - 0.30 * w).clamp(0.0, 1.0) as f32;
                             pixels[hw + idx] =
                                 (f64::from(pixels[hw + idx]) + 0.12 * w).clamp(0.0, 1.0) as f32;
                             pixels[2 * hw + idx] =
@@ -3453,9 +3444,12 @@ mod tests {
         };
         let baseline_pred =
             predict_fewshot_adapter(&unadapted, &heldout_feats, &pred_cfg).expect("baseline pred");
-        let baseline_metrics =
-            evaluate_instance_segmentation(&baseline_pred.instance_labels, &heldout_fov.labels, 0.5)
-                .expect("baseline eval");
+        let baseline_metrics = evaluate_instance_segmentation(
+            &baseline_pred.instance_labels,
+            &heldout_fov.labels,
+            0.5,
+        )
+        .expect("baseline eval");
 
         // Fit few-shot adapter on 5 proofread cells and assert latency < 500 ms.
         let fit_cfg = FewShotFitConfig {
@@ -3465,9 +3459,8 @@ mod tests {
             ..FewShotFitConfig::default()
         };
         let t0 = Instant::now();
-        let adapted =
-            fit_fewshot_adapter(&train_feats, &train_fov.labels, h, w, None, &fit_cfg)
-                .expect("few-shot adapter fit");
+        let adapted = fit_fewshot_adapter(&train_feats, &train_fov.labels, h, w, None, &fit_cfg)
+            .expect("few-shot adapter fit");
         let fit_elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         assert_eq!(adapted.artifact.instance_count, 5);
@@ -3550,14 +3543,9 @@ mod tests {
             sigmas: vec![1.0, 2.0],
             ..LightweightFeatureConfig::default()
         };
-        let feats = extract_lightweight_multiscale_features(
-            fov.channels,
-            h,
-            w,
-            &fov.pixels_chw,
-            &feat_cfg,
-        )
-        .expect("features");
+        let feats =
+            extract_lightweight_multiscale_features(fov.channels, h, w, &fov.pixels_chw, &feat_cfg)
+                .expect("features");
 
         let fit_cfg = FewShotFitConfig {
             max_train_samples: 1024,
@@ -3572,7 +3560,10 @@ mod tests {
         assert_eq!(adapter_a.artifact.schema_version, ADAPTER_SCHEMA_VERSION);
         assert_eq!(adapter_a.artifact.adapter_sha256.len(), 64);
         assert_eq!(adapter_a.artifact.source_image_sha256.len(), 64);
-        assert_eq!(adapter_a.artifact.adapter_sha256, adapter_b.artifact.adapter_sha256);
+        assert_eq!(
+            adapter_a.artifact.adapter_sha256,
+            adapter_b.artifact.adapter_sha256
+        );
 
         let json_a = adapter_a.to_json().expect("json_a");
         let json_b = adapter_b.to_json().expect("json_b");
@@ -3642,7 +3633,11 @@ mod tests {
         // Construct orthogonalized target vs background vs distractor class prototypes.
         let target_proto = random_unit_vec(&mut rng);
         let mut bg_proto = random_unit_vec(&mut rng);
-        let dot_tb: f64 = target_proto.iter().zip(bg_proto.iter()).map(|(a, b)| a * b).sum();
+        let dot_tb: f64 = target_proto
+            .iter()
+            .zip(bg_proto.iter())
+            .map(|(a, b)| a * b)
+            .sum();
         let mut bn2 = 0.0_f64;
         for (b, &t) in bg_proto.iter_mut().zip(target_proto.iter()) {
             *b -= dot_tb * t;
@@ -3744,8 +3739,8 @@ mod tests {
         };
 
         let t0 = Instant::now();
-        let res = propose_prompts_by_example(&embedding, &exemplar, &pbe_cfg)
-            .expect("prompt-by-example");
+        let res =
+            propose_prompts_by_example(&embedding, &exemplar, &pbe_cfg).expect("prompt-by-example");
         let pbe_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         eprintln!(
@@ -3808,8 +3803,7 @@ mod tests {
         let y1_m = ((ey + half_rad_f) * scale) as usize;
         for y in y0_m..y1_m {
             for x in x0_m..x1_m {
-                if det_hypot((y as f64) - ey * scale, (x as f64) - ex * scale)
-                    <= half_rad_f * scale
+                if det_hypot((y as f64) - ey * scale, (x as f64) - ex * scale) <= half_rad_f * scale
                 {
                     ex_mask[y * img_w + x] = 1;
                 }
@@ -3877,7 +3871,11 @@ mod tests {
                 let idx = fy * wf + fx;
                 for c in 0..c_dim {
                     let signal = if is_fg {
-                        if c % 2 == 0 { 1.0 } else { -0.5 }
+                        if c % 2 == 0 {
+                            1.0
+                        } else {
+                            -0.5
+                        }
                     } else if c % 2 == 0 {
                         -0.6
                     } else {
@@ -3904,8 +3902,15 @@ mod tests {
         )
         .expect("coarse fit");
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let max_ms = if cfg!(debug_assertions) { 3000.0 } else { 500.0 };
-        assert!(elapsed_ms < max_ms, "coarse fit took {elapsed_ms:.2} ms (limit {max_ms:.0} ms)");
+        let max_ms = if cfg!(debug_assertions) {
+            3000.0
+        } else {
+            500.0
+        };
+        assert!(
+            elapsed_ms < max_ms,
+            "coarse fit took {elapsed_ms:.2} ms (limit {max_ms:.0} ms)"
+        );
 
         let pred = predict_fewshot_adapter(
             &adapter,

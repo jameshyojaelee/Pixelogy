@@ -40,7 +40,10 @@ fn grid_cell_key(x_um: f64, y_um: f64, cell_size_um: f64) -> (i64, i64) {
 }
 
 /// Build a deterministic spatial hash grid mapping `(gx, gy) -> sorted Vec<usize>`.
-fn build_spatial_grid(points: &[(f64, f64)], cell_size_um: f64) -> BTreeMap<(i64, i64), Vec<usize>> {
+fn build_spatial_grid(
+    points: &[(f64, f64)],
+    cell_size_um: f64,
+) -> BTreeMap<(i64, i64), Vec<usize>> {
     let mut grid: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
     for (idx, &(x, y)) in points.iter().enumerate() {
         let key = grid_cell_key(x, y, cell_size_um);
@@ -272,7 +275,8 @@ pub fn reassign_transcripts_baysor_style(
             "spatial_sigma_scale must be finite and > 0".into(),
         ));
     }
-    if !params.max_assign_radius_multiplier.is_finite() || params.max_assign_radius_multiplier <= 0.0
+    if !params.max_assign_radius_multiplier.is_finite()
+        || params.max_assign_radius_multiplier <= 0.0
     {
         return Err(EngineError::InvalidInput(
             "max_assign_radius_multiplier must be finite and > 0".into(),
@@ -347,7 +351,10 @@ pub fn reassign_transcripts_baysor_style(
         .collect();
     let tx_prior_idx: Vec<Option<usize>> = transcripts
         .iter()
-        .map(|t| t.prior_cell_id.and_then(|cid| cell_id_to_idx.get(&cid).copied()))
+        .map(|t| {
+            t.prior_cell_id
+                .and_then(|cid| cell_id_to_idx.get(&cid).copied())
+        })
         .collect();
     let tx_prior_conf: Vec<f64> = transcripts
         .iter()
@@ -473,7 +480,8 @@ pub fn reassign_transcripts_baysor_style(
         }
         if hard_labels[i].is_none() {
             // Initialize extracellular / unlinked transcripts softly by spatial proximity
-            let mut log_scores = Vec::with_capacity(cands.len() + usize::from(params.allow_background));
+            let mut log_scores =
+                Vec::with_capacity(cands.len() + usize::from(params.allow_background));
             for &c_idx in cands {
                 let c = &sorted_cells[c_idx];
                 let d = det_hypot(
@@ -484,7 +492,9 @@ pub fn reassign_transcripts_baysor_style(
                 log_scores.push(-0.5 * (d / sigma) * (d / sigma));
             }
             if params.allow_background {
-                let bg_pen = -0.5 * params.background_distance_sigma * params.background_distance_sigma
+                let bg_pen = -0.5
+                    * params.background_distance_sigma
+                    * params.background_distance_sigma
                     + det_ln(params.background_prior_prob / (1.0 - params.background_prior_prob));
                 log_scores.push(bg_pen);
             }
@@ -632,8 +642,7 @@ pub fn reassign_transcripts_baysor_style(
             let nbrs = &mrf_neighbors[i];
             let w_sum = mrf_weight_sum[i];
 
-            let mut scores =
-                Vec::with_capacity(cands.len() + usize::from(params.allow_background));
+            let mut scores = Vec::with_capacity(cands.len() + usize::from(params.allow_background));
 
             for &c_idx in cands {
                 let log_p_gene = log_theta[c_idx][g];
@@ -663,10 +672,7 @@ pub fn reassign_transcripts_baysor_style(
                 };
 
                 scores.push(
-                    log_p_gene
-                        + log_p_spatial
-                        + params.beta_mrf * neighbor_agreement
-                        + prior_bonus,
+                    log_p_gene + log_p_spatial + params.beta_mrf * neighbor_agreement + prior_bonus,
                 );
             }
 
@@ -1582,8 +1588,8 @@ pub fn identify_spatial_niches(
         let chosen = if total <= 1e-18 {
             // Fall back to deterministic scan if remaining points are identical
             let mut pick = 0usize;
-            for i in 0..n {
-                if min_d2[i] > 0.0 {
+            for (i, &d2) in min_d2.iter().enumerate().take(n) {
+                if d2 > 0.0 {
                     pick = i;
                     break;
                 }
@@ -1593,8 +1599,8 @@ pub fn identify_spatial_niches(
             let target = next_f64_unit(&mut rng) * total;
             let mut acc = NeumaierSum::new();
             let mut pick = n - 1;
-            for i in 0..n {
-                acc.add(min_d2[i]);
+            for (i, &d2) in min_d2.iter().enumerate().take(n) {
+                acc.add(d2);
                 if acc.total() >= target {
                     pick = i;
                     break;
@@ -2026,6 +2032,7 @@ fn exact_combo_exceedance(
     let inv_t = 1.0 / (n_treated as f64);
     let inv_c = 1.0 / (n_control as f64);
 
+    #[allow(clippy::too_many_arguments)]
     fn rec(
         all_vals: &[f64],
         start: usize,
@@ -2178,16 +2185,12 @@ pub fn compare_cohort_spatial_niches_with_config(
         let ctrl_fracs: Vec<f64> = control_samples
             .iter()
             .zip(ctrl_totals.iter())
-            .map(|(s, &tot)| {
-                (*s.niche_counts.get(niche_id).unwrap_or(&0) as f64) / (tot as f64)
-            })
+            .map(|(s, &tot)| (*s.niche_counts.get(niche_id).unwrap_or(&0) as f64) / (tot as f64))
             .collect();
         let trt_fracs: Vec<f64> = treated_samples
             .iter()
             .zip(trt_totals.iter())
-            .map(|(s, &tot)| {
-                (*s.niche_counts.get(niche_id).unwrap_or(&0) as f64) / (tot as f64)
-            })
+            .map(|(s, &tot)| (*s.niche_counts.get(niche_id).unwrap_or(&0) as f64) / (tot as f64))
             .collect();
 
         let (c_mean, c_sd) = mean_std_f64(&ctrl_fracs).unwrap_or((0.0, 0.0));
@@ -2198,8 +2201,7 @@ pub fn compare_cohort_spatial_niches_with_config(
 
         // Hedges' g across biological replicates
         let df = (n_ctrl + n_trt - 2) as f64;
-        let pooled_var = (((n_ctrl - 1) as f64) * c_sd * c_sd
-            + ((n_trt - 1) as f64) * t_sd * t_sd)
+        let pooled_var = (((n_ctrl - 1) as f64) * c_sd * c_sd + ((n_trt - 1) as f64) * t_sd * t_sd)
             / df.max(1.0);
         let pooled_sd = det_sqrt(pooled_var.max(0.0));
         let j_corr = if df > 1.0 {
@@ -2261,7 +2263,7 @@ pub fn compare_cohort_spatial_niches_with_config(
     }
 
     let q_vals = benjamini_hochberg_fdr(&raw_p);
-    for (entry, q) in entries.iter_mut().zip(q_vals.into_iter()) {
+    for (entry, q) in entries.iter_mut().zip(q_vals) {
         entry.q_value_fdr = q;
     }
 

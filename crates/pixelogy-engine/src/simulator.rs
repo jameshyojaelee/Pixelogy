@@ -430,10 +430,7 @@ pub fn estimate_acquisition_profile(
 
     let (_, areas) = connected_components_4(&fg_mask, width, height, 4);
     let estimated_object_count = areas.len();
-    let radii: Vec<f64> = areas
-        .values()
-        .map(|&a| det_sqrt((a as f64) / PI))
-        .collect();
+    let radii: Vec<f64> = areas.values().map(|&a| det_sqrt((a as f64) / PI)).collect();
     let estimated_object_radius_px = median_f64(&radii).unwrap_or(0.0);
     let fg_pixels: usize = areas.values().sum();
     let foreground_area_fraction = (fg_pixels as f64) / (expected as f64);
@@ -680,10 +677,10 @@ fn convolve_gaussian_2d(src: &[f64], width: usize, height: usize, sigma: f64) ->
     let mut kernel = vec![0.0_f64; klen];
     let inv_2s2 = 0.5 / (sigma * sigma);
     let mut ksum = NeumaierSum::new();
-    for i in 0..klen {
+    for (i, slot) in kernel.iter_mut().enumerate().take(klen) {
         let d = (i as f64) - (radius as f64);
         let w = det_exp(-d * d * inv_2s2);
-        kernel[i] = w;
+        *slot = w;
         ksum.add(w);
     }
     let norm = 1.0 / ksum.total();
@@ -696,10 +693,10 @@ fn convolve_gaussian_2d(src: &[f64], width: usize, height: usize, sigma: f64) ->
         let row = y * width;
         for x in 0..width {
             let mut acc = NeumaierSum::new();
-            for k in 0..klen {
-                let sx = (x as isize + k as isize - radius as isize)
-                    .clamp(0, (width - 1) as isize) as usize;
-                acc.add(src[row + sx] * kernel[k]);
+            for (k, &kw) in kernel.iter().enumerate().take(klen) {
+                let sx = (x as isize + k as isize - radius as isize).clamp(0, (width - 1) as isize)
+                    as usize;
+                acc.add(src[row + sx] * kw);
             }
             tmp[row + x] = acc.total();
         }
@@ -709,10 +706,10 @@ fn convolve_gaussian_2d(src: &[f64], width: usize, height: usize, sigma: f64) ->
     for y in 0..height {
         for x in 0..width {
             let mut acc = NeumaierSum::new();
-            for k in 0..klen {
-                let sy = (y as isize + k as isize - radius as isize)
-                    .clamp(0, (height - 1) as isize) as usize;
-                acc.add(tmp[sy * width + x] * kernel[k]);
+            for (k, &kw) in kernel.iter().enumerate().take(klen) {
+                let sy = (y as isize + k as isize - radius as isize).clamp(0, (height - 1) as isize)
+                    as usize;
+                acc.add(tmp[sy * width + x] * kw);
             }
             out[y * width + x] = acc.total();
         }
@@ -839,23 +836,24 @@ pub fn synthesize_physical_phantom(
 
         let mut chosen_pos: Option<(f64, f64)> = None;
         for attempt in 0..160 {
-            let (cx, cy) = if !placed.is_empty() && attempt < 90 && next_f64_unit(&mut rng) < cluster_prob {
-                // Seed directly adjacent to an existing object to form touching clusters
-                let anchor_idx = next_u64_below(&mut rng, placed.len() as u64) as usize;
-                let anchor = &placed[anchor_idx];
-                let anchor_r = 0.5 * (anchor.radius_x + anchor.radius_y);
-                let target_dist = (eff_r + anchor_r)
-                    * (min_sep_mult + 0.14 * next_f64_unit(&mut rng)).max(0.76);
-                let theta = TAU * next_f64_unit(&mut rng);
-                (
-                    anchor.center_x + target_dist * det_cos(theta),
-                    anchor.center_y + target_dist * det_sin(theta),
-                )
-            } else {
-                let x = margin + next_f64_unit(&mut rng) * ((w as f64) - 2.0 * margin).max(1.0);
-                let y = margin + next_f64_unit(&mut rng) * ((h as f64) - 2.0 * margin).max(1.0);
-                (x, y)
-            };
+            let (cx, cy) =
+                if !placed.is_empty() && attempt < 90 && next_f64_unit(&mut rng) < cluster_prob {
+                    // Seed directly adjacent to an existing object to form touching clusters
+                    let anchor_idx = next_u64_below(&mut rng, placed.len() as u64) as usize;
+                    let anchor = &placed[anchor_idx];
+                    let anchor_r = 0.5 * (anchor.radius_x + anchor.radius_y);
+                    let target_dist = (eff_r + anchor_r)
+                        * (min_sep_mult + 0.14 * next_f64_unit(&mut rng)).max(0.76);
+                    let theta = TAU * next_f64_unit(&mut rng);
+                    (
+                        anchor.center_x + target_dist * det_cos(theta),
+                        anchor.center_y + target_dist * det_sin(theta),
+                    )
+                } else {
+                    let x = margin + next_f64_unit(&mut rng) * ((w as f64) - 2.0 * margin).max(1.0);
+                    let y = margin + next_f64_unit(&mut rng) * ((h as f64) - 2.0 * margin).max(1.0);
+                    (x, y)
+                };
 
             if cx < margin || cx > (w as f64) - margin || cy < margin || cy > (h as f64) - margin {
                 continue;
@@ -1182,12 +1180,20 @@ pub fn compute_instance_metrics(
     let fn_count = n_gt.saturating_sub(tp);
 
     let precision = if n_pred == 0 {
-        if n_gt == 0 { 1.0 } else { 0.0 }
+        if n_gt == 0 {
+            1.0
+        } else {
+            0.0
+        }
     } else {
         (tp as f64) / (n_pred as f64)
     };
     let recall = if n_gt == 0 {
-        if n_pred == 0 { 1.0 } else { 0.0 }
+        if n_pred == 0 {
+            1.0
+        } else {
+            0.0
+        }
     } else {
         (tp as f64) / (n_gt as f64)
     };
@@ -1216,7 +1222,11 @@ pub fn compute_instance_metrics(
 
     // Exact PR-curve AP@0.5: rank predictions by confidence score (fallback: mean foreground contrast)
     let ap_at_50 = if n_gt == 0 {
-        if n_pred == 0 { 1.0 } else { 0.0 }
+        if n_pred == 0 {
+            1.0
+        } else {
+            0.0
+        }
     } else if n_pred == 0 {
         0.0
     } else {
@@ -1418,8 +1428,10 @@ fn spec_for_operating_point(
                 (s.poisson_gain * s.background_photons * abs_frac) / target_snr.max(1e-6);
             let shot_sd = s.poisson_gain * det_sqrt(s.background_photons.max(1.0));
             if desired_noise_at_current_bg >= shot_sd {
-                s.read_noise_sigma =
-                    det_sqrt((desired_noise_at_current_bg * desired_noise_at_current_bg - shot_sd * shot_sd).max(0.0));
+                s.read_noise_sigma = det_sqrt(
+                    (desired_noise_at_current_bg * desired_noise_at_current_bg - shot_sd * shot_sd)
+                        .max(0.0),
+                );
             } else {
                 // Raise incident photon flux to achieve shot-noise-limited high SNR
                 s.read_noise_sigma = 0.0;
@@ -1482,9 +1494,7 @@ where
         ));
     }
     if !spec.alpha.is_finite() || spec.alpha <= 0.0 || spec.alpha >= 1.0 {
-        return Err(EngineError::InvalidInput(
-            "alpha must be in (0, 1)".into(),
-        ));
+        return Err(EngineError::InvalidInput("alpha must be in (0, 1)".into()));
     }
     if !spec.target_power.is_finite() || spec.target_power <= 0.0 || spec.target_power >= 1.0 {
         return Err(EngineError::InvalidInput(
@@ -1500,7 +1510,8 @@ where
     let df_mde = (2 * spec.biological_replicates_per_arm - 2) as f64;
     let t_alpha = student_t_ppf_unchecked(1.0 - 0.5 * spec.alpha, df_mde);
     let t_power = student_t_ppf_unchecked(spec.target_power, df_mde);
-    let mde_factor = (t_alpha + t_power) * det_sqrt(2.0 / (spec.biological_replicates_per_arm as f64));
+    let mde_factor =
+        (t_alpha + t_power) * det_sqrt(2.0 / (spec.biological_replicates_per_arm as f64));
     let k_fov = spec.fovs_per_biological_replicate as f64;
     let bio_var = spec.biological_sd * spec.biological_sd;
 
@@ -1931,7 +1942,12 @@ mod tests {
             report
                 .points
                 .iter()
-                .map(|p| (p.target_snr, p.mean_f1_at_50, p.mean_ap_at_50, p.mde_relative_pct))
+                .map(|p| (
+                    p.target_snr,
+                    p.mean_f1_at_50,
+                    p.mean_ap_at_50,
+                    p.mde_relative_pct
+                ))
                 .collect::<Vec<_>>()
         );
 

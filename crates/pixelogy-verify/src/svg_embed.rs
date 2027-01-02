@@ -39,10 +39,12 @@ fn unescape_xml_text(input: &str) -> VerifyResult<String> {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after_amp = &rest[amp + 1..];
-        let semi = after_amp.find(';').ok_or_else(|| VerifyError::InvalidFormat {
-            format: "SVG",
-            detail: "unterminated XML entity inside receipt <metadata>".into(),
-        })?;
+        let semi = after_amp
+            .find(';')
+            .ok_or_else(|| VerifyError::InvalidFormat {
+                format: "SVG",
+                detail: "unterminated XML entity inside receipt <metadata>".into(),
+            })?;
         let entity = &after_amp[..semi];
         match entity {
             "amp" => out.push('&'),
@@ -64,12 +66,12 @@ fn unescape_xml_text(input: &str) -> VerifyResult<String> {
                 out.push(ch);
             }
             _ if entity.starts_with('#') => {
-                let code = entity[1..].parse::<u32>().map_err(|_| {
-                    VerifyError::InvalidFormat {
+                let code = entity[1..]
+                    .parse::<u32>()
+                    .map_err(|_| VerifyError::InvalidFormat {
                         format: "SVG",
                         detail: format!("invalid decimal XML character entity `&{entity};`"),
-                    }
-                })?;
+                    })?;
                 let ch = char::from_u32(code).ok_or_else(|| VerifyError::InvalidFormat {
                     format: "SVG",
                     detail: format!("invalid Unicode scalar value in `&{entity};`"),

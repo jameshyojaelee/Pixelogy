@@ -375,7 +375,9 @@ pub fn estimate_basic_shading(
         });
     };
     if params.working_size < 4 {
-        return Err(EngineError::InvalidInput("working_size must be >= 4".into()));
+        return Err(EngineError::InvalidInput(
+            "working_size must be >= 4".into(),
+        ));
     }
     if !params.lambda_flat.is_finite()
         || params.lambda_flat < 0.0
@@ -434,6 +436,7 @@ pub fn estimate_basic_shading(
     //    rank-shift bias when tiles vary in both background level and foreground cell occupancy.
     let mut y_mat = vec![0.0_f64; m_pix * n_tiles];
     let mut abs_sum = NeumaierSum::new();
+    #[allow(clippy::needless_range_loop)]
     for p in 0..m_pix {
         let base = p * n_tiles;
         for t in 0..n_tiles {
@@ -570,8 +573,8 @@ pub fn estimate_basic_shading(
             0.0
         };
         let tau_s = params.lambda_flat * univ_scale * s_ac_mad;
-        for k in 1..m_pix {
-            s_hat[k] = garrote_threshold(s_hat[k], tau_s);
+        for val in s_hat.iter_mut().take(m_pix).skip(1) {
+            *val = garrote_threshold(*val, tau_s);
         }
         s_vec = idct2_2d(&s_hat, work_w, work_h);
 
@@ -669,8 +672,8 @@ pub fn estimate_basic_shading(
                 0.0
             };
             let tau_d = params.lambda_dark * univ_scale * d_ac_mad;
-            for k in 1..m_pix {
-                d_hat[k] = garrote_threshold(d_hat[k], tau_d);
+            for val in d_hat.iter_mut().take(m_pix).skip(1) {
+                *val = garrote_threshold(*val, tau_d);
             }
             d_vec = idct2_2d(&d_hat, work_w, work_h);
 
@@ -684,7 +687,7 @@ pub fn estimate_basic_shading(
         }
 
         // --- Step 3: Update per-tile baseline b_t via IRLS-weighted least squares ---
-        for t in 0..n_tiles {
+        for (t, b_slot) in b_vec.iter_mut().enumerate().take(n_tiles) {
             let mut num = NeumaierSum::new();
             let mut den = NeumaierSum::new();
             for p in 0..m_pix {
@@ -703,7 +706,7 @@ pub fn estimate_basic_shading(
                 if params.estimate_darkfield && params.nonnegative_darkfield {
                     bt = bt.max(0.0);
                 }
-                b_vec[t] = bt;
+                *b_slot = bt;
             }
         }
 
@@ -716,9 +719,9 @@ pub fn estimate_basic_shading(
             let base = p * n_tiles;
             let sp = s_vec[p];
             let dp = d_vec[p];
-            for t in 0..n_tiles {
+            for (t, &bt) in b_vec.iter().enumerate().take(n_tiles) {
                 let idx = base + t;
-                let e_val = y_mat[idx] - (sp * b_vec[t] + dp);
+                let e_val = y_mat[idx] - (sp * bt + dp);
                 e_mat[idx] = e_val;
                 res_sq.add(e_val * e_val);
             }
@@ -863,11 +866,7 @@ pub fn apply_basic_shading(
         let num = tile[i] - model.darkfield[i];
         let den = model.flatfield[i].max(eps);
         let val = num / den;
-        out[i] = if clamp_nonnegative {
-            val.max(0.0)
-        } else {
-            val
-        };
+        out[i] = if clamp_nonnegative { val.max(0.0) } else { val };
     }
     Ok(out)
 }
@@ -1005,14 +1004,7 @@ pub struct StitchedMosaic {
 }
 
 /// Extract a rectangular crop `[x0..x0+cw) x [y0..y0+ch)` from a row-major image.
-fn extract_rect(
-    img: &[f64],
-    width: usize,
-    x0: usize,
-    y0: usize,
-    cw: usize,
-    ch: usize,
-) -> Vec<f64> {
+fn extract_rect(img: &[f64], width: usize, x0: usize, y0: usize, cw: usize, ch: usize) -> Vec<f64> {
     let mut out = vec![0.0_f64; cw * ch];
     for y in 0..ch {
         let src_start = (y0 + y) * width + x0;
@@ -1115,14 +1107,8 @@ fn register_tile_pair(
 
         let crop_a = extract_rect(tile_a, width, ax0 as usize, ay0 as usize, cw, ch);
         let crop_b = extract_rect(tile_b, width, bx0 as usize, by0 as usize, cw, ch);
-        let pcc = phase_cross_correlation_2d(
-            &crop_a,
-            &crop_b,
-            cw,
-            ch,
-            params.upsample_factor,
-            true,
-        )?;
+        let pcc =
+            phase_cross_correlation_2d(&crop_a, &crop_b, cw, ch, params.upsample_factor, true)?;
         // Verified sign convention: x_B - x_A = (ax0 - bx0) + shift_x = ix + shift_x
         let dx = (ix as f64) + pcc.shift_x;
         let dy = (iy as f64) + pcc.shift_y;
@@ -1524,10 +1510,17 @@ pub fn stitch_mosaic_grid(
             // Right neighbor
             if c + 1 < grid_cols {
                 let v = r * grid_cols + (c + 1);
-                let (dx, dy, zncc, peak) =
-                    register_tile_pair(tiles[u], tiles[v], tile_width, tile_height, step_x, 0.0, params)?;
-                let in_bounds =
-                    det_fabs(dx - step_x) <= params.max_shift_px && det_fabs(dy) <= params.max_shift_px;
+                let (dx, dy, zncc, peak) = register_tile_pair(
+                    tiles[u],
+                    tiles[v],
+                    tile_width,
+                    tile_height,
+                    step_x,
+                    0.0,
+                    params,
+                )?;
+                let in_bounds = det_fabs(dx - step_x) <= params.max_shift_px
+                    && det_fabs(dy) <= params.max_shift_px;
                 edges.push(RawEdge {
                     u,
                     v,
@@ -1546,10 +1539,17 @@ pub fn stitch_mosaic_grid(
             // Bottom neighbor
             if r + 1 < grid_rows {
                 let v = (r + 1) * grid_cols + c;
-                let (dx, dy, zncc, peak) =
-                    register_tile_pair(tiles[u], tiles[v], tile_width, tile_height, 0.0, step_y, params)?;
-                let in_bounds =
-                    det_fabs(dx) <= params.max_shift_px && det_fabs(dy - step_y) <= params.max_shift_px;
+                let (dx, dy, zncc, peak) = register_tile_pair(
+                    tiles[u],
+                    tiles[v],
+                    tile_width,
+                    tile_height,
+                    0.0,
+                    step_y,
+                    params,
+                )?;
+                let in_bounds = det_fabs(dx) <= params.max_shift_px
+                    && det_fabs(dy - step_y) <= params.max_shift_px;
                 edges.push(RawEdge {
                     u,
                     v,
@@ -1625,10 +1625,7 @@ pub fn stitch_mosaic_grid(
         let mst_dx = mst_pos[e.v].0 - mst_pos[e.u].0;
         let mst_dy = mst_pos[e.v].1 - mst_pos[e.u].1;
         let loop_err = det_hypot(mst_dx - e.meas_dx, mst_dy - e.meas_dy);
-        if e.in_bounds
-            && e.zncc >= params.min_correlation
-            && loop_err <= params.max_loop_error_px
-        {
+        if e.in_bounds && e.zncc >= params.min_correlation && loop_err <= params.max_loop_error_px {
             e.used = true;
         } else {
             e.used = false;
@@ -1749,9 +1746,7 @@ pub fn stitch_mosaic_grid(
                 let d_edge = dx_edge.min(dy_edge);
                 let t = (d_edge / feather_width).clamp(0.0, 1.0);
                 let weight = match params.blend_mode {
-                    MosaicBlendMode::CosineFeather => {
-                        (0.5 * (1.0 - det_cos(PI * t))).max(1e-6)
-                    }
+                    MosaicBlendMode::CosineFeather => (0.5 * (1.0 - det_cos(PI * t))).max(1e-6),
                     MosaicBlendMode::LinearFeather => t.max(1e-6),
                 };
                 let val = sample_bilinear_clamped(tile, tile_width, tile_height, lx, ly);
@@ -1916,9 +1911,7 @@ mod tests {
         );
 
         // Apply recovered shading model to a uniform 300.0 test target illuminated by true_s + true_d
-        let uniform_target: Vec<f64> = (0..w * h)
-            .map(|p| 300.0 * true_s[p] + true_d[p])
-            .collect();
+        let uniform_target: Vec<f64> = (0..w * h).map(|p| 300.0 * true_s[p] + true_d[p]).collect();
         let corrected = apply_basic_shading(&uniform_target, &model, true).unwrap();
         let corr_mean = corrected.iter().sum::<f64>() / ((w * h) as f64);
         let flatness_rms_err = det_sqrt(
@@ -2056,7 +2049,10 @@ mod tests {
             "WLS loop-closure RMS residual {:.4} px >= 0.25 px",
             stitched.rms_residual_px
         );
-        assert_eq!(stitched.used_edge_count, 12, "all 12 4-neighbor edges should align cleanly");
+        assert_eq!(
+            stitched.used_edge_count, 12,
+            "all 12 4-neighbor edges should align cleanly"
+        );
         assert_eq!(stitched.pruned_edge_count, 0);
 
         // Verify stitched pixel fidelity against the true scene in the interior (seamless feathering)
@@ -2093,7 +2089,8 @@ mod tests {
         let w = 48usize;
         let h = 48usize;
         let sample = |gx: f64, gy: f64| -> f64 {
-            100.0 + 80.0 * det_exp(-((gx - 35.0).powi(2) + (gy - 35.0).powi(2)) / 30.0)
+            100.0
+                + 80.0 * det_exp(-((gx - 35.0).powi(2) + (gy - 35.0).powi(2)) / 30.0)
                 + 60.0 * det_exp(-((gx - 42.0).powi(2) + (gy - 18.0).powi(2)) / 20.0)
                 + 70.0 * det_exp(-((gx - 18.0).powi(2) + (gy - 42.0).powi(2)) / 20.0)
         };
@@ -2113,15 +2110,26 @@ mod tests {
             }
         }
         let refs: Vec<&[f64]> = tiles_owned.iter().map(|v| v.as_slice()).collect();
-        let res = stitch_mosaic_grid(&refs, w, h, 2, 2, 0.25, &MosaicStitchParams::default()).unwrap();
+        let res =
+            stitch_mosaic_grid(&refs, w, h, 2, 2, 0.25, &MosaicStitchParams::default()).unwrap();
         assert_eq!(res.tile_placements.len(), 4);
         assert!(res.image.iter().all(|v| v.is_finite()));
         // Tiles 0->1 and 0->2 should still match ground truth within 0.2 px!
         let dx01 = res.tile_placements[1].x - res.tile_placements[0].x;
         let dy01 = res.tile_placements[1].y - res.tile_placements[0].y;
-        assert!(det_hypot(dx01 - 37.5, dy01 - 1.2) < 0.2, "got ({}, {})", dx01, dy01);
+        assert!(
+            det_hypot(dx01 - 37.5, dy01 - 1.2) < 0.2,
+            "got ({}, {})",
+            dx01,
+            dy01
+        );
         let dx02 = res.tile_placements[2].x - res.tile_placements[0].x;
         let dy02 = res.tile_placements[2].y - res.tile_placements[0].y;
-        assert!(det_hypot(dx02 - (-0.8), dy02 - 35.4) < 0.2, "got ({}, {})", dx02, dy02);
+        assert!(
+            det_hypot(dx02 - (-0.8), dy02 - 35.4) < 0.2,
+            "got ({}, {})",
+            dx02,
+            dy02
+        );
     }
 }

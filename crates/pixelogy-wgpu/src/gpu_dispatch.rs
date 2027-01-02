@@ -15,9 +15,7 @@ use crate::kernels::optflow_reg::{
     build_pyramid, sample_bilinear, validate_optflow_inputs, OptFlowConfig, OptFlowMethod,
     OptFlowOutput,
 };
-use crate::shaders::{
-    BASIC_SHADING_WGSL, FFT3D_RL_WGSL, HESSIAN3D_FRANGI_WGSL, OPTFLOW_REG_WGSL,
-};
+use crate::shaders::{BASIC_SHADING_WGSL, FFT3D_RL_WGSL, HESSIAN3D_FRANGI_WGSL, OPTFLOW_REG_WGSL};
 use bytemuck::{Pod, Zeroable};
 use pixelogy_engine::vesselness::VesselPolarity;
 use std::sync::mpsc;
@@ -324,18 +322,10 @@ impl GpuDeviceState {
         });
         let pipe_optflow_warp =
             build_pipeline(&device, &optflow_pl, &optflow_module, "warp_and_gradients");
-        let pipe_optflow_lk = build_pipeline(
-            &device,
-            &optflow_pl,
-            &optflow_module,
-            "lucas_kanade_update",
-        );
-        let pipe_optflow_hs = build_pipeline(
-            &device,
-            &optflow_pl,
-            &optflow_module,
-            "horn_schunck_update",
-        );
+        let pipe_optflow_lk =
+            build_pipeline(&device, &optflow_pl, &optflow_module, "lucas_kanade_update");
+        let pipe_optflow_hs =
+            build_pipeline(&device, &optflow_pl, &optflow_module, "horn_schunck_update");
         let pipe_optflow_up =
             build_pipeline(&device, &optflow_pl, &optflow_module, "upsample_flow_2x");
 
@@ -437,7 +427,8 @@ impl GpuDeviceState {
                     _pad1: 0.0,
                     _pad2: 0.0,
                 };
-                self.queue.write_buffer(uniform_buf, 0, bytemuck::bytes_of(&u));
+                self.queue
+                    .write_buffer(uniform_buf, 0, bytemuck::bytes_of(&u));
 
                 let (src, dst) = if ping { (buf_a, buf_b) } else { (buf_b, buf_a) };
                 let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -462,11 +453,11 @@ impl GpuDeviceState {
                         },
                     ],
                 });
-                let mut encoder = self
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("fft_stage_enc"),
-                    });
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("fft_stage_enc"),
+                        });
                 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("fft_stage_pass"),
@@ -1379,13 +1370,13 @@ impl GpuDeviceState {
                 usage: rw_usage,
                 mapped_at_creation: false,
             });
-            let mut buf_flow_a = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("optflow_flow_a"),
-                    contents: bytemuck::cast_slice(&vec![[0.0_f32; 2]; n]),
-                    usage: rw_usage,
-                });
+            let mut buf_flow_a =
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("optflow_flow_a"),
+                        contents: bytemuck::cast_slice(&vec![[0.0_f32; 2]; n]),
+                        usage: rw_usage,
+                    });
             let mut buf_flow_b = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("optflow_flow_b"),
                 size: (n * std::mem::size_of::<[f32; 2]>()) as u64,
@@ -1542,8 +1533,9 @@ impl GpuDeviceState {
             prev_h = h;
         }
 
-        let final_buf = prev_flow_buf
-            .ok_or_else(|| WgpuError::ExecutionError("optical flow pyramid produced no output".into()))?;
+        let final_buf = prev_flow_buf.ok_or_else(|| {
+            WgpuError::ExecutionError("optical flow pyramid produced no output".into())
+        })?;
         let n = width * height;
         let flow: Vec<[f32; 2]> = self.read_buffer(&final_buf, n)?;
         let mut flow_u = Vec::with_capacity(n);

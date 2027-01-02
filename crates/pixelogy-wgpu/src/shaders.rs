@@ -96,10 +96,11 @@ pub fn validate_wgsl_shader(
     source: &str,
     expected_entry_points: &[&str],
 ) -> WgpuResult<ShaderValidationReport> {
-    let module = naga::front::wgsl::parse_str(source).map_err(|err| WgpuError::ShaderParseError {
-        shader: shader_name.to_string(),
-        detail: err.emit_to_string(source),
-    })?;
+    let module =
+        naga::front::wgsl::parse_str(source).map_err(|err| WgpuError::ShaderParseError {
+            shader: shader_name.to_string(),
+            detail: err.emit_to_string(source),
+        })?;
 
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::empty());
     validator

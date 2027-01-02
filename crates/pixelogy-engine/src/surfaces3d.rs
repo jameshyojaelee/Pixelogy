@@ -363,7 +363,11 @@ fn finalize_surface_mesh(
             let len = norm3(*n);
             if len > 1e-15 {
                 let inv = 1.0 / len;
-                [(n[0] * inv) as f32, (n[1] * inv) as f32, (n[2] * inv) as f32]
+                [
+                    (n[0] * inv) as f32,
+                    (n[1] * inv) as f32,
+                    (n[2] * inv) as f32,
+                ]
             } else {
                 [0.0, 0.0, 1.0]
             }
@@ -630,16 +634,34 @@ where
                             let o1 = outside_local[1];
                             let o2 = outside_local[2];
                             let va = get_or_insert_edge_vertex(
-                                keys[i0], pos[i0], vals[i0], keys[o0], pos[o0], vals[o0],
-                                &mut edge_to_vertex, &mut vertices,
+                                keys[i0],
+                                pos[i0],
+                                vals[i0],
+                                keys[o0],
+                                pos[o0],
+                                vals[o0],
+                                &mut edge_to_vertex,
+                                &mut vertices,
                             );
                             let vb = get_or_insert_edge_vertex(
-                                keys[i0], pos[i0], vals[i0], keys[o1], pos[o1], vals[o1],
-                                &mut edge_to_vertex, &mut vertices,
+                                keys[i0],
+                                pos[i0],
+                                vals[i0],
+                                keys[o1],
+                                pos[o1],
+                                vals[o1],
+                                &mut edge_to_vertex,
+                                &mut vertices,
                             );
                             let vc = get_or_insert_edge_vertex(
-                                keys[i0], pos[i0], vals[i0], keys[o2], pos[o2], vals[o2],
-                                &mut edge_to_vertex, &mut vertices,
+                                keys[i0],
+                                pos[i0],
+                                vals[i0],
+                                keys[o2],
+                                pos[o2],
+                                vals[o2],
+                                &mut edge_to_vertex,
+                                &mut vertices,
                             );
                             emit_oriented_tri(va, vb, vc, c_in, c_out, &vertices, &mut indices);
                         }
@@ -649,16 +671,34 @@ where
                             let i1 = inside_local[1];
                             let i2 = inside_local[2];
                             let va = get_or_insert_edge_vertex(
-                                keys[o0], pos[o0], vals[o0], keys[i0], pos[i0], vals[i0],
-                                &mut edge_to_vertex, &mut vertices,
+                                keys[o0],
+                                pos[o0],
+                                vals[o0],
+                                keys[i0],
+                                pos[i0],
+                                vals[i0],
+                                &mut edge_to_vertex,
+                                &mut vertices,
                             );
                             let vb = get_or_insert_edge_vertex(
-                                keys[o0], pos[o0], vals[o0], keys[i1], pos[i1], vals[i1],
-                                &mut edge_to_vertex, &mut vertices,
+                                keys[o0],
+                                pos[o0],
+                                vals[o0],
+                                keys[i1],
+                                pos[i1],
+                                vals[i1],
+                                &mut edge_to_vertex,
+                                &mut vertices,
                             );
                             let vc = get_or_insert_edge_vertex(
-                                keys[o0], pos[o0], vals[o0], keys[i2], pos[i2], vals[i2],
-                                &mut edge_to_vertex, &mut vertices,
+                                keys[o0],
+                                pos[o0],
+                                vals[o0],
+                                keys[i2],
+                                pos[i2],
+                                vals[i2],
+                                &mut edge_to_vertex,
+                                &mut vertices,
                             );
                             emit_oriented_tri(va, vb, vc, c_in, c_out, &vertices, &mut indices);
                         }
@@ -670,20 +710,44 @@ where
                             // Cyclic quad around the separating ribbon:
                             // a = (i0, o0), b = (i0, o1), c = (i1, o1), d = (i1, o0).
                             let va = get_or_insert_edge_vertex(
-                                keys[i0], pos[i0], vals[i0], keys[o0], pos[o0], vals[o0],
-                                &mut edge_to_vertex, &mut vertices,
+                                keys[i0],
+                                pos[i0],
+                                vals[i0],
+                                keys[o0],
+                                pos[o0],
+                                vals[o0],
+                                &mut edge_to_vertex,
+                                &mut vertices,
                             );
                             let vb = get_or_insert_edge_vertex(
-                                keys[i0], pos[i0], vals[i0], keys[o1], pos[o1], vals[o1],
-                                &mut edge_to_vertex, &mut vertices,
+                                keys[i0],
+                                pos[i0],
+                                vals[i0],
+                                keys[o1],
+                                pos[o1],
+                                vals[o1],
+                                &mut edge_to_vertex,
+                                &mut vertices,
                             );
                             let vc = get_or_insert_edge_vertex(
-                                keys[i1], pos[i1], vals[i1], keys[o1], pos[o1], vals[o1],
-                                &mut edge_to_vertex, &mut vertices,
+                                keys[i1],
+                                pos[i1],
+                                vals[i1],
+                                keys[o1],
+                                pos[o1],
+                                vals[o1],
+                                &mut edge_to_vertex,
+                                &mut vertices,
                             );
                             let vd = get_or_insert_edge_vertex(
-                                keys[i1], pos[i1], vals[i1], keys[o0], pos[o0], vals[o0],
-                                &mut edge_to_vertex, &mut vertices,
+                                keys[i1],
+                                pos[i1],
+                                vals[i1],
+                                keys[o0],
+                                pos[o0],
+                                vals[o0],
+                                &mut edge_to_vertex,
+                                &mut vertices,
                             );
                             emit_oriented_tri(va, vb, vc, c_in, c_out, &vertices, &mut indices);
                             emit_oriented_tri(va, vc, vd, c_in, c_out, &vertices, &mut indices);
@@ -898,9 +962,18 @@ pub fn extract_label_surface_mesh_3d(
         for z in 0..sd {
             for y in 0..sh {
                 for x in 0..sw {
-                    let u = if y > 0 { fx[z * swh + (y - 1) * sw + x] } else { 0.0 };
-                    let dn = if y + 1 < sh { fx[z * swh + (y + 1) * sw + x] } else { 0.0 };
-                    fy[z * swh + y * sw + x] = 0.25 * u + 0.50 * fx[z * swh + y * sw + x] + 0.25 * dn;
+                    let u = if y > 0 {
+                        fx[z * swh + (y - 1) * sw + x]
+                    } else {
+                        0.0
+                    };
+                    let dn = if y + 1 < sh {
+                        fx[z * swh + (y + 1) * sw + x]
+                    } else {
+                        0.0
+                    };
+                    fy[z * swh + y * sw + x] =
+                        0.25 * u + 0.50 * fx[z * swh + y * sw + x] + 0.25 * dn;
                 }
             }
         }
@@ -909,8 +982,16 @@ pub fn extract_label_surface_mesh_3d(
             for y in 0..sh {
                 let off = y * sw;
                 for x in 0..sw {
-                    let b = if z > 0 { fy[(z - 1) * swh + off + x] } else { 0.0 };
-                    let f = if z + 1 < sd { fy[(z + 1) * swh + off + x] } else { 0.0 };
+                    let b = if z > 0 {
+                        fy[(z - 1) * swh + off + x]
+                    } else {
+                        0.0
+                    };
+                    let f = if z + 1 < sd {
+                        fy[(z + 1) * swh + off + x]
+                    } else {
+                        0.0
+                    };
                     fz[z * swh + off + x] = 0.25 * b + 0.50 * fy[z * swh + off + x] + 0.25 * f;
                 }
             }
@@ -1041,8 +1122,16 @@ pub fn extract_all_label_surfaces_3d(
             for z in 0..sd {
                 for y in 0..sh {
                     for x in 0..sw {
-                        let u = if y > 0 { fx[z * swh + (y - 1) * sw + x] } else { 0.0 };
-                        let dn = if y + 1 < sh { fx[z * swh + (y + 1) * sw + x] } else { 0.0 };
+                        let u = if y > 0 {
+                            fx[z * swh + (y - 1) * sw + x]
+                        } else {
+                            0.0
+                        };
+                        let dn = if y + 1 < sh {
+                            fx[z * swh + (y + 1) * sw + x]
+                        } else {
+                            0.0
+                        };
                         fy[z * swh + y * sw + x] =
                             0.25 * u + 0.50 * fx[z * swh + y * sw + x] + 0.25 * dn;
                     }
@@ -1053,10 +1142,17 @@ pub fn extract_all_label_surfaces_3d(
                 for y in 0..sh {
                     let off = y * sw;
                     for x in 0..sw {
-                        let b = if z > 0 { fy[(z - 1) * swh + off + x] } else { 0.0 };
-                        let f = if z + 1 < sd { fy[(z + 1) * swh + off + x] } else { 0.0 };
-                        fz[z * swh + off + x] =
-                            0.25 * b + 0.50 * fy[z * swh + off + x] + 0.25 * f;
+                        let b = if z > 0 {
+                            fy[(z - 1) * swh + off + x]
+                        } else {
+                            0.0
+                        };
+                        let f = if z + 1 < sd {
+                            fy[(z + 1) * swh + off + x]
+                        } else {
+                            0.0
+                        };
+                        fz[z * swh + off + x] = 0.25 * b + 0.50 * fy[z * swh + off + x] + 0.25 * f;
                     }
                 }
             }
@@ -1282,14 +1378,18 @@ pub fn export_mesh_gltf_json(mesh: &SurfaceMesh3D) -> String {
     }
 
     let has_normals = mesh.normals.len() == n_verts;
-    for i in 0..n_verts {
-        let n = if has_normals {
-            mesh.normals[i]
-        } else {
-            [0.0_f32, 0.0_f32, 1.0_f32]
-        };
-        for comp in n {
-            bin.extend_from_slice(&comp.to_le_bytes());
+    if has_normals {
+        for &n in mesh.normals.iter().take(n_verts) {
+            for comp in n {
+                bin.extend_from_slice(&comp.to_le_bytes());
+            }
+        }
+    } else {
+        let default_n = [0.0_f32, 0.0_f32, 1.0_f32];
+        for _ in 0..n_verts {
+            for comp in default_n {
+                bin.extend_from_slice(&comp.to_le_bytes());
+            }
         }
     }
 
@@ -1303,7 +1403,10 @@ pub fn export_mesh_gltf_json(mesh: &SurfaceMesh3D) -> String {
         }
     }
 
-    let uri = format!("data:application/octet-stream;base64,{}", encode_base64(&bin));
+    let uri = format!(
+        "data:application/octet-stream;base64,{}",
+        encode_base64(&bin)
+    );
     let mesh_name = match mesh.label_id {
         Some(id) => format!("surface_label_{id}"),
         None => "surface_mesh".to_string(),
@@ -1406,7 +1509,10 @@ pub fn export_mesh_gltf_json(mesh: &SurfaceMesh3D) -> String {
 
 /// Collect all surface-boundary voxels `(x, y, z, label_id)` of non-zero objects in `labels`
 /// (voxels with `label > 0` adjacent to a 6-neighbor of a different label or volume edge).
-fn collect_surface_boundary_voxels(labels: &[u32], dims: [usize; 3]) -> Vec<(usize, usize, usize, u32)> {
+fn collect_surface_boundary_voxels(
+    labels: &[u32],
+    dims: [usize; 3],
+) -> Vec<(usize, usize, usize, u32)> {
     let [w, h, d] = dims;
     let wh = w * h;
     let mut out = Vec::new();
@@ -1470,11 +1576,13 @@ fn nearest_boundary_voxel(
 /// - Strictly positive (`+edt_out`) outside all surfaces (`labels == 0`)
 /// - Strictly negative (`-edt_in`) inside surfaces (`labels > 0`), or `0.0` if the entire
 ///   volume is filled by surfaces.
+type SignedEdt3d = (Vec<f64>, Vec<f64>, Vec<f64>, usize);
+
 fn compute_signed_edt_3d(
     labels: &[u32],
     dims: [usize; 3],
     voxel_um: [f64; 3],
-) -> EngineResult<(Vec<f64>, Vec<f64>, Vec<f64>, usize)> {
+) -> EngineResult<SignedEdt3d> {
     let [w, h, d] = dims;
     let n = labels.len();
     let mut in_surf = vec![false; n];
@@ -1519,8 +1627,16 @@ pub fn compute_surface_to_surface_distances(
     dims: [usize; 3],
     voxel_um: [f64; 3],
 ) -> EngineResult<Vec<SurfaceToSurfaceDistance>> {
-    let _n_a = validate_dims_3d(dims, labels_a.len(), "compute_surface_to_surface_distances(a)")?;
-    let _n_b = validate_dims_3d(dims, labels_b.len(), "compute_surface_to_surface_distances(b)")?;
+    let _n_a = validate_dims_3d(
+        dims,
+        labels_a.len(),
+        "compute_surface_to_surface_distances(a)",
+    )?;
+    let _n_b = validate_dims_3d(
+        dims,
+        labels_b.len(),
+        "compute_surface_to_surface_distances(b)",
+    )?;
     validate_voxel_um(voxel_um, "compute_surface_to_surface_distances")?;
 
     let [w, h, d] = dims;
@@ -1815,7 +1931,8 @@ pub fn classify_spots_relative_to_surfaces(
                 (dist_out, nearest.map(|(_, lbl)| lbl))
             };
 
-        let kiss_and_run_contact = det_fabs(shortest_distance_to_surface_um) <= contact_threshold_um;
+        let kiss_and_run_contact =
+            det_fabs(shortest_distance_to_surface_um) <= contact_threshold_um;
 
         results.push(SpotSurfaceRelation {
             spot_index,
@@ -1860,7 +1977,10 @@ mod tests {
         }
 
         let mesh = extract_surface_mesh_3d(&field, dims, voxel_um, 0.0).expect("extract sphere");
-        assert!(mesh.is_watertight, "extracted sphere mesh must be watertight");
+        assert!(
+            mesh.is_watertight,
+            "extracted sphere mesh must be watertight"
+        );
         assert!(!mesh.vertices.is_empty());
         assert_eq!(mesh.vertices.len(), mesh.normals.len());
         assert!(!mesh.indices.is_empty());
@@ -1941,7 +2061,10 @@ mod tests {
         let mesh = extract_label_surface_mesh_3d(&labels, dims, voxel_um, 7, 8)
             .expect("extract label sphere");
         assert_eq!(mesh.label_id, Some(7));
-        assert!(mesh.is_watertight, "smoothed label mesh must stay watertight");
+        assert!(
+            mesh.is_watertight,
+            "smoothed label mesh must stay watertight"
+        );
 
         let exact_area = 4.0 * PI * radius_um * radius_um;
         let exact_vol = (4.0 / 3.0) * PI * radius_um * radius_um * radius_um;
@@ -1993,7 +2116,8 @@ mod tests {
                     let dx = x as f64 - 7.5;
                     let dy = y as f64 - 7.5;
                     let dz = z as f64 - 7.5;
-                    field[z * 256 + y * 16 + x] = (3.2 - det_sqrt(dx * dx + dy * dy + dz * dz)) as f32;
+                    field[z * 256 + y * 16 + x] =
+                        (3.2 - det_sqrt(dx * dx + dy * dy + dz * dz)) as f32;
                 }
             }
         }
@@ -2032,7 +2156,10 @@ mod tests {
         assert_eq!(doc["asset"]["version"], "2.0");
         assert_eq!(doc["scene"], 0);
         assert_eq!(doc["meshes"][0]["primitives"][0]["mode"], 4);
-        assert_eq!(doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"], 0);
+        assert_eq!(
+            doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"],
+            0
+        );
         assert_eq!(doc["meshes"][0]["primitives"][0]["attributes"]["NORMAL"], 1);
         assert_eq!(doc["meshes"][0]["primitives"][0]["indices"], 2);
 
@@ -2050,7 +2177,10 @@ mod tests {
         assert_eq!(doc["accessors"][0]["componentType"], 5126);
         assert_eq!(doc["accessors"][0]["min"].as_array().unwrap().len(), 3);
         assert_eq!(doc["accessors"][0]["max"].as_array().unwrap().len(), 3);
-        assert_eq!(doc["accessors"][2]["count"], (mesh.indices.len() * 3) as u64);
+        assert_eq!(
+            doc["accessors"][2]["count"],
+            (mesh.indices.len() * 3) as u64
+        );
         assert_eq!(doc["accessors"][2]["componentType"], 5125);
     }
 
@@ -2150,8 +2280,9 @@ mod tests {
             [21.0, 15.0, 15.0], // Outer shell voxel inside sphere (dist = -1.0 um -> inside + contact)
         ];
 
-        let rels = classify_spots_relative_to_surfaces(&spots, &surface_labels, dims, voxel_um, 1.5)
-            .expect("classify spots");
+        let rels =
+            classify_spots_relative_to_surfaces(&spots, &surface_labels, dims, voxel_um, 1.5)
+                .expect("classify spots");
         assert_eq!(rels.len(), 4);
 
         // Spot 0: deep inside
@@ -2192,7 +2323,10 @@ mod tests {
             }
         }
         let mesh = extract_label_surface_mesh_3d(&labels, dims, [1.0, 1.0, 1.0], 1, 0).unwrap();
-        assert!(mesh.is_watertight, "border-touching object must be closed & watertight");
+        assert!(
+            mesh.is_watertight,
+            "border-touching object must be closed & watertight"
+        );
         // Exact Kuhn Marching-Tetrahedra volume on a binary 4x4x4 cube at iso=0.5 is 61.25 um^3
         // (12 chamfered convex edges lose 2.75 um^3 vs 64.0 um^3 voxel count).
         assert!(

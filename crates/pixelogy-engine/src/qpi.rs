@@ -25,9 +25,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, EngineResult};
-use crate::math::{
-    det_exp, det_fabs, det_ln, det_sqrt, percentile_f64, NeumaierSum, LN_2, TAU,
-};
+use crate::math::{det_exp, det_fabs, det_ln, det_sqrt, percentile_f64, NeumaierSum, LN_2, TAU};
 
 const MAX_QPI_PIXELS: usize = 67_108_864;
 const MAX_QPI_FRAMES: usize = 4_096;
@@ -41,8 +39,7 @@ pub const DEFAULT_PROTEIN_ALPHA_ML_PER_G: f64 = 0.19;
 pub const QPI_RUO_NOTICE: &str = "Research Use Only — Not for Clinical Diagnosis (RUO)";
 
 /// Permanent Research Use Only notice attached to virtual-staining uncertainty reports.
-pub const VIRTUAL_STAIN_RUO_NOTICE: &str =
-    "Research Use Only — Not for Clinical Diagnosis (RUO)";
+pub const VIRTUAL_STAIN_RUO_NOTICE: &str = "Research Use Only — Not for Clinical Diagnosis (RUO)";
 
 /// Mandatory scientific integrity disclaimer embedded in every virtual-staining output so
 /// downstream reports and UIs cannot conflate inferred neural predictions with measured photons.
@@ -653,9 +650,9 @@ pub fn aggregate_virtual_stain_uncertainty(
             "aggregate_virtual_stain_uncertainty requires non-zero width and height".to_string(),
         ));
     }
-    let n_pix = width
-        .checked_mul(height)
-        .ok_or_else(|| EngineError::InvalidInput("virtual stain dimensions overflow".to_string()))?;
+    let n_pix = width.checked_mul(height).ok_or_else(|| {
+        EngineError::InvalidInput("virtual stain dimensions overflow".to_string())
+    })?;
     if n_pix > MAX_QPI_PIXELS {
         return Err(EngineError::InvalidInput(format!(
             "virtual stain exceeds {} pixel limit",
@@ -713,8 +710,7 @@ pub fn aggregate_virtual_stain_uncertainty(
         let cal_std = det_sqrt(cal_var);
         let cv = cal_std / (det_fabs(mu) + config.cv_epsilon);
 
-        let flagged_by_cv =
-            cal_std > config.min_std_threshold && cv > config.cv_threshold;
+        let flagged_by_cv = cal_std > config.min_std_threshold && cv > config.cv_threshold;
         let flagged_by_abs = config
             .abs_std_threshold
             .is_some_and(|abs_t| cal_std > abs_t);
@@ -1005,7 +1001,10 @@ mod tests {
         assert!(rep.integrity.is_synthetic_prediction);
         assert!(!rep.integrity.is_measured_fluorescence);
         assert_eq!(rep.integrity.ruo_notice, VIRTUAL_STAIN_RUO_NOTICE);
-        assert!(rep.integrity.integrity_disclaimer.contains("NOT MEASURED FLUORESCENCE"));
+        assert!(rep
+            .integrity
+            .integrity_disclaimer
+            .contains("NOT MEASURED FLUORESCENCE"));
         assert_eq!(rep.integrity.ensemble_passes, k);
 
         // Every single pixel inside the 8x8 perturbed hallucination patch must be flagged,
@@ -1026,8 +1025,15 @@ mod tests {
             }
         }
         assert_eq!(tp, 64, "all 64 hallucination patch pixels must be flagged");
-        assert_eq!(fp, 0, "expected 0 false positives on clean regions, got {}", fp);
-        assert_eq!(fn_cnt, 0, "expected 0 false negatives in hallucination patch");
+        assert_eq!(
+            fp, 0,
+            "expected 0 false positives on clean regions, got {}",
+            fp
+        );
+        assert_eq!(
+            fn_cnt, 0,
+            "expected 0 false negatives in hallucination patch"
+        );
         assert_eq!(rep.integrity.flagged_pixel_count, 64);
 
         // Confidence inside clean nucleus must vastly exceed confidence inside hallucination patch

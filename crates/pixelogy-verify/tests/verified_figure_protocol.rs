@@ -141,7 +141,8 @@ fn build_valid_classic_pdf() -> Vec<u8> {
     );
 
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(b"q 100 0 0 100 10 10 cm /Im0 Do Q\n").unwrap();
+    enc.write_all(b"q 100 0 0 100 10 10 cm /Im0 Do Q\n")
+        .unwrap();
     let flate_stream = enc.finish().unwrap();
     offsets.push(pdf.len());
     pdf.extend_from_slice(
@@ -160,8 +161,7 @@ fn build_valid_classic_pdf() -> Vec<u8> {
         pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
     pdf.extend_from_slice(
-        format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n")
-            .as_bytes(),
+        format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
     );
     pdf
 }
@@ -297,7 +297,10 @@ fn png_sign_embed_verify_roundtrip_zero_pixel_alteration() {
     let signed_png = sign_and_embed_png(&raw_png, &mut receipt, &key).unwrap();
 
     // ZERO pixel alteration: IDAT bytes and SHA-256 are bit-for-bit identical.
-    assert_eq!(png_pixel_payload_sha256(&signed_png).unwrap(), orig_idat_hash);
+    assert_eq!(
+        png_pixel_payload_sha256(&signed_png).unwrap(),
+        orig_idat_hash
+    );
 
     // Extracted receipt matches exactly.
     let extracted = extract_png_receipt(&signed_png).unwrap().unwrap();
@@ -486,7 +489,10 @@ fn svg_sign_embed_verify_roundtrip_and_tamper_detection() {
     assert!(signed_svg_str.contains("</metadata>"));
 
     // Canonical hash excluding metadata matches pre-embed hash exactly
-    assert_eq!(svg_canonical_payload_sha256(&signed_svg).unwrap(), orig_hash);
+    assert_eq!(
+        svg_canonical_payload_sha256(&signed_svg).unwrap(),
+        orig_hash
+    );
 
     // Extracted receipt matches (including XML-escaped `<` and `&` in summary!)
     let extracted = extract_svg_receipt(&signed_svg).unwrap().unwrap();
@@ -682,8 +688,9 @@ fn standalone_json_receipt_and_format_autodetection() {
 
     // Swap signer public key to a different valid Ed25519 key -> InvalidSignature
     let mut wrong_key_receipt = receipt.clone();
-    wrong_key_receipt.signer_pubkey_hex =
-        Some(pixelogy_verify::verifying_key_to_hex(&other_key.verifying_key()));
+    wrong_key_receipt.signer_pubkey_hex = Some(pixelogy_verify::verifying_key_to_hex(
+        &other_key.verifying_key(),
+    ));
     assert_eq!(
         verify_receipt(&wrong_key_receipt, Some(&pixel_hash)).status,
         VerificationStatus::InvalidSignature

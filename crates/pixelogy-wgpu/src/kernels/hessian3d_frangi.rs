@@ -59,7 +59,10 @@ pub(crate) struct GaussianDerivKernelsF32 {
 
 /// Build physical-coordinate 1D Gaussian (0th, 1st, 2nd derivative) correlation kernels
 /// identical to `pixelogy-engine/src/vesselness.rs::build_gaussian_deriv_kernels`.
-pub(crate) fn build_gaussian_deriv_kernels_f32(sigma: f64, spacing: f64) -> GaussianDerivKernelsF32 {
+pub(crate) fn build_gaussian_deriv_kernels_f32(
+    sigma: f64,
+    spacing: f64,
+) -> GaussianDerivKernelsF32 {
     let sigma_v = sigma / spacing;
     if sigma_v < 0.35 {
         let inv_d = 1.0 / spacing;

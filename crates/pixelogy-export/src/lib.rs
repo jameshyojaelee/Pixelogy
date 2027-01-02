@@ -29,8 +29,8 @@ pub use reviewer_sandbox::{
     build_reviewer_sandbox_bundle, decode_embedded_label_mask, decode_embedded_raw_channel,
     escape_html, escape_json_for_script_tag, extract_embedded_sandbox_payload_json,
     verify_sandbox_manifest, BlotLaneAnnotation, CellMeasurementRow, ChannelManifestEntry,
-    ChannelPixelStats, LabelMaskInput, ProvenanceLedgerMetadata, RawChannelPixels,
-    RawChannelPlane, ReviewerLutId, ReviewerSandboxInput, ReviewerSandboxOutput, SandboxManifest,
+    ChannelPixelStats, LabelMaskInput, ProvenanceLedgerMetadata, RawChannelPixels, RawChannelPlane,
+    ReviewerLutId, ReviewerSandboxInput, ReviewerSandboxOutput, SandboxManifest,
     SandboxSidecarArtifact, UncroppedBlotPlane, REVIEWER_SANDBOX_SCHEMA_VERSION,
 };
 pub use scene::{

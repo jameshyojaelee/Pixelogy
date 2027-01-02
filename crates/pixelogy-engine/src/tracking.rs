@@ -781,16 +781,8 @@ fn hodges_lehmann_shift_3d(prev: &[[f64; 3]], curr: &[[f64; 3]]) -> [f64; 3] {
     if n == 0 || m == 0 {
         return [0.0, 0.0, 0.0];
     }
-    let step_p = if n * m > 16_384 {
-        (n / 128).max(1)
-    } else {
-        1
-    };
-    let step_c = if n * m > 16_384 {
-        (m / 128).max(1)
-    } else {
-        1
-    };
+    let step_p = if n * m > 16_384 { (n / 128).max(1) } else { 1 };
+    let step_c = if n * m > 16_384 { (m / 128).max(1) } else { 1 };
     let mut dxs = Vec::new();
     let mut dys = Vec::new();
     let mut dzs = Vec::new();
@@ -840,7 +832,10 @@ fn refine_icp_shift_3d(
                     best_p = p;
                 }
             }
-            residuals.push((det_sqrt(best_d2), [c[0] - best_p[0], c[1] - best_p[1], c[2] - best_p[2]]));
+            residuals.push((
+                det_sqrt(best_d2),
+                [c[0] - best_p[0], c[1] - best_p[1], c[2] - best_p[2]],
+            ));
         }
 
         // First gate by truncated inlier radius; fall back to all correspondences if none pass.
@@ -1005,9 +1000,7 @@ pub fn estimate_and_correct_drift_3d_with_params(
                 best_shift[1] / span,
                 best_shift[2] / span,
             ];
-            for k in (prev_t + 1)..=t {
-                step_drifts_um[k] = per_frame;
-            }
+            step_drifts_um[(prev_t + 1)..=t].fill(per_frame);
             prev_per_frame_step = per_frame;
             all_residuals.extend(best_res);
         }
@@ -1480,8 +1473,7 @@ fn biophysical_division_score(
     }
 
     let vol_asym = volume_asymmetry_between(d1, d2);
-    let has_volumes =
-        parent.volume_um3 > 1e-12 && d1.volume_um3 > 1e-12 && d2.volume_um3 > 1e-12;
+    let has_volumes = parent.volume_um3 > 1e-12 && d1.volume_um3 > 1e-12 && d2.volume_um3 > 1e-12;
     let c_vol_div = if has_volumes {
         let v_sum = d1.volume_um3 + d2.volume_um3;
         let vol_err = det_fabs(v_sum / parent.volume_um3 - 1.0);
@@ -1815,8 +1807,9 @@ fn solve_division_aware_frame_step(
             let mut g_chosen: Vec<usize> = Vec::new();
             let mut g_div_rew = 0.0_f64;
             let mut g_cur_total = best_reward;
+            type BestDivAdd = (usize, f64, Vec<(usize, usize)>);
             loop {
-                let mut best_add: Option<(usize, f64, Vec<(usize, usize)>)> = None;
+                let mut best_add: Option<BestDivAdd> = None;
                 for (k, d) in divs.iter().enumerate() {
                     if g_ul[d.li] || g_ur[d.rj1] || g_ur[d.rj2] {
                         continue;
@@ -2088,12 +2081,15 @@ pub fn compute_channel_ratio_trace(
     numerator_channel: &str,
     denominator_channel: &str,
 ) -> EngineResult<ChannelRatioTrace> {
-    let num = track.fluorescence_traces.get(numerator_channel).ok_or_else(|| {
-        EngineError::InvalidInput(format!(
-            "numerator channel '{numerator_channel}' not present on track {}",
-            track.track_id
-        ))
-    })?;
+    let num = track
+        .fluorescence_traces
+        .get(numerator_channel)
+        .ok_or_else(|| {
+            EngineError::InvalidInput(format!(
+                "numerator channel '{numerator_channel}' not present on track {}",
+                track.track_id
+            ))
+        })?;
     let den = track
         .fluorescence_traces
         .get(denominator_channel)
@@ -2327,14 +2323,13 @@ fn rebuild_lineage_forest(
             .unwrap_or_default();
 
         // Exact inter-mitotic cycle duration: time from birth mitosis to own mitosis.
-        let (inter_mitotic_frames, inter_mitotic_time_hours) =
-            match (parent_info, child_mitosis) {
-                (Some((_, birth_parent_frame)), Some(own_mit)) => {
-                    let imt_frames = own_mit.parent_frame.saturating_sub(birth_parent_frame);
-                    (Some(imt_frames), Some((imt_frames as f64) * dt_hours))
-                }
-                _ => (None, None),
-            };
+        let (inter_mitotic_frames, inter_mitotic_time_hours) = match (parent_info, child_mitosis) {
+            (Some((_, birth_parent_frame)), Some(own_mit)) => {
+                let imt_frames = own_mit.parent_frame.saturating_sub(birth_parent_frame);
+                (Some(imt_frames), Some((imt_frames as f64) * dt_hours))
+            }
+            _ => (None, None),
+        };
 
         let mut total_disp = NeumaierSum::new();
         let mut inst_vels = Vec::with_capacity(dets.len().saturating_sub(1));
@@ -2362,7 +2357,10 @@ fn rebuild_lineage_forest(
         }
 
         let total_displacement_um = total_disp.total();
-        let net_displacement_um = dist3(det_pos(dets.first().unwrap()), det_pos(dets.last().unwrap()));
+        let net_displacement_um = dist3(
+            det_pos(dets.first().unwrap()),
+            det_pos(dets.last().unwrap()),
+        );
         let confinement_ratio = if total_displacement_um > 1e-12 {
             (net_displacement_um / total_displacement_um).clamp(0.0, 1.0)
         } else {
@@ -2728,7 +2726,8 @@ pub fn link_lineage_4d(
                         for &(pi, r1, r2, prob) in ds_list {
                             let tl_idx = prev_owners[pi];
                             if let Some(bf) = tracklets[tl_idx].birth_parent_frame {
-                                if prev[pi].frame_t.saturating_sub(bf) < params.min_cell_cycle_frames
+                                if prev[pi].frame_t.saturating_sub(bf)
+                                    < params.min_cell_cycle_frames
                                 {
                                     continue;
                                 }
@@ -3505,14 +3504,14 @@ mod tests {
         };
 
         // Founder F: t=0..=5
-        for t in 0..=5 {
+        for (t, frame) in frames.iter_mut().enumerate().take(6) {
             let tf = t as f64;
             let pos = add_drift([50.0, 50.0, 20.0], t);
             let vol = 650.0 + 70.0 * tf; // grows 650 -> 1000 um^3
             let id = next_det_id;
             next_det_id += 1;
             gt_ids.entry("F").or_default().insert(id);
-            frames[t].push(make_det_3d(
+            frame.push(make_det_3d(
                 id,
                 t,
                 pos,
@@ -3527,7 +3526,7 @@ mod tests {
         }
 
         // Gen 1: D1 (left, occluded at t=9!) and D2 (right), t=6..=12
-        for t in 6..=12 {
+        for (t, frame) in frames.iter_mut().enumerate().take(13).skip(6) {
             let age = (t - 6) as f64; // 0..=6
             let vol = 500.0 + (500.0 / 6.0) * age; // 500 -> 1000 um^3
             let fucci_red = 220.0 - 30.0 * age; // drops 220 -> 40
@@ -3539,7 +3538,7 @@ mod tests {
                 let id = next_det_id;
                 next_det_id += 1;
                 gt_ids.entry("D1").or_default().insert(id);
-                frames[t].push(make_det_3d(
+                frame.push(make_det_3d(
                     id,
                     t,
                     pos_d1,
@@ -3558,7 +3557,7 @@ mod tests {
             let id = next_det_id;
             next_det_id += 1;
             gt_ids.entry("D2").or_default().insert(id);
-            frames[t].push(make_det_3d(
+            frame.push(make_det_3d(
                 id,
                 t,
                 pos_d2,
@@ -3577,36 +3576,53 @@ mod tests {
         // Gen 2: G1a, G1b from D1@(43.4, 50.0, 22.2) and G2a, G2b from D2@(56.6, 50.0, 17.8)
         let d1_end = [43.4, 50.0, 22.2];
         let d2_end = [56.6, 50.0, 17.8];
-        for t in 13..n_frames {
+        type Gen2Spec = (&'static str, [f64; 3], f64, [f32; 4], f64);
+        for (t, frame) in frames.iter_mut().enumerate().take(n_frames).skip(13) {
             let age = (t - 13) as f64;
             let vol_a = 505.0 + 35.0 * age;
             let vol_b = 495.0 + 35.0 * age;
 
-            let specs: [(&str, [f64; 3], f64, [f32; 4], f64); 4] = [
+            let specs: [Gen2Spec; 4] = [
                 (
                     "G1a",
-                    [d1_end[0] - 0.3 * age, d1_end[1] - 2.6 - 0.3 * age, d1_end[2] + 0.5],
+                    [
+                        d1_end[0] - 0.3 * age,
+                        d1_end[1] - 2.6 - 0.3 * age,
+                        d1_end[2] + 0.5,
+                    ],
                     vol_a,
                     [0.83, 0.47, 0.23, 0.10],
                     100.0,
                 ),
                 (
                     "G1b",
-                    [d1_end[0] - 0.3 * age, d1_end[1] + 2.6 + 0.3 * age, d1_end[2] - 0.5],
+                    [
+                        d1_end[0] - 0.3 * age,
+                        d1_end[1] + 2.6 + 0.3 * age,
+                        d1_end[2] - 0.5,
+                    ],
                     vol_b,
                     [0.81, 0.49, 0.21, 0.11],
                     100.0,
                 ),
                 (
                     "G2a",
-                    [d2_end[0] + 0.3 * age, d2_end[1] - 2.6 - 0.3 * age, d2_end[2] + 0.5],
+                    [
+                        d2_end[0] + 0.3 * age,
+                        d2_end[1] - 2.6 - 0.3 * age,
+                        d2_end[2] + 0.5,
+                    ],
                     vol_a,
                     [0.79, 0.51, 0.19, 0.12],
                     if t == 16 { 280.0 } else { 100.0 }, // sharp calcium spike at t=16!
                 ),
                 (
                     "G2b",
-                    [d2_end[0] + 0.3 * age, d2_end[1] + 2.6 + 0.3 * age, d2_end[2] - 0.5],
+                    [
+                        d2_end[0] + 0.3 * age,
+                        d2_end[1] + 2.6 + 0.3 * age,
+                        d2_end[2] - 0.5,
+                    ],
                     vol_b,
                     [0.77, 0.53, 0.17, 0.13],
                     100.0,
@@ -3616,7 +3632,7 @@ mod tests {
                 let id = next_det_id;
                 next_det_id += 1;
                 gt_ids.entry(label).or_default().insert(id);
-                frames[t].push(make_det_3d(
+                frame.push(make_det_3d(
                     id,
                     t,
                     add_drift(base_pos, t),
@@ -3656,9 +3672,21 @@ mod tests {
         };
         let forest = link_lineage_4d(&frames, &params, None).unwrap();
 
-        assert_eq!(forest.tracks.len(), 7, "expected 1 founder + 2 daughters + 4 granddaughters");
-        assert_eq!(forest.mitosis_events.len(), 3, "expected exactly 3 mitosis events");
-        assert_eq!(forest.trees.len(), 1, "expected 1 connected phylogenetic tree");
+        assert_eq!(
+            forest.tracks.len(),
+            7,
+            "expected 1 founder + 2 daughters + 4 granddaughters"
+        );
+        assert_eq!(
+            forest.mitosis_events.len(),
+            3,
+            "expected exactly 3 mitosis events"
+        );
+        assert_eq!(
+            forest.trees.len(),
+            1,
+            "expected 1 connected phylogenetic tree"
+        );
         assert_eq!(forest.max_generation, 2);
         assert_eq!(forest.trees[0].mitosis_count, 3);
         assert_eq!(forest.trees[0].leaf_count, 4);
@@ -3679,7 +3707,11 @@ mod tests {
                 });
             label_to_tid.insert(matched, tr.track_id);
         }
-        assert_eq!(label_to_tid.len(), 7, "every ground-truth cell (including occluded D1) must match 1-to-1");
+        assert_eq!(
+            label_to_tid.len(),
+            7,
+            "every ground-truth cell (including occluded D1) must match 1-to-1"
+        );
 
         // Verify 100% mitosis Precision, Recall, and F1 against ground truth.
         let expected_mitoses: BTreeSet<(u32, usize, [u32; 2])> = [
@@ -3717,7 +3749,11 @@ mod tests {
         assert_eq!(f_tr.generation, 0);
         assert_eq!(f_tr.inter_mitotic_frames, None);
         assert_eq!(d1_tr.generation, 1);
-        assert_eq!(d1_tr.detections.len(), 6, "D1 has 1-frame occlusion gap at t=9");
+        assert_eq!(
+            d1_tr.detections.len(),
+            6,
+            "D1 has 1-frame occlusion gap at t=9"
+        );
         assert_eq!(d1_tr.inter_mitotic_frames, Some(7));
         assert_eq!(d1_tr.inter_mitotic_time_hours, Some(3.5));
         assert_eq!(d2_tr.generation, 1);
@@ -3732,8 +3768,14 @@ mod tests {
         // Verify synchronized fluorescence traces: FUCCI transition, translocation, calcium spike.
         let fucci_ratio = compute_channel_ratio_trace(d2_tr, "fucci_red", "fucci_green").unwrap();
         assert_eq!(fucci_ratio.frames.len(), 7);
-        assert!(fucci_ratio.ratios[0] > 1.0, "G1 should start FUCCI red > green");
-        assert!(*fucci_ratio.ratios.last().unwrap() < 1.0, "G2 should end FUCCI red < green");
+        assert!(
+            fucci_ratio.ratios[0] > 1.0,
+            "G1 should start FUCCI red > green"
+        );
+        assert!(
+            *fucci_ratio.ratios.last().unwrap() < 1.0,
+            "G2 should end FUCCI red < green"
+        );
         assert!(
             !fucci_ratio.transition_frames.is_empty(),
             "FUCCI red/green ratio must detect G1->S transition"
@@ -3770,7 +3812,11 @@ mod tests {
             .unwrap();
         assert_eq!(tail_tr.start_frame, 9);
         assert_eq!(tail_tr.end_frame, 12);
-        assert_eq!(tail_tr.daughter_track_ids.len(), 2, "tail inherits outgoing mitosis");
+        assert_eq!(
+            tail_tr.daughter_track_ids.len(),
+            2,
+            "tail inherits outgoing mitosis"
+        );
 
         let join_res = apply_lineage_edit(
             &cut_res.forest,
@@ -3902,19 +3948,55 @@ mod tests {
         let scores = TrackastraEdgeScores {
             link_scores: vec![
                 // A has continuation scores to A1, A2, but division score is higher
-                TrackastraLinkScore { source_id: 1, target_id: 10, probability: 0.72 },
-                TrackastraLinkScore { source_id: 1, target_id: 11, probability: 0.70 },
+                TrackastraLinkScore {
+                    source_id: 1,
+                    target_id: 10,
+                    probability: 0.72,
+                },
+                TrackastraLinkScore {
+                    source_id: 1,
+                    target_id: 11,
+                    probability: 0.70,
+                },
                 // B strongly continues to B', weakly competes for A2 (must NOT cause merge!)
-                TrackastraLinkScore { source_id: 2, target_id: 12, probability: 0.96 },
-                TrackastraLinkScore { source_id: 2, target_id: 11, probability: 0.40 },
+                TrackastraLinkScore {
+                    source_id: 2,
+                    target_id: 12,
+                    probability: 0.96,
+                },
+                TrackastraLinkScore {
+                    source_id: 2,
+                    target_id: 11,
+                    probability: 0.40,
+                },
                 // Frame 1 -> 2
-                TrackastraLinkScore { source_id: 10, target_id: 20, probability: 0.95 },
-                TrackastraLinkScore { source_id: 12, target_id: 22, probability: 0.97 },
+                TrackastraLinkScore {
+                    source_id: 10,
+                    target_id: 20,
+                    probability: 0.95,
+                },
+                TrackastraLinkScore {
+                    source_id: 12,
+                    target_id: 22,
+                    probability: 0.97,
+                },
                 // Frame 2 -> 3
-                TrackastraLinkScore { source_id: 20, target_id: 30, probability: 0.95 },
-                TrackastraLinkScore { source_id: 22, target_id: 32, probability: 0.97 },
+                TrackastraLinkScore {
+                    source_id: 20,
+                    target_id: 30,
+                    probability: 0.95,
+                },
+                TrackastraLinkScore {
+                    source_id: 22,
+                    target_id: 32,
+                    probability: 0.97,
+                },
                 // Learned 2-frame gap edge closing A2 (11 -> 31)
-                TrackastraLinkScore { source_id: 11, target_id: 31, probability: 0.89 },
+                TrackastraLinkScore {
+                    source_id: 11,
+                    target_id: 31,
+                    probability: 0.89,
+                },
             ],
             division_scores: vec![
                 TrackastraDivisionScore {
@@ -3938,8 +4020,16 @@ mod tests {
         };
         let forest = link_lineage_4d(&frames, &params, Some(&scores)).unwrap();
         assert_eq!(forest.mitosis_events.len(), 1);
-        assert_eq!(forest.tracks.len(), 4, "A (parent), A1, A2 (gap-closed), and B");
-        assert_eq!(forest.trees.len(), 2, "lineage tree A and independent track B");
+        assert_eq!(
+            forest.tracks.len(),
+            4,
+            "A (parent), A1, A2 (gap-closed), and B"
+        );
+        assert_eq!(
+            forest.trees.len(),
+            2,
+            "lineage tree A and independent track B"
+        );
 
         // Confirm A2 was gap-closed across frame 2 (contains ids 11 and 31).
         let a2 = forest
@@ -3954,14 +4044,46 @@ mod tests {
         // Also confirm implicit Trackastra mode (link_scores only, empty division_scores).
         let implicit_scores = TrackastraEdgeScores {
             link_scores: vec![
-                TrackastraLinkScore { source_id: 1, target_id: 10, probability: 0.90 },
-                TrackastraLinkScore { source_id: 1, target_id: 11, probability: 0.88 },
-                TrackastraLinkScore { source_id: 2, target_id: 12, probability: 0.96 },
-                TrackastraLinkScore { source_id: 10, target_id: 20, probability: 0.95 },
-                TrackastraLinkScore { source_id: 12, target_id: 22, probability: 0.97 },
-                TrackastraLinkScore { source_id: 20, target_id: 30, probability: 0.95 },
-                TrackastraLinkScore { source_id: 22, target_id: 32, probability: 0.97 },
-                TrackastraLinkScore { source_id: 11, target_id: 31, probability: 0.89 },
+                TrackastraLinkScore {
+                    source_id: 1,
+                    target_id: 10,
+                    probability: 0.90,
+                },
+                TrackastraLinkScore {
+                    source_id: 1,
+                    target_id: 11,
+                    probability: 0.88,
+                },
+                TrackastraLinkScore {
+                    source_id: 2,
+                    target_id: 12,
+                    probability: 0.96,
+                },
+                TrackastraLinkScore {
+                    source_id: 10,
+                    target_id: 20,
+                    probability: 0.95,
+                },
+                TrackastraLinkScore {
+                    source_id: 12,
+                    target_id: 22,
+                    probability: 0.97,
+                },
+                TrackastraLinkScore {
+                    source_id: 20,
+                    target_id: 30,
+                    probability: 0.95,
+                },
+                TrackastraLinkScore {
+                    source_id: 22,
+                    target_id: 32,
+                    probability: 0.97,
+                },
+                TrackastraLinkScore {
+                    source_id: 11,
+                    target_id: 31,
+                    probability: 0.89,
+                },
             ],
             division_scores: Vec::new(),
         };
@@ -3979,8 +4101,22 @@ mod tests {
         for t in 0..8usize {
             let tf = t as f64;
             let mut dets = vec![
-                make_det_3d(id, t, [10.0 + 3.0 * tf, 20.0, 0.0], 800.0, &[("gfp", 500.0)], &[]),
-                make_det_3d(id + 1, t, [22.0, 12.0 + 2.5 * tf, 0.0], 820.0, &[("gfp", 480.0)], &[]),
+                make_det_3d(
+                    id,
+                    t,
+                    [10.0 + 3.0 * tf, 20.0, 0.0],
+                    800.0,
+                    &[("gfp", 500.0)],
+                    &[],
+                ),
+                make_det_3d(
+                    id + 1,
+                    t,
+                    [22.0, 12.0 + 2.5 * tf, 0.0],
+                    820.0,
+                    &[("gfp", 480.0)],
+                    &[],
+                ),
             ];
             id += 2;
             if t >= 3 {
@@ -4018,14 +4154,49 @@ mod tests {
     #[test]
     fn test_4d_lineage_determinism_and_error_validation() {
         let frames = vec![
-            vec![make_det_3d(1, 0, [0.0, 0.0, 0.0], 1000.0, &[("ch0", 100.0)], &[1.0, 0.0])],
+            vec![make_det_3d(
+                1,
+                0,
+                [0.0, 0.0, 0.0],
+                1000.0,
+                &[("ch0", 100.0)],
+                &[1.0, 0.0],
+            )],
             vec![
-                make_det_3d(2, 1, [-2.0, 0.0, 0.5], 500.0, &[("ch0", 98.0)], &[0.99, 0.05]),
-                make_det_3d(3, 1, [2.0, 0.0, -0.5], 500.0, &[("ch0", 102.0)], &[0.99, -0.05]),
+                make_det_3d(
+                    2,
+                    1,
+                    [-2.0, 0.0, 0.5],
+                    500.0,
+                    &[("ch0", 98.0)],
+                    &[0.99, 0.05],
+                ),
+                make_det_3d(
+                    3,
+                    1,
+                    [2.0, 0.0, -0.5],
+                    500.0,
+                    &[("ch0", 102.0)],
+                    &[0.99, -0.05],
+                ),
             ],
             vec![
-                make_det_3d(4, 2, [-2.5, 0.0, 0.5], 530.0, &[("ch0", 99.0)], &[0.99, 0.05]),
-                make_det_3d(5, 2, [2.5, 0.0, -0.5], 530.0, &[("ch0", 101.0)], &[0.99, -0.05]),
+                make_det_3d(
+                    4,
+                    2,
+                    [-2.5, 0.0, 0.5],
+                    530.0,
+                    &[("ch0", 99.0)],
+                    &[0.99, 0.05],
+                ),
+                make_det_3d(
+                    5,
+                    2,
+                    [2.5, 0.0, -0.5],
+                    530.0,
+                    &[("ch0", 101.0)],
+                    &[0.99, -0.05],
+                ),
             ],
         ];
         let params = LineageTrackingParams {
@@ -4048,7 +4219,14 @@ mod tests {
         ]];
         assert!(link_lineage_4d(&dup_frames, &params, None).is_err());
 
-        let nan_frames = vec![vec![make_det_3d(1, 0, [f64::NAN, 0.0, 0.0], 100.0, &[], &[])]];
+        let nan_frames = vec![vec![make_det_3d(
+            1,
+            0,
+            [f64::NAN, 0.0, 0.0],
+            100.0,
+            &[],
+            &[],
+        )]];
         assert!(estimate_and_correct_drift_3d(&nan_frames).is_err());
 
         let bad_scores = TrackastraEdgeScores {

@@ -116,10 +116,8 @@ pub(crate) fn downsample_2x(img: &[f32], w: usize, h: usize) -> (Vec<f32>, usize
         for x in 0..nw {
             let sx0 = (2 * x).min(w - 1);
             let sx1 = (2 * x + 1).min(w - 1);
-            let s = img[sy0 * w + sx0]
-                + img[sy0 * w + sx1]
-                + img[sy1 * w + sx0]
-                + img[sy1 * w + sx1];
+            let s =
+                img[sy0 * w + sx0] + img[sy0 * w + sx1] + img[sy1 * w + sx0] + img[sy1 * w + sx1];
             out[y * nw + x] = 0.25 * s;
         }
     }

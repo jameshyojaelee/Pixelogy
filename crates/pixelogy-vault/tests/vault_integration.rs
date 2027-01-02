@@ -164,9 +164,7 @@ fn integration_vault_indexing_persistence_metadata_similarity_and_duplication_sh
 
     // 1. Incremental indexing + persistence round-trip (`vault.json` + `vault.bin`).
     let mut vault = VaultIndex::open(&store_dir).expect("open fresh vault");
-    let first_report = vault
-        .index_directory(&lab_root)
-        .expect("index lab archive");
+    let first_report = vault.index_directory(&lab_root).expect("index lab archive");
     assert_eq!(first_report.indexed_new, 6);
     assert_eq!(first_report.skipped_unchanged, 0);
     assert_eq!(first_report.failed_files, 0);
@@ -242,8 +240,7 @@ fn integration_vault_indexing_persistence_metadata_similarity_and_duplication_sh
     );
     assert_eq!(sim_hits.len(), 3);
     assert_eq!(
-        sim_hits[0].relative_path,
-        "exp_2026_screen/actin_horizontal_fibers.tif",
+        sim_hits[0].relative_path, "exp_2026_screen/actin_horizontal_fibers.tif",
         "top visual match must be horizontal filament image, got {:?}",
         sim_hits[0]
     );
@@ -276,20 +273,11 @@ fn integration_vault_indexing_persistence_metadata_similarity_and_duplication_sh
         .map(|v| (v * 1.18 + 0.05).clamp(0.0, 1.0))
         .collect();
 
-    let draft_clean = DraftFigureInput::from_grayscale(
-        "Draft_Fig1A_Clean",
-        96,
-        96,
-        clean_draft_field,
-    )
-    .unwrap();
-    let draft_injected = DraftFigureInput::from_grayscale(
-        "Draft_Fig1B_InjectedCropRot90",
-        rw,
-        rh,
-        adjusted_rotated,
-    )
-    .unwrap();
+    let draft_clean =
+        DraftFigureInput::from_grayscale("Draft_Fig1A_Clean", 96, 96, clean_draft_field).unwrap();
+    let draft_injected =
+        DraftFigureInput::from_grayscale("Draft_Fig1B_InjectedCropRot90", rw, rh, adjusted_rotated)
+            .unwrap();
 
     let guard_report = reloaded
         .check_draft_against_vault(
@@ -323,7 +311,10 @@ fn integration_vault_indexing_persistence_metadata_similarity_and_duplication_sh
         "duplication guard failed to catch injected cropped+Rot90 duplicate!"
     );
     let top = caught[0];
-    assert_eq!(top.vault_relative_path, "paper_2024_nature/fig2_wt_cortex_dapi.tif");
+    assert_eq!(
+        top.vault_relative_path,
+        "paper_2024_nature/fig2_wt_cortex_dapi.tif"
+    );
     assert_eq!(top.vault_folder_group, "paper_2024_nature");
     assert_eq!(top.transform, DihedralTransform::Rot90);
     assert!(top.ncc >= 0.92, "expected high NCC, got {}", top.ncc);

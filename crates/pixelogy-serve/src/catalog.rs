@@ -52,7 +52,13 @@ impl AssetCatalog {
     /// without following symlinks.
     pub fn scan(canonical_root: &Path, max_depth: usize) -> Result<Self, ServeError> {
         let mut discovered: Vec<CatalogAsset> = Vec::new();
-        walk_dir_nofollow(canonical_root, canonical_root, 0, max_depth, &mut discovered)?;
+        walk_dir_nofollow(
+            canonical_root,
+            canonical_root,
+            0,
+            max_depth,
+            &mut discovered,
+        )?;
 
         discovered.sort_by(|a, b| a.entry.relative_path.cmp(&b.entry.relative_path));
 

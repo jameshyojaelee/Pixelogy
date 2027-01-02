@@ -102,9 +102,7 @@ pub(crate) fn compute_pow2_pad_layout(
                 padded[a] = len.next_power_of_two();
                 offset[a] = 0;
             }
-            BoundaryMode::ZeroPad
-            | BoundaryMode::Reflective
-            | BoundaryMode::ReflectiveTaper => {
+            BoundaryMode::ZeroPad | BoundaryMode::Reflective | BoundaryMode::ReflectiveTaper => {
                 let halo = k / 2;
                 let min_len = len + 2 * halo;
                 padded[a] = min_len.next_power_of_two();

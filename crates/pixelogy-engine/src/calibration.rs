@@ -351,7 +351,12 @@ pub fn calibrate_from_beads_3d(
     }
     let [bx, by, bz_raw] = config.psf_box_size;
     let bz = if config.depth == 1 { 1 } else { bz_raw };
-    if bx < 3 || by < 3 || bx % 2 == 0 || by % 2 == 0 || (config.depth > 1 && (bz < 3 || bz % 2 == 0)) {
+    if bx < 3
+        || by < 3
+        || bx % 2 == 0
+        || by % 2 == 0
+        || (config.depth > 1 && (bz < 3 || bz % 2 == 0))
+    {
         return Err(EngineError::InvalidInput(format!(
             "psf_box_size must be odd and >= 3 (got {bx}x{by}x{bz})"
         )));
@@ -379,7 +384,10 @@ pub fn calibrate_from_beads_3d(
         }
         if ch.volume.len() != n_vox {
             return Err(EngineError::DimensionMismatch {
-                expected: format!("{}x{}x{} ({n_vox})", config.width, config.height, config.depth),
+                expected: format!(
+                    "{}x{}x{} ({n_vox})",
+                    config.width, config.height, config.depth
+                ),
                 actual: ch.volume.len().to_string(),
             });
         }
@@ -418,7 +426,9 @@ pub fn calibrate_from_beads_3d(
 
     let ref_beads = &detections
         .get(&config.reference_channel)
-        .ok_or_else(|| EngineError::CalibrationError("missing reference channel detections".into()))?
+        .ok_or_else(|| {
+            EngineError::CalibrationError("missing reference channel detections".into())
+        })?
         .accepted_beads;
 
     let mut chromatic_models = BTreeMap::new();
@@ -646,15 +656,8 @@ fn detect_isolated_beads_3d(
             continue;
         }
 
-        let local_bg = estimate_local_shell_background(
-            vol,
-            w,
-            h,
-            d,
-            [px, py, pz],
-            psf_box,
-            global_bg,
-        );
+        let local_bg =
+            estimate_local_shell_background(vol, w, h, d, [px, py, pz], psf_box, global_bg);
         let snr = (peak_val - local_bg) / noise_floor;
         if snr < config.min_snr {
             continue;
@@ -809,7 +812,11 @@ fn refine_bead_subpixel_3d(
     };
 
     (
-        [px as f64 + delta_x, py as f64 + delta_y, pz as f64 + delta_z],
+        [
+            px as f64 + delta_x,
+            py as f64 + delta_y,
+            pz as f64 + delta_z,
+        ],
         [sigma_x, sigma_y, sigma_z],
     )
 }
@@ -882,6 +889,7 @@ fn fit_1d_gaussian_subpixel(samples: &[(f64, f64)]) -> (f64, f64) {
     (delta, 1.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_bead_ellipticity_xy(
     vol: &[f64],
     w: usize,
@@ -1232,86 +1240,87 @@ fn fit_chromatic_shift_model(
     let scale_z = ((config.depth.max(2) - 1) as f64 * 0.5).max(1.0);
     let scale_px = [scale_xy, scale_xy, scale_z];
 
-    let fit_once = |pair_indices: &[(usize, usize)]| -> (ChromaticModelOrder, [f64; 6], [f64; 6], [f64; 6]) {
-        let n = pair_indices.len();
-        let mut us = Vec::with_capacity(n);
-        let mut vs = Vec::with_capacity(n);
-        let mut ws = Vec::with_capacity(n);
-        let mut r2s = Vec::with_capacity(n);
-        let mut dxs = Vec::with_capacity(n);
-        let mut dys = Vec::with_capacity(n);
-        let mut dzs = Vec::with_capacity(n);
+    let fit_once =
+        |pair_indices: &[(usize, usize)]| -> (ChromaticModelOrder, [f64; 6], [f64; 6], [f64; 6]) {
+            let n = pair_indices.len();
+            let mut us = Vec::with_capacity(n);
+            let mut vs = Vec::with_capacity(n);
+            let mut ws = Vec::with_capacity(n);
+            let mut r2s = Vec::with_capacity(n);
+            let mut dxs = Vec::with_capacity(n);
+            let mut dys = Vec::with_capacity(n);
+            let mut dzs = Vec::with_capacity(n);
 
-        for &(ri, si) in pair_indices {
-            let r = ref_beads[ri].centroid_xyz;
-            let s = sec_beads[si].centroid_xyz;
-            let u = (r[0] - center_px[0]) / scale_px[0];
-            let v = (r[1] - center_px[1]) / scale_px[1];
-            let w = (r[2] - center_px[2]) / scale_px[2];
-            us.push(u);
-            vs.push(v);
-            ws.push(w);
-            r2s.push(u * u + v * v);
-            dxs.push(s[0] - r[0]);
-            dys.push(s[1] - r[1]);
-            dzs.push(s[2] - r[2]);
-        }
-
-        let u_spread = mean_std_f64(&us).map(|(_, sd)| sd).unwrap_or(0.0);
-        let v_spread = mean_std_f64(&vs).map(|(_, sd)| sd).unwrap_or(0.0);
-        let w_spread = mean_std_f64(&ws).map(|(_, sd)| sd).unwrap_or(0.0);
-        let r2_spread = mean_std_f64(&r2s).map(|(_, sd)| sd).unwrap_or(0.0);
-
-        let has_u = u_spread > 1e-3;
-        let has_v = v_spread > 1e-3;
-        let has_w = config.depth > 1 && w_spread > 1e-3;
-        let has_r2 = r2_spread > 1e-3;
-
-        let order = if n >= 8 && has_u && has_v && has_r2 {
-            ChromaticModelOrder::AffineQuadraticRadial
-        } else if n >= 5 && (has_u || has_v) {
-            ChromaticModelOrder::Affine
-        } else {
-            ChromaticModelOrder::Translation
-        };
-
-        let active_x = match order {
-            ChromaticModelOrder::Translation => [true, false, false, false, false, false],
-            ChromaticModelOrder::Affine => [true, has_u, has_v, has_w, false, false],
-            ChromaticModelOrder::AffineQuadraticRadial => {
-                [true, has_u, has_v, has_w, has_r2, has_u && has_r2]
+            for &(ri, si) in pair_indices {
+                let r = ref_beads[ri].centroid_xyz;
+                let s = sec_beads[si].centroid_xyz;
+                let u = (r[0] - center_px[0]) / scale_px[0];
+                let v = (r[1] - center_px[1]) / scale_px[1];
+                let w = (r[2] - center_px[2]) / scale_px[2];
+                us.push(u);
+                vs.push(v);
+                ws.push(w);
+                r2s.push(u * u + v * v);
+                dxs.push(s[0] - r[0]);
+                dys.push(s[1] - r[1]);
+                dzs.push(s[2] - r[2]);
             }
-        };
-        let active_y = match order {
-            ChromaticModelOrder::Translation => [true, false, false, false, false, false],
-            ChromaticModelOrder::Affine => [true, has_u, has_v, has_w, false, false],
-            ChromaticModelOrder::AffineQuadraticRadial => {
-                [true, has_u, has_v, has_w, has_r2, has_v && has_r2]
-            }
-        };
-        let active_z = match order {
-            ChromaticModelOrder::Translation => [true, false, false, false, false, false],
-            ChromaticModelOrder::Affine => [true, has_u, has_v, has_w, false, false],
-            ChromaticModelOrder::AffineQuadraticRadial => {
-                [true, has_u, has_v, has_w, has_r2, has_w && has_r2]
-            }
-        };
 
-        let mut design_x = Vec::with_capacity(n);
-        let mut design_y = Vec::with_capacity(n);
-        let mut design_z = Vec::with_capacity(n);
-        for i in 0..n {
-            let (u, v, w, r2) = (us[i], vs[i], ws[i], r2s[i]);
-            design_x.push([1.0, u, v, w, r2, u * r2]);
-            design_y.push([1.0, u, v, w, r2, v * r2]);
-            design_z.push([1.0, u, v, w, r2, w * r2]);
-        }
+            let u_spread = mean_std_f64(&us).map(|(_, sd)| sd).unwrap_or(0.0);
+            let v_spread = mean_std_f64(&vs).map(|(_, sd)| sd).unwrap_or(0.0);
+            let w_spread = mean_std_f64(&ws).map(|(_, sd)| sd).unwrap_or(0.0);
+            let r2_spread = mean_std_f64(&r2s).map(|(_, sd)| sd).unwrap_or(0.0);
 
-        let cx = solve_masked_poly6(&design_x, &dxs, &active_x);
-        let cy = solve_masked_poly6(&design_y, &dys, &active_y);
-        let cz = solve_masked_poly6(&design_z, &dzs, &active_z);
-        (order, cx, cy, cz)
-    };
+            let has_u = u_spread > 1e-3;
+            let has_v = v_spread > 1e-3;
+            let has_w = config.depth > 1 && w_spread > 1e-3;
+            let has_r2 = r2_spread > 1e-3;
+
+            let order = if n >= 8 && has_u && has_v && has_r2 {
+                ChromaticModelOrder::AffineQuadraticRadial
+            } else if n >= 5 && (has_u || has_v) {
+                ChromaticModelOrder::Affine
+            } else {
+                ChromaticModelOrder::Translation
+            };
+
+            let active_x = match order {
+                ChromaticModelOrder::Translation => [true, false, false, false, false, false],
+                ChromaticModelOrder::Affine => [true, has_u, has_v, has_w, false, false],
+                ChromaticModelOrder::AffineQuadraticRadial => {
+                    [true, has_u, has_v, has_w, has_r2, has_u && has_r2]
+                }
+            };
+            let active_y = match order {
+                ChromaticModelOrder::Translation => [true, false, false, false, false, false],
+                ChromaticModelOrder::Affine => [true, has_u, has_v, has_w, false, false],
+                ChromaticModelOrder::AffineQuadraticRadial => {
+                    [true, has_u, has_v, has_w, has_r2, has_v && has_r2]
+                }
+            };
+            let active_z = match order {
+                ChromaticModelOrder::Translation => [true, false, false, false, false, false],
+                ChromaticModelOrder::Affine => [true, has_u, has_v, has_w, false, false],
+                ChromaticModelOrder::AffineQuadraticRadial => {
+                    [true, has_u, has_v, has_w, has_r2, has_w && has_r2]
+                }
+            };
+
+            let mut design_x = Vec::with_capacity(n);
+            let mut design_y = Vec::with_capacity(n);
+            let mut design_z = Vec::with_capacity(n);
+            for i in 0..n {
+                let (u, v, w, r2) = (us[i], vs[i], ws[i], r2s[i]);
+                design_x.push([1.0, u, v, w, r2, u * r2]);
+                design_y.push([1.0, u, v, w, r2, v * r2]);
+                design_z.push([1.0, u, v, w, r2, w * r2]);
+            }
+
+            let cx = solve_masked_poly6(&design_x, &dxs, &active_x);
+            let cy = solve_masked_poly6(&design_y, &dys, &active_y);
+            let cz = solve_masked_poly6(&design_z, &dzs, &active_z);
+            (order, cx, cy, cz)
+        };
 
     let (mut order, mut coeff_x, mut coeff_y, mut coeff_z) = fit_once(&pairs);
 
@@ -1401,7 +1410,8 @@ fn fit_chromatic_shift_model(
         for a in 0..3 {
             sum_s[a].add(measured[a]);
         }
-        pre_sq_px.add(measured[0] * measured[0] + measured[1] * measured[1] + measured[2] * measured[2]);
+        pre_sq_px
+            .add(measured[0] * measured[0] + measured[1] * measured[1] + measured[2] * measured[2]);
         let pm0 = measured[0] * nm_scale[0];
         let pm1 = measured[1] * nm_scale[1];
         let pm2 = measured[2] * nm_scale[2];
@@ -1805,7 +1815,8 @@ pub fn calibrate_camera_ptc(
             0.0
         };
         let signal_adu = mean_adu - dark_offset_adu;
-        let included = valid_cnt > 0 && sat_frac <= config.max_saturated_fraction && signal_adu > 0.0;
+        let included =
+            valid_cnt > 0 && sat_frac <= config.max_saturated_fraction && signal_adu > 0.0;
         ptc_curve.push(PtcPoint {
             label: exp.label.clone(),
             mean_adu,
@@ -1898,9 +1909,7 @@ pub fn estimate_single_image_gain(
     }
     validate_qe(config.quantum_efficiency)?;
     if config.tile_size < 4 {
-        return Err(EngineError::InvalidInput(
-            "tile_size must be >= 4".into(),
-        ));
+        return Err(EngineError::InvalidInput("tile_size must be >= 4".into()));
     }
     if config.width < config.tile_size * 2 || config.height < config.tile_size * 2 {
         return Err(EngineError::InvalidInput(
@@ -2183,7 +2192,10 @@ pub fn convert_adu_to_photons(
     })
 }
 
-fn pixelwise_temporal_mean_var(frames: &[Vec<f64>], n_pix: usize) -> EngineResult<(Vec<f64>, Vec<f64>)> {
+fn pixelwise_temporal_mean_var(
+    frames: &[Vec<f64>],
+    n_pix: usize,
+) -> EngineResult<(Vec<f64>, Vec<f64>)> {
     let m = frames.len();
     if m == 0 {
         return Err(EngineError::EmptyData("empty frame stack".into()));
@@ -2676,7 +2688,10 @@ pub fn audit_acquisition_qc(
         }
         if ch.volume.len() != n_vox {
             return Err(EngineError::DimensionMismatch {
-                expected: format!("{}x{}x{} ({n_vox})", config.width, config.height, config.depth),
+                expected: format!(
+                    "{}x{}x{} ({n_vox})",
+                    config.width, config.height, config.depth
+                ),
                 actual: ch.volume.len().to_string(),
             });
         }
@@ -2723,28 +2738,31 @@ pub fn audit_acquisition_qc(
             &mut remediations,
         );
 
-        if worst_focus
-            .as_ref()
-            .is_none_or(|w| focus.severity > w.severity || (focus.severity == w.severity && focus.high_freq_energy_ratio < w.high_freq_energy_ratio))
-        {
+        if worst_focus.as_ref().is_none_or(|w| {
+            focus.severity > w.severity
+                || (focus.severity == w.severity
+                    && focus.high_freq_energy_ratio < w.high_freq_energy_ratio)
+        }) {
             worst_focus = Some(focus.clone());
         }
-        if worst_nyquist
-            .as_ref()
-            .is_none_or(|w| nyquist.severity > w.severity || (nyquist.severity == w.severity && nyquist.z_sampling_ratio > w.z_sampling_ratio))
-        {
+        if worst_nyquist.as_ref().is_none_or(|w| {
+            nyquist.severity > w.severity
+                || (nyquist.severity == w.severity && nyquist.z_sampling_ratio > w.z_sampling_ratio)
+        }) {
             worst_nyquist = Some(nyquist.clone());
         }
-        if worst_saturation
-            .as_ref()
-            .is_none_or(|w| saturation.severity > w.severity || (saturation.severity == w.severity && saturation.clipped_fraction > w.clipped_fraction))
-        {
+        if worst_saturation.as_ref().is_none_or(|w| {
+            saturation.severity > w.severity
+                || (saturation.severity == w.severity
+                    && saturation.clipped_fraction > w.clipped_fraction)
+        }) {
             worst_saturation = Some(saturation.clone());
         }
-        if worst_illum
-            .as_ref()
-            .is_none_or(|w| illumination.severity > w.severity || (illumination.severity == w.severity && illumination.min_max_ratio < w.min_max_ratio))
-        {
+        if worst_illum.as_ref().is_none_or(|w| {
+            illumination.severity > w.severity
+                || (illumination.severity == w.severity
+                    && illumination.min_max_ratio < w.min_max_ratio)
+        }) {
             worst_illum = Some(illumination.clone());
         }
 
@@ -2794,8 +2812,12 @@ pub fn audit_acquisition_qc(
         }
     }
 
-    let has_blocker = remediations.iter().any(|r| r.severity == QcSeverity::Blocker);
-    let has_warning = remediations.iter().any(|r| r.severity == QcSeverity::Warning);
+    let has_blocker = remediations
+        .iter()
+        .any(|r| r.severity == QcSeverity::Blocker);
+    let has_warning = remediations
+        .iter()
+        .any(|r| r.severity == QcSeverity::Warning);
     let gate_verdict = if has_blocker {
         QcGateVerdict::Blocked
     } else if has_warning {
@@ -2926,8 +2948,12 @@ pub fn build_microscope_health_passport(
         }
     }
 
-    let has_blocker = remediations.iter().any(|r| r.severity == QcSeverity::Blocker);
-    let has_warning = remediations.iter().any(|r| r.severity == QcSeverity::Warning);
+    let has_blocker = remediations
+        .iter()
+        .any(|r| r.severity == QcSeverity::Blocker);
+    let has_warning = remediations
+        .iter()
+        .any(|r| r.severity == QcSeverity::Warning);
     let overall_verdict = if has_blocker {
         QcGateVerdict::Blocked
     } else if has_warning {
@@ -3153,10 +3179,9 @@ fn compute_hf_radial_energy_ratio(plane: &[f64], w: usize, h: usize) -> EngineRe
 
     let mut re = vec![0.0_f64; cw * ch];
     let mut im = vec![0.0_f64; cw * ch];
-    for y in 0..ch {
+    for (y, &wy_y) in wy.iter().enumerate().take(ch) {
         let src_row = (oy + y) * w + ox;
         let dst_row = y * cw;
-        let wy_y = wy[y];
         for x in 0..cw {
             re[dst_row + x] = (plane[src_row + x] - mean) * wx[x] * wy_y;
         }
@@ -3190,7 +3215,7 @@ fn compute_hf_radial_energy_ratio(plane: &[f64], w: usize, h: usize) -> EngineRe
             if fr > 0.42 {
                 noise_acc.add(pwr);
                 noise_cnt += 1;
-            } else if fr >= 0.12 && fr <= 0.38 {
+            } else if (0.12..=0.38).contains(&fr) {
                 high_bins.push(pwr);
             } else if fr < 0.12 {
                 low_bins.push(pwr);
@@ -3234,12 +3259,14 @@ fn evaluate_nyquist_audit(
     let one_minus_cos = (1.0 - det_cos(alpha)).max(1e-6);
 
     let (nyquist_xy_um, nyquist_z_um) = match config.modality {
-        MicroscopyModality::Widefield | MicroscopyModality::LightSheet => {
-            (lambda_um / (4.0 * na), lambda_um / (2.0 * n * one_minus_cos))
-        }
-        MicroscopyModality::Confocal | MicroscopyModality::SpinningDisk => {
-            (lambda_um / (8.0 * na), lambda_um / (4.0 * n * one_minus_cos))
-        }
+        MicroscopyModality::Widefield | MicroscopyModality::LightSheet => (
+            lambda_um / (4.0 * na),
+            lambda_um / (2.0 * n * one_minus_cos),
+        ),
+        MicroscopyModality::Confocal | MicroscopyModality::SpinningDisk => (
+            lambda_um / (8.0 * na),
+            lambda_um / (4.0 * n * one_minus_cos),
+        ),
     };
 
     let voxel_xy_um = 0.5 * (config.voxel_size_um[0] + config.voxel_size_um[1]);
@@ -3607,7 +3634,8 @@ fn append_channel_remediations(
                 config.saturation_warn_fraction
             },
         });
-    } else if config.bit_depth >= 8 && saturation.effective_bit_depth < config.min_effective_bit_depth
+    } else if config.bit_depth >= 8
+        && saturation.effective_bit_depth < config.min_effective_bit_depth
     {
         remediations.push(RemediationAction {
             category: RemediationCategory::DynamicRange,
@@ -3648,12 +3676,9 @@ fn append_channel_remediations(
 // ===========================================================================
 
 fn checked_plane_len(width: usize, height: usize) -> EngineResult<usize> {
-    width
-        .checked_mul(height)
-        .filter(|&n| n > 0)
-        .ok_or_else(|| {
-            EngineError::InvalidInput(format!("invalid plane dimensions {width}x{height}"))
-        })
+    width.checked_mul(height).filter(|&n| n > 0).ok_or_else(|| {
+        EngineError::InvalidInput(format!("invalid plane dimensions {width}x{height}"))
+    })
 }
 
 fn checked_volume_len(width: usize, height: usize, depth: usize) -> EngineResult<usize> {
@@ -3662,7 +3687,9 @@ fn checked_volume_len(width: usize, height: usize, depth: usize) -> EngineResult
         .and_then(|v| v.checked_mul(depth))
         .filter(|&n| n > 0)
         .ok_or_else(|| {
-            EngineError::InvalidInput(format!("invalid volume dimensions {width}x{height}x{depth}"))
+            EngineError::InvalidInput(format!(
+                "invalid volume dimensions {width}x{height}x{depth}"
+            ))
         })
 }
 
@@ -3823,23 +3850,22 @@ fn sample_tricubic_3d(
     let max_z = (depth - 1) as isize;
 
     let mut total = 0.0_f64;
-    for kz in 0..4 {
-        let wz_k = wz[kz];
+    for (kz, &wz_k) in wz.iter().enumerate() {
         if wz_k == 0.0 {
             continue;
         }
         let zz = (iz + kz as isize - 1).clamp(0, max_z) as usize;
         let z_base = zz * slice;
         let mut y_acc = 0.0_f64;
-        for ky in 0..4 {
+        for (ky, &wy_k) in wy.iter().enumerate() {
             let yy = (iy + ky as isize - 1).clamp(0, max_y) as usize;
             let row = z_base + yy * width;
             let mut x_acc = 0.0_f64;
-            for kx in 0..4 {
+            for (kx, &wx_k) in wx.iter().enumerate() {
                 let xx = (ix + kx as isize - 1).clamp(0, max_x) as usize;
-                x_acc += wx[kx] * vol[row + xx];
+                x_acc += wx_k * vol[row + xx];
             }
-            y_acc += wy[ky] * x_acc;
+            y_acc += wy_k * x_acc;
         }
         total += wz_k * y_acc;
     }
@@ -3856,6 +3882,7 @@ mod tests {
     use crate::deconv::{convolve_2d_fft, generate_gaussian_psf_2d, BoundaryMode};
     use crate::math::{det_ceil, det_exp, deterministic_rng, next_normal_f64, next_poisson_u64};
 
+    #[allow(clippy::too_many_arguments)]
     fn synthesize_bead_volume_3d(
         w: usize,
         h: usize,
@@ -3974,7 +4001,10 @@ mod tests {
         // Doublet (both beads) and border bead must be filtered out, leaving 12 isolated beads.
         let ref_det = &res.detections["gfp"];
         assert!(ref_det.rejected_doublet >= 2, "expected doublet rejection");
-        assert!(ref_det.rejected_border >= 1, "expected border bead rejection");
+        assert!(
+            ref_det.rejected_border >= 1,
+            "expected border bead rejection"
+        );
         assert_eq!(ref_det.accepted_beads.len(), 12);
 
         // Empirical 3D PSF recovers true sigma & FWHM and integrates cleanly into deconv::richardson_lucy_3d.
@@ -4013,7 +4043,11 @@ mod tests {
         assert!((cm.mean_shift_px[0] - true_shift[0]).abs() < 0.08);
         assert!((cm.mean_shift_px[1] - true_shift[1]).abs() < 0.08);
         assert!((cm.mean_shift_px[2] - true_shift[2]).abs() < 0.08);
-        assert!(cm.residual_rms_px < 0.05, "fit residual rms_px={}", cm.residual_rms_px);
+        assert!(
+            cm.residual_rms_px < 0.05,
+            "fit residual rms_px={}",
+            cm.residual_rms_px
+        );
 
         // Apply trilinear subpixel warp and re-measure post-correction alignment RMS < 0.05 px!
         let corrected_sec =
@@ -4125,7 +4159,11 @@ mod tests {
 
         let cm = &res.chromatic_models["ch1"];
         assert_eq!(cm.model_order, ChromaticModelOrder::AffineQuadraticRadial);
-        assert!(cm.residual_rms_px < 0.04, "nonlinear fit residual={}", cm.residual_rms_px);
+        assert!(
+            cm.residual_rms_px < 0.04,
+            "nonlinear fit residual={}",
+            cm.residual_rms_px
+        );
         assert!(cm.residual_rms_nm < cm.pre_correction_rms_nm * 0.08);
 
         // Apply trilinear warp and confirm nonlinear distortion is corrected to < 0.05 px RMS.
@@ -4162,43 +4200,51 @@ mod tests {
         let true_offset = 100.0_f64;
         let mut rng = deterministic_rng(2027);
 
-        let make_frame = |signal_e: f64, rng: &mut crate::math::ChaCha8Rng, hot_idx: usize| -> Vec<f64> {
-            let mut frame = Vec::with_capacity(n);
-            for i in 0..n {
-                // Add spatial vignetting to prove temporal PTC is immune to PRNU/vignetting.
-                let x = (i % w) as f64 / (w as f64) - 0.5;
-                let y = (i / w) as f64 / (h as f64) - 0.5;
-                let vig = 1.0 - 0.35 * (x * x + y * y);
-                let mu_e = (signal_e * vig).max(0.0);
-                let shot_e = if mu_e > 0.0 {
-                    next_poisson_u64(rng, mu_e) as f64
-                } else {
-                    0.0
-                };
-                let read_e = true_read_noise_e * next_normal_f64(rng);
-                let mut adu = true_offset + (shot_e + read_e) / true_gain;
-                if i == hot_idx {
-                    adu += 450.0;
+        let make_frame =
+            |signal_e: f64, rng: &mut crate::math::ChaCha8Rng, hot_idx: usize| -> Vec<f64> {
+                let mut frame = Vec::with_capacity(n);
+                for i in 0..n {
+                    // Add spatial vignetting to prove temporal PTC is immune to PRNU/vignetting.
+                    let x = (i % w) as f64 / (w as f64) - 0.5;
+                    let y = (i / w) as f64 / (h as f64) - 0.5;
+                    let vig = 1.0 - 0.35 * (x * x + y * y);
+                    let mu_e = (signal_e * vig).max(0.0);
+                    let shot_e = if mu_e > 0.0 {
+                        next_poisson_u64(rng, mu_e) as f64
+                    } else {
+                        0.0
+                    };
+                    let read_e = true_read_noise_e * next_normal_f64(rng);
+                    let mut adu = true_offset + (shot_e + read_e) / true_gain;
+                    if i == hot_idx {
+                        adu += 450.0;
+                    }
+                    frame.push(adu);
                 }
-                frame.push(adu);
-            }
-            frame
-        };
+                frame
+            };
 
         let hot_idx = 17 * w + 29;
-        let dark_frames: Vec<Vec<f64>> = (0..6).map(|_| make_frame(0.0, &mut rng, hot_idx)).collect();
+        let dark_frames: Vec<Vec<f64>> =
+            (0..6).map(|_| make_frame(0.0, &mut rng, hot_idx)).collect();
         let flat_series = vec![
             PtcFlatExposure {
                 label: "low".to_string(),
-                frames: (0..4).map(|_| make_frame(400.0, &mut rng, hot_idx)).collect(),
+                frames: (0..4)
+                    .map(|_| make_frame(400.0, &mut rng, hot_idx))
+                    .collect(),
             },
             PtcFlatExposure {
                 label: "mid".to_string(),
-                frames: (0..4).map(|_| make_frame(1600.0, &mut rng, hot_idx)).collect(),
+                frames: (0..4)
+                    .map(|_| make_frame(1600.0, &mut rng, hot_idx))
+                    .collect(),
             },
             PtcFlatExposure {
                 label: "high".to_string(),
-                frames: (0..4).map(|_| make_frame(4800.0, &mut rng, hot_idx)).collect(),
+                frames: (0..4)
+                    .map(|_| make_frame(4800.0, &mut rng, hot_idx))
+                    .collect(),
             },
         ];
 
@@ -4284,11 +4330,15 @@ mod tests {
             single_cal.gain_e_per_adu,
             true_gain
         );
-        assert!(single_cal.hot_pixels.iter().any(|hp| hp.x == 50 && hp.y == 50));
+        assert!(single_cal
+            .hot_pixels
+            .iter()
+            .any(|hp| hp.x == 50 && hp.y == 50));
     }
 
     #[test]
-    fn qc_gate_cleanly_separates_sharp_vs_blurred_and_audits_nyquist_saturation_flatness_bleedthrough() {
+    fn qc_gate_cleanly_separates_sharp_vs_blurred_and_audits_nyquist_saturation_flatness_bleedthrough(
+    ) {
         let (w, h) = (128, 128);
         let mut sharp = vec![200.0_f64; w * h];
         let mut rng = deterministic_rng(31415);
@@ -4316,8 +4366,9 @@ mod tests {
 
         // Defocus by convolving with sigma = 4.2 px Gaussian PSF + camera read noise.
         let blur_psf = generate_gaussian_psf_2d(27, 27, 4.2, 4.2).expect("blur psf");
-        let mut blurred = convolve_2d_fft(&sharp, w, h, &blur_psf, 27, 27, BoundaryMode::Reflective)
-            .expect("blur convolution");
+        let mut blurred =
+            convolve_2d_fft(&sharp, w, h, &blur_psf, 27, 27, BoundaryMode::Reflective)
+                .expect("blur convolution");
         for v in &mut blurred {
             *v = (*v + 8.0 * next_normal_f64(&mut rng)).max(1.0);
         }
@@ -4449,13 +4500,9 @@ mod tests {
             multi_qc.clone(),
         )
         .expect("passport builds");
-        let passport2 = build_microscope_health_passport(
-            &PassportMetadata::default(),
-            None,
-            None,
-            multi_qc,
-        )
-        .expect("passport builds deterministically");
+        let passport2 =
+            build_microscope_health_passport(&PassportMetadata::default(), None, None, multi_qc)
+                .expect("passport builds deterministically");
         assert_eq!(passport1.passport_digest_hex, passport2.passport_digest_hex);
         assert_eq!(passport1.passport_digest_hex.len(), 64);
         assert_eq!(passport1.overall_verdict, QcGateVerdict::Blocked);

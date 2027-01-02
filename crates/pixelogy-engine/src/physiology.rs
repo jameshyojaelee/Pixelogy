@@ -2499,11 +2499,7 @@ fn segment_grayscale_dendrites_u8(gray: &[u8], width: usize, height: usize) -> O
     let bg1 = separable_gaussian_blur(&img, width, height, 10.0);
     let bg = separable_gaussian_blur(&bg1, width, height, 10.0);
 
-    let signed_dark: Vec<f64> = bg
-        .iter()
-        .zip(smooth.iter())
-        .map(|(&b, &s)| b - s)
-        .collect();
+    let signed_dark: Vec<f64> = bg.iter().zip(smooth.iter()).map(|(&b, &s)| b - s).collect();
     let med_r = median_f64(&signed_dark).unwrap_or(0.0);
     let mad_r = mad_sigma_f64(&signed_dark).unwrap_or(0.0);
 
@@ -6641,7 +6637,8 @@ mod tests {
         let mut golgi = vec![0u8; w * h];
         for y in 0..h {
             for x in 0..w {
-                let bg = 185.0 + 45.0 * (x as f64) / ((w - 1) as f64)
+                let bg = 185.0
+                    + 45.0 * (x as f64) / ((w - 1) as f64)
                     + 3.0 * crate::math::next_normal_f64(&mut rng);
                 let val = if dend_ref[y * w + x] {
                     28.0 + 4.0 * crate::math::next_normal_f64(&mut rng)
@@ -6711,7 +6708,9 @@ mod tests {
         let all_255 = vec![255u8; w * h];
         let all_128 = vec![128u8; w * h];
         let gauss_noise: Vec<u8> = (0..(w * h))
-            .map(|_| (200.0 + 15.0 * crate::math::next_normal_f64(&mut rng)).clamp(0.0, 255.0) as u8)
+            .map(|_| {
+                (200.0 + 15.0 * crate::math::next_normal_f64(&mut rng)).clamp(0.0, 255.0) as u8
+            })
             .collect();
         let unif_noise: Vec<u8> = (0..(w * h))
             .map(|_| (255.0 * crate::math::next_f64_unit(&mut rng)).clamp(0.0, 255.0) as u8)
@@ -6725,9 +6724,8 @@ mod tests {
             ("gauss_noise", &gauss_noise),
             ("unif_noise", &unif_noise),
         ] {
-            let rep =
-                analyze_dendritic_spines(buf, None, w, h, &DendriticSpineParams::default())
-                    .unwrap();
+            let rep = analyze_dendritic_spines(buf, None, w, h, &DendriticSpineParams::default())
+                .unwrap();
             assert_eq!(
                 rep.spine_count, 0,
                 "{label} must yield 0 false-positive spines, got {}",

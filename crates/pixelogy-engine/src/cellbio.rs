@@ -1934,36 +1934,46 @@ pub fn analyze_comet_assay(
         false
     };
 
-    let (mut img, smooth, bg_global, noise_global, min_v, max_v, bg_smooth, noise_smooth, min_smooth, max_smooth) =
-        if is_dark_on_bright {
-            let inv_img: Vec<f64> = raw_img.iter().map(|&v| raw_max_v - v).collect();
-            let inv_smooth: Vec<f64> = raw_smooth.iter().map(|&v| raw_max_v - v).collect();
-            (
-                inv_img,
-                inv_smooth,
-                raw_max_v - raw_bg_global,
-                raw_noise_global,
-                0.0,
-                raw_max_v - raw_min_v,
-                raw_max_v - raw_bg_smooth,
-                raw_noise_smooth,
-                raw_max_v - raw_max_smooth,
-                raw_max_v - raw_min_smooth,
-            )
-        } else {
-            (
-                raw_img,
-                raw_smooth,
-                raw_bg_global,
-                raw_noise_global,
-                raw_min_v,
-                raw_max_v,
-                raw_bg_smooth,
-                raw_noise_smooth,
-                raw_min_smooth,
-                raw_max_smooth,
-            )
-        };
+    let (
+        mut img,
+        smooth,
+        bg_global,
+        noise_global,
+        min_v,
+        max_v,
+        bg_smooth,
+        noise_smooth,
+        min_smooth,
+        max_smooth,
+    ) = if is_dark_on_bright {
+        let inv_img: Vec<f64> = raw_img.iter().map(|&v| raw_max_v - v).collect();
+        let inv_smooth: Vec<f64> = raw_smooth.iter().map(|&v| raw_max_v - v).collect();
+        (
+            inv_img,
+            inv_smooth,
+            raw_max_v - raw_bg_global,
+            raw_noise_global,
+            0.0,
+            raw_max_v - raw_min_v,
+            raw_max_v - raw_bg_smooth,
+            raw_noise_smooth,
+            raw_max_v - raw_max_smooth,
+            raw_max_v - raw_min_smooth,
+        )
+    } else {
+        (
+            raw_img,
+            raw_smooth,
+            raw_bg_global,
+            raw_noise_global,
+            raw_min_v,
+            raw_max_v,
+            raw_bg_smooth,
+            raw_noise_smooth,
+            raw_min_smooth,
+            raw_max_smooth,
+        )
+    };
 
     // Guard against bimodal bright-border / multi-panel figure surrounds (e.g. white 255 canvas
     // surrounding dark-field microscopy panels) where global MAD explodes and pushes
@@ -2054,8 +2064,8 @@ pub fn analyze_comet_assay(
         let peak_snr_gate = (params.min_peak_snr.max(5.5) * sigma_r).max(1e-6);
 
         if max_pos_resid >= peak_snr_gate {
-            let th_local = med_r
-                + (params.threshold_sigma.max(4.0) * sigma_r).max(0.05 * max_pos_resid);
+            let th_local =
+                med_r + (params.threshold_sigma.max(4.0) * sigma_r).max(0.05 * max_pos_resid);
             let (loc_labels, loc_blobs) = extract_comet_blobs(&resid, width, height, th_local);
             let flat_img: Vec<f64> = img
                 .iter()
@@ -3651,8 +3661,7 @@ mod tests {
                     let dy = (y as f64) - hy;
                     let head = 32.0 * det_exp(-0.5 * (dx * dx + dy * dy) / (4.8 * 4.8));
                     let tail = if dx > 2.0 {
-                        12.0 * det_exp(-(dx - 2.0) / 12.0)
-                            * det_exp(-0.5 * (dy * dy) / (5.0 * 5.0))
+                        12.0 * det_exp(-(dx - 2.0) / 12.0) * det_exp(-0.5 * (dy * dy) / (5.0 * 5.0))
                     } else {
                         0.0
                     };
@@ -3676,10 +3685,14 @@ mod tests {
         let blank_dark = vec![0.0_f32; w * h];
         let blank_bright = vec![255.0_f32; w * h];
         let gauss_mid: Vec<f32> = (0..(w * h))
-            .map(|_| (120.0 + 10.0 * crate::math::next_normal_f64(&mut rng)).clamp(0.0, 255.0) as f32)
+            .map(|_| {
+                (120.0 + 10.0 * crate::math::next_normal_f64(&mut rng)).clamp(0.0, 255.0) as f32
+            })
             .collect();
         let gauss_bright_clipped: Vec<f32> = (0..(w * h))
-            .map(|_| (250.0 + 3.0 * crate::math::next_normal_f64(&mut rng)).clamp(0.0, 255.0) as f32)
+            .map(|_| {
+                (250.0 + 3.0 * crate::math::next_normal_f64(&mut rng)).clamp(0.0, 255.0) as f32
+            })
             .collect();
         let uniform_noise: Vec<f32> = (0..(w * h))
             .map(|_| (240.0 + 15.0 * crate::math::next_f64_unit(&mut rng)) as f32)

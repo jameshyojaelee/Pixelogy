@@ -33,9 +33,7 @@ use crate::dag::{
     QuantTensorRef, RawAssetId,
 };
 use crate::error::{EngineError, EngineResult};
-use crate::math::{
-    det_round, mean_std_f64, median_f64, neumaier_sum_f64, pixel_buffer_to_f64,
-};
+use crate::math::{det_round, mean_std_f64, median_f64, neumaier_sum_f64, pixel_buffer_to_f64};
 use crate::microscopy::{
     auto_threshold, compute_colocalization, detect_puncta_dog_in_roi, detect_puncta_log_in_roi,
     flat_field_correct, phase_cross_correlation_2d, segment_nuclei_watershed, spectral_unmix_nnls,
@@ -185,8 +183,24 @@ fn yaml_needs_quotes(s: &str) -> bool {
     if let Some(first) = s.chars().next() {
         if matches!(
             first,
-            '-' | '?' | ':' | ',' | '[' | ']' | '{' | '}' | '#' | '&' | '*' | '!' | '|' | '>' | '\''
-                | '"' | '%' | '@' | '`'
+            '-' | '?'
+                | ':'
+                | ','
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '#'
+                | '&'
+                | '*'
+                | '!'
+                | '|'
+                | '>'
+                | '\''
+                | '"'
+                | '%'
+                | '@'
+                | '`'
         ) {
             return true;
         }
@@ -209,7 +223,11 @@ fn format_yaml_scalar_str(s: &str) -> EngineResult<String> {
     }
 }
 
-fn write_yaml_value(out: &mut String, value: &serde_json::Value, indent: usize) -> EngineResult<()> {
+fn write_yaml_value(
+    out: &mut String,
+    value: &serde_json::Value,
+    indent: usize,
+) -> EngineResult<()> {
     let pad = " ".repeat(indent);
     match value {
         serde_json::Value::Null => out.push_str("null"),
@@ -578,8 +596,9 @@ impl PipelineRecipeV1 {
 
     /// Parse a JSON recipe and enforce full firewall + SHA-256 verification before returning.
     pub fn from_json(json_str: &str) -> EngineResult<Self> {
-        let mut recipe: Self = serde_json::from_str(json_str)
-            .map_err(|e| EngineError::InvalidInput(format!("invalid PipelineRecipeV1 JSON: {e}")))?;
+        let mut recipe: Self = serde_json::from_str(json_str).map_err(|e| {
+            EngineError::InvalidInput(format!("invalid PipelineRecipeV1 JSON: {e}"))
+        })?;
         recipe.validate(None)?;
         if recipe.recipe_sha256.is_empty() {
             recipe.recipe_sha256 = recipe.compute_recipe_sha256()?;
@@ -609,12 +628,12 @@ impl QuantPlane {
         pixels: Vec<f64>,
         pixel_size_um: Option<f64>,
     ) -> EngineResult<Self> {
-        let expected = width.checked_mul(height).ok_or_else(|| {
-            EngineError::DimensionMismatch {
+        let expected = width
+            .checked_mul(height)
+            .ok_or_else(|| EngineError::DimensionMismatch {
                 expected: format!("{width}x{height} (overflow)"),
                 actual: pixels.len().to_string(),
-            }
-        })?;
+            })?;
         if width == 0 || height == 0 || pixels.len() != expected {
             return Err(EngineError::DimensionMismatch {
                 expected: format!("{width}x{height}"),
@@ -694,7 +713,11 @@ impl RawQuantInputs {
     }
 
     /// Retrieve a raw asset channel plane handle.
-    pub fn get(&self, asset_id: &RawAssetId, channel: usize) -> Option<&QuantTensorRef<QuantPlane>> {
+    pub fn get(
+        &self,
+        asset_id: &RawAssetId,
+        channel: usize,
+    ) -> Option<&QuantTensorRef<QuantPlane>> {
         self.planes.get(&(asset_id.clone(), channel))
     }
 
@@ -847,7 +870,11 @@ impl<'a> QuantNodeInput<'a> {
         match self {
             Self::Raw(t) => {
                 let p = t.data();
-                Ok((p.pixels.iter().map(|&v| v > 0.0).collect(), p.width, p.height))
+                Ok((
+                    p.pixels.iter().map(|&v| v > 0.0).collect(),
+                    p.width,
+                    p.height,
+                ))
             }
             Self::Artifact(a) => {
                 if let Some(m) = &a.mask {
@@ -879,7 +906,13 @@ impl<'a> QuantNodeInput<'a> {
                 let lbl: Vec<u32> = p
                     .pixels
                     .iter()
-                    .map(|&v| if v > 0.0 { det_round(v).max(0.0) as u32 } else { 0 })
+                    .map(|&v| {
+                        if v > 0.0 {
+                            det_round(v).max(0.0) as u32
+                        } else {
+                            0
+                        }
+                    })
                     .collect();
                 Ok((lbl, p.width, p.height, p.pixel_size_um))
             }
@@ -898,7 +931,13 @@ impl<'a> QuantNodeInput<'a> {
                     .data()
                     .pixels
                     .iter()
-                    .map(|&v| if v > 0.0 { det_round(v).max(0.0) as u32 } else { 0 })
+                    .map(|&v| {
+                        if v > 0.0 {
+                            det_round(v).max(0.0) as u32
+                        } else {
+                            0
+                        }
+                    })
                     .collect();
                 Ok((lbl, p.data().width, p.data().height, p.data().pixel_size_um))
             }
@@ -1103,7 +1142,11 @@ impl QuantDagExecutor {
     /// Convenience closure-based custom operator registration.
     pub fn register_custom_op_fn<F>(&mut self, name: impl Into<String>, f: F) -> EngineResult<()>
     where
-        F: Fn(&QuantNodeId, &[QuantNodeInput<'_>], &serde_json::Value) -> EngineResult<CustomOpOutput>
+        F: Fn(
+                &QuantNodeId,
+                &[QuantNodeInput<'_>],
+                &serde_json::Value,
+            ) -> EngineResult<CustomOpOutput>
             + Send
             + Sync
             + 'static,
@@ -1305,11 +1348,9 @@ impl QuantDagExecutor {
                     axis.node_id.0, axis.param_path
                 )));
             }
-            total_combos = total_combos
-                .checked_mul(axis.values.len())
-                .ok_or_else(|| {
-                    EngineError::InvalidInput("parameter sweep Cartesian product overflow".into())
-                })?;
+            total_combos = total_combos.checked_mul(axis.values.len()).ok_or_else(|| {
+                EngineError::InvalidInput("parameter sweep Cartesian product overflow".into())
+            })?;
             if total_combos > self.max_sweep_combinations {
                 return Err(EngineError::InvalidInput(format!(
                     "parameter sweep grid size ({total_combos}) exceeds maximum allowed ({})",
@@ -1357,11 +1398,10 @@ impl QuantDagExecutor {
                 node_metrics.insert(nid.clone(), art.metrics.clone());
             }
 
-            let assign_json = to_canonical_json_string(
-                &serde_json::to_value(&assignments).map_err(|e| {
+            let assign_json =
+                to_canonical_json_string(&serde_json::to_value(&assignments).map_err(|e| {
                     EngineError::InvalidInput(format!("failed to serialize sweep assignments: {e}"))
-                })?,
-            )?;
+                })?)?;
             sweep_hasher.update((combo_idx as u64).to_le_bytes());
             sweep_hasher.update((assign_json.len() as u64).to_le_bytes());
             sweep_hasher.update(assign_json.as_bytes());
@@ -1411,12 +1451,7 @@ impl QuantDagExecutor {
                 let light_bg = param_bool(&node.params, "light_background", false)?;
                 let presmooth = param_bool(&node.params, "presmooth", true)?;
                 let (corrected, background) = rolling_ball_background(
-                    &p.pixels,
-                    p.width,
-                    p.height,
-                    radius_px,
-                    light_bg,
-                    presmooth,
+                    &p.pixels, p.width, p.height, radius_px, light_bg, presmooth,
                 )?;
                 let out_plane = QuantPlane::new(p.width, p.height, corrected, p.pixel_size_um)?;
                 let metrics = summarize_background_metrics(
@@ -1447,12 +1482,7 @@ impl QuantDagExecutor {
                 let light_bg = param_bool(&node.params, "light_background", false)?;
                 let presmooth = param_bool(&node.params, "presmooth", true)?;
                 let (corrected, background) = sliding_paraboloid_background(
-                    &p.pixels,
-                    p.width,
-                    p.height,
-                    radius_px,
-                    light_bg,
-                    presmooth,
+                    &p.pixels, p.width, p.height, radius_px, light_bg, presmooth,
                 )?;
                 let out_plane = QuantPlane::new(p.width, p.height, corrected, p.pixel_size_um)?;
                 let metrics = summarize_background_metrics(
@@ -1626,13 +1656,13 @@ impl QuantDagExecutor {
                     }
                     channel_slices.push(&pl.pixels);
                 }
-                let mixing_matrix = param_f64_vec(&node.params, "mixing_matrix")?.ok_or_else(|| {
-                    EngineError::InvalidInput(
-                        "SpectralUnmixNnls requires 'mixing_matrix' parameter".into(),
-                    )
-                })?;
-                let num_fluorophores =
-                    param_usize(&node.params, "num_fluorophores", inputs.len())?;
+                let mixing_matrix =
+                    param_f64_vec(&node.params, "mixing_matrix")?.ok_or_else(|| {
+                        EngineError::InvalidInput(
+                            "SpectralUnmixNnls requires 'mixing_matrix' parameter".into(),
+                        )
+                    })?;
+                let num_fluorophores = param_usize(&node.params, "num_fluorophores", inputs.len())?;
                 let output_channel = param_usize(&node.params, "output_channel", 0)?;
                 let weights = param_f64_vec(&node.params, "channel_weights")?;
                 let res = spectral_unmix_nnls(
@@ -1647,9 +1677,16 @@ impl QuantDagExecutor {
                         res.unmixed_channels.len()
                     ))
                 })?;
-                let out_plane =
-                    QuantPlane::new(first.width, first.height, selected.clone(), first.pixel_size_um)?;
-                let out_tensor = inputs[0].plane()?.clone().map_quant(&node.id, |_| out_plane);
+                let out_plane = QuantPlane::new(
+                    first.width,
+                    first.height,
+                    selected.clone(),
+                    first.pixel_size_um,
+                )?;
+                let out_tensor = inputs[0]
+                    .plane()?
+                    .clone()
+                    .map_quant(&node.id, |_| out_plane);
                 let metrics = serde_json::json!({
                     "num_fluorophores": num_fluorophores,
                     "output_channel": output_channel,
@@ -1866,10 +1903,10 @@ impl QuantDagExecutor {
                 let whole_cell_px = whole_cell.iter().filter(|&&l| l > 0).count();
                 let cyto_px = cyto_ring.iter().filter(|&&l| l > 0).count();
                 let label_f64: Vec<f64> = whole_cell.iter().map(|&l| l as f64).collect();
-                let out_plane =
-                    QuantPlane::new(width, height, label_f64, Some(pixel_size_um))?;
-                let out_tensor = QuantTensorRef::from_raw(&RawAssetId(node.id.0.clone()), out_plane)
-                    .map_quant(&node.id, |pl| pl);
+                let out_plane = QuantPlane::new(width, height, label_f64, Some(pixel_size_um))?;
+                let out_tensor =
+                    QuantTensorRef::from_raw(&RawAssetId(node.id.0.clone()), out_plane)
+                        .map_quant(&node.id, |pl| pl);
                 let metrics = serde_json::json!({
                     "cell_count": cell_count,
                     "whole_cell_pixels": whole_cell_px,
@@ -2059,11 +2096,8 @@ impl QuantDagExecutor {
                     "delta_bic_threshold",
                     peak_params.delta_bic_threshold,
                 )?;
-                peak_params.smooth_sigma_px = param_f64(
-                    &node.params,
-                    "smooth_sigma_px",
-                    peak_params.smooth_sigma_px,
-                )?;
+                peak_params.smooth_sigma_px =
+                    param_f64(&node.params, "smooth_sigma_px", peak_params.smooth_sigma_px)?;
 
                 let lanes = track_curved_lanes(&p.pixels, p.width, p.height, &lane_params)?;
                 let mut lane_summaries = Vec::with_capacity(lanes.len());
@@ -2075,7 +2109,8 @@ impl QuantDagExecutor {
                     let lane_area = neumaier_sum_f64(&peak_areas);
                     total_peak_count += peaks.len();
                     lane_areas.push(lane_area);
-                    let spine_mean = neumaier_sum_f64(&lane.spine_x) / (lane.spine_x.len().max(1) as f64);
+                    let spine_mean =
+                        neumaier_sum_f64(&lane.spine_x) / (lane.spine_x.len().max(1) as f64);
                     lane_summaries.push(serde_json::json!({
                         "lane_index": lane.lane_index,
                         "center_x_mean": spine_mean,
@@ -2149,24 +2184,24 @@ impl QuantDagExecutor {
             QuantOp::SpatialMetrics => {
                 let in0 = require_input(node, inputs, 0)?;
                 let (nuc_labels, width, height, um_opt) = in0.to_labels()?;
-                let (whole_cell_opt, ch_start_idx) = if inputs.len() >= 2
-                    && inputs[1].has_explicit_labels()
-                {
-                    let (wc, ww, wh, _) = inputs[1].to_labels()?;
-                    if ww != width || wh != height {
-                        return Err(EngineError::DimensionMismatch {
-                            expected: format!("{width}x{height}"),
-                            actual: format!("{ww}x{wh}"),
-                        });
-                    }
-                    (Some(wc), 2usize)
-                } else {
-                    (None, 1usize)
-                };
+                let (whole_cell_opt, ch_start_idx) =
+                    if inputs.len() >= 2 && inputs[1].has_explicit_labels() {
+                        let (wc, ww, wh, _) = inputs[1].to_labels()?;
+                        if ww != width || wh != height {
+                            return Err(EngineError::DimensionMismatch {
+                                expected: format!("{width}x{height}"),
+                                actual: format!("{ww}x{wh}"),
+                            });
+                        }
+                        (Some(wc), 2usize)
+                    } else {
+                        (None, 1usize)
+                    };
 
                 let pixel_size_um =
                     param_f64(&node.params, "pixel_size_um", um_opt.unwrap_or(1.0))?;
-                let experiment_id = param_opt_str(&node.params, "experiment_id")?.unwrap_or("exp_01");
+                let experiment_id =
+                    param_opt_str(&node.params, "experiment_id")?.unwrap_or("exp_01");
                 let bio_rep =
                     param_opt_str(&node.params, "biological_replicate_id")?.unwrap_or("rep_01");
                 let tech_rep =
@@ -2214,39 +2249,39 @@ impl QuantDagExecutor {
                 let mean_area_um2 = mean_std_f64(&areas).map(|(m, _)| m).unwrap_or(0.0);
                 let mean_circularity = mean_std_f64(&circs).map(|(m, _)| m).unwrap_or(0.0);
 
-                let ripley_val = if let Some(radii) = param_f64_vec(&node.params, "ripley_radii_um")?
-                {
-                    if cells.len() >= 2 && !radii.is_empty() {
-                        let pts: Vec<(f64, f64)> = cells
-                            .iter()
-                            .map(|c| (c.centroid_x_um, c.centroid_y_um))
-                            .collect();
-                        let tissue_mask = vec![true; width * height];
-                        let n_perm = param_usize(&node.params, "ripley_permutations", 0)?;
-                        let seed = param_u64(&node.params, "seed", 42)?;
-                        let r = compute_ripley_k_l(
-                            &pts,
-                            None,
-                            &tissue_mask,
-                            width,
-                            height,
-                            pixel_size_um,
-                            &radii,
-                            if n_perm > 0 { Some(&pts) } else { None },
-                            n_perm,
-                            seed,
-                        )?;
-                        serde_json::to_value(&r).map_err(|e| {
-                            EngineError::InvalidInput(format!(
-                                "failed to serialize ripley metrics: {e}"
-                            ))
-                        })?
+                let ripley_val =
+                    if let Some(radii) = param_f64_vec(&node.params, "ripley_radii_um")? {
+                        if cells.len() >= 2 && !radii.is_empty() {
+                            let pts: Vec<(f64, f64)> = cells
+                                .iter()
+                                .map(|c| (c.centroid_x_um, c.centroid_y_um))
+                                .collect();
+                            let tissue_mask = vec![true; width * height];
+                            let n_perm = param_usize(&node.params, "ripley_permutations", 0)?;
+                            let seed = param_u64(&node.params, "seed", 42)?;
+                            let r = compute_ripley_k_l(
+                                &pts,
+                                None,
+                                &tissue_mask,
+                                width,
+                                height,
+                                pixel_size_um,
+                                &radii,
+                                if n_perm > 0 { Some(&pts) } else { None },
+                                n_perm,
+                                seed,
+                            )?;
+                            serde_json::to_value(&r).map_err(|e| {
+                                EngineError::InvalidInput(format!(
+                                    "failed to serialize ripley metrics: {e}"
+                                ))
+                            })?
+                        } else {
+                            serde_json::Value::Null
+                        }
                     } else {
                         serde_json::Value::Null
-                    }
-                } else {
-                    serde_json::Value::Null
-                };
+                    };
 
                 let metrics = serde_json::json!({
                     "cell_count": cells.len(),
@@ -2273,8 +2308,11 @@ impl QuantDagExecutor {
                 let in0 = require_input(node, inputs, 0)?.plane()?;
                 let p = in0.data();
                 let mut ca = ColonyAssayParams::default();
-                ca.rim_erosion_fraction =
-                    param_f64(&node.params, "rim_erosion_fraction", ca.rim_erosion_fraction)?;
+                ca.rim_erosion_fraction = param_f64(
+                    &node.params,
+                    "rim_erosion_fraction",
+                    ca.rim_erosion_fraction,
+                )?;
                 ca.dark_colonies_on_light_bg = param_bool(
                     &node.params,
                     "dark_colonies_on_light_bg",
@@ -2410,8 +2448,12 @@ impl QuantDagExecutor {
                 wp.locked_texture_threshold =
                     param_opt_f64(&node.params, "locked_texture_threshold")?;
 
-                let (report, masks) =
-                    quantify_scratch_wound_series_with_masks(&frames, first.width, first.height, &wp)?;
+                let (report, masks) = quantify_scratch_wound_series_with_masks(
+                    &frames,
+                    first.width,
+                    first.height,
+                    &wp,
+                )?;
                 let last_mask_bool: Option<Vec<bool>> =
                     masks.last().map(|m| m.iter().map(|&v| v > 0).collect());
                 let out_tensor = last_mask_bool.as_ref().map(|m| {
@@ -2422,7 +2464,11 @@ impl QuantDagExecutor {
                         pixels: vals,
                         pixel_size_um: Some(wp.pixel_size_um),
                     };
-                    inputs[0].plane().expect("checked").clone().map_quant(&node.id, |_| pl)
+                    inputs[0]
+                        .plane()
+                        .expect("checked")
+                        .clone()
+                        .map_quant(&node.id, |_| pl)
                 });
                 let metrics = serde_json::to_value(&report).map_err(|e| {
                     EngineError::InvalidInput(format!("failed to serialize wound metrics: {e}"))
@@ -2450,7 +2496,8 @@ impl QuantDagExecutor {
                 let custom_out = op.execute(&node.id, inputs, &node.params)?;
                 let (width, height) = if let Some(ref pl) = custom_out.plane {
                     // Re-verify plane finiteness and shape.
-                    let validated = QuantPlane::new(pl.width, pl.height, pl.pixels.clone(), pl.pixel_size_um)?;
+                    let validated =
+                        QuantPlane::new(pl.width, pl.height, pl.pixels.clone(), pl.pixel_size_um)?;
                     (validated.width, validated.height)
                 } else if let Some(first) = inputs.first() {
                     match first {
@@ -2830,8 +2877,26 @@ fn validate_directive_token(field: &str, value: &str) -> EngineResult<()> {
             || c.is_whitespace()
             || matches!(
                 c,
-                ';' | '|' | '&' | '$' | '`' | '(' | ')' | '<' | '>' | '\'' | '"' | '\\' | '#'
-                    | '*' | '?' | '[' | ']' | '{' | '}' | '!' | '~'
+                ';' | '|'
+                    | '&'
+                    | '$'
+                    | '`'
+                    | '('
+                    | ')'
+                    | '<'
+                    | '>'
+                    | '\''
+                    | '"'
+                    | '\\'
+                    | '#'
+                    | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '!'
+                    | '~'
             )
     }) {
         return Err(EngineError::InvalidInput(format!(
@@ -2854,8 +2919,25 @@ fn validate_sbatch_path_token(field: &str, value: &str) -> EngineResult<()> {
             || c.is_whitespace()
             || matches!(
                 c,
-                ';' | '|' | '&' | '$' | '`' | '(' | ')' | '<' | '>' | '\'' | '"' | '\\' | '#'
-                    | '*' | '?' | '[' | ']' | '{' | '}' | '!'
+                ';' | '|'
+                    | '&'
+                    | '$'
+                    | '`'
+                    | '('
+                    | ')'
+                    | '<'
+                    | '>'
+                    | '\''
+                    | '"'
+                    | '\\'
+                    | '#'
+                    | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '!'
             )
     }) {
         return Err(EngineError::InvalidInput(format!(
@@ -2893,7 +2975,10 @@ fn validate_safe_single_line(field: &str, value: &str) -> EngineResult<()> {
     }
     if value.chars().any(|c| {
         c.is_control()
-            || matches!(c, '\'' | '"' | '\\' | '$' | '`' | ';' | '|' | '&' | '<' | '>')
+            || matches!(
+                c,
+                '\'' | '"' | '\\' | '$' | '`' | ';' | '|' | '&' | '<' | '>'
+            )
     }) {
         return Err(EngineError::InvalidInput(format!(
             "HPC export field '{field}' contains forbidden control, quote, or shell characters"
@@ -3115,12 +3200,21 @@ pub fn export_slurm_array_script(
     if let Some(ref pref) = config.prefer {
         s.push_str(&format!("#SBATCH --prefer={pref}\n"));
     }
-    s.push_str(&format!("#SBATCH --cpus-per-task={}\n", config.cpus_per_task));
+    s.push_str(&format!(
+        "#SBATCH --cpus-per-task={}\n",
+        config.cpus_per_task
+    ));
     s.push_str(&format!("#SBATCH --mem={}\n", config.memory));
     s.push_str(&format!("#SBATCH --time={}\n", config.time_limit));
     s.push_str(&format!("#SBATCH --array={array_spec}\n"));
-    s.push_str(&format!("#SBATCH --output={}/%x_%A_%a.out\n", config.log_dir));
-    s.push_str(&format!("#SBATCH --error={}/%x_%A_%a.err\n", config.log_dir));
+    s.push_str(&format!(
+        "#SBATCH --output={}/%x_%A_%a.out\n",
+        config.log_dir
+    ));
+    s.push_str(&format!(
+        "#SBATCH --error={}/%x_%A_%a.err\n",
+        config.log_dir
+    ));
     s.push('\n');
     s.push_str("set -euo pipefail\n\n");
     s.push_str("# Pixelogy Deterministic QuantDag Pipeline (Display != Quantification Firewall)\n");
@@ -3266,7 +3360,9 @@ pub fn export_nextflow_module(
     s.push_str("    path recipe\n\n");
 
     s.push_str("    output:\n");
-    s.push_str("    tuple val(meta), path(\"results_${meta.id}_shard_${shard_index}\"), emit: results\n");
+    s.push_str(
+        "    tuple val(meta), path(\"results_${meta.id}_shard_${shard_index}\"), emit: results\n",
+    );
     s.push_str("    path \"versions.yml\", emit: versions\n\n");
 
     s.push_str("    when:\n");
@@ -3599,7 +3695,11 @@ mod tests {
     #[test]
     fn test_cycle_and_display_to_quant_contamination_hard_rejected_before_execution() {
         let mut raw = RawQuantInputs::new();
-        raw.insert(RawAssetId("raw_01".into()), 0, make_synthetic_nuclei_plane(32, 32));
+        raw.insert(
+            RawAssetId("raw_01".into()),
+            0,
+            make_synthetic_nuclei_plane(32, 32),
+        );
 
         let call_counter = Arc::new(AtomicUsize::new(0));
         let counter_clone = Arc::clone(&call_counter);
@@ -3773,11 +3873,17 @@ mod tests {
 
         // Run 1: cold cache -> all 3 nodes execute in topological order.
         let r1 = exec.execute(&recipe, &raw).unwrap();
-        assert_eq!(r1.manifest.execution_order, vec!["q_bg", "q_thresh", "q_nuc"]);
+        assert_eq!(
+            r1.manifest.execution_order,
+            vec!["q_bg", "q_thresh", "q_nuc"]
+        );
         assert!(r1.manifest.cache_hits.is_empty());
         assert_eq!(r1.manifest.cache_misses, vec!["q_bg", "q_thresh", "q_nuc"]);
         assert_eq!(exec.cache_len(), 3);
-        assert_eq!(r1.outputs["q_nuc"].metrics["nuclei_count"].as_u64(), Some(4));
+        assert_eq!(
+            r1.outputs["q_nuc"].metrics["nuclei_count"].as_u64(),
+            Some(4)
+        );
 
         // Run 2: warm cache -> all 3 nodes hit cache with 0-bit identical output & node digests.
         let r2 = exec.execute(&recipe, &raw).unwrap();
@@ -3801,7 +3907,10 @@ mod tests {
         let r3 = exec.execute(&tweaked, &raw).unwrap();
         assert_eq!(r3.manifest.cache_hits, vec!["q_bg", "q_thresh"]);
         assert_eq!(r3.manifest.cache_misses, vec!["q_nuc"]);
-        assert_eq!(r3.manifest.node_digests["q_bg"], r1.manifest.node_digests["q_bg"]);
+        assert_eq!(
+            r3.manifest.node_digests["q_bg"],
+            r1.manifest.node_digests["q_bg"]
+        );
         assert_eq!(
             r3.manifest.node_digests["q_thresh"],
             r1.manifest.node_digests["q_thresh"]
@@ -3810,9 +3919,12 @@ mod tests {
         // Run 4: fresh executor with reversed node declaration order -> identical node & output digests.
         let mut reversed_dag = recipe.quant_dag.clone();
         reversed_dag.nodes.reverse();
-        let rev_recipe =
-            PipelineRecipeV1::new("dapi_nuclei_pipeline", reversed_dag, recipe.display_dag.clone())
-                .unwrap();
+        let rev_recipe = PipelineRecipeV1::new(
+            "dapi_nuclei_pipeline",
+            reversed_dag,
+            recipe.display_dag.clone(),
+        )
+        .unwrap();
         let mut fresh_exec = QuantDagExecutor::new();
         let r4 = fresh_exec.execute(&rev_recipe, &raw).unwrap();
         assert_eq!(r4.manifest.execution_order, r1.manifest.execution_order);
@@ -3848,9 +3960,15 @@ mod tests {
         assert_eq!(sweep1.combinations.len(), 4);
 
         // Exact deterministic grid ordering: (otsu, 1.0), (otsu, 2.0), (li, 1.0), (li, 2.0)
-        assert_eq!(sweep1.combinations[0].assignments["q_thresh.method"], "otsu");
+        assert_eq!(
+            sweep1.combinations[0].assignments["q_thresh.method"],
+            "otsu"
+        );
         assert_eq!(sweep1.combinations[0].assignments["q_nuc.h_maxima_h"], 1.0);
-        assert_eq!(sweep1.combinations[1].assignments["q_thresh.method"], "otsu");
+        assert_eq!(
+            sweep1.combinations[1].assignments["q_thresh.method"],
+            "otsu"
+        );
         assert_eq!(sweep1.combinations[1].assignments["q_nuc.h_maxima_h"], 2.0);
         assert_eq!(sweep1.combinations[2].assignments["q_thresh.method"], "li");
         assert_eq!(sweep1.combinations[2].assignments["q_nuc.h_maxima_h"], 1.0);
@@ -3885,8 +4003,10 @@ mod tests {
         let mut ch_b_px = vec![10.0_f64; w * h];
         for y in 0..h {
             for x in 0..w {
-                let d1 = ((x as f64 - 16.0).powi(2) + (y as f64 - 16.0).powi(2)) / (2.0 * 1.8 * 1.8);
-                let d2 = ((x as f64 - 46.0).powi(2) + (y as f64 - 46.0).powi(2)) / (2.0 * 1.8 * 1.8);
+                let d1 =
+                    ((x as f64 - 16.0).powi(2) + (y as f64 - 16.0).powi(2)) / (2.0 * 1.8 * 1.8);
+                let d2 =
+                    ((x as f64 - 46.0).powi(2) + (y as f64 - 46.0).powi(2)) / (2.0 * 1.8 * 1.8);
                 ch_b_px[y * w + x] += 900.0 * det_exp(-d1) + 850.0 * det_exp(-d2);
             }
         }
@@ -4096,16 +4216,40 @@ mod tests {
 
         let res = exec.execute(&recipe, &raw).unwrap();
         assert_eq!(res.outputs.len(), 11);
-        assert_eq!(res.outputs["q_nuc"].metrics["nuclei_count"].as_u64(), Some(4));
-        assert_eq!(res.outputs["q_cyto"].metrics["cell_count"].as_u64(), Some(4));
+        assert_eq!(
+            res.outputs["q_nuc"].metrics["nuclei_count"].as_u64(),
+            Some(4)
+        );
+        assert_eq!(
+            res.outputs["q_cyto"].metrics["cell_count"].as_u64(),
+            Some(4)
+        );
         assert_eq!(
             res.outputs["q_spatial"].metrics["cell_count"].as_u64(),
             Some(4)
         );
-        assert!(res.outputs["q_puncta"].metrics["puncta_count"].as_u64().unwrap() >= 2);
-        assert!(res.outputs["q_coloc"].metrics["pearson_r"].as_f64().unwrap() > 0.2);
-        assert_eq!(res.outputs["q_blot"].metrics["lane_count"].as_u64(), Some(3));
-        assert!(res.outputs["q_colony"].metrics["total_colonies"].as_u64().unwrap() >= 2);
+        assert!(
+            res.outputs["q_puncta"].metrics["puncta_count"]
+                .as_u64()
+                .unwrap()
+                >= 2
+        );
+        assert!(
+            res.outputs["q_coloc"].metrics["pearson_r"]
+                .as_f64()
+                .unwrap()
+                > 0.2
+        );
+        assert_eq!(
+            res.outputs["q_blot"].metrics["lane_count"].as_u64(),
+            Some(3)
+        );
+        assert!(
+            res.outputs["q_colony"].metrics["total_colonies"]
+                .as_u64()
+                .unwrap()
+                >= 2
+        );
         assert!(
             res.outputs["q_wound"].metrics["final_pct_closure"]
                 .as_f64()
@@ -4148,9 +4292,8 @@ mod tests {
         assert!(slurm.contains("--shard-index \"$SHARD_INDEX\""));
         assert!(slurm.contains("--shard-count \"$SHARD_COUNT\""));
         // Verify malicious payload is strictly POSIX single-quoted with escaped internal quote
-        assert!(slurm.contains(
-            "MANIFEST_PATH='/data/my cohort/it'\\''s $(whoami); rm -rf / `id`.json'"
-        ));
+        assert!(slurm
+            .contains("MANIFEST_PATH='/data/my cohort/it'\\''s $(whoami); rm -rf / `id`.json'"));
         assert!(slurm.contains("OUT_DIR='/scratch/out dir; touch /tmp/pwn'"));
 
         // 2. Nextflow DSL2 (nf-core style) module

@@ -39,7 +39,9 @@ pub const DEFAULT_WORKING_SET_BYTES_PER_VOXEL: usize = 16;
 // ---------------------------------------------------------------------------
 
 /// Half-open `[start, end)` coordinate interval along a single volume axis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct AxisRange {
     pub start: usize,
     pub end: usize,
@@ -90,7 +92,9 @@ impl AxisRange {
 }
 
 /// Axis-aligned 3D half-open bounding box in `[z, y, x]` order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct Bounds3d {
     pub z: AxisRange,
     pub y: AxisRange,
@@ -533,9 +537,7 @@ impl TileGridPlan {
     /// Map grid coordinates `(gz, gy, gx)` to canonical `tile_id`.
     #[inline]
     pub fn tile_id_at(&self, gz: usize, gy: usize, gx: usize) -> Option<usize> {
-        if gz < self.grid_shape_zyx[0]
-            && gy < self.grid_shape_zyx[1]
-            && gx < self.grid_shape_zyx[2]
+        if gz < self.grid_shape_zyx[0] && gy < self.grid_shape_zyx[1] && gx < self.grid_shape_zyx[2]
         {
             Some((gz * self.grid_shape_zyx[1] + gy) * self.grid_shape_zyx[2] + gx)
         } else {
@@ -756,7 +758,9 @@ where
     /// Create a lazy procedural source of shape `[nz, ny, nx]`.
     pub fn new(shape_zyx: [usize; 3], eval: F) -> EngineResult<Self> {
         if shape_zyx[0] == 0 || shape_zyx[1] == 0 || shape_zyx[2] == 0 {
-            return Err(EngineError::EmptyData("FnTileSource shape has zero axis".into()));
+            return Err(EngineError::EmptyData(
+                "FnTileSource shape has zero axis".into(),
+            ));
         }
         Ok(Self {
             shape_zyx,
@@ -1090,9 +1094,10 @@ impl StitchResolution {
         halo_labels: &[u32],
         out_core: &mut [u32],
     ) -> EngineResult<()> {
-        let tile = self.plan.tile(tile_id).ok_or_else(|| {
-            EngineError::InvalidInput(format!("unknown tile_id {tile_id}"))
-        })?;
+        let tile = self
+            .plan
+            .tile(tile_id)
+            .ok_or_else(|| EngineError::InvalidInput(format!("unknown tile_id {tile_id}")))?;
         let expected_halo = tile.halo_voxels();
         if halo_labels.len() != expected_halo {
             return Err(EngineError::DimensionMismatch {
@@ -1317,8 +1322,7 @@ impl HaloInstanceStitcher {
         for lz in 0..hz {
             let gz = halo.z.start + lz;
             let in_cz = core.z.contains(gz);
-            let bnd_z = (has_minus_z && gz == core.z.start)
-                || (has_plus_z && gz + 1 == core.z.end);
+            let bnd_z = (has_minus_z && gz == core.z.start) || (has_plus_z && gz + 1 == core.z.end);
             for ly in 0..hy {
                 let gy = halo.y.start + ly;
                 let in_cy = in_cz && core.y.contains(gy);
@@ -1456,11 +1460,8 @@ impl HaloInstanceStitcher {
         }
 
         let keys: Vec<(usize, u32)> = self.retained_instances.keys().copied().collect();
-        let key_to_idx: BTreeMap<(usize, u32), usize> = keys
-            .iter()
-            .enumerate()
-            .map(|(i, &k)| (k, i))
-            .collect();
+        let key_to_idx: BTreeMap<(usize, u32), usize> =
+            keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
 
         let mut uf = UnionFind::new(keys.len());
         for &(u_key, v_key) in &self.seam_edges {
@@ -1616,6 +1617,8 @@ fn extract_rle_strip(
     strip
 }
 
+type SeamEdge = ((usize, u32), (usize, u32));
+
 /// Lockstep RLE overlap comparison between canonical `(lo_tile < hi_tile)` seam strips.
 fn match_seam_strips(
     lo_tile: usize,
@@ -1624,7 +1627,7 @@ fn match_seam_strips(
     hi_strip: &RleStrip,
     strategy: SeamStitchStrategy,
     min_seam_iou: f64,
-    seam_edges: &mut BTreeSet<((usize, u32), (usize, u32))>,
+    seam_edges: &mut BTreeSet<SeamEdge>,
 ) {
     if lo_strip.is_all_zero() || hi_strip.is_all_zero() || lo_strip.total_voxels == 0 {
         return;
@@ -1998,11 +2001,12 @@ impl HaloFieldExecutor {
             });
         }
         // Single-tile working set: 1 f64 input halo + 1 f64 output halo = 16 B/voxel.
-        self.plan.verify_runtime_memory_budget(2 * size_of::<f64>())?;
+        self.plan
+            .verify_runtime_memory_budget(2 * size_of::<f64>())?;
 
         let n_tiles = self.plan.num_tiles();
         let mut expected_contributors = vec![0usize; n_tiles];
-        for u in 0..n_tiles {
+        for (u, slot) in expected_contributors.iter_mut().enumerate().take(n_tiles) {
             let u_core = self.plan.tiles()[u].core_bounds();
             let mut count = 1usize; // self always contributes
             for nb in self.plan.neighbors_26(u) {
@@ -2012,7 +2016,7 @@ impl HaloFieldExecutor {
                     }
                 }
             }
-            expected_contributors[u] = count;
+            *slot = count;
         }
 
         let mut halo_in = vec![0.0f64; self.plan.max_tile_halo_voxels()];
@@ -2124,11 +2128,10 @@ impl HaloFieldExecutor {
                 .collect();
 
             let mut src_idx = 0usize;
-            for dz in 0..pz {
-                let wz = wz_vec[dz];
+            for (dz, &wz) in wz_vec.iter().enumerate().take(pz) {
                 let dst_z_base = (pb.z.start + dz - core.z.start) * c_slice;
-                for dy in 0..py {
-                    let wzy = wz * wy_vec[dy];
+                for (dy, &wy) in wy_vec.iter().enumerate().take(py) {
+                    let wzy = wz * wy;
                     let dst_y_base = dst_z_base + (pb.y.start + dy - core.y.start) * cx;
                     let x_off = pb.x.start - core.x.start;
                     for (dx, &wx) in wx_vec.iter().enumerate() {
@@ -2165,9 +2168,30 @@ fn build_axis_feather_tables(
     let halo = plan.config().halo_zyx;
     let grid = plan.grid_shape_zyx();
     [
-        AxisFeatherTable::build(vol[0], tile[0], halo[0], grid[0], feather_zyx[0], blend_mode),
-        AxisFeatherTable::build(vol[1], tile[1], halo[1], grid[1], feather_zyx[1], blend_mode),
-        AxisFeatherTable::build(vol[2], tile[2], halo[2], grid[2], feather_zyx[2], blend_mode),
+        AxisFeatherTable::build(
+            vol[0],
+            tile[0],
+            halo[0],
+            grid[0],
+            feather_zyx[0],
+            blend_mode,
+        ),
+        AxisFeatherTable::build(
+            vol[1],
+            tile[1],
+            halo[1],
+            grid[1],
+            feather_zyx[1],
+            blend_mode,
+        ),
+        AxisFeatherTable::build(
+            vol[2],
+            tile[2],
+            halo[2],
+            grid[2],
+            feather_zyx[2],
+            blend_mode,
+        ),
     ]
 }
 
@@ -2199,7 +2223,8 @@ fn extract_f64_patch(tile: &TileSpec, halo_out: &[f64], patch_bounds: Bounds3d) 
     for gz in patch_bounds.z.start..patch_bounds.z.end {
         let z_base = (gz - halo.z.start) * h_slice;
         for gy in patch_bounds.y.start..patch_bounds.y.end {
-            let src_start = z_base + (gy - halo.y.start) * hx + (patch_bounds.x.start - halo.x.start);
+            let src_start =
+                z_base + (gy - halo.y.start) * hx + (patch_bounds.x.start - halo.x.start);
             values[dst..dst + px].copy_from_slice(&halo_out[src_start..src_start + px]);
             dst += px;
         }
@@ -2417,9 +2442,7 @@ mod tests {
                     if lbl == 0 {
                         continue;
                     }
-                    let entry = stats
-                        .entry(lbl)
-                        .or_insert(([usize::MAX; 3], [z, y, x]));
+                    let entry = stats.entry(lbl).or_insert(([usize::MAX; 3], [z, y, x]));
                     if z < entry.0[0] {
                         entry.0[0] = z;
                     }
@@ -2628,13 +2651,16 @@ mod tests {
 
         let pred = sink.as_slice();
         assert_eq!(min_object_iou(&gt_canon, pred, gt_count), 1.0);
-        assert_eq!(pred, gt_canon.as_slice(), "0-bit exact match with ground truth");
+        assert_eq!(
+            pred,
+            gt_canon.as_slice(),
+            "0-bit exact match with ground truth"
+        );
 
         // Verify canonical (min_z, min_y, min_x) ordering of global IDs.
         for win in report.resolution.objects.windows(2) {
             assert!(
-                (win[0].min_zyx, win[0].first_voxel_zyx)
-                    < (win[1].min_zyx, win[1].first_voxel_zyx),
+                (win[0].min_zyx, win[0].first_voxel_zyx) < (win[1].min_zyx, win[1].first_voxel_zyx),
                 "global objects must be strictly sorted by (min_z, min_y, min_x)"
             );
         }
@@ -2644,9 +2670,14 @@ mod tests {
     fn test_3d_ellipsoids_straddling_brick_faces_matches_ground_truth_exact() {
         let (vol, shape) = build_3d_ellipsoids_scene();
         let mask_gt: Vec<bool> = vol.iter().map(|&v| v > 0.5).collect();
-        let (gt_raw, _) =
-            connected_components_3d(&mask_gt, shape[2], shape[1], shape[0], Connectivity3d::TwentySix)
-                .unwrap();
+        let (gt_raw, _) = connected_components_3d(
+            &mask_gt,
+            shape[2],
+            shape[1],
+            shape[0],
+            Connectivity3d::TwentySix,
+        )
+        .unwrap();
         let (gt_canon, gt_count) = canonicalize_labels(&gt_raw, shape);
         assert_eq!(gt_count, 13, "expected 13 distinct 3D ellipsoids");
 
@@ -2692,7 +2723,8 @@ mod tests {
         let tile_w = 512usize;
         let halo_w = 32usize;
         // Worst-case interior halo is 576 x 576 = 331,776 voxels * 16 B = 5,308,416 bytes.
-        let exact_bytes = (tile_w + 2 * halo_w) * (tile_w + 2 * halo_w) * DEFAULT_WORKING_SET_BYTES_PER_VOXEL;
+        let exact_bytes =
+            (tile_w + 2 * halo_w) * (tile_w + 2 * halo_w) * DEFAULT_WORKING_SET_BYTES_PER_VOXEL;
 
         let too_small_cfg = HaloTileConfig {
             tile_shape_zyx: [1, tile_w, tile_w],
@@ -2896,10 +2928,15 @@ mod tests {
         let exec = HaloTiledExecutor::new(shape, cfg).unwrap();
         let src = SliceTileSource::new(&img, shape).unwrap();
         let mut sink_crop = VecTileSink::<f64>::new(shape).unwrap();
-        exec.execute_field(FieldBlendMode::ExactCrop, &src, &mut sink_crop, |tile, buf| {
-            let [_, hy, hx] = tile.halo_shape_zyx();
-            Ok(gaussian_2d(buf, hy, hx))
-        })
+        exec.execute_field(
+            FieldBlendMode::ExactCrop,
+            &src,
+            &mut sink_crop,
+            |tile, buf| {
+                let [_, hy, hx] = tile.halo_shape_zyx();
+                Ok(gaussian_2d(buf, hy, hx))
+            },
+        )
         .unwrap();
 
         let max_err = gt_blur
@@ -2920,8 +2957,13 @@ mod tests {
         let const_src = FnTileSource::new(shape, |_, _, _| 5.0f64).unwrap();
 
         let mut sink_hard = VecTileSink::<f64>::new(shape).unwrap();
-        exec.execute_field(FieldBlendMode::ExactCrop, &const_src, &mut sink_hard, bias_op)
-            .unwrap();
+        exec.execute_field(
+            FieldBlendMode::ExactCrop,
+            &const_src,
+            &mut sink_hard,
+            bias_op,
+        )
+        .unwrap();
         let mut sink_feath = VecTileSink::<f64>::new(shape).unwrap();
         exec.execute_field(
             FieldBlendMode::LinearFeather,
@@ -2932,7 +2974,8 @@ mod tests {
         .unwrap();
 
         // Check max adjacent-pixel step across the X seam at x = 31 -> 32 on row y = 10.
-        let hard_step = (sink_hard.as_slice()[10 * w + 32] - sink_hard.as_slice()[10 * w + 31]).abs();
+        let hard_step =
+            (sink_hard.as_slice()[10 * w + 32] - sink_hard.as_slice()[10 * w + 31]).abs();
         let feath_step =
             (sink_feath.as_slice()[10 * w + 32] - sink_feath.as_slice()[10 * w + 31]).abs();
         assert!((hard_step - 10.0).abs() < 1e-12, "hard crop has 10.0 cliff");
@@ -2957,7 +3000,10 @@ mod tests {
         .unwrap();
         let bits_fwd: Vec<u64> = sink_feath.as_slice().iter().map(|v| v.to_bits()).collect();
         let bits_shuf: Vec<u64> = sink_shuf.as_slice().iter().map(|v| v.to_bits()).collect();
-        assert_eq!(bits_fwd, bits_shuf, "LinearFeather must be 0-bit permutation-invariant");
+        assert_eq!(
+            bits_fwd, bits_shuf,
+            "LinearFeather must be 0-bit permutation-invariant"
+        );
 
         // Verify exact constant preservation (partition of unity == 1.0 everywhere including corners).
         let mut sink_const = VecTileSink::<f64>::new(shape).unwrap();

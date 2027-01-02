@@ -172,7 +172,8 @@ fn error_response(status: StatusCode, message: &str) -> Response<Full<Bytes>> {
 }
 
 fn unauthorized_response() -> Response<Full<Bytes>> {
-    let body = serde_json::json!({ "error": "Unauthorized: valid Bearer token required" }).to_string();
+    let body =
+        serde_json::json!({ "error": "Unauthorized: valid Bearer token required" }).to_string();
     Response::builder()
         .status(StatusCode::UNAUTHORIZED)
         .header(header::CONTENT_TYPE, "application/json")
@@ -272,10 +273,7 @@ pub fn parse_http_range_header(raw: &str) -> Result<ByteRangeSpec, ServeError> {
     }
 }
 
-pub fn resolve_byte_range(
-    spec: ByteRangeSpec,
-    total_len: u64,
-) -> Result<(u64, u64), ServeError> {
+pub fn resolve_byte_range(spec: ByteRangeSpec, total_len: u64) -> Result<(u64, u64), ServeError> {
     if total_len == 0 {
         return Err(ServeError::RangeNotSatisfiable { total_len });
     }
@@ -334,9 +332,10 @@ fn map_serve_error(err: ServeError) -> Response<Full<Bytes>> {
                 .body(Full::new(Bytes::from(body)))
                 .unwrap_or_else(|_| fallback_error_response())
         }
-        ServeError::Codec(CodecError::OutOfBounds) => {
-            error_response(StatusCode::NOT_FOUND, "Requested pyramid tile out of bounds")
-        }
+        ServeError::Codec(CodecError::OutOfBounds) => error_response(
+            StatusCode::NOT_FOUND,
+            "Requested pyramid tile out of bounds",
+        ),
         ServeError::Codec(other) => {
             error_response(StatusCode::UNPROCESSABLE_ENTITY, &other.to_string())
         }
@@ -514,8 +513,16 @@ pub async fn handle_request(
                     Err(e) => return map_serve_error(e),
                 }
             };
-            handle_pyramid_tile(state, asset_id, level, tx, ty, tile_size, method == Method::HEAD)
-                .await
+            handle_pyramid_tile(
+                state,
+                asset_id,
+                level,
+                tx,
+                ty,
+                tile_size,
+                method == Method::HEAD,
+            )
+            .await
         }
         ["zarr", asset_id, rest @ ..] if !rest.is_empty() => {
             if let Err(err) = validate_asset_id(asset_id) {
@@ -762,7 +769,10 @@ async fn handle_zarr_object(
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(header::CONTENT_TYPE, content_type)
                 .header(header::ACCEPT_RANGES, "bytes")
-                .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total_len}"))
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{total_len}"),
+                )
                 .header(header::CONTENT_LENGTH, len.to_string())
                 .header(header::CACHE_CONTROL, "no-store")
                 .body(Full::new(Bytes::from(bytes)))

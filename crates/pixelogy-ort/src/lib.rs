@@ -358,7 +358,10 @@ pub struct PinnedOrtReleaseSpec {
 impl PinnedOrtReleaseSpec {
     /// Verify downloaded archive bytes against this release spec's pinned SHA-256 digest
     /// using constant-time digest comparison.
-    pub fn verify_archive_bytes_constant_time(&self, archive_bytes: &[u8]) -> Result<String, OrtError> {
+    pub fn verify_archive_bytes_constant_time(
+        &self,
+        archive_bytes: &[u8],
+    ) -> Result<String, OrtError> {
         let expected = parse_sha256_sidecar_text(&self.archive_sha256, Path::new(&self.id))?;
         let actual = bytes_to_hex_lower(Sha256::digest(archive_bytes).as_slice());
         if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
@@ -373,7 +376,10 @@ impl PinnedOrtReleaseSpec {
 
     /// Verify a candidate 64-character hex digest against this spec's pinned archive SHA-256
     /// using constant-time comparison.
-    pub fn verify_archive_digest_constant_time(&self, candidate_sha256: &str) -> Result<(), OrtError> {
+    pub fn verify_archive_digest_constant_time(
+        &self,
+        candidate_sha256: &str,
+    ) -> Result<(), OrtError> {
         let expected = parse_sha256_sidecar_text(&self.archive_sha256, Path::new(&self.id))?;
         let actual = parse_sha256_sidecar_text(candidate_sha256, Path::new("candidate.sha256"))?;
         if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
@@ -507,10 +513,28 @@ pub fn resolve_pinned_ort_release_for_target(
     };
 
     let desired_profile = match (os.as_str(), arch.as_str(), provider) {
-        ("macos", "aarch64", OrtExecutionProviderPreference::Auto | OrtExecutionProviderPreference::CoreMl | OrtExecutionProviderPreference::Cpu) => "coreml",
+        (
+            "macos",
+            "aarch64",
+            OrtExecutionProviderPreference::Auto
+            | OrtExecutionProviderPreference::CoreMl
+            | OrtExecutionProviderPreference::Cpu,
+        ) => "coreml",
         ("linux", "x86_64", OrtExecutionProviderPreference::Cpu) => "cpu",
-        ("linux", "x86_64", OrtExecutionProviderPreference::Auto | OrtExecutionProviderPreference::Cuda { .. } | OrtExecutionProviderPreference::TensorRt { .. }) => "cuda",
-        ("windows", "x86_64", OrtExecutionProviderPreference::Auto | OrtExecutionProviderPreference::DirectMl | OrtExecutionProviderPreference::Cpu) => "directml",
+        (
+            "linux",
+            "x86_64",
+            OrtExecutionProviderPreference::Auto
+            | OrtExecutionProviderPreference::Cuda { .. }
+            | OrtExecutionProviderPreference::TensorRt { .. },
+        ) => "cuda",
+        (
+            "windows",
+            "x86_64",
+            OrtExecutionProviderPreference::Auto
+            | OrtExecutionProviderPreference::DirectMl
+            | OrtExecutionProviderPreference::Cpu,
+        ) => "directml",
         _ => {
             return Err(OrtError::InitializationFailed(format!(
                 "No pinned ONNX Runtime release spec registered for target '{os}/{arch}' and provider '{}'",
@@ -1292,12 +1316,7 @@ fn verify_file_with_sidecar_checked(
     }
     #[cfg(unix)]
     {
-        verify_unix_owner_and_mode(
-            &sidecar_meta,
-            sidecar_path,
-            expected_uid,
-            "SHA-256 sidecar",
-        )?;
+        verify_unix_owner_and_mode(&sidecar_meta, sidecar_path, expected_uid, "SHA-256 sidecar")?;
     }
 
     let mut sidecar_buf = Vec::with_capacity(sidecar_meta.len() as usize);
@@ -1703,7 +1722,10 @@ mod native_ort {
     fn candidate_gpu_dispatches(
         preference: OrtExecutionProviderPreference,
         available_providers: &[String],
-    ) -> (Vec<(&'static str, ep::ExecutionProviderDispatch)>, Vec<String>) {
+    ) -> (
+        Vec<(&'static str, ep::ExecutionProviderDispatch)>,
+        Vec<String>,
+    ) {
         let has_ep = |name: &str| available_providers.iter().any(|p| p == name);
         let mut attempts: Vec<(&'static str, ep::ExecutionProviderDispatch)> = Vec::new();
         let mut pre_reasons: Vec<String> = Vec::new();
@@ -1738,9 +1760,7 @@ mod native_ort {
             }
             OrtExecutionProviderPreference::Cuda { device_id } => {
                 if device_id < 0 {
-                    pre_reasons.push(format!(
-                        "Invalid CUDA device_id={device_id} (must be >= 0)"
-                    ));
+                    pre_reasons.push(format!("Invalid CUDA device_id={device_id} (must be >= 0)"));
                 } else if has_ep("CUDAExecutionProvider") {
                     attempts.push((
                         "CUDAExecutionProvider",
@@ -1806,7 +1826,10 @@ mod native_ort {
                     if has_ep("CUDAExecutionProvider") {
                         attempts.push((
                             "CUDAExecutionProvider",
-                            ep::CUDA::default().with_device_id(0).build().error_on_failure(),
+                            ep::CUDA::default()
+                                .with_device_id(0)
+                                .build()
+                                .error_on_failure(),
                         ));
                     }
                 }
@@ -1815,7 +1838,10 @@ mod native_ort {
                     if has_ep("CUDAExecutionProvider") {
                         attempts.push((
                             "CUDAExecutionProvider",
-                            ep::CUDA::default().with_device_id(0).build().error_on_failure(),
+                            ep::CUDA::default()
+                                .with_device_id(0)
+                                .build()
+                                .error_on_failure(),
                         ));
                     }
                     if has_ep("TensorrtExecutionProvider") {
@@ -1879,10 +1905,10 @@ mod native_ort {
         }
 
         // Clean automatic fallback to CPU EP (never crashing if GPU EP init failed).
-        let cpu_session =
-            try_commit_with_single_ep(env, model_bytes, ep::CPU::default().build()).map_err(
-                |e| OrtError::SessionError(format!("Failed to load ONNX model on CPU EP: {e}")),
-            )?;
+        let cpu_session = try_commit_with_single_ep(env, model_bytes, ep::CPU::default().build())
+            .map_err(|e| {
+            OrtError::SessionError(format!("Failed to load ONNX model on CPU EP: {e}"))
+        })?;
 
         let fallback_reason = if preference == OrtExecutionProviderPreference::Cpu {
             None
@@ -2723,19 +2749,28 @@ mod tests {
         assert_eq!(sel_gpu.model_path, fp16_model);
         assert_eq!(sel_gpu.verified_sha256.as_deref(), Some(fp16_sha.as_str()));
 
-        let sel_cpu_default =
-            select_best_variant_for_provider(&base_model, OrtExecutionProviderPreference::Cpu, false);
+        let sel_cpu_default = select_best_variant_for_provider(
+            &base_model,
+            OrtExecutionProviderPreference::Cpu,
+            false,
+        );
         assert_eq!(sel_cpu_default.variant, ModelPrecisionVariant::Fp32);
 
         // 3. With verified INT8 sidecar, CPU selects INT8 ONLY when opted in.
         write_owner_only(&int8_model, int8_bytes);
         write_owner_only(&int8_sidecar, int8_sha.as_bytes());
-        let sel_cpu_no_opt =
-            select_best_variant_for_provider(&base_model, OrtExecutionProviderPreference::Cpu, false);
+        let sel_cpu_no_opt = select_best_variant_for_provider(
+            &base_model,
+            OrtExecutionProviderPreference::Cpu,
+            false,
+        );
         assert_eq!(sel_cpu_no_opt.variant, ModelPrecisionVariant::Fp32);
 
-        let sel_cpu_int8 =
-            select_best_variant_for_provider(&base_model, OrtExecutionProviderPreference::Cpu, true);
+        let sel_cpu_int8 = select_best_variant_for_provider(
+            &base_model,
+            OrtExecutionProviderPreference::Cpu,
+            true,
+        );
         assert_eq!(sel_cpu_int8.variant, ModelPrecisionVariant::Int8);
         assert_eq!(sel_cpu_int8.model_path, int8_model);
         assert_eq!(
@@ -2885,7 +2920,10 @@ mod tests {
         write_owner_only(&dir.join(format!("{dylib_name}.sha256")), digest.as_bytes());
 
         let report_verified = pool.runtime_report();
-        assert_eq!(report_verified.dylib_sha256.as_deref(), Some(digest.as_str()));
+        assert_eq!(
+            report_verified.dylib_sha256.as_deref(),
+            Some(digest.as_str())
+        );
         assert!(report_verified.dylib_path.is_some());
 
         pool.set_provider_preference(OrtExecutionProviderPreference::Cpu);

@@ -2,8 +2,7 @@
 
 use clap::Parser;
 use pixelogy_serve::{
-    start_server, ServerConfig, DEFAULT_BIND_ADDR, DEFAULT_MAX_CATALOG_DEPTH,
-    DEFAULT_TILE_CACHE_MB,
+    start_server, ServerConfig, DEFAULT_BIND_ADDR, DEFAULT_MAX_CATALOG_DEPTH, DEFAULT_TILE_CACHE_MB,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;

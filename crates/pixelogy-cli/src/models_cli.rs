@@ -1966,12 +1966,8 @@ pub fn runtime_status_cli(
     let airgap_active = is_airgapped_active(airgapped);
     let pref = provider.to_ort_preference(device_id);
     let probe = probe_ort_runtime(Some(runtimes_dir));
-    let pool = OrtSessionPool::with_runtimes_dir_and_provider(
-        runtimes_dir.to_path_buf(),
-        pref,
-        2,
-        4,
-    );
+    let pool =
+        OrtSessionPool::with_runtimes_dir_and_provider(runtimes_dir.to_path_buf(), pref, 2, 4);
     let report = pool.runtime_report();
     let registry = pinned_ort_release_registry();
     let recommended_release = if airgap_active {
@@ -2121,7 +2117,9 @@ pub fn runtime_install_cli(
     }
 
     let pref = provider.to_ort_preference(device_id);
-    let pinned_spec = if url_override.is_none() && version.trim().trim_start_matches('v') == DEFAULT_ORT_VERSION {
+    let pinned_spec = if url_override.is_none()
+        && version.trim().trim_start_matches('v') == DEFAULT_ORT_VERSION
+    {
         Some(
             resolve_pinned_ort_release_for_host(pref, false)
                 .map_err(|e| CliError::UsageOrSchema(e.to_string()))?,

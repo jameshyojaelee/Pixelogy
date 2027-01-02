@@ -248,7 +248,10 @@ mod proofs {
         let sum_b = sum_u16_exact(b);
 
         assert_eq!(sum_u16_exact(&[]), 0);
-        assert_eq!(sum_ab, sum_a.checked_add(sum_b).expect("u64 sum cannot overflow"));
+        assert_eq!(
+            sum_ab,
+            sum_a.checked_add(sum_b).expect("u64 sum cannot overflow")
+        );
         assert!(sum_ab <= (total_len as u64) * (u16::MAX as u64));
 
         // Analytical zero-overflow linearity for any partition of a 65536 x 65536 slide
@@ -258,9 +261,15 @@ mod proofs {
         let max_pix: u16 = kani::any();
         kani::assume(n_a <= SLIDE_PIXELS && n_b <= SLIDE_PIXELS - n_a);
 
-        let bound_a = n_a.checked_mul(max_pix as u64).expect("n_a * max_pix fits u64");
-        let bound_b = n_b.checked_mul(max_pix as u64).expect("n_b * max_pix fits u64");
-        let bound_ab = bound_a.checked_add(bound_b).expect("bound_a + bound_b fits u64");
+        let bound_a = n_a
+            .checked_mul(max_pix as u64)
+            .expect("n_a * max_pix fits u64");
+        let bound_b = n_b
+            .checked_mul(max_pix as u64)
+            .expect("n_b * max_pix fits u64");
+        let bound_ab = bound_a
+            .checked_add(bound_b)
+            .expect("bound_a + bound_b fits u64");
         assert_eq!(
             bound_ab,
             (n_a + n_b)
@@ -650,7 +659,8 @@ mod tests {
         assert!(!constant_time_eq(&[], &[0]));
         assert!(!constant_time_eq(&[0], &[]));
 
-        let digest32: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
+        let digest32: [u8; 32] =
+            core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
         let digest64: [u8; 64] = core::array::from_fn(|i| b"0123456789abcdef"[i % 16]);
 
         // Reflexivity on all prefixes

@@ -97,10 +97,12 @@ fn parse_png_chunks(bytes: &[u8]) -> VerifyResult<Vec<PngChunk<'_>>> {
     let mut saw_iend = false;
 
     while pos < bytes.len() {
-        let header_end = pos.checked_add(8).ok_or_else(|| VerifyError::InvalidFormat {
-            format: "PNG",
-            detail: "chunk header offset overflow".into(),
-        })?;
+        let header_end = pos
+            .checked_add(8)
+            .ok_or_else(|| VerifyError::InvalidFormat {
+                format: "PNG",
+                detail: "chunk header offset overflow".into(),
+            })?;
         if header_end > bytes.len() {
             return Err(VerifyError::InvalidFormat {
                 format: "PNG",
@@ -108,12 +110,8 @@ fn parse_png_chunks(bytes: &[u8]) -> VerifyResult<Vec<PngChunk<'_>>> {
             });
         }
 
-        let len = u32::from_be_bytes([
-            bytes[pos],
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-        ]) as usize;
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
         let chunk_type = [
             bytes[pos + 4],
             bytes[pos + 5],
@@ -176,7 +174,10 @@ fn parse_png_chunks(bytes: &[u8]) -> VerifyResult<Vec<PngChunk<'_>>> {
             if pos != bytes.len() {
                 return Err(VerifyError::InvalidFormat {
                     format: "PNG",
-                    detail: format!("{} unexpected trailing byte(s) after IEND", bytes.len() - pos),
+                    detail: format!(
+                        "{} unexpected trailing byte(s) after IEND",
+                        bytes.len() - pos
+                    ),
                 });
             }
             break;
@@ -219,27 +220,32 @@ fn decode_itxt_text(data: &[u8]) -> VerifyResult<String> {
 
     let rest = &data[kw.len() + 3..];
     // Language tag terminated by NUL
-    let lang_nul = rest.iter().position(|&b| b == 0).ok_or_else(|| {
-        VerifyError::InvalidFormat {
+    let lang_nul = rest
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| VerifyError::InvalidFormat {
             format: "PNG",
             detail: "unterminated iTXt language tag".into(),
-        }
-    })?;
+        })?;
     let after_lang = &rest[lang_nul + 1..];
     // Translated keyword terminated by NUL
-    let trans_nul = after_lang.iter().position(|&b| b == 0).ok_or_else(|| {
-        VerifyError::InvalidFormat {
-            format: "PNG",
-            detail: "unterminated iTXt translated keyword".into(),
-        }
-    })?;
+    let trans_nul =
+        after_lang
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| VerifyError::InvalidFormat {
+                format: "PNG",
+                detail: "unterminated iTXt translated keyword".into(),
+            })?;
     let text_bytes = &after_lang[trans_nul + 1..];
 
     let utf8_bytes = match compression_flag {
         0 => text_bytes.to_vec(),
         1 => {
             let mut decoder = ZlibDecoder::new(text_bytes);
-            let mut limited = decoder.by_ref().take((MAX_ITXT_DECOMPRESSED_BYTES + 1) as u64);
+            let mut limited = decoder
+                .by_ref()
+                .take((MAX_ITXT_DECOMPRESSED_BYTES + 1) as u64);
             let mut out = Vec::new();
             limited.read_to_end(&mut out)?;
             if out.len() > MAX_ITXT_DECOMPRESSED_BYTES {

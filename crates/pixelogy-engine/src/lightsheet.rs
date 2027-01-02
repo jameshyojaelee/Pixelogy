@@ -241,7 +241,9 @@ impl Volume3d {
     pub fn validate(&self) -> EngineResult<()> {
         let [nx, ny, nz] = self.dims;
         if nx == 0 || ny == 0 || nz == 0 {
-            return Err(EngineError::EmptyData("Volume3d dimensions must be >= 1".into()));
+            return Err(EngineError::EmptyData(
+                "Volume3d dimensions must be >= 1".into(),
+            ));
         }
         let Some(expected) = nx.checked_mul(ny).and_then(|v| v.checked_mul(nz)) else {
             return Err(EngineError::DimensionMismatch {
@@ -383,11 +385,11 @@ fn symmetric_jacobi_3x3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
         a[q][r] = a[r][q];
 
         // Accumulate eigenvectors V <- V J
-        for row in 0..3 {
-            let vp = v[row][p];
-            let vq = v[row][q];
-            v[row][p] = c * vp - s * vq;
-            v[row][q] = s * vp + c * vq;
+        for v_row in &mut v {
+            let vp = v_row[p];
+            let vq = v_row[q];
+            v_row[p] = c * vp - s * vq;
+            v_row[q] = s * vp + c * vq;
         }
     }
 
@@ -483,16 +485,16 @@ pub fn fit_rigid_kabsch_3d(
     let mut v0 = [v_mat[0][0], v_mat[1][0], v_mat[2][0]];
     let mut v1 = [v_mat[0][1], v_mat[1][1], v_mat[2][1]];
     let v0_n = vec3_norm(v0);
-    for d in 0..3 {
-        v0[d] /= v0_n;
+    for val in &mut v0 {
+        *val /= v0_n;
     }
     let proj01 = vec3_dot(v1, v0);
     for d in 0..3 {
         v1[d] -= proj01 * v0[d];
     }
     let v1_n = vec3_norm(v1);
-    for d in 0..3 {
-        v1[d] /= v1_n;
+    for val in &mut v1 {
+        *val /= v1_n;
     }
     let mut v2 = vec3_cross(v0, v1); // guarantees det(V) = +1
     for r in 0..3 {
@@ -509,8 +511,8 @@ pub fn fit_rigid_kabsch_3d(
             "degenerate H*v0 in Kabsch SVD".into(),
         ));
     }
-    for d in 0..3 {
-        u0[d] /= u0_n;
+    for val in &mut u0 {
+        *val /= u0_n;
     }
 
     let mut u1 = mat3_mul_vec(&h, v1);
@@ -524,8 +526,8 @@ pub fn fit_rigid_kabsch_3d(
             "degenerate H*v1 in Kabsch SVD".into(),
         ));
     }
-    for d in 0..3 {
-        u1[d] /= u1_n;
+    for val in &mut u1 {
+        *val /= u1_n;
     }
 
     let u2 = if sigma2 > 1e-10 * sigma0 {
@@ -565,9 +567,8 @@ pub fn fit_rigid_kabsch_3d(
     let mut rot = [[0.0_f64; 3]; 3];
     for r in 0..3 {
         for c in 0..3 {
-            rot[r][c] = v_mat[r][0] * u_mat[c][0]
-                + v_mat[r][1] * u_mat[c][1]
-                + v_mat[r][2] * u_mat[c][2];
+            rot[r][c] =
+                v_mat[r][0] * u_mat[c][0] + v_mat[r][1] * u_mat[c][1] + v_mat[r][2] * u_mat[c][2];
         }
     }
 
@@ -617,9 +618,7 @@ pub fn fit_affine_3d(mov_pts: &[[f64; 3]], ref_pts: &[[f64; 3]]) -> EngineResult
                 "singular/coplanar point set in 3D affine least-squares fit".into(),
             )
         })?;
-        for c in 0..4 {
-            mat[d][c] = sol[c];
-        }
+        mat[d].copy_from_slice(&sol[..4]);
     }
     let tr = Transform3d { matrix: mat };
     if det_fabs(tr.linear_determinant()) < 1e-10 {
@@ -768,7 +767,7 @@ fn build_local_triangles(pts: &[[f64; 3]], k_neighbors: usize) -> Vec<TriangleDe
                 let d12 = vec3_dist(p1, p2); // opposite key[0]
                 let d02 = vec3_dist(p0, p2); // opposite key[1]
                 let d01 = vec3_dist(p0, p1); // opposite key[2]
-                // Reject degenerate or nearly collinear triangles
+                                             // Reject degenerate or nearly collinear triangles
                 let cross_area = vec3_norm(vec3_cross(vec3_sub(p1, p0), vec3_sub(p2, p0)));
                 let max_e = d12.max(d02).max(d01);
                 if max_e < 1e-6 || cross_area < 0.05 * max_e * max_e {
@@ -1090,7 +1089,11 @@ pub fn register_multiview_beads_3d(
     })?;
 
     // 4. Final refit on all inliers + optional iterative mutual-nearest-neighbor refinement
-    let max_refine = if params.refine_with_icp { 12usize } else { 1usize };
+    let max_refine = if params.refine_with_icp {
+        12usize
+    } else {
+        1usize
+    };
     let mut cur_pairs = best_inliers;
     let mut cur_rms = best_rms;
     let mut cur_max = best_max_err;
@@ -1245,10 +1248,10 @@ fn gaussian_kernel_1d(sigma: f64) -> Vec<f64> {
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
     let mut k = vec![0.0_f64; len];
     let mut sum = NeumaierSum::new();
-    for i in 0..len {
+    for (i, slot) in k.iter_mut().enumerate().take(len) {
         let d = (i as f64) - (radius as f64);
         let v = det_exp(-(d * d) * inv_2s2);
-        k[i] = v;
+        *slot = v;
         sum.add(v);
     }
     let inv_sum = 1.0 / sum.total();
@@ -1276,7 +1279,8 @@ fn gaussian_blur_3d(data: &[f64], dims: [usize; 3], sigma: f64) -> Vec<f64> {
             for x in 0..nx {
                 let mut acc = 0.0_f64;
                 for (ki, &kw) in kernel.iter().enumerate() {
-                    let sx = ((x as isize) + (ki as isize) - rad).clamp(0, (nx - 1) as isize) as usize;
+                    let sx =
+                        ((x as isize) + (ki as isize) - rad).clamp(0, (nx - 1) as isize) as usize;
                     acc += kw * data[row + sx];
                 }
                 buf1[row + x] = acc;
@@ -1292,7 +1296,8 @@ fn gaussian_blur_3d(data: &[f64], dims: [usize; 3], sigma: f64) -> Vec<f64> {
             for x in 0..nx {
                 let mut acc = 0.0_f64;
                 for (ki, &kw) in kernel.iter().enumerate() {
-                    let sy = ((y as isize) + (ki as isize) - rad).clamp(0, (ny - 1) as isize) as usize;
+                    let sy =
+                        ((y as isize) + (ki as isize) - rad).clamp(0, (ny - 1) as isize) as usize;
                     acc += kw * buf1[z_off + sy * nx + x];
                 }
                 buf2[z_off + y * nx + x] = acc;
@@ -1308,7 +1313,8 @@ fn gaussian_blur_3d(data: &[f64], dims: [usize; 3], sigma: f64) -> Vec<f64> {
             for x in 0..nx {
                 let mut acc = 0.0_f64;
                 for (ki, &kw) in kernel.iter().enumerate() {
-                    let sz = ((z as isize) + (ki as isize) - rad).clamp(0, (nz - 1) as isize) as usize;
+                    let sz =
+                        ((z as isize) + (ki as isize) - rad).clamp(0, (nz - 1) as isize) as usize;
                     acc += kw * buf2[sz * ny * nx + yx + x];
                 }
                 out[(z * ny + y) * nx + x] = acc;
@@ -1464,13 +1470,7 @@ fn compute_content_aware_weights_3d(vol: &Volume3d, params: &FusionParams) -> Ve
 /// Exact trilinear interpolation in a `Volume3d`-layout buffer at continuous voxel coordinates
 /// `(vx, vy, vz)`. Returns `None` if outside `[0, nx - 1] x [0, ny - 1] x [0, nz - 1]`.
 #[inline]
-fn trilinear_sample_3d(
-    data: &[f64],
-    dims: [usize; 3],
-    vx: f64,
-    vy: f64,
-    vz: f64,
-) -> Option<f64> {
+fn trilinear_sample_3d(data: &[f64], dims: [usize; 3], vx: f64, vy: f64, vz: f64) -> Option<f64> {
     let [nx, ny, nz] = dims;
     let max_x = (nx - 1) as f64;
     let max_y = (ny - 1) as f64;
@@ -1577,7 +1577,7 @@ pub fn fuse_multiview_volumes_3d_with_params(
 
     // 1. Determine canonical isotropic target grid
     let grid = if let Some(explicit) = params.explicit_grid {
-        if explicit.dims.iter().any(|&d| d == 0)
+        if explicit.dims.contains(&0)
             || !explicit.voxel_size_um.is_finite()
             || explicit.voxel_size_um <= 0.0
             || explicit.origin_um.iter().any(|v| !v.is_finite())
@@ -1704,9 +1704,9 @@ pub fn fuse_multiview_volumes_3d_with_params(
                     if let Some(val) = trilinear_sample_3d(&vol.data, vol.dims, vx, vy, vz) {
                         let w = match w_map {
                             None => 1.0,
-                            Some(wm) => {
-                                trilinear_sample_3d(wm, vol.dims, vx, vy, vz).unwrap_or(0.0).max(0.0)
-                            }
+                            Some(wm) => trilinear_sample_3d(wm, vol.dims, vx, vy, vz)
+                                .unwrap_or(0.0)
+                                .max(0.0),
                         };
                         let idx = row + ox;
                         acc_num[idx] += w * val;
@@ -1753,12 +1753,8 @@ mod tests {
 
     #[test]
     fn test_kabsch_svd_exact_on_3d_cloud_and_rank2_triangle() {
-        let true_tr = Transform3d::from_euler_xyz_translation(
-            0.42,
-            -0.78,
-            1.15,
-            [18.5, -24.2, 11.7],
-        );
+        let true_tr =
+            Transform3d::from_euler_xyz_translation(0.42, -0.78, 1.15, [18.5, -24.2, 11.7]);
         // Rank-2 planar triangle (3 points)
         let mov_tri = [[0.0, 0.0, 0.0], [12.0, 2.0, -1.0], [3.0, 15.0, 4.0]];
         let ref_tri: Vec<[f64; 3]> = mov_tri.iter().map(|&p| true_tr.apply(p)).collect();
@@ -1772,10 +1768,10 @@ mod tests {
         // Verify exact transform inverse roundtrip
         let inv = est_tri.inverse().unwrap();
         let comp = est_tri.compose(&inv);
-        for r in 0..3 {
-            for c in 0..4 {
+        for (r, row) in comp.matrix.iter().enumerate() {
+            for (c, &val) in row.iter().enumerate() {
                 let target = if r == c { 1.0 } else { 0.0 };
-                assert!(det_fabs(comp.matrix[r][c] - target) < 1e-11);
+                assert!(det_fabs(val - target) < 1e-11);
             }
         }
     }
@@ -1968,12 +1964,7 @@ mod tests {
 
         // Known 3D rigid transform mapping View 1 -> Canonical View 0
         // (40 deg rotation around Y + 12 deg around X + translation)
-        let true_t1 = Transform3d::from_euler_xyz_translation(
-            0.21,
-            0.70,
-            -0.14,
-            [1.8, -1.2, 0.9],
-        );
+        let true_t1 = Transform3d::from_euler_xyz_translation(0.21, 0.70, -0.14, [1.8, -1.2, 0.9]);
         let true_t1_inv = true_t1.inverse().unwrap();
 
         // Render View 1 on a slightly wider local box so rotated specimen sits cleanly inside View 1
@@ -2020,14 +2011,15 @@ mod tests {
             ));
         }
         crate::math::deterministic_shuffle(&mut rng, &mut mov_beads);
-        let reg = register_multiview_beads_3d(
-            &ref_beads,
-            &mov_beads,
-            &BeadRegistrationParams::default(),
-        )
-        .unwrap();
+        let reg =
+            register_multiview_beads_3d(&ref_beads, &mov_beads, &BeadRegistrationParams::default())
+                .unwrap();
         assert_eq!(reg.inlier_count, 16);
-        assert!(reg.rms_error_um < 0.2, "bead RMS = {:.4} um", reg.rms_error_um);
+        assert!(
+            reg.rms_error_um < 0.2,
+            "bead RMS = {:.4} um",
+            reg.rms_error_um
+        );
 
         // Step 2: Fuse on the canonical View 0 grid using both UniformAverage and ContentAwareGradientEntropy
         let target_grid = IsotropicGrid3d {
@@ -2058,7 +2050,7 @@ mod tests {
 
         // Resample view 1 alone onto canonical grid for apples-to-apples sharpness comparison
         let view1_canon = fuse_multiview_volumes_3d_with_params(
-            &[vol1.clone()],
+            std::slice::from_ref(&vol1),
             &[reg.transform],
             FusionWeightMode::UniformAverage,
             &f_params,
@@ -2110,7 +2102,9 @@ mod tests {
         let err_content = rmse(&fused_content.volume.data, &gt_data);
 
         assert!(
-            err_content < err_v0 * 0.5 && err_content < err_v1 * 0.5 && err_content < err_uniform * 0.5,
+            err_content < err_v0 * 0.5
+                && err_content < err_v1 * 0.5
+                && err_content < err_uniform * 0.5,
             "expected content-aware RMSE ({:.2}) < 0.5x of v0 ({:.2}), v1 ({:.2}), uniform ({:.2})",
             err_content,
             err_v0,

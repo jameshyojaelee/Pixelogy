@@ -113,7 +113,9 @@ fn find_pdf_marker_lines(bytes: &[u8]) -> Vec<PdfMarkerMatch> {
         }
         let mut next_pos = line_end;
         if next_pos < bytes.len() {
-            if bytes[next_pos] == b'\r' && next_pos + 1 < bytes.len() && bytes[next_pos + 1] == b'\n'
+            if bytes[next_pos] == b'\r'
+                && next_pos + 1 < bytes.len()
+                && bytes[next_pos + 1] == b'\n'
             {
                 next_pos += 2;
             } else {
@@ -236,9 +238,8 @@ pub fn embed_pdf_receipt(
     let after = &stripped[startxref_pos..];
     let needs_leading_nl = !before.is_empty() && !is_pdf_eol(*before.last().unwrap());
 
-    let mut out = Vec::with_capacity(
-        stripped.len() + PDF_METADATA_MARKER.len() + receipt_json.len() + 2,
-    );
+    let mut out =
+        Vec::with_capacity(stripped.len() + PDF_METADATA_MARKER.len() + receipt_json.len() + 2);
     out.extend_from_slice(before);
     if needs_leading_nl {
         out.push(b'\n');

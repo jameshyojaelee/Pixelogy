@@ -567,12 +567,7 @@ fn extract_connected_components(
 /// - `u` is the vector among `{a, -a, b, -b}` whose direction is closest to `+x` (`|atan2(y, x)|` minimal)
 /// - `v` is positively oriented relative to `u` in image coords (`u_x * v_y - u_y * v_x > 0`, i.e., pointing downward)
 fn canonicalize_lattice_basis(a: (f64, f64), b: (f64, f64)) -> ((f64, f64), (f64, f64)) {
-    let candidates = [
-        (a, b),
-        ((-a.0, -a.1), b),
-        (b, a),
-        ((-b.0, -b.1), a),
-    ];
+    let candidates = [(a, b), ((-a.0, -a.1), b), (b, a), ((-b.0, -b.1), a)];
     let mut best_u = a;
     let mut best_other = b;
     let mut best_abs_ang = f64::INFINITY;
@@ -689,11 +684,13 @@ fn evaluate_lattice_hypothesis(
     })
 }
 
+type LatticeVectors = ((f64, f64), (f64, f64), (f64, f64));
+
 /// Exact global OLS affine refinement of `(origin, u_vec, v_vec)` over matched inliers.
 fn refine_lattice_ols(
     points: &[(f64, f64)],
     inliers: &[(usize, i64, i64, f64)],
-) -> Option<((f64, f64), (f64, f64), (f64, f64))> {
+) -> Option<LatticeVectors> {
     if inliers.len() < 3 {
         return None;
     }
@@ -744,7 +741,11 @@ fn refine_lattice_ols(
     let sol_x = solve_linear_system(&a, &bx, 3)?;
     let sol_y = solve_linear_system(&a, &by, 3)?;
 
-    Some(((sol_x[0], sol_y[0]), (sol_x[1], sol_y[1]), (sol_x[2], sol_y[2])))
+    Some((
+        (sol_x[0], sol_y[0]),
+        (sol_x[1], sol_y[1]),
+        (sol_x[2], sol_y[2]),
+    ))
 }
 
 /// Fit rotated/skewed 2D regular lattice via deterministic `ChaCha8Rng` RANSAC + 2-pass OLS refinement.
@@ -968,9 +969,9 @@ pub fn dearray_tma_slide(
             "TMA thumbnail must be at least 8x8 pixels".into(),
         ));
     }
-    let npix = width.checked_mul(height).ok_or_else(|| {
-        EngineError::InvalidInput("thumbnail dimensions overflow usize".into())
-    })?;
+    let npix = width
+        .checked_mul(height)
+        .ok_or_else(|| EngineError::InvalidInput("thumbnail dimensions overflow usize".into()))?;
     if thumbnail_gray.len() != npix {
         return Err(EngineError::DimensionMismatch {
             expected: npix.to_string(),
@@ -1038,9 +1039,7 @@ pub fn dearray_tma_slide(
 
     // Orient signal so tissue foreground is always HIGH and glass background is LOW
     let raw_fg: Vec<f64> = match resolved_polarity {
-        TmaForegroundPolarity::DarkOnLight => {
-            thumbnail_gray.iter().map(|&v| max_val - v).collect()
-        }
+        TmaForegroundPolarity::DarkOnLight => thumbnail_gray.iter().map(|&v| max_val - v).collect(),
         TmaForegroundPolarity::LightOnDark | TmaForegroundPolarity::Auto => {
             thumbnail_gray.iter().map(|&v| v - min_val).collect()
         }
@@ -1339,13 +1338,12 @@ pub fn dearray_tma_slide(
                     median_radius_px,
                 )
             } else {
-                let status = if clipped_by_border
-                    || disk_fill_fraction < params.partial_max_area_fraction
-                {
-                    TmaCoreStatus::Partial
-                } else {
-                    TmaCoreStatus::Folded
-                };
+                let status =
+                    if clipped_by_border || disk_fill_fraction < params.partial_max_area_fraction {
+                        TmaCoreStatus::Partial
+                    } else {
+                        TmaCoreStatus::Folded
+                    };
                 (
                     status,
                     Some((exp_x, exp_y)),
@@ -1450,7 +1448,10 @@ pub fn join_tma_clinical_map(
                 "clinical record contains empty core_id".into(),
             ));
         }
-        if clinical_by_id.insert(norm_id.clone(), rec.clone()).is_some() {
+        if clinical_by_id
+            .insert(norm_id.clone(), rec.clone())
+            .is_some()
+        {
             return Err(EngineError::InvalidInput(format!(
                 "duplicate clinical metadata record for core_id '{norm_id}'"
             )));
@@ -1526,6 +1527,7 @@ mod tests {
     use crate::math::det_cos;
     use std::collections::BTreeSet;
 
+    #[allow(clippy::too_many_arguments)]
     fn render_synthetic_tma(
         width: usize,
         height: usize,
@@ -1688,7 +1690,11 @@ mod tests {
         let mut observed_missing_ids: BTreeSet<String> = BTreeSet::new();
 
         for core in &res1.cores {
-            let expected_id = format!("{}{}", row_index_to_letter(core.row_index), core.col_index + 1);
+            let expected_id = format!(
+                "{}{}",
+                row_index_to_letter(core.row_index),
+                core.col_index + 1
+            );
             assert_eq!(core.core_id, expected_id);
 
             let true_x =
@@ -1744,7 +1750,10 @@ mod tests {
         // Only the 90 non-missing cores are queued for HaloTiledExecutor
         assert_eq!(join.executable_rois.len(), 90);
         assert_eq!(join.executable_rois[0].core_id, "A1");
-        assert_eq!(join.executable_rois[0].patient_id.as_deref(), Some("PT-001"));
+        assert_eq!(
+            join.executable_rois[0].patient_id.as_deref(),
+            Some("PT-001")
+        );
     }
 
     /// Test fluorescence (light-on-dark) polarity auto-detection plus Folded & Partial core QC flags.
@@ -1764,17 +1773,7 @@ mod tests {
         let partial: BTreeSet<(usize, usize)> = [(0, 4), (4, 2)].into_iter().collect(); // A5, E3
 
         let img = render_synthetic_tma(
-            width,
-            height,
-            origin,
-            u_vec,
-            v_vec,
-            5,
-            6,
-            13.0,
-            &missing,
-            &folded,
-            &partial,
+            width, height, origin, u_vec, v_vec, 5, 6, 13.0, &missing, &folded, &partial,
             false, // fluorescence light-on-dark
         );
 

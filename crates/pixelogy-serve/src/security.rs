@@ -275,8 +275,7 @@ pub fn open_regular_file_nofollow(path: &Path) -> Result<(File, u64), ServeError
             target_os = "netbsd"
         )))]
         const OS_ELOOP: i32 = 40;
-        if e.raw_os_error() == Some(OS_ELOOP) || e.kind() == std::io::ErrorKind::NotFound
-        {
+        if e.raw_os_error() == Some(OS_ELOOP) || e.kind() == std::io::ErrorKind::NotFound {
             if e.kind() == std::io::ErrorKind::NotFound {
                 ServeError::NotFound(format!("File not found: {}", path.display()))
             } else {

@@ -38,8 +38,7 @@ use crate::scene::SourceCropPx;
 pub const REVIEWER_SANDBOX_SCHEMA_VERSION: &str = "pixelogy-reviewer-sandbox-v1";
 
 /// Marker opening tag for the embedded canonical JSON payload inside `index.html`.
-const PAYLOAD_SCRIPT_OPEN: &str =
-    r#"<script type="application/json" id="pixelogy-sandbox-data">"#;
+const PAYLOAD_SCRIPT_OPEN: &str = r#"<script type="application/json" id="pixelogy-sandbox-data">"#;
 const PAYLOAD_SCRIPT_CLOSE: &str = "</script>";
 
 /// Colorblind-safe Okabe-Ito and scientific linear LUT presets supported by the reviewer sandbox.
@@ -819,7 +818,9 @@ fn checked_pixel_count(label: &str, width: u32, height: u32) -> ExportResult<usi
     (width as usize)
         .checked_mul(height as usize)
         .ok_or_else(|| {
-            ExportError::InvalidScene(format!("{label} dimensions {width}x{height} overflow usize"))
+            ExportError::InvalidScene(format!(
+                "{label} dimensions {width}x{height} overflow usize"
+            ))
         })
 }
 
@@ -1288,7 +1289,12 @@ pub fn build_reviewer_sandbox_bundle(
             "provenance.quant_dag_sha256 must be non-empty".into(),
         ));
     }
-    if input.provenance.manuscript_scanner_verdict.trim().is_empty() {
+    if input
+        .provenance
+        .manuscript_scanner_verdict
+        .trim()
+        .is_empty()
+    {
         return Err(ExportError::InvalidScene(
             "provenance.manuscript_scanner_verdict must be non-empty".into(),
         ));
@@ -1758,10 +1764,8 @@ pub fn verify_sandbox_manifest(output: &ReviewerSandboxOutput) -> ExportResult<(
     }
 
     // Re-parse manifest JSON and verify embedded channel hashes match.
-    let parsed_manifest: SandboxManifest =
-        serde_json::from_str(&output.manifest_json).map_err(|e| {
-            ExportError::PreflightError(format!("manifest_json failed to parse: {e}"))
-        })?;
+    let parsed_manifest: SandboxManifest = serde_json::from_str(&output.manifest_json)
+        .map_err(|e| ExportError::PreflightError(format!("manifest_json failed to parse: {e}")))?;
     if parsed_manifest != output.manifest {
         return Err(ExportError::PreflightError(
             "parsed manifest_json diverges from structured manifest".into(),
@@ -1972,10 +1976,18 @@ fn render_self_contained_html(
     html.push_str("        <div class=\"section-hdr\">Display &amp; Scale</div>\n");
     html.push_str("        <div class=\"zoom-row\">\n");
     html.push_str("          <button type=\"button\" class=\"btn-chip active\" data-zoom=\"fit\">Fit</button>\n");
-    html.push_str("          <button type=\"button\" class=\"btn-chip\" data-zoom=\"1\">1&#215;</button>\n");
-    html.push_str("          <button type=\"button\" class=\"btn-chip\" data-zoom=\"2\">2&#215;</button>\n");
-    html.push_str("          <button type=\"button\" class=\"btn-chip\" data-zoom=\"4\">4&#215;</button>\n");
-    html.push_str("          <button type=\"button\" class=\"btn-chip\" data-zoom=\"8\">8&#215;</button>\n");
+    html.push_str(
+        "          <button type=\"button\" class=\"btn-chip\" data-zoom=\"1\">1&#215;</button>\n",
+    );
+    html.push_str(
+        "          <button type=\"button\" class=\"btn-chip\" data-zoom=\"2\">2&#215;</button>\n",
+    );
+    html.push_str(
+        "          <button type=\"button\" class=\"btn-chip\" data-zoom=\"4\">4&#215;</button>\n",
+    );
+    html.push_str(
+        "          <button type=\"button\" class=\"btn-chip\" data-zoom=\"8\">8&#215;</button>\n",
+    );
     html.push_str("        </div>\n");
     html.push_str("        <label class=\"toggle-row\"><input type=\"checkbox\" id=\"scalebar-toggle\" checked> <span>Show Physical Scale Bar (&#181;m)</span></label>\n");
     html.push_str("      </aside>\n");
@@ -2064,7 +2076,9 @@ fn render_self_contained_html(
     html.push_str("        <div id=\"prov-notes-box\" class=\"micro-note\"></div>\n");
     html.push_str("      </div>\n");
     html.push_str("      <div class=\"card\">\n");
-    html.push_str("        <div class=\"section-hdr\">Linear LUT &amp; Detector Saturation Audit</div>\n");
+    html.push_str(
+        "        <div class=\"section-hdr\">Linear LUT &amp; Detector Saturation Audit</div>\n",
+    );
     html.push_str("        <div class=\"table-scroll\" id=\"prov-lut-table\"></div>\n");
     html.push_str("      </div>\n");
     html.push_str("    </div>\n");

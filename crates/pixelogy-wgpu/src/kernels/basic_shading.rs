@@ -69,7 +69,9 @@ impl BasicShadingState {
         let n_pix = width
             .checked_mul(height)
             .filter(|&v| v > 0)
-            .ok_or_else(|| WgpuError::InvalidInput(format!("invalid image dims {width}x{height}")))?;
+            .ok_or_else(|| {
+                WgpuError::InvalidInput(format!("invalid image dims {width}x{height}"))
+            })?;
         let total = n_pix
             .checked_mul(num_frames)
             .filter(|&v| v > 0)
@@ -128,7 +130,10 @@ impl BasicShadingState {
             .checked_mul(self.height)
             .filter(|&v| v > 0)
             .ok_or_else(|| {
-                WgpuError::InvalidInput(format!("invalid image dims {}x{}", self.width, self.height))
+                WgpuError::InvalidInput(format!(
+                    "invalid image dims {}x{}",
+                    self.width, self.height
+                ))
             })?;
         let total = n_pix
             .checked_mul(self.num_frames)
@@ -303,8 +308,7 @@ pub fn apply_prospective_flat_field_cpu(
 ) -> WgpuResult<Vec<f32>> {
     let raw_f64: Vec<f64> = raw.iter().map(|&v| f64::from(v)).collect();
     let flat_f64: Vec<f64> = flat_field.iter().map(|&v| f64::from(v)).collect();
-    let dark_f64: Option<Vec<f64>> =
-        dark_frame.map(|d| d.iter().map(|&v| f64::from(v)).collect());
+    let dark_f64: Option<Vec<f64>> = dark_frame.map(|d| d.iter().map(|&v| f64::from(v)).collect());
     let corrected = flat_field_correct(&raw_f64, &flat_f64, dark_f64.as_deref(), f64::from(eps))?;
     Ok(corrected.into_iter().map(|v| v as f32).collect())
 }

@@ -384,7 +384,13 @@ fn normalize_points_3d(points: &[[f64; 3]]) -> EngineResult<([f64; 3], f64, Vec<
 
     let norm = points
         .iter()
-        .map(|p| [(p[0] - cx) / scale, (p[1] - cy) / scale, (p[2] - cz) / scale])
+        .map(|p| {
+            [
+                (p[0] - cx) / scale,
+                (p[1] - cy) / scale,
+                (p[2] - cz) / scale,
+            ]
+        })
         .collect();
     Ok(([cx, cy, cz], scale, norm))
 }
@@ -830,14 +836,7 @@ pub fn warp_points_tps_3d(
 }
 
 #[inline]
-fn sample_image_bilinear(
-    img: &[f64],
-    w: usize,
-    h: usize,
-    x: f64,
-    y: f64,
-    fill_value: f64,
-) -> f64 {
+fn sample_image_bilinear(img: &[f64], w: usize, h: usize, x: f64, y: f64, fill_value: f64) -> f64 {
     if !x.is_finite()
         || !y.is_finite()
         || x < 0.0
@@ -863,14 +862,7 @@ fn sample_image_bilinear(
 }
 
 #[inline]
-fn sample_image_nearest(
-    img: &[f64],
-    w: usize,
-    h: usize,
-    x: f64,
-    y: f64,
-    fill_value: f64,
-) -> f64 {
+fn sample_image_nearest(img: &[f64], w: usize, h: usize, x: f64, y: f64, fill_value: f64) -> f64 {
     if !x.is_finite() || !y.is_finite() {
         return fill_value;
     }
@@ -1873,13 +1865,7 @@ pub fn compute_clem_loocv_uncertainty_3d(
 
 /// 1D Felzenszwalb-Huttenlocher exact squared Euclidean distance transform.
 /// Entries `>= inf_threshold` represent non-target cells; finite entries hold squared distances.
-fn edt_1d_parabolic(
-    f: &[f64],
-    out: &mut [f64],
-    v: &mut [usize],
-    z: &mut [f64],
-    inf_val: f64,
-) {
+fn edt_1d_parabolic(f: &[f64], out: &mut [f64], v: &mut [usize], z: &mut [f64], inf_val: f64) {
     let n = f.len();
     let inf_threshold = inf_val * 0.25;
     let mut k = 0usize;
@@ -1926,14 +1912,14 @@ fn edt_1d_parabolic(
     }
 
     let mut idx = 0usize;
-    for q in 0..n {
+    for (q, out_q) in out.iter_mut().enumerate().take(n) {
         let qf = q as f64;
         while z[idx + 1] < qf {
             idx += 1;
         }
         let vk = v[idx];
         let diff = qf - (vk as f64);
-        out[q] = diff * diff + f[vk];
+        *out_q = diff * diff + f[vk];
     }
 }
 
@@ -1941,8 +1927,8 @@ fn edt_1d_parabolic(
 fn exact_edt_2d(targets: &[bool], width: usize, height: usize) -> Vec<f64> {
     let n = width * height;
     let max_dim = width.max(height);
-    let inf_val = ((width as f64) * (width as f64) + (height as f64) * (height as f64)) * 4.0
-        + 1e12;
+    let inf_val =
+        ((width as f64) * (width as f64) + (height as f64) * (height as f64)) * 4.0 + 1e12;
 
     let mut row_in = vec![0.0_f64; width];
     let mut row_out = vec![0.0_f64; width];
@@ -1957,7 +1943,13 @@ fn exact_edt_2d(targets: &[bool], width: usize, height: usize) -> Vec<f64> {
         for x in 0..width {
             row_in[x] = if targets[off + x] { 0.0 } else { inf_val };
         }
-        edt_1d_parabolic(&row_in, &mut row_out, &mut v[..width], &mut z[..=width], inf_val);
+        edt_1d_parabolic(
+            &row_in,
+            &mut row_out,
+            &mut v[..width],
+            &mut z[..=width],
+            inf_val,
+        );
         stage1[off..off + width].copy_from_slice(&row_out);
     }
 
@@ -2291,18 +2283,10 @@ pub fn interpolate_masks_between_slices(
 
             // A convex combination (1-t)*sdf_a + t*sdf_b can be <= 0 only inside the union
             // of the shifted 1-px-padded bounding boxes of A and B (zero approximation).
-            let x_lo_f = ((ga.min_x as f64) + shift_a_x)
-                .min((gb.min_x as f64) + shift_b_x)
-                - 1.0;
-            let x_hi_f = ((ga.max_x as f64) + shift_a_x)
-                .max((gb.max_x as f64) + shift_b_x)
-                + 1.0;
-            let y_lo_f = ((ga.min_y as f64) + shift_a_y)
-                .min((gb.min_y as f64) + shift_b_y)
-                - 1.0;
-            let y_hi_f = ((ga.max_y as f64) + shift_a_y)
-                .max((gb.max_y as f64) + shift_b_y)
-                + 1.0;
+            let x_lo_f = ((ga.min_x as f64) + shift_a_x).min((gb.min_x as f64) + shift_b_x) - 1.0;
+            let x_hi_f = ((ga.max_x as f64) + shift_a_x).max((gb.max_x as f64) + shift_b_x) + 1.0;
+            let y_lo_f = ((ga.min_y as f64) + shift_a_y).min((gb.min_y as f64) + shift_b_y) - 1.0;
+            let y_hi_f = ((ga.max_y as f64) + shift_a_y).max((gb.max_y as f64) + shift_b_y) + 1.0;
 
             let x_start = det_floor(x_lo_f).max(0.0) as usize;
             let x_end = (det_ceil(x_hi_f).max(0.0) as usize).min(width - 1);
@@ -2605,7 +2589,10 @@ mod tests {
             let mut rng = deterministic_rng(seed);
             src.iter()
                 .map(|p| {
-                    let base = [1.05 * p[0] + 0.03 * p[1] + 5.0, -0.02 * p[0] + 0.98 * p[1] - 3.0];
+                    let base = [
+                        1.05 * p[0] + 0.03 * p[1] + 5.0,
+                        -0.02 * p[0] + 0.98 * p[1] - 3.0,
+                    ];
                     [
                         base[0] + sigma_px * next_normal_f64(&mut rng),
                         base[1] + sigma_px * next_normal_f64(&mut rng),
@@ -2631,12 +2618,24 @@ mod tests {
         let low_dst = make_noisy_dst(0.2, 42);
         let high_dst = make_noisy_dst(1.2, 42);
 
-        let rep_low =
-            compute_clem_loocv_uncertainty(&src, &low_dst, 0.01, um_per_px, &queries, Some(&map_spec))
-                .expect("loocv low noise");
-        let rep_high =
-            compute_clem_loocv_uncertainty(&src, &high_dst, 0.01, um_per_px, &queries, Some(&map_spec))
-                .expect("loocv high noise");
+        let rep_low = compute_clem_loocv_uncertainty(
+            &src,
+            &low_dst,
+            0.01,
+            um_per_px,
+            &queries,
+            Some(&map_spec),
+        )
+        .expect("loocv low noise");
+        let rep_high = compute_clem_loocv_uncertainty(
+            &src,
+            &high_dst,
+            0.01,
+            um_per_px,
+            &queries,
+            Some(&map_spec),
+        )
+        .expect("loocv high noise");
 
         // Exact 6x noise injection should scale LOOCV RMSE & estimated FLE by ~6x
         let ratio_loocv = rep_high.loocv_rmse_nm / rep_low.loocv_rmse_nm;
@@ -2744,9 +2743,8 @@ mod tests {
         let mask_a = ellipsoid_slice(z_a);
         let mask_b = ellipsoid_slice(z_b);
 
-        let report =
-            interpolate_masks_between_slices(&mask_a, z_a, &mask_b, z_b, w, h)
-                .expect("interpolate_masks_between_slices");
+        let report = interpolate_masks_between_slices(&mask_a, z_a, &mask_b, z_b, w, h)
+            .expect("interpolate_masks_between_slices");
 
         assert_eq!(report.matched_ids, vec![7]);
         assert!(report.only_in_a_ids.is_empty());

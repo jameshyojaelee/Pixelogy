@@ -4929,9 +4929,7 @@ pub fn analyze_transwell_invasion(
         let noise_hf = estimate_hf_noise_2d(&img, width, height);
 
         // Pass 2a: Local dark top-hat (recovers shaded / low-contrast stained brightfield cells)
-        let rel_diff: Vec<f64> = (0..n)
-            .map(|i| (bg[i] - s1[i]) / bg[i].max(1.0))
-            .collect();
+        let rel_diff: Vec<f64> = (0..n).map(|i| (bg[i] - s1[i]) / bg[i].max(1.0)).collect();
         let dark_rel: Vec<f64> = rel_diff.iter().map(|&v| v.max(0.0)).collect();
         let mad_rel = mad_sigma_f64(&rel_diff).unwrap_or(0.0);
         let hf_rel = noise_hf / p85.max(1.0);
@@ -4943,8 +4941,7 @@ pub fn analyze_transwell_invasion(
                 .unwrap_or(1.5)
                 .clamp(0.05, 1.5);
             let dark_rel_c: Vec<f64> = dark_rel.iter().map(|&v| v.min(cap_r)).collect();
-            let thr_loc =
-                robust_signal_threshold(&dark_rel_c, 4.0, 0.05).max(4.0 * sigma_rel);
+            let thr_loc = robust_signal_threshold(&dark_rel_c, 4.0, 0.05).max(4.0 * sigma_rel);
             let fg_loc: Vec<bool> = dark_rel.iter().map(|&v| v > thr_loc).collect();
             let cls_loc = classify_transwell_foreground(
                 &fg_loc,
@@ -4975,9 +4972,11 @@ pub fn analyze_transwell_invasion(
             let hi_p99 = p99_dark.max(p99_bright);
             let lo_p99 = p99_dark.min(p99_bright);
             let sigma_d = mad_d.max(0.30 * noise_hf);
-            let min_contrast = (0.06 * span).min(12.0).max(3.5 * noise_hf).max(6.0 * sigma_d);
-            let is_bipolar_pc =
-                hi_p99 >= min_contrast && lo_p99 >= 0.40 * hi_p99.max(1e-6);
+            let min_contrast = (0.06 * span)
+                .min(12.0)
+                .max(3.5 * noise_hf)
+                .max(6.0 * sigma_d);
+            let is_bipolar_pc = hi_p99 >= min_contrast && lo_p99 >= 0.40 * hi_p99.max(1e-6);
 
             if is_bipolar_pc {
                 let abs_diff: Vec<f64> = diff.iter().map(|&d| det_fabs(d)).collect();
@@ -5699,7 +5698,9 @@ mod tests {
         let blank_bright = vec![240.0_f32; w * h];
         let blank_dark = vec![0.0_f32; w * h];
         let gauss_noise: Vec<f32> = (0..(w * h))
-            .map(|_| (200.0 + 10.0 * crate::math::next_normal_f64(&mut rng)).clamp(0.0, 255.0) as f32)
+            .map(|_| {
+                (200.0 + 10.0 * crate::math::next_normal_f64(&mut rng)).clamp(0.0, 255.0) as f32
+            })
             .collect();
         let unif_noise: Vec<f32> = (0..(w * h))
             .map(|_| (180.0 + 40.0 * crate::math::next_f64_unit(&mut rng)) as f32)
