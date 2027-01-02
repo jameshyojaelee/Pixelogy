@@ -1,8 +1,8 @@
 {
   "version": "v0.3.0",
   "cli_version": "pixelogy-hpc 0.3.0",
-  "elapsed_s": 49.91,
-  "throughput_files_per_sec": 19.9,
+  "elapsed_s": 66.86,
+  "throughput_files_per_sec": 14.85,
   "totals": {
     "unique_files": 993,
     "sniff_ok": 993,
@@ -21,16 +21,16 @@
   },
   "latency_ms": {
     "sniff": {
-      "p50": 10.62,
-      "p95": 16.68
+      "p50": 13.18,
+      "p95": 31.93
     },
     "quantify": {
-      "p50": 144.29,
-      "p95": 478.13
+      "p50": 174.2,
+      "p95": 570.34
     },
     "audit": {
-      "p50": 33.52,
-      "p95": 119.75
+      "p50": 40.43,
+      "p95": 138.63
     }
   },
   "collections": {
@@ -40,7 +40,7 @@
       "quant_ok": 24,
       "audit_ok": 24,
       "quant_pass_rate_pct": 100.0,
-      "median_quant_ms": 205.19
+      "median_quant_ms": 225.88
     },
     "bbbc038_test": {
       "files": 65,
@@ -48,7 +48,7 @@
       "quant_ok": 65,
       "audit_ok": 65,
       "quant_pass_rate_pct": 100.0,
-      "median_quant_ms": 102.96
+      "median_quant_ms": 120.44
     },
     "bbbc038_train": {
       "files": 670,
@@ -56,7 +56,7 @@
       "quant_ok": 670,
       "audit_ok": 670,
       "quant_pass_rate_pct": 100.0,
-      "median_quant_ms": 115.49
+      "median_quant_ms": 123.4
     },
     "bbbc039": {
       "files": 200,
@@ -64,7 +64,7 @@
       "quant_ok": 200,
       "audit_ok": 200,
       "quant_pass_rate_pct": 100.0,
-      "median_quant_ms": 336.01
+      "median_quant_ms": 415.65
     },
     "nih_imagej": {
       "files": 32,
@@ -72,7 +72,7 @@
       "quant_ok": 30,
       "audit_ok": 32,
       "quant_pass_rate_pct": 93.75,
-      "median_quant_ms": 234.12
+      "median_quant_ms": 273.46
     },
     "skimage_ihc": {
       "files": 2,
@@ -80,7 +80,7 @@
       "quant_ok": 2,
       "audit_ok": 2,
       "quant_pass_rate_pct": 100.0,
-      "median_quant_ms": 343.69
+      "median_quant_ms": 344.01
     }
   },
   "ground_truth_accuracy": {
@@ -275,6 +275,6 @@
     "rmse_p50": 0.02,
     "rmse_p95": 0.07
   },
-  "generated_at_utc": "2027-01-01T09:45:35.146586+00:00",
-  "git_sha": "c968d2f4189d9d2dba92a5560cf149b7152f5842"
+  "generated_at_utc": "2027-01-02T06:30:22.304850+00:00",
+  "git_sha": "1b93b0ce21b513319fd69949663579f4a89c46b4"
 }

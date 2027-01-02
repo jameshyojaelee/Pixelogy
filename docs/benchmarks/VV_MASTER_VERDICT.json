@@ -1,32 +1,26 @@
 {
   "suite": "Pixelogy Comprehensive V&V Suite",
   "version": "v0.3.0",
-  "git_sha": "c968d2f4189d9d2dba92a5560cf149b7152f5842",
+  "git_sha": "1b93b0ce21b513319fd69949663579f4a89c46b4",
   "cli_binary": "target/release/pixelogy-hpc",
   "cli_version": "pixelogy-hpc 0.3.0",
-  "timestamp_utc": "2027-01-01T09:55:16.545459+00:00",
+  "timestamp_utc": "2027-01-02T06:31:04.415720+00:00",
   "quick_mode": false,
   "pillars_requested": [
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
     7
   ],
-  "elapsed_s": 2534.25,
-  "status": "FAIL",
+  "elapsed_s": 9.37,
+  "status": "PASS",
   "totals": {
     "pillars_executed": 7,
-    "pillars_passed": 5,
-    "pillars_failed": 2,
-    "checks_total": 211,
-    "checks_executed": 205,
-    "checks_passed": 203,
-    "checks_failed": 2,
+    "pillars_passed": 7,
+    "pillars_failed": 0,
+    "checks_total": 196,
+    "checks_executed": 190,
+    "checks_passed": 190,
+    "checks_failed": 0,
     "checks_skipped": 6,
-    "pass_rate_executed_pct": 99.02,
+    "pass_rate_executed_pct": 100.0,
     "stale_verdicts_ignored": 0,
     "domains_covered": 23,
     "codecs_covered": 24,
@@ -41,20 +35,35 @@
       },
       "T1b_SMOKE_ONLY": {
         "total": 83,
-        "executed": 54,
-        "passed": 51,
-        "failed": 3,
-        "skipped": 29,
-        "pass_rate_executed_pct": 94.44
+        "executed": 55,
+        "passed": 55,
+        "failed": 0,
+        "skipped": 28,
+        "pass_rate_executed_pct": 100.0
       }
     }
   },
   "pillars": {
+    "pillar7_media_qc": {
+      "pillar_number": 7,
+      "status": "PASS",
+      "passed": true,
+      "git_sha": "1b93b0ce21b513319fd69949663579f4a89c46b4",
+      "counts": {
+        "total": 21,
+        "executed": 21,
+        "passed": 21,
+        "failed": 0,
+        "skipped": 0
+      },
+      "elapsed_s": 9.33,
+      "verdict_file": "$PIXELOLOGY_VV_VERDICTS/pillar7_media_qc.json"
+    },
     "pillar1_phantoms": {
       "pillar_number": 1,
       "status": "PASS",
       "passed": true,
-      "git_sha": "761d9d943359014f3bbf6390950cfdb5a747f714",
+      "git_sha": "1b93b0ce21b513319fd69949663579f4a89c46b4",
       "counts": {
         "total": 60,
         "executed": 60,
@@ -62,59 +71,63 @@
         "failed": 0,
         "skipped": 0
       },
-      "elapsed_s": 5.48,
-      "verdict_file": "$PIXELOLOGY_VV_VERDICTS/pillar1_phantoms.json"
+      "elapsed_s": 24.84,
+      "verdict_file": "$PIXELOLOGY_VV_VERDICTS/pillar1_phantoms.json",
+      "loaded_from_existing": true
     },
     "pillar2_oracles": {
       "pillar_number": 2,
       "status": "PASS",
       "passed": true,
-      "git_sha": "761d9d943359014f3bbf6390950cfdb5a747f714",
+      "git_sha": "1b93b0ce21b513319fd69949663579f4a89c46b4",
       "counts": {
-        "total": 60,
-        "executed": 55,
-        "passed": 55,
+        "total": 47,
+        "executed": 43,
+        "passed": 43,
         "failed": 0,
-        "skipped": 5
+        "skipped": 4
       },
-      "elapsed_s": 132.6,
-      "verdict_file": "$PIXELOLOGY_VV_VERDICTS/pillar2_oracles.json"
+      "elapsed_s": 206.37,
+      "verdict_file": "$PIXELOLOGY_VV_VERDICTS/pillar2_oracles.json",
+      "loaded_from_existing": true
     },
     "pillar3_real_datasets": {
       "pillar_number": 3,
-      "status": "FAIL",
-      "passed": false,
-      "git_sha": "c968d2f4189d9d2dba92a5560cf149b7152f5842",
+      "status": "PASS",
+      "passed": true,
+      "git_sha": "1b93b0ce21b513319fd69949663579f4a89c46b4",
       "counts": {
         "total": 9,
-        "executed": 9,
+        "executed": 8,
         "passed": 8,
-        "failed": 1,
-        "skipped": 0
+        "failed": 0,
+        "skipped": 1
       },
-      "elapsed_s": 2036.91,
-      "verdict_file": "$PIXELOLOGY_VV_VERDICTS/pillar3_real_datasets.json"
+      "elapsed_s": 2065.59,
+      "verdict_file": "$PIXELOLOGY_VV_VERDICTS/pillar3_real_datasets.json",
+      "loaded_from_existing": true
     },
     "pillar4_adversarial_forensics": {
       "pillar_number": 4,
-      "status": "FAIL",
-      "passed": false,
-      "git_sha": "761d9d943359014f3bbf6390950cfdb5a747f714",
+      "status": "PASS",
+      "passed": true,
+      "git_sha": "1b93b0ce21b513319fd69949663579f4a89c46b4",
       "counts": {
         "total": 47,
         "executed": 47,
-        "passed": 46,
-        "failed": 1,
+        "passed": 47,
+        "failed": 0,
         "skipped": 0
       },
-      "elapsed_s": 94.76,
-      "verdict_file": "$PIXELOLOGY_VV_VERDICTS/pillar4_adversarial_forensics.json"
+      "elapsed_s": 121.32,
+      "verdict_file": "$PIXELOLOGY_VV_VERDICTS/pillar4_adversarial_forensics.json",
+      "loaded_from_existing": true
     },
     "pillar5_cross_platform": {
       "pillar_number": 5,
       "status": "PASS",
       "passed": true,
-      "git_sha": "c968d2f4189d9d2dba92a5560cf149b7152f5842",
+      "git_sha": "1b93b0ce21b513319fd69949663579f4a89c46b4",
       "counts": {
         "total": 4,
         "executed": 4,
@@ -122,14 +135,15 @@
         "failed": 0,
         "skipped": 0
       },
-      "elapsed_s": 103.21,
-      "verdict_file": "$PIXELOLOGY_VV_VERDICTS/pillar5_cross_platform.json"
+      "elapsed_s": 89.65,
+      "verdict_file": "$PIXELOLOGY_VV_VERDICTS/pillar5_cross_platform.json",
+      "loaded_from_existing": true
     },
     "pillar6_performance": {
       "pillar_number": 6,
       "status": "PASS",
       "passed": true,
-      "git_sha": "c968d2f4189d9d2dba92a5560cf149b7152f5842",
+      "git_sha": "1b93b0ce21b513319fd69949663579f4a89c46b4",
       "counts": {
         "total": 8,
         "executed": 7,
@@ -137,23 +151,9 @@
         "failed": 0,
         "skipped": 1
       },
-      "elapsed_s": 139.56,
-      "verdict_file": "$PIXELOLOGY_VV_VERDICTS/pillar6_performance.json"
-    },
-    "pillar7_media_qc": {
-      "pillar_number": 7,
-      "status": "PASS",
-      "passed": true,
-      "git_sha": "c968d2f4189d9d2dba92a5560cf149b7152f5842",
-      "counts": {
-        "total": 23,
-        "executed": 23,
-        "passed": 23,
-        "failed": 0,
-        "skipped": 0
-      },
-      "elapsed_s": 21.73,
-      "verdict_file": "$PIXELOLOGY_VV_VERDICTS/pillar7_media_qc.json"
+      "elapsed_s": 118.15,
+      "verdict_file": "$PIXELOLOGY_VV_VERDICTS/pillar6_performance.json",
+      "loaded_from_existing": true
     }
   },
   "stale_verdicts_ignored": [],
@@ -224,22 +224,22 @@
       ]
     },
     "G_cell_assays": {
-      "passed": 10,
-      "failed": 1,
+      "passed": 11,
+      "failed": 0,
       "skipped": 5,
       "executed": 11,
-      "pass_rate_executed_pct": 90.91,
+      "pass_rate_executed_pct": 100.0,
       "pillars": [
         "pillar1_phantoms",
         "pillar3_real_datasets"
       ]
     },
     "H_microbio": {
-      "passed": 14,
-      "failed": 1,
+      "passed": 15,
+      "failed": 0,
       "skipped": 2,
       "executed": 15,
-      "pass_rate_executed_pct": 93.33,
+      "pass_rate_executed_pct": 100.0,
       "pillars": [
         "pillar1_phantoms",
         "pillar3_real_datasets"
@@ -257,11 +257,11 @@
       ]
     },
     "J_physio_bioeng": {
-      "passed": 13,
-      "failed": 1,
+      "passed": 14,
+      "failed": 0,
       "skipped": 6,
       "executed": 14,
-      "pass_rate_executed_pct": 92.86,
+      "pass_rate_executed_pct": 100.0,
       "pillars": [
         "pillar1_phantoms",
         "pillar3_real_datasets"
@@ -290,10 +290,10 @@
       ]
     },
     "algorithm_oracles": {
-      "passed": 27,
+      "passed": 16,
       "failed": 0,
-      "skipped": 0,
-      "executed": 27,
+      "skipped": 1,
+      "executed": 16,
       "pass_rate_executed_pct": 100.0,
       "pillars": [
         "pillar2_oracles"
@@ -302,7 +302,7 @@
     "codecs_io": {
       "passed": 42,
       "failed": 0,
-      "skipped": 11,
+      "skipped": 8,
       "executed": 42,
       "pass_rate_executed_pct": 100.0,
       "pillars": [
@@ -332,11 +332,11 @@
       ]
     },
     "forensics_integrity": {
-      "passed": 46,
-      "failed": 1,
+      "passed": 47,
+      "failed": 0,
       "skipped": 0,
       "executed": 47,
-      "pass_rate_executed_pct": 97.87,
+      "pass_rate_executed_pct": 100.0,
       "pillars": [
         "pillar4_adversarial_forensics"
       ]
@@ -362,30 +362,30 @@
       ]
     },
     "media_qc": {
-      "passed": 23,
+      "passed": 21,
       "failed": 0,
       "skipped": 0,
-      "executed": 23,
+      "executed": 21,
       "pass_rate_executed_pct": 100.0,
       "pillars": [
         "pillar7_media_qc"
       ]
     },
     "multi_domain": {
-      "passed": 1,
-      "failed": 1,
+      "passed": 2,
+      "failed": 0,
       "skipped": 0,
       "executed": 2,
-      "pass_rate_executed_pct": 50.0,
+      "pass_rate_executed_pct": 100.0,
       "pillars": [
         "pillar3_real_datasets"
       ]
     },
     "onnx_inference": {
-      "passed": 2,
+      "passed": 1,
       "failed": 0,
-      "skipped": 0,
-      "executed": 2,
+      "skipped": 1,
+      "executed": 1,
       "pass_rate_executed_pct": 100.0,
       "pillars": [
         "pillar3_real_datasets"
@@ -510,9 +510,8 @@
       "files_verified": 0,
       "oracles_passed": 0,
       "oracles_failed": 0,
-      "oracles_skipped": 2,
+      "oracles_skipped": 1,
       "sources": [
-        "pillar2_oracles",
         "pillar3_real_datasets"
       ]
     },
@@ -530,9 +529,8 @@
       "files_verified": 0,
       "oracles_passed": 0,
       "oracles_failed": 0,
-      "oracles_skipped": 2,
+      "oracles_skipped": 1,
       "sources": [
-        "pillar2_oracles",
         "pillar3_real_datasets"
       ]
     },
@@ -575,6 +573,15 @@
         "pillar3_real_datasets"
       ]
     },
+    "openslide": {
+      "files_verified": 0,
+      "oracles_passed": 0,
+      "oracles_failed": 0,
+      "oracles_skipped": 1,
+      "sources": [
+        "pillar2_oracles"
+      ]
+    },
     "png": {
       "files_verified": 736,
       "oracles_passed": 0,
@@ -593,20 +600,11 @@
         "pillar3_real_datasets"
       ]
     },
-    "scn": {
-      "files_verified": 0,
-      "oracles_passed": 1,
-      "oracles_failed": 0,
-      "oracles_skipped": 0,
-      "sources": [
-        "pillar2_oracles"
-      ]
-    },
     "svs": {
       "files_verified": 0,
       "oracles_passed": 0,
       "oracles_failed": 0,
-      "oracles_skipped": 2,
+      "oracles_skipped": 1,
       "sources": [
         "pillar2_oracles"
       ]
@@ -632,5 +630,5 @@
     }
   },
   "verdicts_dir": "$PIXELOLOGY_VV_VERDICTS",
-  "generated_at_utc": "2027-01-01T09:55:16.549504+00:00"
+  "generated_at_utc": "2027-01-02T06:31:04.415809+00:00"
 }

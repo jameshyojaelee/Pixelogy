@@ -296,10 +296,7 @@ pub fn assert_loopback_osi_url(
 }
 
 /// Bind a TCP listener strictly on loopback (`127.0.0.1` or `::1`), never on `0.0.0.0` or LAN.
-pub fn bind_strict_loopback_listener(
-    ip: IpAddr,
-    port: u16,
-) -> Result<TcpListener, OsiLiveV2Error> {
+pub fn bind_strict_loopback_listener(ip: IpAddr, port: u16) -> Result<TcpListener, OsiLiveV2Error> {
     if !ip.is_loopback() {
         return Err(OsiLiveV2Error::new(
             "OSI_NON_LOOPBACK_HOST",
@@ -915,13 +912,19 @@ pub fn sign_osi_envelope(
     if !is_allowed_osi_peer(&params.source_app) {
         return Err(OsiLiveV2Error::new(
             "OSI_APP_MISMATCH",
-            format!("sourceApp {:?} is not in the OSI peer allowlist.", params.source_app),
+            format!(
+                "sourceApp {:?} is not in the OSI peer allowlist.",
+                params.source_app
+            ),
         ));
     }
     if !is_allowed_osi_peer(&params.target_app) {
         return Err(OsiLiveV2Error::new(
             "OSI_APP_MISMATCH",
-            format!("targetApp {:?} is not in the OSI peer allowlist.", params.target_app),
+            format!(
+                "targetApp {:?} is not in the OSI peer allowlist.",
+                params.target_app
+            ),
         ));
     }
     if params.source_app == params.target_app {
@@ -1152,7 +1155,10 @@ pub fn verify_osi_envelope_value(
     let seq = match obj.get("seq") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_u64().ok_or_else(|| {
-            OsiLiveV2Error::new("OSI_INVALID_ENVELOPE", "seq must be a non-negative integer.")
+            OsiLiveV2Error::new(
+                "OSI_INVALID_ENVELOPE",
+                "seq must be a non-negative integer.",
+            )
         })?),
     };
 
@@ -1378,7 +1384,8 @@ impl OsiLiveV2BridgeState {
             origin_url: None,
             air_gapped,
         };
-        let verified = verify_osi_envelope_value(&val, &self.secret, &opts, Some(&mut guard.replay_guard))?;
+        let verified =
+            verify_osi_envelope_value(&val, &self.secret, &opts, Some(&mut guard.replay_guard))?;
         while guard.inbox.len() >= MAX_OSI_INBOX_ENVELOPES {
             guard.inbox.pop_front();
         }
@@ -1409,7 +1416,9 @@ pub fn handle_osi_live_v2_http_request(
     air_gapped: bool,
     now_ms: i64,
 ) -> (&'static str, String) {
-    if method == "GET" && (path == OSI_LIVE_V2_STATUS_PATH || path == OSI_LIVE_V2_BIOSUITE_STATUS_PATH) {
+    if method == "GET"
+        && (path == OSI_LIVE_V2_STATUS_PATH || path == OSI_LIVE_V2_BIOSUITE_STATUS_PATH)
+    {
         let status_body = json!({
             "ok": !air_gapped,
             "protocol": OSI_LIVE_V2_PROTOCOL,
@@ -1435,7 +1444,8 @@ pub fn handle_osi_live_v2_http_request(
         };
     }
 
-    if method != "POST" || (path != OSI_LIVE_V2_HTTP_PATH && path != OSI_LIVE_V2_BIOSUITE_HTTP_PATH) {
+    if method != "POST" || (path != OSI_LIVE_V2_HTTP_PATH && path != OSI_LIVE_V2_BIOSUITE_HTTP_PATH)
+    {
         let ack = OsiLiveV2Ack {
             protocol: OSI_LIVE_V2_PROTOCOL.to_string(),
             kind: "osi.ack.v2".to_string(),
@@ -1479,9 +1489,14 @@ pub fn handle_osi_live_v2_http_request(
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("x-osi-signature"))
     {
-        if let Err(err) =
-            verify_osi_http_headers(method, path, headers, state.secret_bytes(), "pixelogy", now_ms)
-        {
+        if let Err(err) = verify_osi_http_headers(
+            method,
+            path,
+            headers,
+            state.secret_bytes(),
+            "pixelogy",
+            now_ms,
+        ) {
             let status_line = err.http_status_line();
             let ack = OsiLiveV2Ack {
                 protocol: OSI_LIVE_V2_PROTOCOL.to_string(),
@@ -1555,7 +1570,10 @@ pub fn send_osi_live_v2_http(
     enforce_osi_airgap_policy(air_gapped)?;
     let validated = assert_loopback_osi_url(url, &["http:"], true)?;
     let port = validated.port.ok_or_else(|| {
-        OsiLiveV2Error::new("OSI_NON_LOOPBACK_HOST", "Explicit port required for loopback HTTP.")
+        OsiLiveV2Error::new(
+            "OSI_NON_LOOPBACK_HOST",
+            "Explicit port required for loopback HTTP.",
+        )
     })?;
 
     if !is_allowed_osi_peer(&envelope.source_app) || !is_allowed_osi_peer(&envelope.target_app) {
@@ -1566,7 +1584,10 @@ pub fn send_osi_live_v2_http(
     }
 
     let body = serde_json::to_string(envelope).map_err(|e| {
-        OsiLiveV2Error::new("OSI_INVALID_ENVELOPE", format!("Failed to serialize envelope: {e}"))
+        OsiLiveV2Error::new(
+            "OSI_INVALID_ENVELOPE",
+            format!("Failed to serialize envelope: {e}"),
+        )
     })?;
     let addr = validated.host.socket_addr(port);
     let io_timeout = timeout.unwrap_or(DEFAULT_HTTP_CLIENT_TIMEOUT);
@@ -1619,7 +1640,10 @@ pub fn send_osi_live_v2_http(
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| {
-            OsiLiveV2Error::new("OSI_INVALID_ENVELOPE", "Missing HTTP status code from peer.")
+            OsiLiveV2Error::new(
+                "OSI_INVALID_ENVELOPE",
+                "Missing HTTP status code from peer.",
+            )
         })?;
 
     let ack: OsiLiveV2Ack = serde_json::from_str(resp_body.trim()).map_err(|e| {
@@ -1818,7 +1842,8 @@ mod tests {
 
         // Verify exact frozen HMAC-SHA256 digest (also asserted identically in TS E2E suite!)
         let expected_input = format!("osi-live-v2\n{canon}");
-        let expected_hex = bytes_to_lower_hex(&hmac_sha256_raw(TEST_SECRET, expected_input.as_bytes()));
+        let expected_hex =
+            bytes_to_lower_hex(&hmac_sha256_raw(TEST_SECRET, expected_input.as_bytes()));
         assert_eq!(signed.hmac_sha256, expected_hex);
         assert_eq!(
             signed.hmac_sha256,
@@ -1830,7 +1855,9 @@ mod tests {
     fn loopback_validator_and_peer_allowlist_enforce_hard_boundaries() {
         assert!(is_loopback_osi_url("http://127.0.0.1:47851/osi-live-v2"));
         assert!(is_loopback_osi_url("ws://[::1]:47881/osi-live-v2"));
-        assert!(is_loopback_osi_url("https://localhost:47861/api/biosuite/osi-live-v2"));
+        assert!(is_loopback_osi_url(
+            "https://localhost:47861/api/biosuite/osi-live-v2"
+        ));
 
         for bad in [
             "https://api.example.com/osi-live-v2",
@@ -1907,8 +1934,8 @@ mod tests {
         // 1. Tampered payload rejected BEFORE recording replay nonce
         let mut tampered = signed_val.clone();
         tampered["payload"]["gateId"] = json!("g_tampered");
-        let err = verify_osi_envelope_value(&tampered, TEST_SECRET, &opts, Some(&mut guard))
-            .unwrap_err();
+        let err =
+            verify_osi_envelope_value(&tampered, TEST_SECRET, &opts, Some(&mut guard)).unwrap_err();
         assert_eq!(err.code, "OSI_INVALID_SIGNATURE");
         assert_eq!(guard.len(), 0);
 
@@ -2025,7 +2052,9 @@ mod tests {
 
         // Client refuses air-gapped send BEFORE opening a socket
         assert_eq!(
-            send_osi_live_v2_http(&url, &env, true, None).unwrap_err().code,
+            send_osi_live_v2_http(&url, &env, true, None)
+                .unwrap_err()
+                .code,
             "OSI_AIRGAPPED_REFUSED"
         );
         // Client refuses non-loopback URL BEFORE opening a socket

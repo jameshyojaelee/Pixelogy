@@ -1740,7 +1740,8 @@ fn spawn_loopback_bridge_listener(
     let handle = thread::Builder::new()
         .name(format!("pixelogy-bridge-{port}"))
         .spawn(move || {
-            let osi_state = crate::osi_live_v2::OsiLiveV2BridgeState::from_env_or_token(&bearer_token).ok();
+            let osi_state =
+                crate::osi_live_v2::OsiLiveV2BridgeState::from_env_or_token(&bearer_token).ok();
             let bearer_token = Arc::new(bearer_token);
             let audit_dir = Arc::new(audit_dir);
             while !shutdown.load(Ordering::SeqCst) {

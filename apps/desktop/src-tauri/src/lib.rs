@@ -3,6 +3,7 @@
 pub mod bridge;
 pub mod error;
 pub mod models;
+pub mod osi_live_v2;
 pub mod protocol;
 pub mod state;
 
@@ -856,7 +857,7 @@ pub mod commands {
     }
 
     // -----------------------------------------------------------------------
-    // Wave Alpha / v0.4 Desktop IPC Commands (zero breaking changes to v0.3)
+    // v0.4 Desktop IPC Commands (zero breaking changes to v0.3)
     // -----------------------------------------------------------------------
 
     #[derive(Debug, Clone, serde::Deserialize)]
@@ -976,8 +977,7 @@ pub mod commands {
         tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
             let cfg: pixelogy_engine::tiled_executor::HaloTileConfig =
                 v4_parse_opt_default(config_json.as_deref())?;
-            let plan =
-                pixelogy_engine::tiled_executor::TileGridPlan::plan(volume_shape_zyx, cfg)?;
+            let plan = pixelogy_engine::tiled_executor::TileGridPlan::plan(volume_shape_zyx, cfg)?;
             Ok(serde_json::json!({
                 "volume_shape_zyx": plan.volume_shape_zyx(),
                 "grid_shape_zyx": plan.grid_shape_zyx(),

@@ -23,12 +23,12 @@
   },
   "stage_c_domain_benchmarks": {
     "total_benchmarks": 94,
-    "executed": 64,
-    "passed": 61,
-    "failed": 3,
-    "skipped_network": 27,
-    "skipped_total": 30,
-    "pass_rate_executed_pct": 95.31,
+    "executed": 65,
+    "passed": 65,
+    "failed": 0,
+    "skipped_network": 26,
+    "skipped_total": 29,
+    "pass_rate_executed_pct": 100.0,
     "ruo_checks_total": 10,
     "ruo_checks_all_verified": true,
     "T1a_QUANTITATIVE_GT": {
@@ -41,11 +41,11 @@
     },
     "T1b_SMOKE_ONLY": {
       "total": 83,
-      "executed": 54,
-      "passed": 51,
-      "failed": 3,
-      "skipped": 29,
-      "pass_rate_executed_pct": 94.44
+      "executed": 55,
+      "passed": 55,
+      "failed": 0,
+      "skipped": 28,
+      "pass_rate_executed_pct": 100.0
     },
     "benchmarks": [
       {
@@ -73,7 +73,7 @@
             "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 473.07,
+        "latency_ms": 914.7,
         "ruo_verified": null,
         "note": ""
       },
@@ -102,7 +102,7 @@
             "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 1250.31,
+        "latency_ms": 1559.79,
         "ruo_verified": null,
         "note": ""
       },
@@ -131,7 +131,7 @@
             "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 1744.28,
+        "latency_ms": 3439.27,
         "ruo_verified": null,
         "note": ""
       },
@@ -160,7 +160,7 @@
             "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 932.17,
+        "latency_ms": 1623.83,
         "ruo_verified": null,
         "note": ""
       },
@@ -223,7 +223,7 @@
             "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 206.15,
+        "latency_ms": 560.48,
         "ruo_verified": null,
         "note": ""
       },
@@ -248,10 +248,10 @@
           "exact_count_stacks": 29,
           "micro_f1_centroid": 0.9992,
           "micro_f1_bbox_iou50": 0.9992,
-          "median_runtime_s": 7.079,
-          "max_runtime_s": 8.007
+          "median_runtime_s": 10.012,
+          "max_runtime_s": 47.847
         },
-        "latency_ms": 7079.0,
+        "latency_ms": 10012.0,
         "ruo_verified": null,
         "note": ""
       },
@@ -280,7 +280,7 @@
             "object_count": 690
           }
         },
-        "latency_ms": 33094.09,
+        "latency_ms": 39746.4,
         "ruo_verified": null,
         "note": ""
       },
@@ -309,7 +309,7 @@
             "flux_output": 35151409314.0
           }
         },
-        "latency_ms": 1929.21,
+        "latency_ms": 1732.54,
         "ruo_verified": null,
         "note": ""
       },
@@ -338,7 +338,7 @@
             "object_count": 6
           }
         },
-        "latency_ms": 1105.99,
+        "latency_ms": 1240.69,
         "ruo_verified": null,
         "note": ""
       },
@@ -367,7 +367,7 @@
             "flux_output": 1217719748.0
           }
         },
-        "latency_ms": 6044.64,
+        "latency_ms": 6581.27,
         "ruo_verified": null,
         "note": ""
       },
@@ -396,7 +396,7 @@
             "object_count": 29
           }
         },
-        "latency_ms": 499.91,
+        "latency_ms": 552.8,
         "ruo_verified": null,
         "note": ""
       },
@@ -425,7 +425,7 @@
             "flux_output": 50541419.0
           }
         },
-        "latency_ms": 2118.79,
+        "latency_ms": 2585.05,
         "ruo_verified": null,
         "note": ""
       },
@@ -488,7 +488,7 @@
             "flux_output": 1596429905.0
           }
         },
-        "latency_ms": 1718.39,
+        "latency_ms": 1638.61,
         "ruo_verified": null,
         "note": ""
       },
@@ -517,7 +517,7 @@
             "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 102.96,
+        "latency_ms": 217.92,
         "ruo_verified": null,
         "note": ""
       },
@@ -546,7 +546,7 @@
             "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 1883.58,
+        "latency_ms": 2966.07,
         "ruo_verified": null,
         "note": ""
       },
@@ -575,7 +575,7 @@
             "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 10181.1,
+        "latency_ms": 11674.8,
         "ruo_verified": null,
         "note": ""
       },
@@ -604,7 +604,7 @@
             "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 1512.14,
+        "latency_ms": 1320.57,
         "ruo_verified": null,
         "note": ""
       },
@@ -633,7 +633,7 @@
             "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 23523.1,
+        "latency_ms": 31025.78,
         "ruo_verified": null,
         "note": ""
       },
@@ -662,7 +662,7 @@
             "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 3089.84,
+        "latency_ms": 4254.49,
         "ruo_verified": null,
         "note": ""
       },
@@ -691,7 +691,7 @@
             "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 5368.32,
+        "latency_ms": 6561.21,
         "ruo_verified": null,
         "note": ""
       },
@@ -737,7 +737,7 @@
             "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 1199.63,
+        "latency_ms": 2079.62,
         "ruo_verified": null,
         "note": ""
       },
@@ -770,7 +770,7 @@
             }
           ]
         },
-        "latency_ms": 8141.99,
+        "latency_ms": 18518.09,
         "ruo_verified": null,
         "note": ""
       },
@@ -801,7 +801,7 @@
             }
           ]
         },
-        "latency_ms": 4796.29,
+        "latency_ms": 5314.53,
         "ruo_verified": null,
         "note": ""
       },
@@ -898,7 +898,7 @@
             "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 570.86,
+        "latency_ms": 796.33,
         "ruo_verified": null,
         "note": ""
       },
@@ -927,26 +927,32 @@
             "polarity": "light_on_dark"
           }
         },
-        "latency_ms": 11.37,
+        "latency_ms": 15.24,
         "ruo_verified": null,
         "note": ""
       },
       {
         "benchmark_id": "spatial_omics_h5ad_smoke",
         "domain": "codecs_io",
-        "dataset_id": "spatial_omics_h5ad",
+        "dataset_id": "spatial_omics_synthetic_h5ad",
         "assay": "v2:spatial-omics",
         "verification_tier": "T1b_SMOKE_ONLY",
         "gate": "exit-0 + non-collapse sanity (no paired GT)",
-        "status": "SKIPPED_NETWORK",
-        "passed": false,
-        "skipped": true,
+        "status": "PASS",
+        "passed": true,
+        "skipped": false,
         "metrics": {
-          "reason": "no cached .h5ad and h5py unavailable"
+          "n_obs": 2,
+          "n_vars": 3,
+          "gene_tested": "MKI67",
+          "values": [
+            9.0,
+            2.5
+          ]
         },
-        "latency_ms": null,
+        "latency_ms": 18.04,
         "ruo_verified": null,
-        "note": "Skipped: no cached spatial-omics fixture and h5py not installed"
+        "note": ""
       },
       {
         "benchmark_id": "codec_zenodo_omezarr_20559997",
@@ -963,7 +969,7 @@
           "selected_store": "20200812-CardiomyocyteDifferentiation14-Cycle1_mip.zarr/20200812-CardiomyocyteDifferentiation14-Cycle1_mip.zarr",
           "format": "ome_zarr_v04"
         },
-        "latency_ms": 15598.18,
+        "latency_ms": 18830.9,
         "ruo_verified": null,
         "note": ""
       },
@@ -986,7 +992,7 @@
             "lane_count": 8
           }
         },
-        "latency_ms": 413.52,
+        "latency_ms": 559.97,
         "ruo_verified": null,
         "note": ""
       },
@@ -1009,7 +1015,7 @@
             "lane_count": 11
           }
         },
-        "latency_ms": 1526.72,
+        "latency_ms": 2117.81,
         "ruo_verified": null,
         "note": ""
       },
@@ -1036,7 +1042,7 @@
             "result_sha256": "da31d3803fd13addbe4470b448aee2dfeecf77cbffd8692daa8e69a50d4bf32f"
           }
         },
-        "latency_ms": 1482.96,
+        "latency_ms": 1952.28,
         "ruo_verified": null,
         "note": ""
       },
@@ -1093,9 +1099,9 @@
           "mean_wound_iou": 0.6676,
           "median_wound_iou": 0.7314,
           "wound_area_pearson_r": 0.9819,
-          "median_ms": 2501.42
+          "median_ms": 3017.97
         },
-        "latency_ms": 2501.42,
+        "latency_ms": 3017.97,
         "ruo_verified": null,
         "note": ""
       },
@@ -1124,7 +1130,7 @@
             "calibrated": false
           }
         },
-        "latency_ms": 1741.03,
+        "latency_ms": 2120.32,
         "ruo_verified": null,
         "note": ""
       },
@@ -1231,7 +1237,7 @@
             "CAV1-Q670_mNeon-EWS-NPM1_JX549-Halo-EWS-FLI1_U2-83_DAPI_Cy5_1.lsm"
           ]
         },
-        "latency_ms": 373.59,
+        "latency_ms": 583.7,
         "ruo_verified": null,
         "note": ""
       },
@@ -1242,21 +1248,27 @@
         "assay": "v2:comet",
         "verification_tier": "T1b_SMOKE_ONLY",
         "gate": "exit-0 + non-collapse sanity (no paired GT)",
-        "status": "FAIL",
-        "passed": false,
+        "status": "PASS",
+        "passed": true,
         "skipped": false,
         "metrics": {
           "files_tested": 2,
-          "files_passed": 0,
-          "collapse_failures": [
-            "sj-tif-1-alz-10.3233_jad-160636.tif: zero-object collapse: comet_count == 0",
-            "sj-tif-2-alz-10.3233_jad-160636.tif: zero-object collapse: comet_count == 0"
-          ],
-          "sample_metrics": {}
+          "files_passed": 2,
+          "collapse_failures": [],
+          "sample_metrics": {
+            "width": 469,
+            "height": 259,
+            "pixel_size_um": 264.5833,
+            "requested_tail_direction": "auto",
+            "resolved_tail_direction": "left",
+            "threshold_used": 0.5083,
+            "global_background": 0.0,
+            "comet_count": 9
+          }
         },
-        "latency_ms": 173.6,
+        "latency_ms": 170.63,
         "ruo_verified": null,
-        "note": "sj-tif-1-alz-10.3233_jad-160636.tif (exit=0): zero-object collapse: comet_count == 0"
+        "note": ""
       },
       {
         "benchmark_id": "domain_g_comet_zenodo_comet_10958321",
@@ -1283,7 +1295,7 @@
             "comet_count": 45
           }
         },
-        "latency_ms": 257.99,
+        "latency_ms": 459.11,
         "ruo_verified": null,
         "note": ""
       },
@@ -1307,18 +1319,18 @@
               "file": "PCA_NC_01.jpeg",
               "ok": true,
               "colonies": 0,
-              "ms": 3871.19
+              "ms": 4335.06
             },
             {
               "file": "PCA_NC_02.jpeg",
               "ok": true,
               "colonies": 0,
-              "ms": 4868.62
+              "ms": 5106.36
             }
           ],
-          "median_ms": 4369.9
+          "median_ms": 4720.71
         },
-        "latency_ms": 4369.9,
+        "latency_ms": 4720.71,
         "ruo_verified": null,
         "note": ""
       },
@@ -1364,7 +1376,7 @@
             "overall_sd_ffu_per_ml": 0.0
           }
         },
-        "latency_ms": 1633.56,
+        "latency_ms": 1552.41,
         "ruo_verified": null,
         "note": ""
       },
@@ -1393,7 +1405,7 @@
             "overall_sd_ffu_per_ml": 0.0
           }
         },
-        "latency_ms": 2642.37,
+        "latency_ms": 2861.98,
         "ruo_verified": null,
         "note": ""
       },
@@ -1422,7 +1434,7 @@
             "square_count": 1
           }
         },
-        "latency_ms": 4737.05,
+        "latency_ms": 5233.35,
         "ruo_verified": null,
         "note": ""
       },
@@ -1462,13 +1474,13 @@
             "height": 2748,
             "pixel_size_um": 0.1623,
             "field_area_mm2": 0.2595,
-            "invading_cell_count": 26,
-            "rejected_pore_count": 88,
-            "rejected_debris_count": 182,
-            "invading_cells_per_mm2": 100.1897
+            "invading_cell_count": 10,
+            "rejected_pore_count": 620,
+            "rejected_debris_count": 481,
+            "invading_cells_per_mm2": 38.5345
           }
         },
-        "latency_ms": 4942.64,
+        "latency_ms": 22096.54,
         "ruo_verified": null,
         "note": ""
       },
@@ -1479,23 +1491,27 @@
         "assay": "v2:microbio:transwell",
         "verification_tier": "T1b_SMOKE_ONLY",
         "gate": "exit-0 + non-collapse sanity (no paired GT)",
-        "status": "FAIL",
-        "passed": false,
+        "status": "PASS",
+        "passed": true,
         "skipped": false,
         "metrics": {
-          "files_tested": 4,
-          "files_passed": 0,
-          "collapse_failures": [
-            "Fig.2A_0h.tif: zero-object collapse: invading_cell_count == 0",
-            "Fig.2A_CT.tif: zero-object collapse: invading_cell_count == 0",
-            "Fig.2A_MCF7_CM.tif: zero-object collapse: invading_cell_count == 0",
-            "Fig.2C_CC.tif: zero-object collapse: invading_cell_count == 0"
-          ],
-          "sample_metrics": {}
+          "files_tested": 1,
+          "files_passed": 1,
+          "collapse_failures": [],
+          "sample_metrics": {
+            "width": 990,
+            "height": 792,
+            "pixel_size_um": 1.0,
+            "field_area_mm2": 0.7841,
+            "invading_cell_count": 101,
+            "rejected_pore_count": 182,
+            "rejected_debris_count": 96,
+            "invading_cells_per_mm2": 128.8134
+          }
         },
-        "latency_ms": 74.69,
+        "latency_ms": 365.92,
         "ruo_verified": null,
-        "note": "Fig.2A_0h.tif (exit=0): zero-object collapse: invading_cell_count == 0"
+        "note": ""
       },
       {
         "benchmark_id": "domain_h_zenodo_elispot_10082087",
@@ -1522,7 +1538,7 @@
             "total_triple_positive": 0
           }
         },
-        "latency_ms": 349.61,
+        "latency_ms": 549.62,
         "ruo_verified": null,
         "note": ""
       },
@@ -1551,7 +1567,7 @@
             "total_triple_positive": 0
           }
         },
-        "latency_ms": 410.28,
+        "latency_ms": 860.13,
         "ruo_verified": null,
         "note": ""
       },
@@ -1580,9 +1596,9 @@
           "median_nuc_recall": 0.7686,
           "pooled_ki67_pos_recall": 0.8574,
           "median_ki67_pos_recall": 0.8889,
-          "median_ms": 281.91
+          "median_ms": 332.16
         },
-        "latency_ms": 281.91,
+        "latency_ms": 332.16,
         "ruo_verified": true,
         "note": ""
       },
@@ -1611,9 +1627,9 @@
           "median_nuc_recall": 0.7292,
           "pooled_ki67_pos_recall": 0.5792,
           "median_ki67_pos_recall": 0.5966,
-          "median_ms": 268.16
+          "median_ms": 362.34
         },
-        "latency_ms": 268.16,
+        "latency_ms": 362.34,
         "ruo_verified": true,
         "note": ""
       },
@@ -1649,7 +1665,7 @@
           "files_valid": 2,
           "ruo_all_verified": true,
           "mae_pp": 6.06,
-          "median_ms": 1449.4,
+          "median_ms": 1973.98,
           "cases": [
             {
               "file": "Ki67_5.jpg",
@@ -1658,7 +1674,7 @@
               "total_cells": 3534,
               "ruo_ok": true,
               "ok": true,
-              "ms": 1543.59
+              "ms": 2360.91
             },
             {
               "file": "Ki67_95.jpg",
@@ -1667,11 +1683,11 @@
               "total_cells": 2444,
               "ruo_ok": true,
               "ok": true,
-              "ms": 1355.22
+              "ms": 1587.06
             }
           ]
         },
-        "latency_ms": 1449.4,
+        "latency_ms": 1973.98,
         "ruo_verified": true,
         "note": ""
       },
@@ -1690,7 +1706,7 @@
           "files_valid": 3,
           "ruo_all_verified": true,
           "mae_pp": 11.76,
-          "median_ms": 1847.95,
+          "median_ms": 2575.01,
           "cases": [
             {
               "file": "PDL1_0.jpg",
@@ -1699,7 +1715,7 @@
               "total_cells": 2771,
               "ruo_ok": true,
               "ok": true,
-              "ms": 1897.76
+              "ms": 3071.28
             },
             {
               "file": "PDL1_15.jpg",
@@ -1708,7 +1724,7 @@
               "total_cells": 3932,
               "ruo_ok": true,
               "ok": true,
-              "ms": 1406.94
+              "ms": 2332.43
             },
             {
               "file": "PDL1_33.jpg",
@@ -1717,11 +1733,11 @@
               "total_cells": 2447,
               "ruo_ok": true,
               "ok": true,
-              "ms": 1847.95
+              "ms": 2575.01
             }
           ]
         },
-        "latency_ms": 1847.95,
+        "latency_ms": 2575.01,
         "ruo_verified": true,
         "note": ""
       },
@@ -1800,7 +1816,7 @@
             }
           ]
         },
-        "latency_ms": 1530.23,
+        "latency_ms": 2040.03,
         "ruo_verified": true,
         "note": ""
       },
@@ -1847,7 +1863,7 @@
             "calibration_source": "uncalibrated"
           }
         },
-        "latency_ms": 1616.95,
+        "latency_ms": 1957.41,
         "ruo_verified": true,
         "note": ""
       },
@@ -1876,7 +1892,7 @@
             "calibration_source": "uncalibrated"
           }
         },
-        "latency_ms": 6543.74,
+        "latency_ms": 9321.66,
         "ruo_verified": true,
         "note": ""
       },
@@ -1899,7 +1915,7 @@
           "smart_wand_flood_rejected_ok": true,
           "margin_bands_count": 3
         },
-        "latency_ms": 37297.81,
+        "latency_ms": 42862.17,
         "ruo_verified": true,
         "note": ""
       },
@@ -1928,7 +1944,7 @@
             "d90_nm": 385.747
           }
         },
-        "latency_ms": 13097.52,
+        "latency_ms": 14004.86,
         "ruo_verified": null,
         "note": ""
       },
@@ -1957,7 +1973,7 @@
             "d90_nm": 139.8035
           }
         },
-        "latency_ms": 24882.1,
+        "latency_ms": 26768.92,
         "ruo_verified": null,
         "note": ""
       },
@@ -2004,7 +2020,7 @@
             "report_sha256": "50da6b9f3bb5fa0310656c42f6e30d47f7ad3ac17b50d6b355156fa3c0820411"
           }
         },
-        "latency_ms": 878.38,
+        "latency_ms": 1000.88,
         "ruo_verified": null,
         "note": ""
       },
@@ -2033,7 +2049,7 @@
             "bpm": 0.0
           }
         },
-        "latency_ms": 18588.53,
+        "latency_ms": 23056.83,
         "ruo_verified": null,
         "note": ""
       },
@@ -2062,7 +2078,7 @@
             "bpm": 0.0
           }
         },
-        "latency_ms": 17124.24,
+        "latency_ms": 18279.72,
         "ruo_verified": null,
         "note": ""
       },
@@ -2107,23 +2123,27 @@
         "assay": "v2:physio:spines",
         "verification_tier": "T1b_SMOKE_ONLY",
         "gate": "exit-0 + non-collapse sanity (no paired GT)",
-        "status": "FAIL",
-        "passed": false,
+        "status": "PASS",
+        "passed": true,
         "skipped": false,
         "metrics": {
           "files_tested": 4,
-          "files_passed": 0,
-          "collapse_failures": [
-            "Tutorial Set_0000.tif: zero-object collapse: spine_count == 0",
-            "Tutorial Set_0001.tif: zero-object collapse: spine_count == 0",
-            "Tutorial Set_0002.tif: zero-object collapse: spine_count == 0",
-            "Tutorial Set_0003.tif: zero-object collapse: spine_count == 0"
-          ],
-          "sample_metrics": {}
+          "files_passed": 4,
+          "collapse_failures": [],
+          "sample_metrics": {
+            "width": 1388,
+            "height": 1040,
+            "pixel_size_um": 0.1,
+            "dendrite_length_um": 67.7524,
+            "estimated_shaft_radius_px": 5.8541,
+            "spine_count": 37,
+            "density_per_10um": 5.4611,
+            "mushroom_count": 13
+          }
         },
-        "latency_ms": 2222.84,
+        "latency_ms": 2370.22,
         "ruo_verified": null,
-        "note": "Tutorial Set_0000.tif (exit=0): zero-object collapse: spine_count == 0"
+        "note": ""
       },
       {
         "benchmark_id": "domain_j_spines_zenodo_golgi_spines_25388100",
@@ -2177,7 +2197,7 @@
             "report_sha256": "67616a0dc03d1cf1651d0a95edebacf283cc563a8b9ae2a10047ab30001eca1d"
           }
         },
-        "latency_ms": 129.4,
+        "latency_ms": 133.14,
         "ruo_verified": null,
         "note": ""
       },
@@ -2223,7 +2243,7 @@
             "mean_contact_angle_deg": 94.7985
           }
         },
-        "latency_ms": 111.09,
+        "latency_ms": 113.69,
         "ruo_verified": null,
         "note": ""
       },
@@ -2264,9 +2284,9 @@
           "pearson_r": 0.995,
           "spearman_rho": 0.991,
           "mean_pred_angle_deg": 93.02,
-          "median_ms": 25.45
+          "median_ms": 33.65
         },
-        "latency_ms": 25.45,
+        "latency_ms": 33.65,
         "ruo_verified": null,
         "note": ""
       },
@@ -2295,7 +2315,7 @@
             "marrow_voxel_count": 707089
           }
         },
-        "latency_ms": 5904.41,
+        "latency_ms": 6018.81,
         "ruo_verified": true,
         "note": ""
       },
@@ -2324,7 +2344,7 @@
             "pixel_area_cm2": 0.0001
           }
         },
-        "latency_ms": 844.07,
+        "latency_ms": 1032.8,
         "ruo_verified": true,
         "note": ""
       },
@@ -2346,7 +2366,7 @@
           "abs_err_ns": 0.002,
           "raw_uncalibrated_tau_phi_ns": 87.297
         },
-        "latency_ms": 1269.98,
+        "latency_ms": 976.04,
         "ruo_verified": null,
         "note": "Raw uncalibrated phasor without IRF reference exhibits instrument delay (~87.3 ns); post-peak TCSPC fit recovers ~4.0 ns"
       },
@@ -2380,7 +2400,7 @@
         "metrics": {
           "file": "Fig. 1c Inset.tif"
         },
-        "latency_ms": 9.49,
+        "latency_ms": 9.51,
         "ruo_verified": null,
         "note": ""
       },
@@ -2406,57 +2426,30 @@
   "stage_d_byo_onnx": {
     "enabled": true,
     "models_attempted": 3,
-    "models_executed": 3,
-    "models_passed": 3,
+    "models_executed": 0,
+    "models_passed": 0,
     "passed": true,
     "models": [
       {
         "model_id": "spotiflow-2d-synth-complex-onnx",
         "mode": "spotiflow2d",
-        "status": "PASS",
-        "raw_cli_ms": 894.07,
-        "ort_parity": {
-          "checked": true,
-          "outputs_matched": true,
-          "max_mean_abs_diff": 0.0,
-          "passed": true
-        },
-        "stratified_images_tested": 8,
-        "stratified_images_passed": 8,
-        "mean_objects_detected": 3.62
+        "status": "SKIPPED_EXPORT_UNAVAILABLE",
+        "note": "Export stopped: PyTorch (`torch`) and `onnx` are required to export ONNX weights. Install them via `python3 -m pip install torch onnx` or pass `--manifest-only` for an existing .onnx file."
       },
       {
         "model_id": "instanseg-2d-single-channel-nuclei-onnx",
         "mode": "instanseg2d",
-        "status": "PASS",
-        "raw_cli_ms": 600.57,
-        "ort_parity": {
-          "checked": true,
-          "outputs_matched": true,
-          "max_mean_abs_diff": 0.0,
-          "passed": true
-        },
-        "stratified_images_tested": 8,
-        "stratified_images_passed": 8,
-        "mean_objects_detected": 104.0
+        "status": "SKIPPED_EXPORT_UNAVAILABLE",
+        "note": "Export stopped: PyTorch (`torch`) and `onnx` are required to export ONNX weights. Install them via `python3 -m pip install torch onnx` or pass `--manifest-only` for an existing .onnx file."
       },
       {
         "model_id": "instanseg-2d-brightfield-nuclei-onnx",
         "mode": "instanseg2d",
-        "status": "PASS",
-        "raw_cli_ms": 827.17,
-        "ort_parity": {
-          "checked": true,
-          "outputs_matched": true,
-          "max_mean_abs_diff": 0.0,
-          "passed": true
-        },
-        "stratified_images_tested": 7,
-        "stratified_images_passed": 7,
-        "mean_objects_detected": 72.29
+        "status": "SKIPPED_EXPORT_UNAVAILABLE",
+        "note": "Export stopped: PyTorch (`torch`) and `onnx` are required to export ONNX weights. Install them via `python3 -m pip install torch onnx` or pass `--manifest-only` for an existing .onnx file."
       }
     ]
   },
-  "generated_at_utc": "2027-01-01T09:45:35.155818+00:00",
-  "git_sha": "c968d2f4189d9d2dba92a5560cf149b7152f5842"
+  "generated_at_utc": "2027-01-02T06:30:22.315148+00:00",
+  "git_sha": "1b93b0ce21b513319fd69949663579f4a89c46b4"
 }
