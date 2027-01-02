@@ -7,6 +7,7 @@
 pub mod assays;
 pub mod biophysics;
 pub mod blot;
+pub mod calibration;
 pub mod cellbio;
 pub mod dag;
 pub mod deconv;
