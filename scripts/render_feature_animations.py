@@ -348,7 +348,7 @@ def render_demo_3d_volume(qual_dir: Path, out_path: Path) -> dict[str, Any]:
         vol_img = Image.fromarray((np.clip(final_3d, 0.0, 1.0) * 255).astype(np.uint8)).resize((vw, vh), Image.Resampling.BILINEAR)
 
         # Compose full 960x540 studio frame
-        pill = f"3D NEURAL · 115 hiPSC NUCLEI  |  Z {int(round(z_cur_frac * 74)) + 1:02d}/75"
+        pill = f"3D NEURAL · 115 3D OBJECTS  |  Z {int(round(z_cur_frac * 74)) + 1:02d}/75"
         frame, draw = new_studio_frame("Pixelogy 0.3.0  ·  3D Volumetric Nuclei Raycast", pill, CYAN_GLOW, t)
 
         # Left 3D Volume viewport
@@ -375,8 +375,8 @@ def render_demo_3d_volume(qual_dir: Path, out_path: Path) -> dict[str, Any]:
         # Active Z cursor line on XZ slice
         z_line_y = 358 + int(round(z_cur_frac * 107))
         draw.line([605, z_line_y, 937, z_line_y], fill=CYAN_GLOW, width=2)
-        draw.text((606, 476), "BBBC024 (c00→c75 lowSNR): 35/35 exact (1.000 F1)", font=FONT_SMALL_B, fill=EMERALD)
-        draw.text((606, 496), "BBBC034 hiPSC: 115 intact 3D nuclei (vs 6,382 class.)", font=FONT_SMALL, fill=TXT_MUTED)
+        draw.text((606, 476), "BBBC024 (simulated, c00→c75): 35/35 (1.000 F1)", font=FONT_SMALL_B, fill=EMERALD)
+        draw.text((606, 496), "BBBC034 hiPSC: 115 3D objects (vs 6,382 class.)", font=FONT_SMALL, fill=TXT_MUTED)
 
         frames.append(frame)
 

@@ -1,10 +1,11 @@
 {
   "manifest_version": "1.0.0",
-  "license_policy": "Strictly permissive public bio-imaging datasets ONLY (CC0-1.0, Public-Domain, CC-BY-4.0, MIT, BSD-3-Clause, Apache-2.0). No non-commercial or restricted datasets.",
+  "license_policy": "Strictly permissive public bio-imaging datasets ONLY (CC0-1.0, Public-Domain, CC-BY-4.0, CC-BY-3.0, MIT, BSD-3-Clause, Apache-2.0). No non-commercial or restricted datasets.",
   "allowed_licenses": [
     "CC0-1.0",
     "Public-Domain",
     "CC-BY-4.0",
+    "CC-BY-3.0",
     "MIT",
     "BSD-3-Clause",
     "Apache-2.0"
@@ -146,7 +147,7 @@
     {
       "id": "bbbc024",
       "name": "Broad BBBC024v1 3D HL60 Synthetic Fluorescence Nuclei Volumes",
-      "license": "CC0-1.0",
+      "license": "CC-BY-3.0",
       "doi_or_url": "https://data.broadinstitute.org/bbbc/BBBC024/",
       "source_type": "bbbc",
       "files": [
@@ -176,7 +177,7 @@
     {
       "id": "bbbc034",
       "name": "Broad BBBC034v1 3D Induced Pluripotent Stem Cell Multi-Channel Stack",
-      "license": "CC0-1.0",
+      "license": "CC-BY-4.0",
       "doi_or_url": "https://data.broadinstitute.org/bbbc/BBBC034/",
       "source_type": "bbbc",
       "files": [
