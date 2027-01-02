@@ -14,3 +14,4 @@ export * from './models/bioimageio.js';
 export * from './models/onnx-runner.js';
 export * from './mask-editor.js';
 export * from './osi-live-v2.js';
+export * from './osi-live-v2-transport.js';
