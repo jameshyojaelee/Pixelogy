@@ -1,4 +1,4 @@
-//! Deterministic Wave Alpha / v0.4 headless HPC commands for `pixelogy-hpc`.
+//! Deterministic v0.4 headless HPC commands for `pixelogy-hpc`.
 //!
 //! Wires every newly merged v0.4 pure-Rust engine into `pixelogy-hpc v4 <subcommand>` with
 //! structured `--json` output, deterministic execution, and permanent RUO preservation where
@@ -105,7 +105,7 @@ pub struct V4CommandOutput {
     pub ruo_notice: Option<String>,
 }
 
-/// Top-level `pixelogy-hpc v4` subcommands for Wave Alpha engines.
+/// Top-level `pixelogy-hpc v4` subcommands for v0.4 engines.
 #[derive(Debug, Subcommand)]
 pub enum V4Command {
     /// Few-shot neural adapter training, inference, prompt-by-example, and instance evaluation.

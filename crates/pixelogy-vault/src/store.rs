@@ -71,8 +71,9 @@ impl VaultBinaryRecord {
     }
 
     pub fn decompress_preview(&self, expected_len: usize) -> Result<Vec<u8>, VaultError> {
-        let mut dec = ZlibDecoder::new(self.preview_zlib.as_slice());
-        let mut out = Vec::with_capacity(expected_len);
+        let limit = (expected_len as u64).saturating_add(1);
+        let mut dec = ZlibDecoder::new(self.preview_zlib.as_slice()).take(limit);
+        let mut out = Vec::with_capacity(expected_len.min(self.preview_zlib.len().saturating_mul(16).max(64)));
         dec.read_to_end(&mut out)?;
         if out.len() != expected_len {
             return Err(VaultError::CorruptStore(format!(
@@ -182,6 +183,10 @@ impl<'a> BinCursor<'a> {
         Self { data, pos: 0 }
     }
 
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
     fn read_exact(&mut self, n: usize) -> Result<&'a [u8], VaultError> {
         let end = self
             .pos
@@ -279,6 +284,13 @@ pub fn load_vault_store(
         )));
     }
 
+    let min_entry_bytes = EMBEDDING_DIM * 4 + 12;
+    if count > cur.remaining() / min_entry_bytes {
+        return Err(VaultError::CorruptStore(format!(
+            "vault.bin entry count {count} exceeds remaining {} bytes",
+            cur.remaining()
+        )));
+    }
     let mut records = Vec::with_capacity(count);
     for _ in 0..count {
         let mut embedding = [0.0_f32; EMBEDDING_DIM];
@@ -286,6 +298,13 @@ pub fn load_vault_store(
             *slot = cur.read_f32()?;
         }
         let patch_count = cur.read_u32()? as usize;
+        let patch_bytes = 16usize + EMBEDDING_DIM * 4;
+        if patch_count > cur.remaining() / patch_bytes {
+            return Err(VaultError::CorruptStore(format!(
+                "vault.bin patch_count {patch_count} exceeds remaining {} bytes",
+                cur.remaining()
+            )));
+        }
         let mut patches = Vec::with_capacity(patch_count);
         for _ in 0..patch_count {
             let x = cur.read_u32()?;
@@ -305,6 +324,13 @@ pub fn load_vault_store(
             });
         }
         let tf_count = cur.read_u32()? as usize;
+        const TF_BYTES: usize = 18;
+        if tf_count > cur.remaining() / TF_BYTES {
+            return Err(VaultError::CorruptStore(format!(
+                "vault.bin tf_count {tf_count} exceeds remaining {} bytes",
+                cur.remaining()
+            )));
+        }
         let mut tile_fingerprints = Vec::with_capacity(tf_count);
         for _ in 0..tf_count {
             let scale = cur.read_u16()?;
@@ -321,6 +347,12 @@ pub fn load_vault_store(
             });
         }
         let preview_len = cur.read_u32()? as usize;
+        if preview_len > cur.remaining() {
+            return Err(VaultError::CorruptStore(format!(
+                "vault.bin preview_len {preview_len} exceeds remaining {} bytes",
+                cur.remaining()
+            )));
+        }
         let preview_zlib = cur.read_exact(preview_len)?.to_vec();
         records.push(VaultBinaryRecord {
             embedding,

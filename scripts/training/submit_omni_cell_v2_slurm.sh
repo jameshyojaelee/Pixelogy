@@ -2,23 +2,23 @@
 # =============================================================================
 # Pixelogy OmniCell-V2 (pixelogy-omni-cell-v2, MIT) — Slurm GPU Training Job
 #
-# Target cluster : ne1 (partition: gpu, 1x NVIDIA L40S, 8 CPUs, 64 GB RAM, 6h)
-# Data root      : /scratch/jameslee/vv-pixelogy/cache
-# Output root    : /scratch/jameslee/projects/pixelogy-v04-models
+# Target cluster : Generic Slurm GPU partition (1x GPU, 8 CPUs, 64 GB RAM, 6h)
+# Data root      : ${PIXELOGY_DATA_ROOT:-./data}
+# Output root    : ${PIXELOGY_OUT_DIR:-./outputs}
 #
 # IMPORTANT: Review the resource request below before submitting manually:
-#   mkdir -p /scratch/jameslee/projects/pixelogy-v04-models/logs
-#   sbatch scripts/training/submit_omni_cell_v2_slurm.sh
+#   mkdir -p outputs/logs
+#   PIXELOGY_DATA_ROOT=/path/to/datasets sbatch scripts/training/submit_omni_cell_v2_slurm.sh
 # =============================================================================
 
 #SBATCH --job-name=pixelogy-omni-cell-v2
 #SBATCH --partition=gpu
-#SBATCH --gres=gpu:l40s:1
+#SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
 #SBATCH --time=06:00:00
-#SBATCH --output=/scratch/jameslee/projects/pixelogy-v04-models/logs/omni_cell_v2_%j.out
-#SBATCH --error=/scratch/jameslee/projects/pixelogy-v04-models/logs/omni_cell_v2_%j.err
+#SBATCH --output=outputs/logs/omni_cell_v2_%j.out
+#SBATCH --error=outputs/logs/omni_cell_v2_%j.err
 
 set -euo pipefail
 
@@ -26,21 +26,17 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${PIXELOGY_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
 
-DATA_ROOT="${PIXELOGY_DATA_ROOT:-/scratch/jameslee/vv-pixelogy/cache}"
-OUT_ROOT="${PIXELOGY_OUT_DIR:-/scratch/jameslee/projects/pixelogy-v04-models}"
+DATA_ROOT="${PIXELOGY_DATA_ROOT:-${REPO_ROOT}/data}"
+OUT_ROOT="${PIXELOGY_OUT_DIR:-${REPO_ROOT}/outputs}"
 RUN_TAG="${PIXELOGY_RUN_TAG:-$(date -u +%Y%m%dT%H%M%SZ)_job${SLURM_JOB_ID:-local}}"
 RUN_OUT_DIR="${OUT_ROOT}/${RUN_TAG}"
 
-# Prefer the verified Pixelogy PyTorch/ONNX training venv; allow override via PIXELOGY_PYTHON.
-DEFAULT_PY="/gpfs/commons/groups/vickovic_lab/jameslee/pixelogy-v03-train/venv/bin/python"
-PYTHON_BIN="${PIXELOGY_PYTHON:-${DEFAULT_PY}}"
-if [ ! -x "${PYTHON_BIN}" ]; then
-  PYTHON_BIN="$(command -v python3)"
-fi
+# Allow override via PIXELOGY_PYTHON; otherwise default to python3 on PATH.
+PYTHON_BIN="${PIXELOGY_PYTHON:-$(command -v python3)}"
 
 mkdir -p "${OUT_ROOT}/logs" "${RUN_OUT_DIR}"
 
-LOCAL_TMP="/scratch/${USER}/tmp/omni_cell_v2_${SLURM_JOB_ID:-$$}"
+LOCAL_TMP="${TMPDIR:-/tmp}/omni_cell_v2_${SLURM_JOB_ID:-$$}"
 mkdir -p "${LOCAL_TMP}"
 cleanup() {
   rm -rf "${LOCAL_TMP}"

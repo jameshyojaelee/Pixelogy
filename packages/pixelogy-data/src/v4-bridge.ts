@@ -1,5 +1,5 @@
 /**
- * Typed TypeScript WASM bridge + Tauri IPC helpers for Wave Alpha / v0.4 engines:
+ * Typed TypeScript WASM bridge + Tauri IPC helpers for v0.4 engines:
  * - Few-shot adaptation & prompt-by-example (`fewshot_adapt`)
  * - Hardest-30 uncertainty triage (`uncertainty`)
  * - Halo-padded tiled grid planner (`tiled_executor`)
@@ -953,7 +953,7 @@ export async function invokeTauriV4Command<T = Record<string, unknown>>(
   return invoke<T>(command, args);
 }
 
-/** High-level typed Tauri IPC client for all Pixelogy v0.4 Wave Alpha desktop commands. */
+/** High-level typed Tauri IPC client for all Pixelogy v0.4 desktop commands. */
 export function createTauriV4Client(customInvoke?: TauriInvokeFn) {
   return {
     fitPredictFewshot: (payloadJson: string) =>

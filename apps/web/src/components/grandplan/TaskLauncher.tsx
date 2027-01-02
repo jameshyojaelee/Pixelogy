@@ -226,7 +226,7 @@ export function TaskLauncher({
           <div className="row" style={{ justifyContent: 'flex-start', gap: 6 }}>
             <Sparkles size={14} />
             <h3 style={{ margin: 0 }}>Workflow Task Launcher</h3>
-            <span className="tag">Grand Plan Studio</span>
+            <span className="tag">Pixelogy Studio</span>
           </div>
           <small>
             Progressive disclosure entry: pick an assay workflow or toggle Expert Studio for full 8-mode &amp; DAG controls.

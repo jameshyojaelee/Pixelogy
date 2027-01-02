@@ -2159,7 +2159,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--data-root",
         type=Path,
-        default=Path(os.environ.get("PIXELOGY_DATA_ROOT", "/scratch/jameslee/vv-pixelogy/cache")),
+        default=Path(os.environ.get("PIXELOGY_DATA_ROOT", "./data")),
         help="Root directory of strictly permissive microscopy corpora.",
     )
     parser.add_argument(

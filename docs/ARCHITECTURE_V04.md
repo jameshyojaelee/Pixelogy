@@ -56,8 +56,8 @@ All Rust crates enforce permissive licensing (`MIT` / `Apache-2.0` / `BSD` / `IS
 - **Cryptographic Envelope Verification:** Payloads are canonicalized via RFC 8785 JSON and authenticated with constant-time HMAC-SHA256 (`MIN_OSI_HMAC_SECRET_BYTES = 16`), bounded nonce replay cache (`10,000` entries), and timestamp freshness enforcement (default 5 min max age, 30 s future skew tolerance).
 - **5 Bidirectional Workflows:**
   1. **Pixelogy ↔ `FlowCyto` (`:47831`):** Spatial back-gating between single-cell scatter gates and microscopy masks.
-  2. **Pixelogy ↔ `pStash` (`:47861`):** Cloning-to-gel verification loop matching expected restriction digests against calibrated gel lanes.
-  3. **Pixelogy ↔ `FigSmith` (`:47871`):** Live recipe-linked publication figure panels with verified cryptographic digests.
+  2. **Pixelogy ↔ `pStash` (`:47821`):** Cloning-to-gel verification loop matching expected restriction digests against calibrated gel lanes.
+  3. **Pixelogy ↔ `FigSmith` (`:47861`):** Live recipe-linked publication figure panels with verified cryptographic digests.
   4. **Pixelogy ↔ `SigCurve` (`:47841`):** SuperPlots & morphological dose-response EC50 handoff with explicit anti-pseudoreplication checks (`OSI_PSEUDOREPLICATION_BLOCKED`).
   5. **Pixelogy ↔ `OpenScienceInfra-iOS` (`:47881`):** Loopback Apple Pencil annotation stream and signed QR pairing (`pixelogy-osi://pair?v=2&payload=...`).
 

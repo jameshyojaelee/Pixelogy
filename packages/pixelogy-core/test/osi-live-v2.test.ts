@@ -84,15 +84,27 @@ describe('osi-live-v2: Security Invariants (Loopback-Only, Air-Gapped, Peer Allo
     }
   });
 
-  it('permits loopback IPC in Air-Gapped mode while blocking external hosts across every privacy tier', () => {
+  it('permits loopback IPC in open/metrics tiers, hard-refuses Air-Gapped mode, and blocks external hosts across every tier', () => {
     const decision = assertOsiAirGappedTransportAllowed(
       `ws://127.0.0.1:${OSI_LIVE_V2_PORTS.flowcyto}/osi-live-v2`,
-      'airgapped_local_only',
+      'open_local_default',
     );
     expect(decision.allowed).toBe(true);
-    expect(decision.airGappedCompatible).toBe(true);
     expect(decision.externalHostsPermitted).toBe(false);
     expect(decision.host).toBe('127.0.0.1');
+
+    const metricsDecision = assertOsiAirGappedTransportAllowed(
+      `ws://127.0.0.1:${OSI_LIVE_V2_PORTS.flowcyto}/osi-live-v2`,
+      'metrics_only_redaction',
+    );
+    expect(metricsDecision.allowed).toBe(true);
+
+    expect(() =>
+      assertOsiAirGappedTransportAllowed(
+        `ws://127.0.0.1:${OSI_LIVE_V2_PORTS.flowcyto}/osi-live-v2`,
+        'airgapped_local_only',
+      ),
+    ).toThrowError(/airgapped_local_only/i);
 
     expect(() =>
       assertOsiAirGappedTransportAllowed('https://cloud.openscience.org/sync', 'open_local_default'),
@@ -212,14 +224,27 @@ describe('osi-live-v2: Security Invariants (Loopback-Only, Air-Gapped, Peer Allo
       }),
     ).rejects.toMatchObject({ code: 'OSI_NON_LOOPBACK_HOST' });
 
-    // 5. Genuine envelope verifies cleanly on loopback origin
+    // 5a. Air-gapped tier unconditionally refuses osi-live-v2 envelope verification
+    await expect(
+      verifyOsiEnvelope<FlowCytoGateSelectionV2>(signed, TEST_SECRET, {
+        replayGuard,
+        nowMs: nowMs + 1000,
+        expectedSourceApp: 'flowcyto',
+        expectedTargetApp: 'pixelogy',
+        originUrl: 'ws://127.0.0.1:47831',
+        privacyTier: 'airgapped_local_only',
+      }),
+    ).rejects.toMatchObject({ code: 'OSI_AIRGAPPED_REFUSED' });
+    expect(replayGuard.size).toBe(0);
+
+    // 5b. Genuine envelope verifies cleanly on loopback origin in open_local_default
     const verified = await verifyOsiEnvelope<FlowCytoGateSelectionV2>(signed, TEST_SECRET, {
       replayGuard,
       nowMs: nowMs + 1000,
       expectedSourceApp: 'flowcyto',
       expectedTargetApp: 'pixelogy',
       originUrl: 'ws://127.0.0.1:47831',
-      privacyTier: 'airgapped_local_only',
+      privacyTier: 'open_local_default',
     });
     expect(verified.valid).toBe(true);
     expect(verified.envelope.payload.gatePath).toEqual(['CD45+', 'CD8+', 'PD1+']);

@@ -4124,7 +4124,7 @@ mod tests {
         let slurm_cfg = SlurmExportConfig {
             job_name: "dapi_cohort".into(),
             partition: Some("cpu".into()),
-            qos: Some("nslab".into()),
+            qos: Some("normal".into()),
             prefer: Some("v6".into()),
             cpus_per_task: 16,
             memory: "64G".into(),
@@ -4141,7 +4141,7 @@ mod tests {
         assert!(slurm.starts_with("#!/usr/bin/env bash\n"));
         assert!(slurm.contains("#SBATCH --job-name=dapi_cohort\n"));
         assert!(slurm.contains("#SBATCH --partition=cpu\n"));
-        assert!(slurm.contains("#SBATCH --qos=nslab\n"));
+        assert!(slurm.contains("#SBATCH --qos=normal\n"));
         assert!(slurm.contains("#SBATCH --prefer=v6\n"));
         assert!(slurm.contains("#SBATCH --array=0-11%4\n"));
         assert!(slurm.contains(&format!("export PIXELOGY_RECIPE_SHA256='{sha}'")));

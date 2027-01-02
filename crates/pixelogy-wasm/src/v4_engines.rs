@@ -1,4 +1,4 @@
-//! `wasm-bindgen` exports for Wave Alpha / v0.4 pure-Rust scientific engines.
+//! `wasm-bindgen` exports for v0.4 pure-Rust scientific engines.
 //!
 //! 100% browser/WASM-safe (zero native filesystem or network dependencies, `#![forbid(unsafe_code)]`,
 //! deterministic `ChaCha8Rng` + `libm`, and explicit WASM memory budget guards on raster inputs).

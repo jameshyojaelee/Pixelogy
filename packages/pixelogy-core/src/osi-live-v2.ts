@@ -254,17 +254,25 @@ export interface OsiAirGappedTransportDecision {
 }
 
 /**
- * Enforces the hard Air-Gapped IPC security invariant:
- * - Loopback-only IPC is ALWAYS permitted in `airgapped_local_only` (as well as all other tiers).
+ * Enforces the hard Air-Gapped IPC security invariant aligned with `osi-live-v2-transport.ts`
+ * and Rust `osi_live_v2.rs`:
+ * - In `airgapped_local_only`, ALL `osi-live-v2` inter-app transport is unconditionally refused
+ *   (`OSI_AIRGAPPED_REFUSED`).
  * - External/non-loopback hosts are NEVER permitted in ANY privacy tier.
  */
 export function assertOsiAirGappedTransportAllowed(
   rawUrl: string,
-  privacyTier: PrivacyTier = 'airgapped_local_only',
+  privacyTier: PrivacyTier = 'open_local_default',
   options?: LoopbackUrlValidationOptions,
 ): OsiAirGappedTransportDecision {
   const parsedTier = PrivacyTierSchema.parse(privacyTier);
   const validated = assertLoopbackOsiUrl(rawUrl, options);
+  if (parsedTier === 'airgapped_local_only') {
+    throw new OsiLiveError(
+      'OSI_AIRGAPPED_REFUSED',
+      'osi-live-v2 inter-app transport is unconditionally refused in airgapped_local_only mode.',
+    );
+  }
   return {
     allowed: true,
     privacyTier: parsedTier,
@@ -358,8 +366,10 @@ export function generateOsiNonce(byteLength = 24): string {
     globalThis.crypto.getRandomValues(bytes);
     return bytesToBase64Url(bytes);
   }
-  const fallback = sha256Bytes(`osi-live-v2-nonce:${Date.now()}:${Math.random()}`);
-  return bytesToBase64Url(fallback.subarray(0, len));
+  throw new OsiLiveError(
+    'OSI_INVALID_ENVELOPE',
+    'Cryptographically secure RNG (crypto.getRandomValues) is required to generate osi-live-v2 nonces.',
+  );
 }
 
 /**
@@ -1157,8 +1167,14 @@ export async function verifyOsiEnvelope<TPayload extends OsiLivePayloadV2 = OsiL
 ): Promise<VerifiedOsiEnvelopeResult<TPayload>> {
   const secretBytes = toSecretBytes(secret);
 
+  if (options?.privacyTier === 'airgapped_local_only') {
+    throw new OsiLiveError(
+      'OSI_AIRGAPPED_REFUSED',
+      'osi-live-v2 envelope verification is unconditionally refused in airgapped_local_only mode.',
+    );
+  }
   if (options?.originUrl !== undefined) {
-    assertOsiAirGappedTransportAllowed(options.originUrl, options.privacyTier ?? 'airgapped_local_only');
+    assertOsiAirGappedTransportAllowed(options.originUrl, options.privacyTier ?? 'open_local_default');
   }
 
   const parsedResult = OsiSignedEnvelopeV2Schema.safeParse(rawEnvelope);

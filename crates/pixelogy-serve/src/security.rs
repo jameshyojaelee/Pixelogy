@@ -17,9 +17,9 @@ pub fn constant_time_eq(expected: &[u8], provided: &[u8]) -> bool {
     for i in 0..max_len {
         let a = expected.get(i).copied().unwrap_or(0);
         let b = provided.get(i).copied().unwrap_or(0);
-        diff |= a ^ b;
+        diff = std::hint::black_box(diff | (a ^ b));
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 /// Verify an HTTP `Authorization: Bearer <token>` header against `expected_token` in constant time.
@@ -257,7 +257,25 @@ pub fn open_regular_file_nofollow(path: &Path) -> Result<(File, u64), ServeError
     }
 
     let file = opts.open(path).map_err(|e| {
-        if e.raw_os_error() == Some(40) /* ELOOP on Linux */ || e.kind() == std::io::ErrorKind::NotFound
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        const OS_ELOOP: i32 = 62;
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        )))]
+        const OS_ELOOP: i32 = 40;
+        if e.raw_os_error() == Some(OS_ELOOP) || e.kind() == std::io::ErrorKind::NotFound
         {
             if e.kind() == std::io::ErrorKind::NotFound {
                 ServeError::NotFound(format!("File not found: {}", path.display()))

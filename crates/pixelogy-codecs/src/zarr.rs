@@ -4236,8 +4236,8 @@ mod tests {
             );
         }
         let backing = Arc::new(backing);
-        let request_log: Arc<Mutex<Vec<(String, String, Option<String>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        type RequestLog = Arc<Mutex<Vec<(String, String, Option<String>)>>>;
+        let request_log: RequestLog = Arc::new(Mutex::new(Vec::new()));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();

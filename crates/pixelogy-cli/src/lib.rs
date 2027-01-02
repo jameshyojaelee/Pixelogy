@@ -193,7 +193,7 @@ pub enum HpcCommand {
         #[command(subcommand)]
         assay: V2AssayCommand,
     },
-    /// Execute Wave Alpha / v0.4 scientific engines (few-shot, triage, DAG, tiled, stitching,
+    /// Execute v0.4 scientific engines (few-shot, triage, DAG, tiled, stitching,
     /// light-sheet, 3D surfaces/filaments, 4D lineage, Baysor, TMA, CLEM, QPI, SuperPlots, MDE,
     /// calibration, blinding, rep-picker, reviewer-sandbox, zarr-shard, flows, verify-figure).
     V4 {
