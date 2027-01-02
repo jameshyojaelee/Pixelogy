@@ -13,6 +13,7 @@
 pub mod error;
 pub mod package;
 pub mod pdf;
+pub mod reviewer_sandbox;
 pub mod scene;
 pub mod svg;
 pub mod tiff_pace;
@@ -24,6 +25,14 @@ pub use package::{
     PublicationManifest, PublicationPackageInput, PublicationPackageOutput, RawMembraneSheetInput,
 };
 pub use pdf::{export_multipage_pdf, export_pdf};
+pub use reviewer_sandbox::{
+    build_reviewer_sandbox_bundle, decode_embedded_label_mask, decode_embedded_raw_channel,
+    escape_html, escape_json_for_script_tag, extract_embedded_sandbox_payload_json,
+    verify_sandbox_manifest, BlotLaneAnnotation, CellMeasurementRow, ChannelManifestEntry,
+    ChannelPixelStats, LabelMaskInput, ProvenanceLedgerMetadata, RawChannelPixels,
+    RawChannelPlane, ReviewerLutId, ReviewerSandboxInput, ReviewerSandboxOutput, SandboxManifest,
+    SandboxSidecarArtifact, UncroppedBlotPlane, REVIEWER_SANDBOX_SCHEMA_VERSION,
+};
 pub use scene::{
     format_panel_label, journal_preset_spec, mm_to_pt, parse_figure_scene_json, parse_hex_rgba,
     pt_to_mm, resolve_inset_callouts, validate_scene, ExportAssets, ExportOptions,
