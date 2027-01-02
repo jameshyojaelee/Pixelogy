@@ -1,0 +1,93 @@
+{% set name = "pixelogy" %}
+{% set version = "0.3.0" %}
+{% set sha256 = "0000000000000000000000000000000000000000000000000000000000000000" %}
+
+package:
+  name: {{ name }}-split
+  version: {{ version }}
+
+source:
+  url: https://github.com/jameshyojaelee/Pixelogy/archive/refs/tags/v{{ version }}.tar.gz
+  sha256: {{ sha256 }}
+
+build:
+  number: 0
+
+outputs:
+  - name: pixelogy-hpc
+    build:
+      script:
+        - cargo-bundle-licenses --format yaml --output THIRDPARTY.yml
+        - cargo build --release --locked -p pixelogy-cli --bin pixelogy-hpc
+        - mkdir -p "${PREFIX}/bin"  # [unix]
+        - install -m 755 target/release/pixelogy-hpc "${PREFIX}/bin/pixelogy-hpc"  # [unix]
+        - copy target\release\pixelogy-hpc.exe "%LIBRARY_BIN%\pixelogy-hpc.exe"  # [win]
+    requirements:
+      build:
+        - {{ compiler('rust') }}
+        - {{ compiler('c') }}
+        - {{ stdlib('c') }}
+        - cargo-bundle-licenses
+    test:
+      commands:
+        - pixelogy-hpc --version
+        - pixelogy-hpc --airgapped --help
+        - pixelogy-hpc scan-manuscript --help
+
+  - name: pixelogy-py
+    build:
+      skip: true  # [py<310]
+      script:
+        - cargo-bundle-licenses --format yaml --output THIRDPARTY.yml
+        - {{ PYTHON }} -m pip install ./crates/pixelogy-py --no-deps --no-build-isolation -vv
+    requirements:
+      build:
+        - {{ compiler('rust') }}
+        - {{ compiler('c') }}
+        - {{ stdlib('c') }}
+        - cargo-bundle-licenses
+        - maturin >=1.7,<2.0
+      host:
+        - python
+        - pip
+        - maturin >=1.7,<2.0
+      run:
+        - python
+        - numpy >=1.24
+    test:
+      imports:
+        - pixelogy
+      commands:
+        - pip check
+
+  - name: pixelogy
+    requirements:
+      run:
+        - {{ pin_subpackage('pixelogy-hpc', exact=True) }}
+        - {{ pin_subpackage('pixelogy-py', exact=True) }}
+    test:
+      imports:
+        - pixelogy
+      commands:
+        - pixelogy-hpc --version
+
+about:
+  home: https://github.com/jameshyojaelee/Pixelogy
+  doc_url: https://jameshyojaelee.github.io/Pixelogy/guide/
+  dev_url: https://github.com/jameshyojaelee/Pixelogy
+  license: MIT
+  license_family: MIT
+  license_file:
+    - LICENSE
+    - NOTICE
+    - THIRDPARTY.yml
+  summary: Open-source, local-first pure-Rust bio-imaging workbench (HPC CLI and Python bindings)
+  description: |
+    Pixelogy is an MIT-licensed, zero-Java, pure-Rust scientific bio-imaging and
+    quantitative analysis workbench. This Conda-Forge recipe distributes the
+    deterministic zero-GUI `pixelogy-hpc` binary for Slurm/Nextflow/Snakemake
+    pipelines and the `pixelogy-py` Python/NumPy bindings built with maturin.
+
+extra:
+  recipe-maintainers:
+    - jameshyojaelee

@@ -1,0 +1,85 @@
+id: org.openscienceinfra.Pixelogy
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.node22
+command: pixelogy-desktop
+
+# Offline-capable by default: outbound network is omitted from finish-args so
+# Pixelogy runs in a strictly air-gapped Flatpak sandbox unless a user opts in
+# with `flatpak override --user --share=network org.openscienceinfra.Pixelogy`.
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/node22/bin
+  env:
+    CARGO_HOME: /run/build/pixelogy/cargo
+    CARGO_NET_OFFLINE: 'true'
+    NPM_CONFIG_OFFLINE: 'true'
+
+modules:
+  - name: pixelogy
+    buildsystem: simple
+    build-commands:
+      - mkdir -p apps/web/dist
+      - cargo build --release --offline --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - install -Dm755 apps/desktop/src-tauri/target/release/pixelogy-desktop /app/bin/pixelogy-desktop
+      - install -Dm644 apps/desktop/src-tauri/icons/128x128.png /app/share/icons/hicolor/128x128/apps/org.openscienceinfra.Pixelogy.png
+      - install -Dm644 apps/desktop/src-tauri/icons/icon.svg /app/share/icons/hicolor/scalable/apps/org.openscienceinfra.Pixelogy.svg
+      - install -Dm644 LICENSE /app/share/licenses/org.openscienceinfra.Pixelogy/LICENSE
+      - install -Dm644 NOTICE /app/share/licenses/org.openscienceinfra.Pixelogy/NOTICE
+      - |
+        install -Dm644 /dev/stdin /app/share/applications/org.openscienceinfra.Pixelogy.desktop <<'EOF'
+        [Desktop Entry]
+        Type=Application
+        Name=Pixelogy
+        GenericName=Bio-Imaging Workbench
+        Comment=Local-first pure-Rust bio-imaging and quantitative analysis workbench
+        Exec=pixelogy-desktop %F
+        Icon=org.openscienceinfra.Pixelogy
+        Terminal=false
+        Categories=Science;Biology;DataVisualization;Education;
+        MimeType=image/tiff;image/png;image/jpeg;application/dicom;
+        StartupNotify=true
+        EOF
+      - |
+        install -Dm644 /dev/stdin /app/share/metainfo/org.openscienceinfra.Pixelogy.metainfo.xml <<'EOF'
+        <?xml version="1.0" encoding="UTF-8"?>
+        <component type="desktop-application">
+          <id>org.openscienceinfra.Pixelogy</id>
+          <metadata_license>CC0-1.0</metadata_license>
+          <project_license>MIT</project_license>
+          <name>Pixelogy</name>
+          <summary>Local-first pure-Rust bio-imaging and quantitative analysis workbench</summary>
+          <description>
+            <p>
+              Pixelogy is an MIT-licensed, compact (&lt; 35 MiB, zero bundled ML weights)
+              scientific bio-imaging workbench for Western blots, fluorescence, 3D confocal
+              stacks, whole-slide histology (RUO), and spatial omics.
+            </p>
+          </description>
+          <launchable type="desktop-id">org.openscienceinfra.Pixelogy.desktop</launchable>
+          <url type="homepage">https://github.com/jameshyojaelee/Pixelogy</url>
+          <url type="bugtracker">https://github.com/jameshyojaelee/Pixelogy/issues</url>
+          <developer id="org.openscienceinfra">
+            <name>James Hyojae Lee</name>
+          </developer>
+          <content_rating type="oars-1.1" />
+          <releases>
+            <release version="0.3.0" date="2026-01-01" />
+          </releases>
+        </component>
+        EOF
+    sources:
+      - type: archive
+        url: https://github.com/jameshyojaelee/Pixelogy/archive/refs/tags/v0.3.0.tar.gz
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+      # For Flathub offline submission, append generated vendored source manifests:
+      # - cargo-sources.json   (via flatpak-cargo-generator Cargo.lock apps/desktop/src-tauri/Cargo.lock)
+      # - node-sources.json    (via flatpak-node-generator npm package-lock.json)
