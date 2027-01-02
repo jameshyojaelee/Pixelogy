@@ -1982,10 +1982,7 @@ function Quant({
           Raw · {d.names[ch]} · Z {s.z + 1}
           {(d.timepoints?.length ?? 1) > 1 ? ` · T ${s.t + 1}` : ''}
         </small>
-        <div
-          className="flex gap-1"
-          style={{ overflowX: 'auto', flexShrink: 1, minWidth: 0, whiteSpace: 'nowrap' }}
-        >
+        <div className="quant-tab-strip">
           <button className={tableTab === 'rois' ? 'active' : ''} onClick={() => setTableTab('rois')}>
             ROIs
           </button>

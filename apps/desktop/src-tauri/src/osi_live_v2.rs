@@ -874,6 +874,7 @@ fn extract_payload_kind(payload: &Value) -> Result<&str, OsiLiveV2Error> {
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_unsigned_envelope_value(
     envelope_id: &str,
     source_app: &str,
