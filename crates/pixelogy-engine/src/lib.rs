@@ -14,6 +14,7 @@ pub mod em;
 pub mod embeddings;
 pub mod error;
 pub mod fixtures;
+pub mod flows;
 pub mod hcs;
 pub mod histogram;
 pub mod histology;
