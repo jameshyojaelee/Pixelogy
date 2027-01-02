@@ -2,7 +2,7 @@
   <img src="assets/icon.svg" alt="Pixelogy" width="88" height="88" />
   <h1>Pixelogy</h1>
   <p><strong>Open-source image analysis for the wet lab — from Western blots to 3D confocal stacks, whole slides, and spatial omics.</strong><br/>
-  Pure-Rust desktop (<code>31.9 MiB</code> macOS app, <code>&lt; 35 MiB</code>, zero bundled ML weights), WebGPU browser Studio, Slurm HPC CLI, and 58-tool MCP server.</p>
+  One pure-Rust engine behind a <code>&lt; 35 MiB</code> macOS app (zero bundled ML weights), a WebGPU browser Studio, a Slurm-ready CLI, Python bindings, and an 88-tool MCP server.</p>
 
   <p>
     <a href="https://jameshyojaelee.github.io/Pixelogy/download/"><img src="assets/btn-download.svg" alt="Download Desktop" height="40" /></a>&nbsp;&nbsp;
@@ -12,16 +12,17 @@
 
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="assets/pixelogy-commercial-poster.png" />
-    <img src="assets/pixelogy-commercial.webp" alt="Pixelogy v0.3.0 launch showcase: 3D volumes, neural nuclei segmentation, SAM 2.1 interactive prompting, linked plots, spatial omics, and local manuscript integrity checks" width="100%" />
+    <img src="assets/pixelogy-commercial.webp" alt="Pixelogy v0.4 film in two acts. Act one, on a light background: gel and blot densitometry on raw pixels, 2D and 3D nuclei segmentation including H&amp;E (RUO), image restoration, whole slides (RUO) with 3D surfaces and lineage, and plate maps with replicate-level statistics. Act two, on a dark background: few-shot labeling, spatial omics on a 10x mouse brain section, manuscript integrity checks, signed local links to five lab apps, and the same engine on the desktop, browser, cluster, Python, and AI agents" width="100%" />
   </picture>
 
   <p>
-    <img src="https://img.shields.io/badge/release-v0.3.0-1d4ed8.svg" alt="Pixelogy v0.3.0" />
+    <img src="https://img.shields.io/badge/v0.4-preview-1d4ed8.svg" alt="Pixelogy v0.4 preview" />
     <img src="https://img.shields.io/badge/license-MIT-1d4ed8.svg" alt="MIT License" />
-    <img src="https://img.shields.io/badge/macOS%20App-31.9%20MiB%20(%3C%2035%20MiB)-1d4ed8.svg" alt="macOS app 31.9 MiB" />
-    <img src="https://img.shields.io/badge/Codecs-36%20Bio%20Formats-0f766e.svg" alt="36 Bio Formats" />
+    <img src="https://img.shields.io/badge/macOS%20App-%3C%2035%20MiB-1d4ed8.svg" alt="macOS app under 35 MiB" />
+    <img src="https://img.shields.io/badge/Formats-35%20Native-0f766e.svg" alt="35 native bio-imaging formats" />
     <img src="https://img.shields.io/badge/Model%20Zoo-16%20Verified%20ONNX-0f766e.svg" alt="16 Verified ONNX Packs" />
-    <img src="https://img.shields.io/badge/MCP-58%20Tools%20%C2%B7%206%20Hosts-b45309.svg" alt="MCP 58 Tools · 6 AI Hosts" />
+    <img src="https://img.shields.io/badge/MCP-88%20Tools%20%C2%B7%206%20Hosts-b45309.svg" alt="MCP 88 Tools · 6 AI Hosts" />
+    <img src="https://img.shields.io/badge/V%26V-190%2F190%20%C2%B7%207%2F7%20Pillars-0f766e.svg" alt="V&amp;V 190 of 190 executed checks, 7 of 7 pillars" />
   </p>
   <p>
     <sub><a href="https://jameshyojaelee.github.io/Pixelogy/guide/">Guide book</a> · <a href="docs/USER_GUIDE.md">User Guide</a> · <a href="docs/ARCHITECTURE_V04.md">v0.4 Architecture</a> · <a href="docs/BYO_ONNX_EXPORT_GUIDE.md">Model Zoo &amp; ONNX</a> · <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest">Releases</a> · <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/SHA256SUMS.txt">Checksums</a></sub>
@@ -47,8 +48,8 @@
       <sub>SAM 2.1 box/click prompting linked to bidirectional biaxial plot lasso gating</sub>
     </td>
     <td width="50%" align="center">
-      <img src="assets/demo-model-zoo-spatial.webp" alt="One-click Model Zoo denoising, scratch-wound segmentation, and 10x Visium spatial gene expression overlays" width="100%" /><br/>
-      <sub>Model Zoo restoration, phase-contrast scratch assays, and Visium spatial overlays</sub>
+      <img src="assets/demo-model-zoo-spatial.webp" alt="One-click Model Zoo denoising, scratch-wound segmentation, and a Visium-style overlay with simulated expression" width="100%" /><br/>
+      <sub>Model Zoo restoration, phase-contrast scratch assays, and a Visium-style overlay (simulated expression)</sub>
     </td>
   </tr>
 </table>
@@ -79,9 +80,30 @@ Display brightness, contrast, and LUT changes never alter underlying pixel measu
   - `pixelogy-py` & `napari-pixelogy` — Zero-JVM PyO3 + Maturin Python/NumPy bindings (`pixelogy`) and lightweight `npe2` napari plugin with QuPath GeoJSON ↔ `.pixelogy-study` interop.
   - `osi-live-v2` — Signed loopback-only HMAC-SHA256 bridge connecting Pixelogy with `FlowCyto`, `pStash`, `FigSmith`, `SigCurve`, and `OpenScienceInfra-iOS`.
 
-## Benchmarks (Verified `v0.3.0`)
+## What's New in v0.4 (Preview)
 
-Evaluated locally on strict zero-leakage held-out public splits (`1` CPU thread, zero borrowed literature numbers), backed by our 7-pillar V&V suite (**`203 / 205` executed checks PASS = `99.02%`**, `5 / 7` pillars PASS, `6` skipped uncached; `0` panics, `0` NaN/Inf). Full methodology, known limits, and tables live in [`VV_MASTER_VERDICT.json`](docs/benchmarks/VV_MASTER_VERDICT.json), [`audited_benchmark_data.json`](docs/benchmarks/audited_benchmark_data.json), [`PUBLIC_DATASET_VERIFICATION.md`](docs/PUBLIC_DATASET_VERIFICATION.md), and [`VALIDATION_MATRIX.md`](docs/VALIDATION_MATRIX.md).
+v0.4 is on the development branch; the downloads above are still v0.3.0.
+
+- **First-party models (MIT, scored on held-out images):** not in the hosted Model Zoo yet.
+
+  | Model | Held-out data | Result |
+  | :--- | :--- | :--- |
+  | `pixelogy-omni-cell-v2` (5.5 M parameters) | `BBBC039` fluorescence, n = 39 | AP@0.5 `0.911`, F1 `0.953`, 0 false positives in 3 blank wells |
+  | | `BBBC038` test fluorescence, n = 53 | AP@0.5 `0.780`, F1 `0.861` |
+  | | `BBBC038` H&E *(RUO)*, n = 23 | AP@0.5 `0.744`, F1 `0.847` |
+  | `pixelogy-nuclei-3d` v0.4 | `BBBC024` **simulated** stacks, n = 35 | AP@0.75 `1.000`; on a real hiPSC stack (`BBBC034`) it finds 104 nuclei, with no ground truth to score against |
+
+  Cellpose 3.1 (`cyto3`) has a higher AP@0.5 on all three 2D sets (`0.921` / `0.791` / `0.766`). StarDist 0.9.2 scores `0.910` / `0.777` / `0.489`. A second OmniCell-v2 training seed scored `0.913` / `0.752` / `0.713`.
+- **Few-shot adaptation (CLI and desktop engine):** trained on 7 labeled nuclei, it fits and predicts one `BBBC039` field in about 2.3 s on a CPU, with F1 `0.84` on the other 224 nuclei of that field.
+- **Spatial omics:** GPU-streamed transcript rendering, designed for 50 million transcripts. The largest indexing test so far uses 1 million.
+- **AI agents:** 88 MCP tools with three privacy levels (`open`, `metrics_only`, `airgapped`).
+- **Lab app links:** signed, loopback-only messages between Pixelogy and FlowCyto, pStash, FigSmith, SigCurve, and the iPad companion.
+
+<sub>The film above shows real engine and model output. Simulated inputs are labeled on screen. Image credits: mouse brain section, <a href="https://www.10xgenomics.com/datasets">10x Genomics</a> V1 Adult Mouse Brain (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>); hiPSC colony, <a href="https://bbbc.broadinstitute.org/BBBC034">BBBC034</a>, Thirstrup et al. 2018, Allen Institute for Cell Science (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>); 96-well plate, <a href="https://bbbc.broadinstitute.org/BBBC013">BBBC013</a>, Ilya Ravkin (<a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>); all three cropped and recolored. Nuclei from BBBC038 and BBBC039 (CC0), H-DAB tissue from CMMI via scikit-image, and gel and cell samples from NIH ImageJ (public domain).</sub>
+
+## Benchmarks (`v0.3.0` Models, v0.4 V&V)
+
+Evaluated locally on strict zero-leakage held-out public splits (`1` CPU thread, zero borrowed literature numbers), backed by our 7-pillar V&V suite (**`190 / 190` executed checks PASS**, `7 / 7` pillars PASS, `6` of `196` skipped because their datasets were not cached). Full methodology, known limits, and tables live in [`VV_MASTER_VERDICT.json`](docs/benchmarks/VV_MASTER_VERDICT.json), [`audited_benchmark_data.json`](docs/benchmarks/audited_benchmark_data.json), [`PUBLIC_DATASET_VERIFICATION.md`](docs/PUBLIC_DATASET_VERIFICATION.md), and [`VALIDATION_MATRIX.md`](docs/VALIDATION_MATRIX.md).
 
 <p align="center">
   <img src="docs/benchmarks/pixelogy-accuracy-benchmarks.png" alt="Pixelogy v0.3.0 Classical and MIT Neural models vs StarDist, Cellpose, QuPath, SimpleITK, and scikit-image across held-out 2D nuclei, DeepLIIF Ki-67 IHC (RUO), and crowded BBBC024 3D volumes" width="100%" /><br/>
@@ -96,13 +118,13 @@ Evaluated locally on strict zero-leakage held-out public splits (`1` CPU thread,
 </p>
 
 <p align="center">
-  <img src="docs/benchmarks/pixelogy-qualitative-visual-grid.png" alt="Six-panel real-data visual showcase: BBBC038 H&E nuclei, BBBC039 crowded fluorescence, BBBC024 and real hiPSC BBBC034 3D stacks, SAM 2.1 single-box prompt, denoising and scratch wound, and Visium spatial gene overlays" width="100%" /><br/>
-  <sub>Real-data qualitative gallery: dense H&amp;E &amp; fluorescence nuclei, crowded 3D <code>BBBC024</code> &amp; real <code>BBBC034</code> hiPSC volumes, <code>SAM 2.1</code> 1-box mask (<code>IoU 0.921</code>), <code>+11–13 dB</code> denoising &amp; scratch closure (<code>IoU 0.913</code>), and Visium gene overlays.</sub>
+  <img src="docs/benchmarks/pixelogy-qualitative-visual-grid.png" alt="Six-panel visual showcase: BBBC038 H&E nuclei, BBBC039 crowded fluorescence, BBBC024 and real hiPSC BBBC034 3D stacks, SAM 2.1 single-box prompt, denoising and scratch wound, and a Visium-style overlay with simulated expression" width="100%" /><br/>
+  <sub>Qualitative gallery: dense H&amp;E &amp; fluorescence nuclei, simulated 3D <code>BBBC024</code> &amp; real <code>BBBC034</code> hiPSC volumes, <code>SAM 2.1</code> 1-box mask (<code>IoU 0.921</code>), <code>+11–13 dB</code> denoising &amp; scratch closure (<code>IoU 0.913</code>), and a Visium-style overlay whose expression values are simulated.</sub>
 </p>
 
 ## CLI and AI Agents
 
-The Node CLI and **58-tool MCP server** require Node.js 20+:
+The Node CLI and **88-tool MCP server** require Node.js 20+:
 
 ```bash
 git clone https://github.com/jameshyojaelee/Pixelogy.git && cd Pixelogy
