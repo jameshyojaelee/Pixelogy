@@ -4638,51 +4638,49 @@ pub struct TranswellInvasionReport {
     pub report_sha256: String,
 }
 
-/// Quantify crystal-violet stained invading cells on a Transwell membrane while filtering
-/// small circular dark membrane pores from larger stained invading cells.
-pub fn analyze_transwell_invasion(
-    image: &[f32],
+/// Estimate high-frequency pixel noise sigma via the 4-neighbor discrete Laplacian MAD.
+fn estimate_hf_noise_2d(img: &[f64], width: usize, height: usize) -> f64 {
+    if width < 3 || height < 3 {
+        return 0.0;
+    }
+    let mut vals = Vec::with_capacity((width - 2) * (height - 2));
+    for y in 1..(height - 1) {
+        let row = y * width;
+        let up = (y - 1) * width;
+        let dn = (y + 1) * width;
+        for x in 1..(width - 1) {
+            let v = img[row + x]
+                - 0.25 * (img[row + x - 1] + img[row + x + 1] + img[up + x] + img[dn + x]);
+            vals.push(det_fabs(v));
+        }
+    }
+    let med = median_f64(&vals).unwrap_or(0.0);
+    (1.4826 * med) / det_sqrt(1.25)
+}
+
+struct TranswellClassification {
+    cells: Vec<TranswellObject>,
+    rejected_pores: Vec<TranswellObject>,
+    rejected_debris_count: usize,
+    total_cell_area_px: usize,
+    cell_area_um2_sum: f64,
+    cell_od_sum: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_transwell_foreground(
+    fg: &[bool],
+    od: &[f64],
     width: usize,
     height: usize,
+    eff_px_um: f64,
+    max_cell_area_px: usize,
     params: &TranswellInvasionParams,
-) -> EngineResult<TranswellInvasionReport> {
-    let n = validate_dims(width, height, image.len())?;
-    if !params.pixel_size_um.is_finite() || params.pixel_size_um <= 0.0 {
-        return Err(EngineError::InvalidInput(
-            "pixel_size_um must be finite and positive".into(),
-        ));
-    }
-
-    let img = sanitize_f32_to_f64(image);
-    let px_um = params.pixel_size_um;
-    let px_area_um2 = px_um * px_um;
-    let field_area_mm2 = params
-        .field_area_mm2
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or((n as f64) * px_area_um2 * 1e-6);
-
-    // Brightfield membrane background (85th percentile) -> Beer-Lambert optical density
-    let bg_ref = percentile_f64(&img, 85.0).unwrap_or(240.0).max(1e-6);
-    let mut od = vec![0.0_f64; n];
-    for i in 0..n {
-        let ratio = (img[i].max(bg_ref * 1e-4) / bg_ref).clamp(1e-4, 10.0);
-        od[i] = (-det_log10(ratio)).max(0.0);
-    }
-
-    let thresh = match params.manual_threshold_od {
-        Some(t) if t.is_finite() => t,
-        _ => robust_signal_threshold(&od, 4.0, 0.08),
-    };
-
-    let fg: Vec<bool> = od.iter().map(|&v| v > thresh).collect();
-    let max_cell_area_px = (det_ceil(
-        0.25 * PI * (params.max_cell_diameter_um / px_um) * (params.max_cell_diameter_um / px_um),
-    ) as usize)
-        .max(50);
-
-    // Split touching cells via H-maxima watershed (keeping small pores intact for explicit classification)
+) -> TranswellClassification {
+    let n = width * height;
+    let px_area_um2 = eff_px_um * eff_px_um;
     let (labels, _) =
-        watershed_split_binary(&fg, width, height, params.h_maxima_h, 3, max_cell_area_px);
+        watershed_split_binary(fg, width, height, params.h_maxima_h, 3, max_cell_area_px);
     let stats = compute_label_region_stats(&labels, width, height);
 
     let mut od_acc: BTreeMap<u32, (NeumaierSum, f64, usize)> = BTreeMap::new();
@@ -4766,6 +4764,222 @@ pub fn analyze_transwell_invasion(
         }
     }
 
+    TranswellClassification {
+        cells,
+        rejected_pores,
+        rejected_debris_count,
+        total_cell_area_px,
+        cell_area_um2_sum: cell_area_um2_sum.total(),
+        cell_od_sum: cell_od_sum.total(),
+    }
+}
+
+/// Quantify crystal-violet stained, phase-contrast, or fluorescent invading cells on a Transwell
+/// membrane while filtering small circular dark membrane pores from larger invading cells.
+pub fn analyze_transwell_invasion(
+    image: &[f32],
+    width: usize,
+    height: usize,
+    params: &TranswellInvasionParams,
+) -> EngineResult<TranswellInvasionReport> {
+    let n = validate_dims(width, height, image.len())?;
+    if !params.pixel_size_um.is_finite() || params.pixel_size_um <= 0.0 {
+        return Err(EngineError::InvalidInput(
+            "pixel_size_um must be finite and positive".into(),
+        ));
+    }
+
+    let img = sanitize_f32_to_f64(image);
+    // Guard against bogus screen/print DPI metadata (e.g., 72/96/300 DPI TIFF tags -> 85-350 um/px)
+    // where even a single pixel exceeds max_cell_diameter_um. Fall back to 1.0 um/px pixel scale.
+    let px_um = if params.pixel_size_um > 0.25 * params.max_cell_diameter_um {
+        1.0
+    } else {
+        params.pixel_size_um
+    };
+    let px_area_um2 = px_um * px_um;
+    let field_area_mm2 = params
+        .field_area_mm2
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or((n as f64) * px_area_um2 * 1e-6);
+
+    let min_v = img.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_v = img.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = (max_v - min_v).max(0.0);
+
+    if !min_v.is_finite() || !max_v.is_finite() || span <= 1e-9 {
+        let mut dig = DigestBuilder::new();
+        dig.push_str("transwell_invasion_v1");
+        dig.push_usize(width);
+        dig.push_usize(height);
+        dig.push_f64(px_um);
+        dig.push_usize(0);
+        dig.push_usize(0);
+        dig.push_usize(0);
+        dig.push_f64(0.0);
+        return Ok(TranswellInvasionReport {
+            width,
+            height,
+            pixel_size_um: px_um,
+            field_area_mm2,
+            invading_cell_count: 0,
+            rejected_pore_count: 0,
+            rejected_debris_count: 0,
+            invading_cells_per_mm2: 0.0,
+            invading_area_pct: 0.0,
+            mean_cell_area_um2: 0.0,
+            mean_cell_od: 0.0,
+            cells: Vec::new(),
+            rejected_pores: Vec::new(),
+            report_sha256: dig.finish(),
+        });
+    }
+
+    let p50 = percentile_f64(&img, 50.0).unwrap_or(min_v);
+    let p85 = percentile_f64(&img, 85.0).unwrap_or(240.0);
+    let p99 = percentile_f64(&img, 99.0).unwrap_or(max_v);
+    let mad_raw = mad_sigma_f64(&img).unwrap_or(0.0);
+
+    // Detect fluorescence (bright cells on dark background, e.g. FITC/Calcein transwell)
+    let is_fluorescence = params.manual_threshold_od.is_none()
+        && p50 <= min_v + 0.15 * span
+        && (p85 - min_v) < 0.25 * span
+        && (p99 - p50) > (5.0 * mad_raw).max(0.05 * span);
+
+    let od: Vec<f64> = if is_fluorescence {
+        let scale = (p99 - p50).max(1e-6);
+        img.iter()
+            .map(|&v| ((v - p50).max(0.0) / scale).min(2.0))
+            .collect()
+    } else {
+        // Brightfield membrane background (85th percentile) -> Beer-Lambert optical density
+        let bg_ref = p85.max(1e-6);
+        img.iter()
+            .map(|&v| {
+                let ratio = (v.max(bg_ref * 1e-4) / bg_ref).clamp(1e-4, 10.0);
+                (-det_log10(ratio)).max(0.0)
+            })
+            .collect()
+    };
+
+    // Guard Otsu against 0-pixel dead-sensor spikes (OD = 4.0) hijacking the global threshold.
+    let thresh = match params.manual_threshold_od {
+        Some(t) if t.is_finite() => t,
+        _ => {
+            let max_od = od.iter().copied().fold(0.0_f64, f64::max);
+            let od_cap = percentile_f64(&od, 99.5).unwrap_or(2.0).clamp(0.10, 2.0);
+            if !is_fluorescence && max_od > od_cap + 1e-9 {
+                let od_clipped: Vec<f64> = od.iter().map(|&v| v.min(od_cap)).collect();
+                robust_signal_threshold(&od_clipped, 4.0, 0.08)
+            } else {
+                robust_signal_threshold(&od, 4.0, 0.08)
+            }
+        }
+    };
+
+    let fg: Vec<bool> = od.iter().map(|&v| v > thresh).collect();
+    let max_cell_area_px = (det_ceil(
+        0.25 * PI * (params.max_cell_diameter_um / px_um) * (params.max_cell_diameter_um / px_um),
+    ) as usize)
+        .max(50);
+
+    let mut cls =
+        classify_transwell_foreground(&fg, &od, width, height, px_um, max_cell_area_px, params);
+
+    // Multi-scale local-contrast fallback when global OD collapses on uneven illumination or
+    // unstained phase-contrast migration/invasion images. Strictly gated against white/uniform
+    // noise and pores-only membranes so blank and pore-only controls preserve 0 invading cells.
+    if cls.cells.is_empty()
+        && params.manual_threshold_od.is_none()
+        && !is_fluorescence
+        && width >= 16
+        && height >= 16
+    {
+        let s1 = gaussian_blur_2d(&img, width, height, 1.0);
+        let bg = gaussian_blur_2d(&img, width, height, 14.0);
+        let noise_hf = estimate_hf_noise_2d(&img, width, height);
+
+        // Pass 2a: Local dark top-hat (recovers shaded / low-contrast stained brightfield cells)
+        let rel_diff: Vec<f64> = (0..n)
+            .map(|i| (bg[i] - s1[i]) / bg[i].max(1.0))
+            .collect();
+        let dark_rel: Vec<f64> = rel_diff.iter().map(|&v| v.max(0.0)).collect();
+        let mad_rel = mad_sigma_f64(&rel_diff).unwrap_or(0.0);
+        let hf_rel = noise_hf / p85.max(1.0);
+        let sigma_rel = mad_rel.max(0.30 * hf_rel);
+        let max_dark_rel = dark_rel.iter().copied().fold(0.0_f64, f64::max);
+
+        if max_dark_rel >= (5.0 * sigma_rel).max(0.05) {
+            let cap_r = percentile_f64(&dark_rel, 99.5)
+                .unwrap_or(1.5)
+                .clamp(0.05, 1.5);
+            let dark_rel_c: Vec<f64> = dark_rel.iter().map(|&v| v.min(cap_r)).collect();
+            let thr_loc =
+                robust_signal_threshold(&dark_rel_c, 4.0, 0.05).max(4.0 * sigma_rel);
+            let fg_loc: Vec<bool> = dark_rel.iter().map(|&v| v > thr_loc).collect();
+            let cls_loc = classify_transwell_foreground(
+                &fg_loc,
+                &od,
+                width,
+                height,
+                px_um,
+                max_cell_area_px,
+                params,
+            );
+            if !cls_loc.cells.is_empty() {
+                cls = cls_loc;
+            }
+        }
+
+        // Pass 2b: Bipolar phase-contrast local contrast energy (dark cell cores + bright halos).
+        // Rejects white/uniform noise (mad_d / noise_hf ~ 0.25 << 0.90) AND unipolar dark
+        // pores-only membranes (p95_bright << p95_dark).
+        if cls.cells.is_empty() {
+            let diff: Vec<f64> = (0..n).map(|i| s1[i] - bg[i]).collect();
+            let mad_d = mad_sigma_f64(&diff).unwrap_or(0.0);
+            let dark_th: Vec<f64> = diff.iter().map(|&d| (-d).max(0.0)).collect();
+            let bright_th: Vec<f64> = diff.iter().map(|&d| d.max(0.0)).collect();
+            let p95_dark = percentile_f64(&dark_th, 95.0).unwrap_or(0.0);
+            let p95_bright = percentile_f64(&bright_th, 95.0).unwrap_or(0.0);
+            let hi_p95 = p95_dark.max(p95_bright);
+            let lo_p95 = p95_dark.min(p95_bright);
+            let min_contrast = (0.06 * span).min(12.0).max(2.5 * noise_hf);
+            let is_bipolar_pc = mad_d >= 0.90 * noise_hf.max(1e-6)
+                && hi_p95 >= min_contrast
+                && lo_p95 >= 0.45 * hi_p95.max(1e-6);
+
+            if is_bipolar_pc {
+                let abs_diff: Vec<f64> = diff.iter().map(|&d| det_fabs(d)).collect();
+                let pc_sig = gaussian_blur_2d(&abs_diff, width, height, 1.8);
+                let thr_pc = threshold_otsu(&pc_sig)
+                    .unwrap_or(f64::INFINITY)
+                    .max(1.5 * noise_hf);
+                let fg_pc: Vec<bool> = pc_sig.iter().map(|&v| v > thr_pc).collect();
+                let cls_pc = classify_transwell_foreground(
+                    &fg_pc,
+                    &od,
+                    width,
+                    height,
+                    px_um,
+                    max_cell_area_px,
+                    params,
+                );
+                if !cls_pc.cells.is_empty() {
+                    cls = cls_pc;
+                }
+            }
+        }
+    }
+
+    let TranswellClassification {
+        cells,
+        rejected_pores,
+        rejected_debris_count,
+        total_cell_area_px,
+        cell_area_um2_sum,
+        cell_od_sum,
+    } = cls;
+
     let cell_count = cells.len();
     let pore_count = rejected_pores.len();
     let invading_cells_per_mm2 = if field_area_mm2 > 0.0 {
@@ -4775,12 +4989,12 @@ pub fn analyze_transwell_invasion(
     };
     let invading_area_pct = 100.0 * (total_cell_area_px as f64) / (n as f64);
     let mean_cell_area_um2 = if cell_count > 0 {
-        cell_area_um2_sum.total() / (cell_count as f64)
+        cell_area_um2_sum / (cell_count as f64)
     } else {
         0.0
     };
     let mean_cell_od = if cell_count > 0 {
-        cell_od_sum.total() / (cell_count as f64)
+        cell_od_sum / (cell_count as f64)
     } else {
         0.0
     };
@@ -5328,4 +5542,182 @@ pub fn analyze_organoid_viability(
         radial_profile,
         report_sha256: dig.finish(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_transwell_outlier_zeros_dpi_guard_shaded_fluo_and_phase_contrast() {
+        let (w, h) = (240usize, 180usize);
+        let mut rng = crate::math::deterministic_rng(4201);
+
+        // 1. Brightfield with 0-pixel dead specks (OD=4.0 hijack) + bogus 96 DPI (264.58 um/px)
+        let mut bf_dead = vec![230.0_f32; w * h];
+        for i in 0..8usize {
+            let cx = 34.0 + ((i % 4) as f64) * 56.0;
+            let cy = 48.0 + ((i / 4) as f64) * 82.0;
+            for y in 0..h {
+                for x in 0..w {
+                    if det_hypot(x as f64 - cx, y as f64 - cy) <= 9.0 {
+                        bf_dead[y * w + x] = 75.0;
+                    }
+                }
+            }
+        }
+        // Inject 0.2% zero-value dead pixels that previously hijacked Otsu to OD ~ 1.75
+        for k in 0..85usize {
+            let x = (k * 29 + 7) % w;
+            let y = (k * 17 + 5) % h;
+            bf_dead[y * w + x] = 0.0;
+        }
+        let dpi_params = TranswellInvasionParams {
+            pixel_size_um: 25_400.0 / 96.0,
+            ..TranswellInvasionParams::default()
+        };
+        let rep_dead = analyze_transwell_invasion(&bf_dead, w, h, &dpi_params).unwrap();
+        assert_eq!(
+            rep_dead.invading_cell_count, 8,
+            "0-pixel OD outlier + 96 DPI guard must detect all 8 cells"
+        );
+
+        // 2. Unevenly illuminated low-contrast stained brightfield (gradient 160..235, dim cells -30)
+        let mut shaded = vec![0.0_f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let ramp = 160.0 + 75.0 * (x as f64) / ((w - 1) as f64);
+                shaded[y * w + x] = (ramp + 1.5 * crate::math::next_normal_f64(&mut rng)) as f32;
+            }
+        }
+        for i in 0..6usize {
+            let cx = 42.0 + ((i % 3) as f64) * 76.0;
+            let cy = 50.0 + ((i / 3) as f64) * 80.0;
+            for y in 0..h {
+                for x in 0..w {
+                    if det_hypot(x as f64 - cx, y as f64 - cy) <= 9.0 {
+                        shaded[y * w + x] -= 32.0;
+                    }
+                }
+            }
+        }
+        let rep_sh =
+            analyze_transwell_invasion(&shaded, w, h, &TranswellInvasionParams::default()).unwrap();
+        assert_eq!(
+            rep_sh.invading_cell_count, 6,
+            "shaded low-contrast brightfield must detect 6 cells, got {}",
+            rep_sh.invading_cell_count
+        );
+
+        // 3. Bright-on-dark FITC fluorescence transwell
+        let mut fluo = vec![0.0_f32; w * h];
+        for i in 0..6usize {
+            let cx = 40.0 + ((i % 3) as f64) * 75.0;
+            let cy = 50.0 + ((i / 3) as f64) * 80.0;
+            for y in 0..h {
+                for x in 0..w {
+                    if det_hypot(x as f64 - cx, y as f64 - cy) <= 9.5 {
+                        fluo[y * w + x] = 180.0;
+                    }
+                }
+            }
+        }
+        let rep_fl =
+            analyze_transwell_invasion(&fluo, w, h, &TranswellInvasionParams::default()).unwrap();
+        assert_eq!(
+            rep_fl.invading_cell_count, 6,
+            "fluorescence transwell must detect 6 cells, got {}",
+            rep_fl.invading_cell_count
+        );
+
+        // 4. Bipolar phase-contrast cells (dark cores + bright halos on gray background)
+        let mut pc = vec![135.0_f32; w * h];
+        for v in &mut pc {
+            *v += (2.5 * crate::math::next_normal_f64(&mut rng)) as f32;
+        }
+        for r in 0..4usize {
+            for c in 0..5usize {
+                let cx = 30.0 + (c as f64) * 44.0;
+                let cy = 28.0 + (r as f64) * 40.0;
+                for y in 0..h {
+                    for x in 0..w {
+                        let d = det_hypot(x as f64 - cx, y as f64 - cy);
+                        if d <= 4.5 {
+                            pc[y * w + x] = 55.0; // dark core
+                        } else if d <= 8.5 {
+                            pc[y * w + x] = 215.0; // bright phase halo
+                        }
+                    }
+                }
+            }
+        }
+        let rep_pc =
+            analyze_transwell_invasion(&pc, w, h, &TranswellInvasionParams::default()).unwrap();
+        assert!(
+            rep_pc.invading_cell_count >= 15,
+            "bipolar phase-contrast transwell must detect cells, got {}",
+            rep_pc.invading_cell_count
+        );
+    }
+
+    #[test]
+    fn test_transwell_blank_noise_and_pores_only_zero_fp() {
+        let (w, h) = (200usize, 160usize);
+        let mut rng = crate::math::deterministic_rng(4202);
+
+        let blank_bright = vec![240.0_f32; w * h];
+        let blank_dark = vec![0.0_f32; w * h];
+        let gauss_noise: Vec<f32> = (0..(w * h))
+            .map(|_| (200.0 + 10.0 * crate::math::next_normal_f64(&mut rng)).clamp(0.0, 255.0) as f32)
+            .collect();
+        let unif_noise: Vec<f32> = (0..(w * h))
+            .map(|_| (180.0 + 40.0 * crate::math::next_f64_unit(&mut rng)) as f32)
+            .collect();
+
+        for (label, buf) in [
+            ("blank_bright", &blank_bright),
+            ("blank_dark", &blank_dark),
+            ("gauss_noise", &gauss_noise),
+            ("unif_noise", &unif_noise),
+        ] {
+            let rep =
+                analyze_transwell_invasion(buf, w, h, &TranswellInvasionParams::default()).unwrap();
+            assert_eq!(
+                rep.invading_cell_count, 0,
+                "{label} must yield 0 false-positive invading cells, got {}",
+                rep.invading_cell_count
+            );
+        }
+
+        // Pores-only brightfield membrane (40 circular 8 um pores, 0 cells)
+        let mut pores = vec![235.0_f32; w * h];
+        for v in &mut pores {
+            *v += (1.5 * crate::math::next_normal_f64(&mut rng)) as f32;
+        }
+        for r in 0..5usize {
+            for c in 0..8usize {
+                let cx = 18.0 + (c as f64) * 23.0;
+                let cy = 18.0 + (r as f64) * 30.0;
+                for y in 0..h {
+                    for x in 0..w {
+                        if det_hypot(x as f64 - cx, y as f64 - cy) <= 3.8 {
+                            pores[y * w + x] = 70.0;
+                        }
+                    }
+                }
+            }
+        }
+        let rep_pores =
+            analyze_transwell_invasion(&pores, w, h, &TranswellInvasionParams::default()).unwrap();
+        assert_eq!(
+            rep_pores.invading_cell_count, 0,
+            "pores-only membrane must yield 0 invading cells, got {}",
+            rep_pores.invading_cell_count
+        );
+        assert!(
+            rep_pores.rejected_pore_count >= 38,
+            "pores-only membrane should reject >= 38/40 pores, got {}",
+            rep_pores.rejected_pore_count
+        );
+    }
 }

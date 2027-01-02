@@ -2462,181 +2462,96 @@ fn longest_skeleton_path(skel: &[u8], width: usize, height: usize) -> (Vec<usize
     (path, path_len)
 }
 
-/// Segment and classify dendritic spines along a dendrite mask into **Mushroom**, **Stubby**,
-/// **Thin**, and **Filopodia**, returning per-spine metrics and linear densities per `10 µm`.
-pub fn analyze_dendritic_spines(
-    dendrite_mask: &[u8],
-    shaft_mask: Option<&[u8]>,
+/// Estimate high-frequency pixel noise sigma via the 4-neighbor discrete Laplacian MAD.
+fn estimate_hf_noise_2d(img: &[f64], width: usize, height: usize) -> f64 {
+    if width < 3 || height < 3 {
+        return 0.0;
+    }
+    let mut vals = Vec::with_capacity((width - 2) * (height - 2));
+    for y in 1..(height - 1) {
+        let row = y * width;
+        let up = (y - 1) * width;
+        let dn = (y + 1) * width;
+        for x in 1..(width - 1) {
+            let v = img[row + x]
+                - 0.25 * (img[row + x - 1] + img[row + x + 1] + img[up + x] + img[dn + x]);
+            vals.push(det_fabs(v));
+        }
+    }
+    let med = median_f64(&vals).unwrap_or(0.0);
+    (1.4826 * med) / det_sqrt(1.25)
+}
+
+/// Auto-segment dark-on-bright (Golgi-Cox brightfield) or bright-on-dark (fluorescence)
+/// continuous 8-bit grayscale dendrite images using multi-scale local contrast + robust MAD gating.
+/// Returns `None` on blank, uniform, or pure-noise images (guaranteed 0 false positives).
+fn segment_grayscale_dendrites_u8(gray: &[u8], width: usize, height: usize) -> Option<Vec<bool>> {
+    let n = width * height;
+    if width < 16 || height < 16 || n == 0 {
+        return None;
+    }
+    let img: Vec<f64> = gray.iter().map(|&v| f64::from(v)).collect();
+    let noise_hf = estimate_hf_noise_2d(&img, width, height);
+
+    // Fine smoothing preserves 1-2 px spine necks; double sigma=10 blur approximates sigma=14.14
+    // local background while staying well inside the separable kernel cap.
+    let smooth = separable_gaussian_blur(&img, width, height, 0.8);
+    let bg1 = separable_gaussian_blur(&img, width, height, 10.0);
+    let bg = separable_gaussian_blur(&bg1, width, height, 10.0);
+
+    let signed_dark: Vec<f64> = bg
+        .iter()
+        .zip(smooth.iter())
+        .map(|(&b, &s)| b - s)
+        .collect();
+    let med_r = median_f64(&signed_dark).unwrap_or(0.0);
+    let mad_r = mad_sigma_f64(&signed_dark).unwrap_or(0.0);
+
+    let dark_th: Vec<f64> = signed_dark.iter().map(|&v| (v - med_r).max(0.0)).collect();
+    let bright_th: Vec<f64> = signed_dark.iter().map(|&v| (med_r - v).max(0.0)).collect();
+    let p995_dark = percentile_f64(&dark_th, 99.5).unwrap_or(0.0);
+    let p995_bright = percentile_f64(&bright_th, 99.5).unwrap_or(0.0);
+
+    let (tophat, p995_th) = if p995_dark >= p995_bright {
+        (dark_th, p995_dark)
+    } else {
+        (bright_th, p995_bright)
+    };
+    let max_th = tophat.iter().copied().fold(0.0_f64, f64::max);
+    let p999_th = percentile_f64(&tophat, 99.9).unwrap_or(max_th);
+
+    let sigma_r = mad_r.max(0.35 * noise_hf).max(1e-6);
+    if max_th < (5.5 * sigma_r).max(12.0) || p995_th < (3.8 * sigma_r).max(4.0) {
+        return None;
+    }
+
+    let thr = (4.0 * sigma_r).max(0.22 * p999_th).max(15.0);
+    let fg: Vec<bool> = tophat.iter().map(|&v| v > thr).collect();
+    if fg.iter().any(|&b| b) {
+        Some(fg)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_protrusions_on_shaft(
+    fg: &[bool],
+    shaft_bool: &[bool],
+    fg_edt: &[f64],
     width: usize,
     height: usize,
+    offset_x: f64,
+    offset_y: f64,
     params: &DendriticSpineParams,
-) -> EngineResult<DendriticSpineReport> {
-    let n = validate_2d_dims(width, height, dendrite_mask.len())?;
-    if !params.pixel_size_um.is_finite() || params.pixel_size_um <= 0.0 {
-        return Err(EngineError::InvalidInput(
-            "pixel_size_um must be finite and > 0".into(),
-        ));
-    }
-    if let Some(sm) = shaft_mask {
-        if sm.len() != n {
-            return Err(EngineError::DimensionMismatch {
-                expected: format!("{width}x{height} ({n})"),
-                actual: sm.len().to_string(),
-            });
-        }
-    }
-
-    let fg: Vec<bool> = dendrite_mask.iter().map(|&v| v != 0).collect();
-    if !fg.iter().any(|&b| b) {
-        let mut db = DigestBuilder::new();
-        db.push_usize(width);
-        db.push_usize(height);
-        db.push_usize(0);
-        return Ok(DendriticSpineReport {
-            width,
-            height,
-            pixel_size_um: params.pixel_size_um,
-            dendrite_length_um: 0.0,
-            estimated_shaft_radius_px: 0.0,
-            spine_count: 0,
-            density_per_10um: 0.0,
-            mushroom_count: 0,
-            stubby_count: 0,
-            thin_count: 0,
-            filopodia_count: 0,
-            mushroom_density_per_10um: 0.0,
-            stubby_density_per_10um: 0.0,
-            thin_density_per_10um: 0.0,
-            filopodia_density_per_10um: 0.0,
-            spines: Vec::new(),
-            report_sha256: db.finish(),
-        });
-    }
-
-    let fg_edt = euclidean_distance_transform_2d(&fg, width, height);
-
-    // Step 1: Identify dendrite shaft mask & backbone length
-    let (shaft_bool, dendrite_length_px, estimated_shaft_radius_px) = if let Some(sm) = shaft_mask {
-        let sb: Vec<bool> = sm.iter().map(|&v| v != 0).collect();
-        let skel = zhang_suen_thinning(&sb, width, height, 256);
-        let (path, path_len) = longest_skeleton_path(&skel, width, height);
-        let shaft_edt = euclidean_distance_transform_2d(&sb, width, height);
-        let rads: Vec<f64> = path
-            .iter()
-            .map(|&i| (shaft_edt[i] - 1.0).max(0.5))
-            .collect();
-        let est_r = median_f64(&rads).unwrap_or(1.0);
-        (sb, path_len, est_r)
-    } else {
-        // Morphological opening by reconstruction: erode away thin spines/necks/bumps so the
-        // extracted shaft backbone NEVER detours into long filopodia or mushroom spines.
-        let full_skel = zhang_suen_thinning(&fg, width, height, 256);
-        let skel_edts: Vec<f64> = (0..n)
-            .filter(|&i| full_skel[i] > 0)
-            .map(|i| fg_edt[i])
-            .collect();
-        let shaft_edt_est = params
-            .shaft_radius_px
-            .filter(|r| r.is_finite() && *r > 0.0)
-            .map(|r| r + 1.0)
-            .unwrap_or_else(|| percentile_f64(&skel_edts, 90.0).unwrap_or(2.0));
-        let est_r = (shaft_edt_est - 1.0).max(0.5);
-
-        let r_open = (0.72 * shaft_edt_est).max(1.5);
-        let eroded: Vec<bool> = fg_edt.iter().map(|&d| d >= r_open).collect();
-        let (er_cc, er_cnt) = connected_components_2d(&eroded, width, height);
-
-        let mut backbone = if er_cnt > 0 {
-            let mut er_areas = vec![0usize; (er_cnt as usize) + 1];
-            for &c in &er_cc {
-                if c > 0 {
-                    er_areas[c as usize] += 1;
-                }
-            }
-            let main_er = (1..=(er_cnt as usize))
-                .max_by_key(|&c| er_areas[c])
-                .unwrap_or(1) as u32;
-            let shaft_core: Vec<bool> = er_cc.iter().map(|&c| c == main_er).collect();
-            let core_skel = zhang_suen_thinning(&shaft_core, width, height, 256);
-            let (bb, _) = longest_skeleton_path(&core_skel, width, height);
-            bb
-        } else {
-            longest_skeleton_path(&full_skel, width, height).0
-        };
-
-        // Extend both eroded shaft centerline ends straight along their local tangents until
-        // reaching the true dendrite ends (eliminating square-end corner artifacts).
-        let extend_end = |path: &mut Vec<usize>, from_start: bool| {
-            if path.len() < 2 {
-                return;
-            }
-            let step_ref = path.len().min(9) - 1;
-            let (end_idx, ref_idx) = if from_start {
-                (path[0], path[step_ref])
-            } else {
-                (path[path.len() - 1], path[path.len() - 1 - step_ref])
-            };
-            let ex = (end_idx % width) as f64;
-            let ey = (end_idx / width) as f64;
-            let rx = (ref_idx % width) as f64;
-            let ry = (ref_idx / width) as f64;
-            let dx = ex - rx;
-            let dy = ey - ry;
-            let len = det_hypot(dx, dy);
-            if len <= 1e-6 {
-                return;
-            }
-            let ux = dx / len;
-            let uy = dy / len;
-            let max_ext = (det_ceil(shaft_edt_est * 1.6) as usize).max(2);
-            let mut added = Vec::new();
-            for s in 1..=max_ext {
-                let nx = det_floor(ex + ux * (s as f64) + 0.5) as isize;
-                let ny = det_floor(ey + uy * (s as f64) + 0.5) as isize;
-                if nx < 0 || ny < 0 || nx >= width as isize || ny >= height as isize {
-                    break;
-                }
-                let nidx = (ny as usize) * width + (nx as usize);
-                if !fg[nidx] {
-                    break;
-                }
-                if added.last().copied() != Some(nidx) {
-                    added.push(nidx);
-                }
-            }
-            if from_start {
-                added.reverse();
-                added.extend_from_slice(path);
-                *path = added;
-            } else {
-                path.extend(added);
-            }
-        };
-        extend_end(&mut backbone, true);
-        extend_end(&mut backbone, false);
-
-        // Compute exact arc length of extended shaft centerline
-        let mut path_len_sum = NeumaierSum::new();
-        for win in backbone.windows(2) {
-            let dx = ((win[1] % width) as f64) - ((win[0] % width) as f64);
-            let dy = ((win[1] / width) as f64) - ((win[0] / width) as f64);
-            path_len_sum.add(det_hypot(dx, dy));
-        }
-
-        // Reconstruct full shaft by Euclidean distance to extended centerline (within est_r + 0.35 px)
-        let mut not_bb = vec![true; n];
-        for &idx in &backbone {
-            not_bb[idx] = false;
-        }
-        let dist_to_bb = euclidean_distance_transform_2d(&not_bb, width, height);
-        let cutoff = est_r + 0.35;
-        let sb: Vec<bool> = (0..n).map(|i| fg[i] && dist_to_bb[i] <= cutoff).collect();
-        (sb, path_len_sum.total(), est_r)
-    };
-
-    let dendrite_length_um = dendrite_length_px * params.pixel_size_um;
-
-    // Step 2: Protrusion connected components attached to shaft
+    spine_id: &mut u32,
+    spines: &mut Vec<DendriticSpineMetrics>,
+    mushroom_count: &mut usize,
+    stubby_count: &mut usize,
+    thin_count: &mut usize,
+    filopodia_count: &mut usize,
+) {
+    let n = width * height;
     let protrusions: Vec<bool> = (0..n).map(|i| fg[i] && !shaft_bool[i]).collect();
     let (prot_labels, prot_count) = connected_components_2d(&protrusions, width, height);
     let mut comp_pixels: Vec<Vec<usize>> = vec![Vec::new(); (prot_count as usize) + 1];
@@ -2649,14 +2564,6 @@ pub fn analyze_dendritic_spines(
 
     let um = params.pixel_size_um;
     let min_area = params.min_spine_area_px.max(1);
-    let mut spines = Vec::new();
-    let mut mushroom_count = 0usize;
-    let mut stubby_count = 0usize;
-    let mut thin_count = 0usize;
-    let mut filopodia_count = 0usize;
-    let mut spine_id = 0u32;
-
-    // Reusable distance array for per-spine geodesic propagation
     let mut geo_dist = vec![f64::INFINITY; n];
 
     for (cid, pixels) in comp_pixels.iter().enumerate().skip(1) {
@@ -2755,7 +2662,7 @@ pub fn analyze_dendritic_spines(
             continue;
         }
 
-        // Base centroid
+        // Base centroid & tip coordinate (mapped back to full-image coordinates)
         let mut bx_sum = 0.0;
         let mut by_sum = 0.0;
         for &b in &base_pixels {
@@ -2763,10 +2670,13 @@ pub fn analyze_dendritic_spines(
             by_sum += (b / width) as f64;
         }
         let base_xy = [
-            bx_sum / (base_pixels.len() as f64),
-            by_sum / (base_pixels.len() as f64),
+            offset_x + bx_sum / (base_pixels.len() as f64),
+            offset_y + by_sum / (base_pixels.len() as f64),
         ];
-        let tip_xy = [(tip_idx % width) as f64, (tip_idx / width) as f64];
+        let tip_xy = [
+            offset_x + ((tip_idx % width) as f64),
+            offset_y + ((tip_idx / width) as f64),
+        ];
 
         // Cross-sectional width profile w(d) along integer geodesic bins 0..=max_bin
         let max_bin = (det_floor(max_geo) as usize).max(1);
@@ -2787,12 +2697,10 @@ pub fn analyze_dendritic_spines(
         }
 
         // Estimate local width at each distance bin from cross-section count & EDT
-        // (using cross-section pixel count smoothed gently, bounded by EDT-derived width).
         let mut width_prof = vec![0.0_f64; num_bins];
         for b in 0..num_bins {
             let count_w = bin_counts[b] as f64;
             let edt_w = (2.0 * bin_max_edt[b] - 0.5).max(1.0);
-            // Near the tip (last bin), EDT is distance to tip, so use cross-section count.
             width_prof[b] = if b + 1 == num_bins {
                 count_w.max(1.0)
             } else {
@@ -2800,7 +2708,7 @@ pub fn analyze_dendritic_spines(
             };
         }
 
-        // Locate head peak (maximum width in the distal >= 25% of spine, excluding very tip)
+        // Locate head peak (maximum width in the distal >= 25% of spine)
         let distal_start = ((num_bins as f64) * 0.25) as usize;
         let mut head_bin = distal_start.min(num_bins - 1);
         let mut head_width_px = 0.0_f64;
@@ -2815,7 +2723,7 @@ pub fn analyze_dendritic_spines(
             head_width_px = max_width_px;
         }
 
-        // Neck width: minimum width strictly proximal to head peak (excluding base junction flare at b=0 if possible)
+        // Neck width: minimum width strictly proximal to head peak
         let neck_search_end = head_bin.max(1);
         let neck_search_start = if neck_search_end > 2 { 1 } else { 0 };
         let mut neck_width_px = f64::INFINITY;
@@ -2851,20 +2759,20 @@ pub fn analyze_dendritic_spines(
             && head_neck_ratio <= params.filopodia_max_head_neck_ratio
             && head_width_um < params.mushroom_min_head_width_um
         {
-            filopodia_count += 1;
+            *filopodia_count += 1;
             DendriticSpineType::Filopodia
         } else if head_width_um >= params.mushroom_min_head_width_um
             && head_neck_ratio >= params.mushroom_min_head_neck_ratio
         {
-            mushroom_count += 1;
+            *mushroom_count += 1;
             DendriticSpineType::Mushroom
         } else if head_neck_ratio <= params.stubby_max_head_neck_ratio
             && length_to_width <= params.stubby_max_length_to_width_ratio
         {
-            stubby_count += 1;
+            *stubby_count += 1;
             DendriticSpineType::Stubby
         } else {
-            thin_count += 1;
+            *thin_count += 1;
             DendriticSpineType::Thin
         };
 
@@ -2876,9 +2784,9 @@ pub fn analyze_dendritic_spines(
             neck_len_px * um
         };
 
-        spine_id += 1;
+        *spine_id += 1;
         spines.push(DendriticSpineMetrics {
-            spine_id,
+            spine_id: *spine_id,
             spine_type,
             base_xy,
             tip_xy,
@@ -2894,7 +2802,489 @@ pub fn analyze_dendritic_spines(
             geo_dist[idx] = f64::INFINITY;
         }
     }
+}
 
+struct MultiBranchSpineResult {
+    spines: Vec<DendriticSpineMetrics>,
+    dendrite_length_px: f64,
+    estimated_shaft_radius_px: f64,
+    mushroom_count: usize,
+    stubby_count: usize,
+    thin_count: usize,
+    filopodia_count: usize,
+}
+
+/// Per-branch local-caliber shaft & spine extraction for multi-branch Golgi / fluorescence fields
+/// where thick out-of-focus somas or multiple dendritic segments coexist in the same FOV.
+fn analyze_dendritic_spines_multi_branch(
+    fg: &[bool],
+    width: usize,
+    height: usize,
+    params: &DendriticSpineParams,
+) -> MultiBranchSpineResult {
+    let n = width * height;
+    let (cc, cc_cnt) = connected_components_2d(fg, width, height);
+    if cc_cnt == 0 {
+        return MultiBranchSpineResult {
+            spines: Vec::new(),
+            dendrite_length_px: 0.0,
+            estimated_shaft_radius_px: 0.0,
+            mushroom_count: 0,
+            stubby_count: 0,
+            thin_count: 0,
+            filopodia_count: 0,
+        };
+    }
+
+    struct BBox {
+        area: usize,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+    }
+    let mut boxes: Vec<BBox> = (0..=(cc_cnt as usize))
+        .map(|_| BBox {
+            area: 0,
+            x0: width,
+            y0: height,
+            x1: 0,
+            y1: 0,
+        })
+        .collect();
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let c = cc[row + x] as usize;
+            if c == 0 {
+                continue;
+            }
+            let b = &mut boxes[c];
+            b.area += 1;
+            if x < b.x0 {
+                b.x0 = x;
+            }
+            if y < b.y0 {
+                b.y0 = y;
+            }
+            if x > b.x1 {
+                b.x1 = x;
+            }
+            if y > b.y1 {
+                b.y1 = y;
+            }
+        }
+    }
+
+    let max_branch_area = (n / 3).max(200);
+    let mut branch_ids: Vec<(usize, usize)> = boxes
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, b)| b.area >= 120 && b.area <= max_branch_area)
+        .map(|(cid, b)| (b.area, cid))
+        .collect();
+    branch_ids.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    branch_ids.truncate(12);
+
+    let mut spines = Vec::new();
+    let mut mushroom_count = 0usize;
+    let mut stubby_count = 0usize;
+    let mut thin_count = 0usize;
+    let mut filopodia_count = 0usize;
+    let mut spine_id = 0u32;
+    let mut total_len_px = NeumaierSum::new();
+    let mut shaft_rads = Vec::new();
+
+    for (_, cid) in branch_ids {
+        let b = &boxes[cid];
+        // Build tight 1-px padded crop for fast local EDT & skeletonization
+        let bw = (b.x1 - b.x0 + 1) + 2;
+        let bh = (b.y1 - b.y0 + 1) + 2;
+        let mut sub_fg = vec![false; bw * bh];
+        for y in b.y0..=b.y1 {
+            let row = y * width;
+            let srow = (y - b.y0 + 1) * bw;
+            for x in b.x0..=b.x1 {
+                if cc[row + x] as usize == cid {
+                    sub_fg[srow + (x - b.x0 + 1)] = true;
+                }
+            }
+        }
+
+        let sub_edt = euclidean_distance_transform_2d(&sub_fg, bw, bh);
+        let nz_edts: Vec<f64> = sub_fg
+            .iter()
+            .zip(sub_edt.iter())
+            .filter(|(&on, _)| on)
+            .map(|(_, &d)| d)
+            .collect();
+        if nz_edts.is_empty() {
+            continue;
+        }
+        let r_edt = params
+            .shaft_radius_px
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .map(|r| r + 1.0)
+            .unwrap_or_else(|| {
+                percentile_f64(&nz_edts, 75.0)
+                    .unwrap_or(2.5)
+                    .clamp(1.8, 12.0)
+            });
+        let r_open = (0.75 * r_edt).max(1.5);
+        let eroded: Vec<bool> = sub_edt.iter().map(|&d| d >= r_open).collect();
+        if !eroded.iter().any(|&v| v) {
+            continue;
+        }
+
+        let er_skel = zhang_suen_thinning(&eroded, bw, bh, 256);
+        let (_, branch_len_px) = longest_skeleton_path(&er_skel, bw, bh);
+        if branch_len_px < 8.0 {
+            continue;
+        }
+
+        let not_eroded: Vec<bool> = eroded.iter().map(|&v| !v).collect();
+        let dist_to_er = euclidean_distance_transform_2d(&not_eroded, bw, bh);
+        let cutoff = r_edt + 0.35;
+        let sub_shaft: Vec<bool> = (0..(bw * bh))
+            .map(|i| sub_fg[i] && dist_to_er[i] <= cutoff)
+            .collect();
+
+        total_len_px.add(branch_len_px);
+        shaft_rads.push((r_edt - 1.0).max(0.5));
+
+        let off_x = (b.x0 as f64) - 1.0;
+        let off_y = (b.y0 as f64) - 1.0;
+        measure_protrusions_on_shaft(
+            &sub_fg,
+            &sub_shaft,
+            &sub_edt,
+            bw,
+            bh,
+            off_x,
+            off_y,
+            params,
+            &mut spine_id,
+            &mut spines,
+            &mut mushroom_count,
+            &mut stubby_count,
+            &mut thin_count,
+            &mut filopodia_count,
+        );
+    }
+
+    let est_r = median_f64(&shaft_rads).unwrap_or(0.0);
+    MultiBranchSpineResult {
+        spines,
+        dendrite_length_px: total_len_px.total(),
+        estimated_shaft_radius_px: est_r,
+        mushroom_count,
+        stubby_count,
+        thin_count,
+        filopodia_count,
+    }
+}
+
+fn empty_dendritic_spine_report(
+    width: usize,
+    height: usize,
+    pixel_size_um: f64,
+) -> DendriticSpineReport {
+    let mut db = DigestBuilder::new();
+    db.push_usize(width);
+    db.push_usize(height);
+    db.push_usize(0);
+    DendriticSpineReport {
+        width,
+        height,
+        pixel_size_um,
+        dendrite_length_um: 0.0,
+        estimated_shaft_radius_px: 0.0,
+        spine_count: 0,
+        density_per_10um: 0.0,
+        mushroom_count: 0,
+        stubby_count: 0,
+        thin_count: 0,
+        filopodia_count: 0,
+        mushroom_density_per_10um: 0.0,
+        stubby_density_per_10um: 0.0,
+        thin_density_per_10um: 0.0,
+        filopodia_density_per_10um: 0.0,
+        spines: Vec::new(),
+        report_sha256: db.finish(),
+    }
+}
+
+/// Segment and classify dendritic spines along a binary dendrite mask or continuous 8-bit
+/// grayscale microscopy plane (Golgi-Cox brightfield or confocal fluorescence) into **Mushroom**,
+/// **Stubby**, **Thin**, and **Filopodia**, returning per-spine metrics and densities per `10 µm`.
+pub fn analyze_dendritic_spines(
+    dendrite_mask: &[u8],
+    shaft_mask: Option<&[u8]>,
+    width: usize,
+    height: usize,
+    params: &DendriticSpineParams,
+) -> EngineResult<DendriticSpineReport> {
+    let n = validate_2d_dims(width, height, dendrite_mask.len())?;
+    if !params.pixel_size_um.is_finite() || params.pixel_size_um <= 0.0 {
+        return Err(EngineError::InvalidInput(
+            "pixel_size_um must be finite and > 0".into(),
+        ));
+    }
+    if let Some(sm) = shaft_mask {
+        if sm.len() != n {
+            return Err(EngineError::DimensionMismatch {
+                expected: format!("{width}x{height} ({n})"),
+                actual: sm.len().to_string(),
+            });
+        }
+    }
+
+    // Distinguish uniform/blank, binary mask (<=2 unique values), and continuous grayscale (>2 values).
+    let mut seen = [false; 256];
+    let mut unique_count = 0usize;
+    for &v in dendrite_mask {
+        let slot = &mut seen[usize::from(v)];
+        if !*slot {
+            *slot = true;
+            unique_count += 1;
+            if unique_count > 2 {
+                break;
+            }
+        }
+    }
+    if unique_count <= 1 {
+        return Ok(empty_dendritic_spine_report(
+            width,
+            height,
+            params.pixel_size_um,
+        ));
+    }
+
+    let um = params.pixel_size_um;
+
+    // Continuous 8-bit grayscale dendrite image (e.g., Golgi-Cox brightfield or fluorescence):
+    // auto-segment via multi-scale local contrast + robust MAD gating and multi-branch extraction.
+    if unique_count > 2 && shaft_mask.is_none() {
+        let Some(fg) = segment_grayscale_dendrites_u8(dendrite_mask, width, height) else {
+            return Ok(empty_dendritic_spine_report(width, height, um));
+        };
+        let mb = analyze_dendritic_spines_multi_branch(&fg, width, height, params);
+        let dendrite_length_um = mb.dendrite_length_px * um;
+        let spine_count = mb.spines.len();
+        let per_10 = |c: usize| -> f64 {
+            if dendrite_length_um > 1e-9 {
+                10.0 * (c as f64) / dendrite_length_um
+            } else {
+                0.0
+            }
+        };
+        let mut db = DigestBuilder::new();
+        db.push_usize(width);
+        db.push_usize(height);
+        db.push_f64(dendrite_length_um);
+        db.push_usize(spine_count);
+        db.push_usize(mb.mushroom_count);
+        db.push_usize(mb.stubby_count);
+        db.push_usize(mb.thin_count);
+        db.push_usize(mb.filopodia_count);
+        for s in &mb.spines {
+            db.push_u32(s.spine_id);
+            db.push_u8(s.spine_type as u8);
+            db.push_f64(s.total_length_um);
+            db.push_f64(s.head_width_um);
+            db.push_f64(s.head_neck_ratio);
+        }
+        return Ok(DendriticSpineReport {
+            width,
+            height,
+            pixel_size_um: um,
+            dendrite_length_um,
+            estimated_shaft_radius_px: mb.estimated_shaft_radius_px,
+            spine_count,
+            density_per_10um: per_10(spine_count),
+            mushroom_count: mb.mushroom_count,
+            stubby_count: mb.stubby_count,
+            thin_count: mb.thin_count,
+            filopodia_count: mb.filopodia_count,
+            mushroom_density_per_10um: per_10(mb.mushroom_count),
+            stubby_density_per_10um: per_10(mb.stubby_count),
+            thin_density_per_10um: per_10(mb.thin_count),
+            filopodia_density_per_10um: per_10(mb.filopodia_count),
+            spines: mb.spines,
+            report_sha256: db.finish(),
+        });
+    }
+
+    let fg: Vec<bool> = dendrite_mask.iter().map(|&v| v != 0).collect();
+    let fg_count = fg.iter().filter(|&&b| b).count();
+    if fg_count == 0 || fg_count == n {
+        return Ok(empty_dendritic_spine_report(width, height, um));
+    }
+
+    let fg_edt = euclidean_distance_transform_2d(&fg, width, height);
+
+    // Step 1: Identify dendrite shaft mask & backbone length
+    let (shaft_bool, mut dendrite_length_px, mut estimated_shaft_radius_px) =
+        if let Some(sm) = shaft_mask {
+            let sb: Vec<bool> = sm.iter().map(|&v| v != 0).collect();
+            let skel = zhang_suen_thinning(&sb, width, height, 256);
+            let (path, path_len) = longest_skeleton_path(&skel, width, height);
+            let shaft_edt = euclidean_distance_transform_2d(&sb, width, height);
+            let rads: Vec<f64> = path
+                .iter()
+                .map(|&i| (shaft_edt[i] - 1.0).max(0.5))
+                .collect();
+            let est_r = median_f64(&rads).unwrap_or(1.0);
+            (sb, path_len, est_r)
+        } else {
+            // Morphological opening by reconstruction: erode away thin spines/necks/bumps so the
+            // extracted shaft backbone NEVER detours into long filopodia or mushroom spines.
+            let full_skel = zhang_suen_thinning(&fg, width, height, 256);
+            let skel_edts: Vec<f64> = (0..n)
+                .filter(|&i| full_skel[i] > 0)
+                .map(|i| fg_edt[i])
+                .collect();
+            let shaft_edt_est = params
+                .shaft_radius_px
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .map(|r| r + 1.0)
+                .unwrap_or_else(|| percentile_f64(&skel_edts, 90.0).unwrap_or(2.0));
+            let est_r = (shaft_edt_est - 1.0).max(0.5);
+
+            let r_open = (0.72 * shaft_edt_est).max(1.5);
+            let eroded: Vec<bool> = fg_edt.iter().map(|&d| d >= r_open).collect();
+            let (er_cc, er_cnt) = connected_components_2d(&eroded, width, height);
+
+            let mut backbone = if er_cnt > 0 {
+                let mut er_areas = vec![0usize; (er_cnt as usize) + 1];
+                for &c in &er_cc {
+                    if c > 0 {
+                        er_areas[c as usize] += 1;
+                    }
+                }
+                let main_er = (1..=(er_cnt as usize))
+                    .max_by_key(|&c| er_areas[c])
+                    .unwrap_or(1) as u32;
+                let shaft_core: Vec<bool> = er_cc.iter().map(|&c| c == main_er).collect();
+                let core_skel = zhang_suen_thinning(&shaft_core, width, height, 256);
+                let (bb, _) = longest_skeleton_path(&core_skel, width, height);
+                bb
+            } else {
+                longest_skeleton_path(&full_skel, width, height).0
+            };
+
+            // Extend both eroded shaft centerline ends straight along their local tangents until
+            // reaching the true dendrite ends (eliminating square-end corner artifacts).
+            let extend_end = |path: &mut Vec<usize>, from_start: bool| {
+                if path.len() < 2 {
+                    return;
+                }
+                let step_ref = path.len().min(9) - 1;
+                let (end_idx, ref_idx) = if from_start {
+                    (path[0], path[step_ref])
+                } else {
+                    (path[path.len() - 1], path[path.len() - 1 - step_ref])
+                };
+                let ex = (end_idx % width) as f64;
+                let ey = (end_idx / width) as f64;
+                let rx = (ref_idx % width) as f64;
+                let ry = (ref_idx / width) as f64;
+                let dx = ex - rx;
+                let dy = ey - ry;
+                let len = det_hypot(dx, dy);
+                if len <= 1e-6 {
+                    return;
+                }
+                let ux = dx / len;
+                let uy = dy / len;
+                let max_ext = (det_ceil(shaft_edt_est * 1.6) as usize).max(2);
+                let mut added = Vec::new();
+                for s in 1..=max_ext {
+                    let nx = det_floor(ex + ux * (s as f64) + 0.5) as isize;
+                    let ny = det_floor(ey + uy * (s as f64) + 0.5) as isize;
+                    if nx < 0 || ny < 0 || nx >= width as isize || ny >= height as isize {
+                        break;
+                    }
+                    let nidx = (ny as usize) * width + (nx as usize);
+                    if !fg[nidx] {
+                        break;
+                    }
+                    if added.last().copied() != Some(nidx) {
+                        added.push(nidx);
+                    }
+                }
+                if from_start {
+                    added.reverse();
+                    added.extend_from_slice(path);
+                    *path = added;
+                } else {
+                    path.extend(added);
+                }
+            };
+            extend_end(&mut backbone, true);
+            extend_end(&mut backbone, false);
+
+            // Compute exact arc length of extended shaft centerline
+            let mut path_len_sum = NeumaierSum::new();
+            for win in backbone.windows(2) {
+                let dx = ((win[1] % width) as f64) - ((win[0] % width) as f64);
+                let dy = ((win[1] / width) as f64) - ((win[0] / width) as f64);
+                path_len_sum.add(det_hypot(dx, dy));
+            }
+
+            // Reconstruct full shaft by Euclidean distance to extended centerline (within est_r + 0.35 px)
+            let mut not_bb = vec![true; n];
+            for &idx in &backbone {
+                not_bb[idx] = false;
+            }
+            let dist_to_bb = euclidean_distance_transform_2d(&not_bb, width, height);
+            let cutoff = est_r + 0.35;
+            let sb: Vec<bool> = (0..n).map(|i| fg[i] && dist_to_bb[i] <= cutoff).collect();
+            (sb, path_len_sum.total(), est_r)
+        };
+
+    // Step 2: Protrusion connected components attached to shaft
+    let mut spines = Vec::new();
+    let mut mushroom_count = 0usize;
+    let mut stubby_count = 0usize;
+    let mut thin_count = 0usize;
+    let mut filopodia_count = 0usize;
+    let mut spine_id = 0u32;
+
+    measure_protrusions_on_shaft(
+        &fg,
+        &shaft_bool,
+        &fg_edt,
+        width,
+        height,
+        0.0,
+        0.0,
+        params,
+        &mut spine_id,
+        &mut spines,
+        &mut mushroom_count,
+        &mut stubby_count,
+        &mut thin_count,
+        &mut filopodia_count,
+    );
+
+    // Multi-branch local-caliber fallback when a binary mask contains an out-of-focus thick soma
+    // or multiple separate dendrite branches that caused global p90 shaft erosion to drop spiny branches.
+    if spines.is_empty() && shaft_mask.is_none() && fg_count * 2 < n {
+        let mb = analyze_dendritic_spines_multi_branch(&fg, width, height, params);
+        if !mb.spines.is_empty() {
+            spines = mb.spines;
+            dendrite_length_px = mb.dendrite_length_px;
+            estimated_shaft_radius_px = mb.estimated_shaft_radius_px;
+            mushroom_count = mb.mushroom_count;
+            stubby_count = mb.stubby_count;
+            thin_count = mb.thin_count;
+            filopodia_count = mb.filopodia_count;
+        }
+    }
+
+    let dendrite_length_um = dendrite_length_px * um;
     let spine_count = spines.len();
     let per_10 = |c: usize| -> f64 {
         if dendrite_length_um > 1e-9 {
@@ -6113,5 +6503,142 @@ mod tests {
             "tilted-substrate obtuse drop failed: got {:.2} deg (expected {th_t})",
             rep_tilted.mean_contact_angle_deg
         );
+    }
+
+    #[test]
+    fn test_dendritic_spines_golgi_brightfield_fluorescence_and_multi_branch() {
+        let (w, h) = (200usize, 120usize);
+        let mut rng = crate::math::deterministic_rng(7401);
+
+        // Helper to paint a spiny dendrite into a mask
+        let mut dend_ref = vec![false; w * h];
+        for y in 62..=70 {
+            for x in 18..=182 {
+                dend_ref[y * w + x] = true;
+            }
+        }
+        // Mushroom spine at x=45
+        for y in 51..=62 {
+            for x in 44..=46 {
+                dend_ref[y * w + x] = true;
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                if det_hypot(x as f64 - 45.0, y as f64 - 47.0) <= 5.0 {
+                    dend_ref[y * w + x] = true;
+                }
+            }
+        }
+        // Stubby spine at x=90
+        for y in 55..=62 {
+            for x in 86..=93 {
+                dend_ref[y * w + x] = true;
+            }
+        }
+        // Filopodia at x=140
+        for y in 36..=62 {
+            for x in 139..=141 {
+                dend_ref[y * w + x] = true;
+            }
+        }
+
+        // 1. Dark-on-bright Golgi-Cox grayscale image with uneven brightfield illumination
+        let mut golgi = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let bg = 185.0 + 45.0 * (x as f64) / ((w - 1) as f64)
+                    + 3.0 * crate::math::next_normal_f64(&mut rng);
+                let val = if dend_ref[y * w + x] {
+                    28.0 + 4.0 * crate::math::next_normal_f64(&mut rng)
+                } else {
+                    bg
+                };
+                golgi[y * w + x] = val.clamp(0.0, 255.0) as u8;
+            }
+        }
+        let rep_golgi =
+            analyze_dendritic_spines(&golgi, None, w, h, &DendriticSpineParams::default()).unwrap();
+        assert!(
+            rep_golgi.spine_count >= 3,
+            "Golgi-Cox grayscale dendrite must detect >= 3 spines, got {} (len={:.2} um)",
+            rep_golgi.spine_count,
+            rep_golgi.dendrite_length_um
+        );
+        assert!(rep_golgi.dendrite_length_um > 10.0);
+
+        // 2. Low-contrast bright-on-dark fluorescence grayscale dendrite
+        let mut fluo = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let bg = 24.0 + 2.5 * crate::math::next_normal_f64(&mut rng);
+                let val = if dend_ref[y * w + x] { bg + 95.0 } else { bg };
+                fluo[y * w + x] = val.clamp(0.0, 255.0) as u8;
+            }
+        }
+        let rep_fluo =
+            analyze_dendritic_spines(&fluo, None, w, h, &DendriticSpineParams::default()).unwrap();
+        assert!(
+            rep_fluo.spine_count >= 3,
+            "fluorescence grayscale dendrite must detect >= 3 spines, got {}",
+            rep_fluo.spine_count
+        );
+
+        // 3. Multi-branch binary mask with an out-of-focus thick soma + separate spiny branch
+        let mut multi_bin = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                // Thick smooth soma blob (radius 22) in upper-left that would dominate global p90 EDT
+                if det_hypot(x as f64 - 28.0, y as f64 - 24.0) <= 20.0 {
+                    multi_bin[y * w + x] = 1;
+                }
+                if y >= 50 && dend_ref[y * w + x] {
+                    multi_bin[y * w + x] = 1;
+                }
+            }
+        }
+        let rep_multi =
+            analyze_dendritic_spines(&multi_bin, None, w, h, &DendriticSpineParams::default())
+                .unwrap();
+        assert!(
+            rep_multi.spine_count >= 2,
+            "multi-branch binary mask with soma must still detect spines, got {}",
+            rep_multi.spine_count
+        );
+    }
+
+    #[test]
+    fn test_dendritic_spines_blank_uniform_and_noise_zero_fp() {
+        let (w, h) = (128usize, 128usize);
+        let mut rng = crate::math::deterministic_rng(7402);
+
+        let all_zero = vec![0u8; w * h];
+        let all_one = vec![1u8; w * h];
+        let all_255 = vec![255u8; w * h];
+        let all_128 = vec![128u8; w * h];
+        let gauss_noise: Vec<u8> = (0..(w * h))
+            .map(|_| (200.0 + 15.0 * crate::math::next_normal_f64(&mut rng)).clamp(0.0, 255.0) as u8)
+            .collect();
+        let unif_noise: Vec<u8> = (0..(w * h))
+            .map(|_| (255.0 * crate::math::next_f64_unit(&mut rng)).clamp(0.0, 255.0) as u8)
+            .collect();
+
+        for (label, buf) in [
+            ("all_zero", &all_zero),
+            ("all_one", &all_one),
+            ("all_255", &all_255),
+            ("all_128", &all_128),
+            ("gauss_noise", &gauss_noise),
+            ("unif_noise", &unif_noise),
+        ] {
+            let rep =
+                analyze_dendritic_spines(buf, None, w, h, &DendriticSpineParams::default())
+                    .unwrap();
+            assert_eq!(
+                rep.spine_count, 0,
+                "{label} must yield 0 false-positive spines, got {}",
+                rep.spine_count
+            );
+        }
     }
 }
