@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "pixelogy-wgpu"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/jameshyojaelee/Pixelogy"
+description = "Shared WGSL GPU compute crate for Pixelogy (native wgpu Metal/Vulkan/DX12 + Browser WebGPU) with deterministic CPU fallback"
+
+[dependencies]
+pixelogy-engine = { path = "../pixelogy-engine" }
+wgpu = { version = "26.0", default-features = false, features = ["std", "parking_lot", "metal", "vulkan", "dx12", "wgsl"] }
+naga = { version = "26.0", default-features = false, features = ["wgsl-in"] }
+pollster = "0.4"
+bytemuck = { version = "1.25", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
