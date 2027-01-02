@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "pixelogy-py"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+repository = "https://github.com/jameshyojaelee/Pixelogy"
+description = "Zero-copy PyO3 + Maturin NumPy Python bindings for Pixelogy bio-imaging codecs, segmentation, 3D FFT deconvolution, and manuscript forensics"
+
+[lib]
+name = "_pixelogy_native"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["extension-module"]
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+pixelogy-codecs = { path = "../pixelogy-codecs" }
+pixelogy-engine = { path = "../pixelogy-engine" }
+pyo3 = { version = "0.27", default-features = false, features = ["macros"] }
+numpy = "0.27"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

@@ -1,0 +1,80 @@
+name: napari-pixelogy
+display_name: Pixelogy Bio-Imaging
+visibility: public
+categories:
+  - IO
+  - Segmentation
+  - Image Processing
+  - Annotation
+schema_version: 0.2.0
+contributions:
+  commands:
+    - id: napari-pixelogy.get_reader
+      python_name: napari_pixelogy.reader:napari_get_reader
+      title: Open bio-imaging data with Pixelogy (36 formats, 0 JVM)
+    - id: napari-pixelogy.segment_widget
+      python_name: napari_pixelogy.widgets:make_segment_widget
+      title: Pixelogy Segmentation (2D/3D)
+    - id: napari-pixelogy.deconv_widget
+      python_name: napari_pixelogy.widgets:make_deconv_widget
+      title: Pixelogy 3D FFT RL Deconvolution
+    - id: napari-pixelogy.forensics_widget
+      python_name: napari_pixelogy.widgets:make_forensics_widget
+      title: Pixelogy Manuscript Forensics Scanner
+    - id: napari-pixelogy.qupath_bridge_widget
+      python_name: napari_pixelogy.widgets:make_qupath_bridge_widget
+      title: Pixelogy QuPath GeoJSON <-> Study Bridge
+    - id: napari-pixelogy.open_studio_widget
+      python_name: napari_pixelogy.widgets:make_open_studio_widget
+      title: Open Layer in Pixelogy Studio
+  readers:
+    - command: napari-pixelogy.get_reader
+      accepts_directories: true
+      filename_patterns:
+        - "*.czi"
+        - "*.lsm"
+        - "*.nd2"
+        - "*.lif"
+        - "*.oir"
+        - "*.vsi"
+        - "*.oib"
+        - "*.ims"
+        - "*.svs"
+        - "*.ndpi"
+        - "*.mrxs"
+        - "*.qptiff"
+        - "*.gel"
+        - "*.scn"
+        - "*.ome.tif"
+        - "*.ome.tiff"
+        - "*.tif"
+        - "*.tiff"
+        - "*.btf"
+        - "*.tf8"
+        - "*.zarr"
+        - "*.dcm"
+        - "*.nii"
+        - "*.nii.gz"
+        - "*.nrrd"
+        - "*.nhdr"
+        - "*.h5ad"
+        - "*.roi"
+        - "*.png"
+        - "*.jpg"
+        - "*.jpeg"
+        - "*.bmp"
+        - "*.gif"
+        - "*.avi"
+        - "*.geojson"
+        - "*.pixelogy-study"
+  widgets:
+    - command: napari-pixelogy.segment_widget
+      display_name: Pixelogy Segmentation
+    - command: napari-pixelogy.deconv_widget
+      display_name: Pixelogy 3D Deconvolution
+    - command: napari-pixelogy.forensics_widget
+      display_name: Pixelogy Manuscript Forensics
+    - command: napari-pixelogy.qupath_bridge_widget
+      display_name: Pixelogy QuPath <-> Study Bridge
+    - command: napari-pixelogy.open_studio_widget
+      display_name: Open in Pixelogy Studio
