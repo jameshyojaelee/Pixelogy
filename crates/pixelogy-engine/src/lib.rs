@@ -10,6 +10,7 @@ pub mod blot;
 pub mod calibration;
 pub mod cellbio;
 pub mod dag;
+pub mod dag_runner;
 pub mod deconv;
 pub mod em;
 pub mod embeddings;
