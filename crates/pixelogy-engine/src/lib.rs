@@ -37,6 +37,7 @@ pub mod registration;
 pub mod skeleton;
 pub mod spatial;
 pub mod study;
+pub mod tiled_executor;
 pub mod tracking;
 pub mod vesselness;
 pub mod wand;
