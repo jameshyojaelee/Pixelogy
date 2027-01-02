@@ -95,7 +95,7 @@ jobs:
           test -f packaging/biocontainers/Dockerfile
           test -f packaging/biocontainers/Dockerfile.serve
           test -f packaging/biocontainers/Dockerfile.vault
-          python3 -m pip install --quiet pyyaml numpy scipy pytest
+          python3 -m pip install --quiet pyyaml numpy scipy tifffile pytest
           pytest -v scripts/vv/test_eval_grandplan_sota.py
 
       - name: Validate workflow & packaging YAML manifests
