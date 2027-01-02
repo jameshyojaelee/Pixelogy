@@ -83,7 +83,7 @@ Display brightness, contrast, and LUT changes never alter underlying pixel measu
 
 ## What's New in v0.4 (Preview)
 
-v0.4 is on the development branch; the downloads above are still v0.3.0.
+v0.3.0 and v0.4 preview features are on `main`; the latest published desktop and HPC release binaries above are currently `v0.2.4`.
 
 - **First-party models (MIT, scored on held-out images):** not in the hosted Model Zoo yet.
 
@@ -154,7 +154,7 @@ pixelogy-hpc scan-manuscript ./manuscript_panels/ --json                        
 npm install && npm run build && npm run typecheck && npm test   # Build pixelogy-wasm (+SIMD128), packages & Studio, then verify
 ```
 
-See the [Changelog](docs/CHANGELOG.md) for full `v0.3.0` release notes. If you use Pixelogy in your research, please cite:
+See the [Changelog](docs/CHANGELOG.md) for `v0.2.4` release notes and upcoming `v0.3.0` changes on `main`. If you use Pixelogy in your research, please cite:
 
 > Lee, J. H., & Pixelogy Contributors. *Pixelogy* [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.25662509
 
