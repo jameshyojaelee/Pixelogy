@@ -34,6 +34,7 @@ import {
   ShieldCheck,
   ShieldHalf,
   Plug,
+  Sparkles,
   Sun,
   Terminal,
   TrendingUp,
@@ -55,6 +56,11 @@ import {
 } from '../lib/updateChecker'
 import type { Studio } from '../studio'
 import { Optics } from './Optics'
+import {
+  TaskLauncher,
+  type GrandPlanTaskCard,
+  type RecentPixelogyStudy,
+} from './grandplan/TaskLauncher'
 import lightLogo from '../../../../assets/logo-wordmark-light.svg'
 import darkLogo from '../../../../assets/logo-wordmark-dark.svg'
 
@@ -126,9 +132,16 @@ export function Toggle({
   )
 }
 
-export function Header({ u }: { u: Studio }) {
+export function Header({
+  u,
+  initialTaskLauncherOpen = false,
+}: {
+  u: Studio
+  initialTaskLauncherOpen?: boolean
+}) {
   const Shield = [ShieldCheck, ShieldHalf, LockKeyhole][privacyOptions.indexOf(u.privacy)]
   const [updateMenuOpen, setUpdateMenuOpen] = useState(false)
+  const [taskLauncherOpen, setTaskLauncherOpen] = useState(initialTaskLauncherOpen)
   const updateWrapRef = useRef<HTMLDivElement>(null)
   const showUpdatePill = Boolean(
     u.privacy !== 'Air-gapped' &&
@@ -136,6 +149,35 @@ export function Header({ u }: { u: Studio }) {
       u.updateRelease &&
       !isUpdateDismissed(u.updateRelease.version, u.dismissedUpdateVersion),
   )
+
+  useEffect(() => {
+    if (!taskLauncherOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTaskLauncherOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [taskLauncherOpen])
+
+  function handleLauncherSelectTask(task: GrandPlanTaskCard) {
+    setTaskLauncherOpen(false)
+    if (u.data) {
+      u.mode(task.studioMode)
+    } else {
+      const sampleIdx = realSamples.findIndex((s) => s.mode === task.studioMode)
+      if (sampleIdx >= 0) {
+        u.loadSample(sampleIdx)
+      } else {
+        u.mode(task.studioMode)
+      }
+    }
+    u.notify(`Workflow: ${task.title} (${task.studioMode})`)
+  }
+
+  function handleLauncherOpenStudy(study: RecentPixelogyStudy) {
+    setTaskLauncherOpen(false)
+    u.notify(`Selected study ${study.fileName} — drop or browse file to load locally`)
+  }
 
   useEffect(() => {
     if (!updateMenuOpen) return
@@ -278,6 +320,18 @@ export function Header({ u }: { u: Studio }) {
           <ChevronDown size={12} />
         </button>
         <i className="divider" data-tauri-drag-region="" />
+        <button
+          type="button"
+          className={'secondary ' + (taskLauncherOpen ? 'active' : '')}
+          data-testid="header-task-launcher-btn"
+          aria-expanded={taskLauncherOpen}
+          title="Open progressive-disclosure Workflow Task Launcher"
+          onClick={() => setTaskLauncherOpen((open) => !open)}
+          style={{ gap: 5, fontSize: 12, paddingInline: 8 }}
+        >
+          <Sparkles size={13} />
+          <span>Workflows</span>
+        </button>
         <IconButton
           label="Batch folder runner"
           icon={FolderSync}
@@ -299,6 +353,44 @@ export function Header({ u }: { u: Studio }) {
           Copilot<kbd>⌘ J</kbd>
         </button>
       </div>
+      {taskLauncherOpen && (
+        <div
+          className="curtain"
+          data-testid="shell-task-launcher-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Workflow Task Launcher"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setTaskLauncherOpen(false)
+          }}
+        >
+          <div className="sheet wide" style={{ maxWidth: 860 }}>
+            <div className="sheet-title">
+              <Sparkles size={15} />
+              <h2>Workflow Task Launcher</h2>
+              <IconButton
+                label="Close task launcher"
+                icon={X}
+                click={() => setTaskLauncherOpen(false)}
+              />
+            </div>
+            <div className="sheet-body scroll">
+              <TaskLauncher
+                onSelectTask={handleLauncherSelectTask}
+                onOpenStudy={handleLauncherOpenStudy}
+                onBrowseStudyFile={() => {
+                  setTaskLauncherOpen(false)
+                  u.open()
+                }}
+                onSelectStudioMode={(mode) => {
+                  setTaskLauncherOpen(false)
+                  u.mode(mode)
+                }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </header>
   )
 }
@@ -439,8 +531,15 @@ export function Samples({ u }: { u: Studio }) {
   )
 }
 
-export function Home({ u }: { u: Studio }) {
+export function Home({
+  u,
+  initialLauncherExpanded = false,
+}: {
+  u: Studio
+  initialLauncherExpanded?: boolean
+}) {
   const mobileHost = isOsiMobileHost()
+  const [launcherExpanded, setLauncherExpanded] = useState(initialLauncherExpanded)
   return (
     <main className="welcome">
       <div className="start">
@@ -486,15 +585,45 @@ export function Home({ u }: { u: Studio }) {
                   </button>
                 </>
               ) : (
-                <button className="secondary" onClick={() => u.setPanel('AI Studio')}>
-                  <Plug />
-                  Connect AI
-                </button>
+                <>
+                  <button className="secondary" onClick={() => u.setPanel('AI Studio')}>
+                    <Plug />
+                    Connect AI
+                  </button>
+                  <button
+                    type="button"
+                    className={'secondary ' + (launcherExpanded ? 'active' : '')}
+                    data-testid="home-task-launcher-toggle"
+                    aria-expanded={launcherExpanded}
+                    onClick={() => setLauncherExpanded((prev) => !prev)}
+                  >
+                    <Sparkles />
+                    {launcherExpanded ? 'Hide Workflows' : 'Workflow Launcher'}
+                  </button>
+                </>
               )}
             </div>
           </div>
           <Optics />
         </section>
+        {launcherExpanded && (
+          <div data-testid="home-task-launcher-panel" style={{ marginTop: 12 }}>
+            <TaskLauncher
+              onSelectTask={(task) => {
+                const sampleIdx = realSamples.findIndex((s) => s.mode === task.studioMode)
+                if (sampleIdx >= 0) u.loadSample(sampleIdx)
+                else u.mode(task.studioMode)
+                u.notify(`Launched ${task.title} (${task.studioMode})`)
+              }}
+              onOpenStudy={(study) => {
+                u.notify(`Select ${study.fileName} to open study locally`)
+                u.open()
+              }}
+              onBrowseStudyFile={u.open}
+              onSelectStudioMode={(mode) => u.mode(mode)}
+            />
+          </div>
+        )}
         <div className="heading">
           <h2>Explore sample data</h2>
           <small className="engine-status">
