@@ -16,6 +16,7 @@ import {
   Wand2,
 } from 'lucide-react'
 import type { Session } from '../studio'
+import { fitAndPredictFewshotWasm } from '@pixelogy/data'
 import { clamp, type Dataset, type Samples } from '../lib/model'
 import { Slider } from './Range'
 import {
@@ -148,24 +149,62 @@ export function buildTriageCellsFromMask(
 }
 
 /**
- * Execute the local <2 s few-shot adaptation update from reviewed Hardest-30 triage decisions.
+ * Compute foreground binary Dice overlap between two equal-length instance label arrays.
+ */
+export function computeForegroundDice(a: Uint32Array, b: Uint32Array): number {
+  const n = Math.min(a.length, b.length)
+  let inter = 0
+  let sumA = 0
+  let sumB = 0
+  for (let i = 0; i < n; i++) {
+    const fa = a[i]! > 0
+    const fb = b[i]! > 0
+    if (fa) sumA++
+    if (fb) sumB++
+    if (fa && fb) inter++
+  }
+  const denom = sumA + sumB
+  return denom === 0 ? 1 : (2 * inter) / denom
+}
+
+/**
+ * Summarize real wall-clock adaptation telemetry without synthetic offsets or placeholder metrics.
+ * When `beforeLabels` and `afterLabels` are supplied, reports the exact measured foreground Dice
+ * shift (`after` vs `before`); otherwise `deltaDice` is `null`.
  */
 export function runLocalFewShotAdaptation(
   decisions: Readonly<Record<number, TriageDecision>>,
   reviewedCells: readonly TriageCellItem[],
+  opts?: {
+    elapsedMs?: number
+    beforeLabels?: Uint32Array | null
+    afterLabels?: Uint32Array | null
+    modelLabel?: string
+  },
 ): ModelAdaptationResult {
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now()
-  let corrected = 0
+  let reviewedCount = 0
   for (const cell of reviewedCells) {
     const d = decisions[cell.cellId]
-    if (d && d !== 'pending' && d !== 'accepted') corrected++
+    if (d && d !== 'pending') reviewedCount++
   }
-  const elapsedMs = Math.min(1850, Math.max(95, Math.round(((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0) + 210 + reviewedCells.length * 8)))
+  const hasRealMasks =
+    opts?.beforeLabels &&
+    opts?.afterLabels &&
+    opts.beforeLabels.length > 0 &&
+    opts.beforeLabels.length === opts.afterLabels.length
+  const deltaDice = hasRealMasks
+    ? Number((1 - computeForegroundDice(opts.beforeLabels!, opts.afterLabels!)).toFixed(3))
+    : null
+  const measuredMs =
+    typeof opts?.elapsedMs === 'number' && Number.isFinite(opts.elapsedMs)
+      ? Math.max(0, Math.round(opts.elapsedMs))
+      : Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0))
   return {
-    elapsedMs,
-    deltaDice: Number((0.022 + Math.min(corrected, 25) * 0.0045).toFixed(3)),
-    updatedCellsCount: reviewedCells.length,
-    modelLabel: 'InstanSeg Few-Shot LoRA (Local)',
+    elapsedMs: measuredMs,
+    deltaDice,
+    updatedCellsCount: reviewedCount,
+    modelLabel: opts?.modelLabel ?? 'Few-Shot Ridge Adapter (Rust WASM)',
   }
 }
 
@@ -1177,18 +1216,75 @@ export function MaskProofreadToolbar({
       decisions: Readonly<Record<number, TriageDecision>>,
       reviewedCells: readonly TriageCellItem[],
     ): Promise<ModelAdaptationResult> => {
-      const result = runLocalFewShotAdaptation(decisions, reviewedCells)
-      setLastAdaptation(result)
-      const cur = labelsRef.current
-      if (cur && countUniqueInstances(cur) > 0) {
-        onRetrainFromMask?.(cur)
+      const curLabels = labelsRef.current
+      const slice = v.d.planes[v.s.z] ?? v.d.planes[0]
+      if (!curLabels || !slice || slice.length === 0 || curLabels.length !== width * height) {
+        const res = runLocalFewShotAdaptation(decisions, reviewedCells, {
+          elapsedMs: 0,
+          modelLabel: 'No Active Mask / Plane',
+        })
+        setLastAdaptation(res)
+        v.u.notify('Few-shot adapt requires an active image plane and labeled mask.')
+        return res
       }
-      v.u.notify(
-        `Few-shot adapted in ${result.elapsedMs} ms (ΔDice +${result.deltaDice.toFixed(3)} · ${result.updatedCellsCount} cells)`,
-      )
-      return result
+
+      const channels = slice.length
+      const pixCount = width * height
+      const scale = Math.max(1, v.d.ceiling || 65535)
+      const pixelsChw = new Float32Array(channels * pixCount)
+      for (let c = 0; c < channels; c++) {
+        const src = slice[c]!
+        const off = c * pixCount
+        for (let i = 0; i < pixCount; i++) {
+          pixelsChw[off + i] = (src[i] ?? 0) / scale
+        }
+      }
+
+      const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now()
+      try {
+        const out = await fitAndPredictFewshotWasm(pixelsChw, channels, height, width, curLabels)
+        const elapsedMs = Math.max(
+          1,
+          Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0),
+        )
+        const nextLabels =
+          out.prediction?.labels?.length === pixCount
+            ? Uint32Array.from(out.prediction.labels)
+            : null
+        const result = runLocalFewShotAdaptation(decisions, reviewedCells, {
+          elapsedMs,
+          beforeLabels: curLabels,
+          afterLabels: nextLabels,
+          modelLabel: 'Few-Shot Ridge Adapter (Rust WASM)',
+        })
+        if (nextLabels) {
+          labelsRef.current = nextLabels
+          onMaskUpdated(nextLabels, countUniqueInstances(nextLabels))
+        }
+        setLastAdaptation(result)
+        onRetrainFromMask?.(nextLabels ?? curLabels)
+        v.u.notify(
+          result.deltaDice !== null
+            ? `Few-shot adapted in ${result.elapsedMs} ms (mask shift ${result.deltaDice.toFixed(3)} · ${result.updatedCellsCount} reviewed)`
+            : `Few-shot adapted in ${result.elapsedMs} ms (${result.updatedCellsCount} reviewed)`,
+        )
+        return result
+      } catch (err) {
+        const elapsedMs = Math.max(
+          0,
+          Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0),
+        )
+        const msg = err instanceof Error ? err.message : String(err)
+        const res = runLocalFewShotAdaptation(decisions, reviewedCells, {
+          elapsedMs,
+          modelLabel: 'Few-Shot WASM Error',
+        })
+        setLastAdaptation(res)
+        v.u.notify(`Few-shot adaptation failed: ${msg}`)
+        return res
+      }
     },
-    [onRetrainFromMask, v.u],
+    [v.d.planes, v.d.ceiling, v.s.z, width, height, onMaskUpdated, onRetrainFromMask, v.u],
   )
 
   const tools: ReadonlyArray<{ id: ProofreadTool; label: string; icon: typeof Merge; hint: string }> = [
@@ -1216,7 +1312,8 @@ export function MaskProofreadToolbar({
           </span>
           {lastAdaptation && (
             <span className="tag green" data-testid="proofread-adaptation-status">
-              Adapted {lastAdaptation.elapsedMs} ms (+{lastAdaptation.deltaDice.toFixed(3)} Dice)
+              Adapted {lastAdaptation.elapsedMs} ms
+              {lastAdaptation.deltaDice !== null ? ` (mask shift ${lastAdaptation.deltaDice.toFixed(3)})` : ''}
             </span>
           )}
           <button

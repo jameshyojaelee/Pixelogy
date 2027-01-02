@@ -52,7 +52,7 @@ export interface TriageQueueState {
 
 export interface ModelAdaptationResult {
   elapsedMs: number
-  deltaDice: number
+  deltaDice: number | null
   updatedCellsCount: number
   modelLabel: string
 }
@@ -336,12 +336,12 @@ export function ProofreadTriageQueue({
       if (res) {
         setLastAdapt(res)
       } else {
-        const elapsed = Math.max(120, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0 + 380))
+        const elapsed = Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0))
         setLastAdapt({
-          elapsedMs: Math.min(elapsed, 1850),
-          deltaDice: Number((0.025 + Math.min(progress.corrected, 20) * 0.004).toFixed(3)),
+          elapsedMs: elapsed,
+          deltaDice: null,
           updatedCellsCount: progress.reviewed,
-          modelLabel: 'InstanSeg LoRA Head (Local)',
+          modelLabel: 'Review Queue Recorded (No Model Connected)',
         })
       }
     } finally {
@@ -597,7 +597,7 @@ export function ProofreadTriageQueue({
           onClick={() => void handleAdaptModel()}
         >
           <Zap size={13} />
-          {adapting ? 'Adapting weights…' : 'Adapt Model (<2 s)'}
+          {adapting ? 'Adapting weights…' : 'Adapt Model'}
         </button>
       </div>
 
@@ -617,10 +617,12 @@ export function ProofreadTriageQueue({
           }}
         >
           <span className="green mono">
-            Adapted {lastAdapt.modelLabel} in {lastAdapt.elapsedMs} ms
+            {lastAdapt.modelLabel} · {lastAdapt.elapsedMs} ms
           </span>
           <span className="mono">
-            +{lastAdapt.deltaDice.toFixed(3)} Dice ({lastAdapt.updatedCellsCount} labels)
+            {lastAdapt.deltaDice !== null
+              ? `shift ${lastAdapt.deltaDice.toFixed(3)} (${lastAdapt.updatedCellsCount} labels)`
+              : `${lastAdapt.updatedCellsCount} labels reviewed`}
           </span>
         </div>
       )}

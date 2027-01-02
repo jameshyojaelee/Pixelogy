@@ -2146,7 +2146,9 @@ function Quant({
               onAdaptModel={(decisions, reviewedCells) => {
                 const res = runLocalFewShotAdaptation(decisions, reviewedCells)
                 u.notify(
-                  `Few-shot adapted in ${res.elapsedMs} ms (ΔDice +${res.deltaDice.toFixed(3)})`,
+                  res.deltaDice !== null
+                    ? `Few-shot adapted in ${res.elapsedMs} ms (mask shift ${res.deltaDice.toFixed(3)})`
+                    : `Recorded ${res.updatedCellsCount} triage review(s) in ${res.elapsedMs} ms (open Proofread toolbar to run WASM adaptation)`,
                 )
                 return res
               }}

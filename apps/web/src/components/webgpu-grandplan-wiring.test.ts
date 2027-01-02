@@ -388,10 +388,18 @@ describe('MaskProofreadToolbar + ProofreadTriageQueue integration', () => {
     expect(cells.map((c) => c.cellId).sort()).toEqual([1, 2])
     expect(cells[0]!.areaPx).toBeGreaterThan(0)
 
-    const adapt = runLocalFewShotAdaptation({ 1: 'split', 2: 'accepted' }, cells)
-    expect(adapt.elapsedMs).toBeLessThan(2000)
-    expect(adapt.deltaDice).toBeGreaterThan(0)
+    const adapt = runLocalFewShotAdaptation({ 1: 'split', 2: 'accepted' }, cells, {
+      elapsedMs: 14,
+      beforeLabels: labels,
+      afterLabels: labels,
+    })
+    expect(adapt.elapsedMs).toBe(14)
+    expect(adapt.deltaDice).toBe(0)
     expect(adapt.updatedCellsCount).toBe(2)
+
+    const dryAdapt = runLocalFewShotAdaptation({ 1: 'split', 2: 'pending' }, cells)
+    expect(dryAdapt.deltaDice).toBeNull()
+    expect(dryAdapt.updatedCellsCount).toBe(1)
 
     const d = makeTestDataset(w, h, 2)
     const u = makeMockStudio(d)
