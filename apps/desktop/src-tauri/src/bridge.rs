@@ -12,9 +12,12 @@ use std::sync::{mpsc, Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_BRIDGE_PORT: u16 = 47851;
-pub const SIGCURVE_BRIDGE_PORT: u16 = 47841;
+pub const PSTASH_BRIDGE_PORT: u16 = 47821;
 pub const FLOWCYTO_BRIDGE_PORT: u16 = 47831;
+pub const SIGCURVE_BRIDGE_PORT: u16 = 47841;
+pub const DEFAULT_BRIDGE_PORT: u16 = 47851;
+pub const FIGSMITH_BRIDGE_PORT: u16 = 47861;
+pub const IOS_BRIDGE_PORT: u16 = 47881;
 
 /// Maximum prompt size accepted by `run_personal_ai_cli` (1 MiB).
 const MAX_AI_PROMPT_BYTES: usize = 1024 * 1024;
@@ -1149,8 +1152,11 @@ pub fn is_allowed_loopback_origin_for_port(origin: &str, bound_port: u16) -> boo
         if let Some(port_part) = lower.strip_prefix(prefix) {
             if let Ok(port) = port_part.parse::<u16>() {
                 if port == DEFAULT_BRIDGE_PORT
+                    || port == PSTASH_BRIDGE_PORT
                     || port == SIGCURVE_BRIDGE_PORT
                     || port == FLOWCYTO_BRIDGE_PORT
+                    || port == FIGSMITH_BRIDGE_PORT
+                    || port == IOS_BRIDGE_PORT
                     || port == bound_port
                 {
                     return true;
@@ -1348,6 +1354,7 @@ fn handle_bridge_connection(
     privacy_state: &PrivacyState,
     bearer_token: &str,
     audit_dir: &Path,
+    osi_state: Option<&crate::osi_live_v2::OsiLiveV2BridgeState>,
 ) {
     let expected_hosts = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
     let _ = stream.set_nonblocking(false);
@@ -1434,7 +1441,7 @@ fn handle_bridge_connection(
 
     if method == "OPTIONS" {
         let mut resp = String::from(
-            "HTTP/1.1 204 No Content\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n",
+            "HTTP/1.1 204 No Content\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-OSI-Protocol, X-OSI-Source-App, X-OSI-Timestamp, X-OSI-Nonce, X-OSI-Signature\r\nConnection: close\r\n",
         );
         if let Some(orig) = origin {
             resp.push_str(&format!("Access-Control-Allow-Origin: {orig}\r\n"));
@@ -1455,9 +1462,36 @@ fn handle_bridge_connection(
             "version": env!("CARGO_PKG_VERSION"),
             "pid": std::process::id(),
             "privacyMode": live_tier,
+            "osiLiveV2": live_tier != PrivacyTier::AirgappedLocalOnly,
         })
         .to_string();
         let resp = format_http_json_response("200 OK", &body_json, origin);
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    // Loopback `osi-live-v2` HMAC-SHA256 bridge endpoints (`/osi-live-v2`, `/api/biosuite/osi-live-v2`,
+    // and `/status`). Enforces Hard Air-Gapped mode refusal, peer allowlist, replay guard, and HMAC-SHA256.
+    if crate::osi_live_v2::is_osi_live_v2_http_path(path_only) {
+        let air_gapped = live_tier == PrivacyTier::AirgappedLocalOnly;
+        let (status_line, body_json) = if let Some(state) = osi_state {
+            crate::osi_live_v2::handle_osi_live_v2_http_request(
+                method,
+                path_only,
+                &headers,
+                &body,
+                state,
+                air_gapped,
+                crate::osi_live_v2::now_epoch_ms(),
+            )
+        } else {
+            (
+                "503 Service Unavailable",
+                r#"{"protocol":"osi-live-v2","kind":"osi.ack.v2","ok":false,"code":"OSI_WEAK_SECRET","error":"osi-live-v2 bridge secret unavailable"}"#
+                    .to_string(),
+            )
+        };
+        let resp = format_http_json_response(status_line, &body_json, origin);
         let _ = stream.write_all(resp.as_bytes());
         return;
     }
@@ -1706,6 +1740,7 @@ fn spawn_loopback_bridge_listener(
     let handle = thread::Builder::new()
         .name(format!("pixelogy-bridge-{port}"))
         .spawn(move || {
+            let osi_state = crate::osi_live_v2::OsiLiveV2BridgeState::from_env_or_token(&bearer_token).ok();
             let bearer_token = Arc::new(bearer_token);
             let audit_dir = Arc::new(audit_dir);
             while !shutdown.load(Ordering::SeqCst) {
@@ -1728,6 +1763,7 @@ fn spawn_loopback_bridge_listener(
                         let privacy_clone = privacy_state.clone();
                         let token_clone = bearer_token.clone();
                         let audit_clone = audit_dir.clone();
+                        let osi_clone = osi_state.clone();
                         let spawn_res = thread::Builder::new()
                             .name(format!("pixelogy-bridge-conn-{port}"))
                             .spawn(move || {
@@ -1738,6 +1774,7 @@ fn spawn_loopback_bridge_listener(
                                     &privacy_clone,
                                     &token_clone,
                                     &audit_clone,
+                                    osi_clone.as_ref(),
                                 );
                             });
                         if spawn_res.is_err() {
@@ -1860,6 +1897,7 @@ pub fn register_desktop_runtime_managed_with_privacy(
         protocols: vec![
             crate::protocol::BIOIMG_SCHEME.to_string(),
             "desktop-ai-cli-v1".to_string(),
+            "osi-live-v2".to_string(),
             "pixelogy-ort-v1".to_string(),
             "pixelogy-study-v1".to_string(),
             "pixelogy-spatial-omics-v1".to_string(),
@@ -4166,6 +4204,84 @@ mod stream_tests {
             Err(DesktopError::PrivacyBlocked { ref code, .. }) if code == "PRIVACY_PIXEL_REDACTED"
         ));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bridge_listener_serves_osi_live_v2_and_enforces_replay_and_airgap_refusal() {
+        let dir = std::env::temp_dir().join(format!(
+            "pixelogy-bridge-osi-live-v2-test-{}-{}",
+            std::process::id(),
+            generate_random_hex(6).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let privacy = PrivacyState::new(PrivacyTier::OpenLocalDefault);
+        let mut handle =
+            register_desktop_runtime_managed_with_privacy(&dir, 0, privacy.clone()).unwrap();
+        let port = handle.info.port;
+        let (_tok_path, token) = ensure_mcp_token(&dir).unwrap();
+        let url = format!(
+            "http://127.0.0.1:{port}{}",
+            crate::osi_live_v2::OSI_LIVE_V2_HTTP_PATH
+        );
+
+        let signed = crate::osi_live_v2::sign_osi_envelope(
+            crate::osi_live_v2::SignEnvelopeParams {
+                source_app: "flowcyto".to_string(),
+                target_app: "pixelogy".to_string(),
+                payload: serde_json::json!({
+                    "kind": "flowcyto.gate_selection.v2",
+                    "gateId": "gate_bridge_e2e"
+                }),
+                envelope_id: None,
+                sent_at_iso: None,
+                nonce: None,
+                seq: Some(1),
+            },
+            token.as_bytes(),
+        )
+        .unwrap();
+
+        // 1. Valid signed envelope -> 200 OK
+        let (status1, ack1) =
+            crate::osi_live_v2::send_osi_live_v2_http(&url, &signed, false, None).unwrap();
+        assert_eq!(status1, 200);
+        assert!(ack1.ok);
+        assert_eq!(ack1.source_app.as_deref(), Some("flowcyto"));
+
+        // 2. Replayed envelope -> 409 OSI_REPLAY_DETECTED
+        let (status2, ack2) =
+            crate::osi_live_v2::send_osi_live_v2_http(&url, &signed, false, None).unwrap();
+        assert_eq!(status2, 409);
+        assert!(!ack2.ok);
+        assert_eq!(ack2.code.as_deref(), Some("OSI_REPLAY_DETECTED"));
+
+        // 3. Escalate live PrivacyState to AirgappedLocalOnly -> 403 OSI_AIRGAPPED_REFUSED
+        privacy.set(PrivacyTier::AirgappedLocalOnly).unwrap();
+        let signed2 = crate::osi_live_v2::sign_osi_envelope(
+            crate::osi_live_v2::SignEnvelopeParams {
+                source_app: "pstash".to_string(),
+                target_app: "pixelogy".to_string(),
+                payload: serde_json::json!({
+                    "kind": "pstash.expected_digest.v2",
+                    "assayId": "gel_airgap_check"
+                }),
+                envelope_id: None,
+                sent_at_iso: None,
+                nonce: None,
+                seq: Some(2),
+            },
+            token.as_bytes(),
+        )
+        .unwrap();
+        let (status3, ack3) =
+            crate::osi_live_v2::send_osi_live_v2_http(&url, &signed2, false, None).unwrap();
+        assert_eq!(status3, 403);
+        assert!(!ack3.ok);
+        assert_eq!(ack3.code.as_deref(), Some("OSI_AIRGAPPED_REFUSED"));
+
+        handle.shutdown_and_cleanup();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -30,11 +30,11 @@ export const OsiLiveAppIdSchema = z.enum(OSI_LIVE_V2_APPS);
 export type OsiLiveAppId = z.infer<typeof OsiLiveAppIdSchema>;
 
 export const OSI_LIVE_V2_PORTS: Readonly<Record<OsiLiveAppId, number>> = {
+  pstash: 47821,
   flowcyto: BIOSUITE_PORTS.flowcyto,
   sigcurve: BIOSUITE_PORTS.sigcurve,
   pixelogy: BIOSUITE_PORTS.pixelogy,
-  pstash: 47861,
-  figsmith: 47871,
+  figsmith: 47861,
   'openscienceinfra-ios': 47881,
 };
 
@@ -45,6 +45,7 @@ export const DEFAULT_OSI_REPLAY_CACHE_MAX = 10_000;
 
 export type OsiLiveErrorCode =
   | 'OSI_NON_LOOPBACK_HOST'
+  | 'OSI_AIRGAPPED_REFUSED'
   | 'OSI_INVALID_ENVELOPE'
   | 'OSI_INVALID_SIGNATURE'
   | 'OSI_REPLAY_DETECTED'
@@ -670,6 +671,15 @@ export const FigSmithScaleBarSpecV2Schema = z
   });
 export type FigSmithScaleBarSpecV2 = z.infer<typeof FigSmithScaleBarSpecV2Schema>;
 
+export const FigSmithPanelImagePayloadV2Schema = z.object({
+  mimeType: z.enum(['image/png', 'image/svg+xml', 'image/webp']),
+  widthPx: z.number().int().positive(),
+  heightPx: z.number().int().positive(),
+  sha256: z.string().regex(SHA256_HEX_RE),
+  dataBase64: z.string().min(1),
+});
+export type FigSmithPanelImagePayloadV2 = z.infer<typeof FigSmithPanelImagePayloadV2Schema>;
+
 export const FigSmithLinkedPanelV2Schema = z.object({
   kind: z.literal('figsmith.linked_panel.v2'),
   figureId: z.string().min(1),
@@ -686,6 +696,8 @@ export const FigSmithLinkedPanelV2Schema = z.object({
   verifiedReceiptJson: z.string().min(2),
   revision: z.number().int().nonnegative().default(1),
   boundAtIso: z.string().datetime({ offset: true }),
+  replicateCount: z.number().int().positive().optional(),
+  imagePayload: FigSmithPanelImagePayloadV2Schema.optional(),
 });
 export type FigSmithLinkedPanelV2 = z.infer<typeof FigSmithLinkedPanelV2Schema>;
 
@@ -713,6 +725,7 @@ export const FigSmithPanelRefreshEventV2Schema = z.object({
   replicateCount: z.number().int().positive().optional(),
   verifiedReceiptJson: z.string().min(2),
   updatedAtIso: z.string().datetime({ offset: true }),
+  imagePayload: FigSmithPanelImagePayloadV2Schema.optional(),
 });
 export type FigSmithPanelRefreshEventV2 = z.infer<typeof FigSmithPanelRefreshEventV2Schema>;
 
@@ -861,19 +874,55 @@ export const IosQrPairingChallengeV2Schema = z.object({
 });
 export type IosQrPairingChallengeV2 = z.infer<typeof IosQrPairingChallengeV2Schema>;
 
+export const IOS_PENCIL_GENERATIONS_V2 = [
+  'apple_pencil_1',
+  'apple_pencil_2',
+  'apple_pencil_usb_c',
+  'apple_pencil_pro',
+] as const;
+
+export const IosPencilGenerationV2Schema = z.enum(IOS_PENCIL_GENERATIONS_V2);
+export type IosPencilGenerationV2 = z.infer<typeof IosPencilGenerationV2Schema>;
+
+export const PLATE_96_SPAN_AXES_V2 = [
+  'outer_length',
+  'outer_width',
+  'well_span_12_cols',
+  'well_span_8_rows',
+  'well_pitch',
+] as const;
+
+export const Plate96SpanAxisV2Schema = z.enum(PLATE_96_SPAN_AXES_V2);
+export type Plate96SpanAxisV2 = z.infer<typeof Plate96SpanAxisV2Schema>;
+
+export const CaptureCalibrationReferenceV2Schema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('petri_dish_90mm'),
+    measuredDiameterPx: z.number().finite().positive(),
+    diameterMm: z.number().finite().positive().optional(),
+  }),
+  z.object({
+    kind: z.literal('plate_96_well'),
+    measuredSpanPx: z.number().finite().positive(),
+    spanAxis: Plate96SpanAxisV2Schema.optional(),
+  }),
+  z.object({
+    kind: z.literal('fiducial_ruler'),
+    measuredSpanPx: z.number().finite().positive(),
+    knownLengthMm: z.number().finite().positive(),
+  }),
+]);
+export type CaptureCalibrationReferenceV2 = z.infer<typeof CaptureCalibrationReferenceV2Schema>;
+
 export const IosQrPairingAckV2Schema = z.object({
   kind: z.literal('ios.qr_pairing_ack.v2'),
   sessionId: z.string().min(8).max(128),
   deviceName: z.string().min(1).max(128),
   iosAppVersion: z.string().min(1).max(64),
-  pencilGeneration: z.enum([
-    'apple_pencil_1',
-    'apple_pencil_2',
-    'apple_pencil_usb_c',
-    'apple_pencil_pro',
-  ]),
+  pencilGeneration: IosPencilGenerationV2Schema,
   pairingCodeSha256: z.string().regex(SHA256_HEX_RE),
   acceptedAtIso: z.string().datetime({ offset: true }),
+  calibrationReference: CaptureCalibrationReferenceV2Schema.optional(),
 });
 export type IosQrPairingAckV2 = z.infer<typeof IosQrPairingAckV2Schema>;
 
