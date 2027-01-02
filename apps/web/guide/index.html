@@ -1,64 +1,66 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Pixelogy Guide Book: Scientific Bio-Imaging Workbench</title>
+    <title>Pixelogy Guide Book — Interactive Bio-Imaging Handbook (v0.3.0)</title>
     <meta
       name="description"
-      content="Complete offline-ready user guide book for Pixelogy v0.3.0: 8 Studio Modes, Western blot densitometry, 16-bit 3D fluorescence, 16 verified Hugging Face ONNX packs, spatial omics (Visium/.h5ad/.zarr), pathology (RUO), local manuscript integrity screening, 58 MCP AI tools, Slurm HPC, and a 1-page printable lab cheat sheet."
+      content="Interactive offline-ready guide book for Pixelogy v0.3.0: live 12-bit optical plate, 8 Studio Modes, Display != Quantification firewall, 16 verified ONNX packs, 36 bio formats, local manuscript integrity lab, audited benchmarks, 58 MCP tools, Slurm HPC, and a 1-page printable cheat sheet."
     />
-    <meta property="og:title" content="Pixelogy Guide Book: Scientific Bio-Imaging Workbench" />
+    <meta property="og:title" content="Pixelogy Guide Book — Interactive Bio-Imaging Handbook" />
     <meta
       property="og:description"
-      content="Searchable 9-chapter bench handbook for Pixelogy v0.3.0: 8 Studio Modes, Display != Quantification firewall, 16 verified ONNX packs, spatial omics, local manuscript integrity screening, 58 MCP tools, Slurm HPC, and printable 1-page cheat sheet."
+      content="Bench handbook and interactive optical instruments for Pixelogy v0.3.0: 31.9 MiB pure-Rust bio-imaging workbench across Desktop, WebGPU, Slurm HPC, and 58 MCP tools."
     />
     <meta property="og:type" content="website" />
     <link rel="icon" type="image/svg+xml" href="../pixelogy-icon.svg" />
+    <script src="./theme-init.js"></script>
     <link rel="stylesheet" href="./guide.css" />
     <script type="module" src="./guide.ts"></script>
   </head>
-  <body id="top">
-    <header class="topbar" role="banner">
+  <body>
+    <a class="skip-link" href="#guide-main">Skip to guide content</a>
+
+    <header id="top" class="topbar" role="banner">
       <div class="topbar-inner">
         <div class="top-left">
           <button
             type="button"
             class="menu-btn"
             id="menu-toggle"
-            aria-label="Toggle chapter menu"
+            aria-label="Toggle section navigation"
             aria-expanded="false"
-            aria-controls="guide-sidebar"
+            aria-controls="guide-topnav"
           >
-            Chapters &#9662;
+            Menu &#9662;
           </button>
           <a class="brand" href="#top" aria-label="Pixelogy Guide Book top">
             <img src="../pixelogy-icon.svg" alt="Pixelogy" />
             <span>Pixelogy</span>
           </a>
-          <span class="guide-pill">Guide Book · v0.3.0</span>
+          <span class="guide-pill">v0.3.0</span>
         </div>
 
-        <div class="search-wrap" id="guide-search-wrap">
-          <span class="search-icon" aria-hidden="true">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-              <circle cx="11" cy="11" r="7" />
-              <path d="m20 20-3.5-3.5" />
-            </svg>
-          </span>
-          <input
-            type="search"
-            id="guide-search"
-            class="search-box"
-            aria-label="Search Pixelogy Guide Book"
-            placeholder="Search assays, INT-001, ONNX, CLI, shortcuts..."
-            autocomplete="off"
-          />
-          <span class="search-kbd" aria-hidden="true">/</span>
-          <button type="button" id="guide-search-clear" class="search-clear" aria-label="Clear search">&#10005;</button>
-        </div>
+        <nav class="topnav" id="guide-topnav" aria-label="Guide sections">
+          <a href="#quickstart">Quickstart</a>
+          <a href="#walkthroughs">Walkthroughs</a>
+          <a href="#guardrail-lab">Lab</a>
+          <a href="#benchmarks">Benchmarks</a>
+          <a href="#reference">Reference</a>
+          <a href="#cheatsheet">Sheet</a>
+        </nav>
 
         <div class="top-actions">
+          <button
+            type="button"
+            class="spotlight-trigger"
+            id="spotlight-trigger"
+            aria-label="Open Spotlight Search (Command K)"
+          >
+            <span>Search</span>
+            <kbd>&#8984;K</kbd>
+          </button>
           <button
             type="button"
             class="nav-btn hide-sm"
@@ -67,173 +69,82 @@
           >
             1-Page Sheet
           </button>
-          <button
-            type="button"
-            class="nav-btn hide-sm"
-            data-action="print-full"
-            title="Print or save the full 9-chapter handbook as PDF"
-          >
-            Print / PDF
-          </button>
-          <button type="button" class="nav-btn" id="theme-toggle" aria-label="Toggle theme">
-            Light Print
+          <button type="button" class="nav-btn theme-toggle" id="theme-toggle" aria-label="Toggle theme">
+            Light
           </button>
           <a class="nav-btn hide-sm" href="../download/">Download</a>
-          <a class="nav-btn nav-btn-primary" href="../">Web Studio &rarr;</a>
+          <a class="nav-btn nav-btn-primary" href="../">Studio &rarr;</a>
         </div>
       </div>
+      <div class="progress-rail" aria-hidden="true"></div>
     </header>
 
-    <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
-
-    <div class="layout">
-      <aside class="sidebar" id="guide-sidebar" aria-label="Guide book chapters">
-        <div class="sidebar-group">
-          <div class="sidebar-heading">Getting Started</div>
-          <ul class="sidebar-nav">
-            <li>
-              <a class="sidebar-link active" href="#quickstart">
-                <span class="chap-num">01</span>
-                <span>5-Minute Quickstart &amp; Migration</span>
-              </a>
-            </li>
-            <li>
-              <a class="sidebar-link" href="#formats">
-                <span class="chap-num">02</span>
-                <span>Native Formats &amp; Integrity Firewall</span>
-              </a>
-            </li>
-          </ul>
-        </div>
-
-        <div class="sidebar-group">
-          <div class="sidebar-heading">8 Studio Modes</div>
-          <ul class="sidebar-nav">
-            <li>
-              <a class="sidebar-link" href="#blot-gel">
-                <span class="chap-num">03</span>
-                <span>Blots, Gels &amp; Molecular Biology</span>
-              </a>
-            </li>
-            <li>
-              <a class="sidebar-link" href="#fluorescence-3d">
-                <span class="chap-num">04</span>
-                <span>Fluorescence, 3D &amp; Biophysics</span>
-              </a>
-            </li>
-            <li>
-              <a class="sidebar-link" href="#spatial-ai">
-                <span class="chap-num">05</span>
-                <span>Spatial IF, Brush RF &amp; BYO-ONNX</span>
-              </a>
-            </li>
-            <li>
-              <a class="sidebar-link" href="#pathology-micro-live">
-                <span class="chap-num">06</span>
-                <span>Pathology (RUO), Plates, Live &amp; EM</span>
-              </a>
-            </li>
-            <li>
-              <a class="sidebar-link" href="#integrity-preclinical">
-                <span class="chap-num">07</span>
-                <span>Manuscript Integrity, 3D &amp; Benchmarks</span>
-              </a>
-            </li>
-          </ul>
-        </div>
-
-        <div class="sidebar-group">
-          <div class="sidebar-heading">Automation &amp; Reference</div>
-          <ul class="sidebar-nav">
-            <li>
-              <a class="sidebar-link" href="#ai-hpc-biosuite">
-                <span class="chap-num">08</span>
-                <span>Personal AI (MCP), Privacy, HPC &amp; Suite</span>
-              </a>
-            </li>
-            <li>
-              <a class="sidebar-link" href="#cheatsheet">
-                <span class="chap-num">09</span>
-                <span>1-Page Cheat Sheet, Shortcuts &amp; FAQ</span>
-              </a>
-            </li>
-          </ul>
-        </div>
-
-        <div class="sidebar-card">
-          <div class="sidebar-card-title">Tape Above Your Bench</div>
-          <p>
-            Print the single-page US Letter / A4 card with hotkeys, INT-001 to INT-011 rules, CLI one-liners, and Open Science Infra ports.
-          </p>
-          <button type="button" class="nav-btn nav-btn-primary" data-action="print-cheatsheet">
-            Print 1-Page Cheat Sheet
-          </button>
-        </div>
-
-        <div class="sidebar-footer">
-          <a href="../"><span>Launch Web Studio</span><span>&rarr;</span></a>
-          <a href="../download/"><span>Installers &amp; HPC Binary</span><span>&rarr;</span></a>
-          <a href="https://github.com/jameshyojaelee/Pixelogy" target="_blank" rel="noopener noreferrer">
-            <span>GitHub Repository</span><span>&#8599;</span>
-          </a>
-          <a href="https://github.com/jameshyojaelee/Pixelogy/blob/main/docs/PUBLIC_DATASET_VERIFICATION.md" target="_blank" rel="noopener noreferrer">
-            <span>Public Verification Audit</span><span>&#8599;</span>
-          </a>
-          <div class="suite-pills" aria-label="Open Science Infra ecosystem">
-            <a class="suite-pill" href="https://github.com/jameshyojaelee/pStash" target="_blank" rel="noopener noreferrer">pStash</a>
-            <a class="suite-pill" href="https://jameshyojaelee.github.io/SigCurve/guide/" target="_blank" rel="noopener noreferrer">SigCurve</a>
-            <a class="suite-pill" href="https://github.com/jameshyojaelee/FlowCyto" target="_blank" rel="noopener noreferrer">FlowCyto</a>
-            <a class="suite-pill" href="https://github.com/jameshyojaelee/FigSmith" target="_blank" rel="noopener noreferrer">FigSmith</a>
+    <main id="guide-main" tabindex="-1">
+      <!-- 1. EDITORIAL HERO + LIVE 12-BIT OPTICAL PLATE -->
+      <section class="hero" aria-label="Pixelogy Guide Book overview">
+        <div class="hero-copy">
+          <div>
+            <span class="badge teal">Pixelogy v0.3.0 · MIT Core · Offline Ready</span>
           </div>
-        </div>
-      </aside>
-
-      <main class="content" id="guide-main">
-        <section class="hero" aria-label="Guide book overview">
-          <div class="hero-eyebrow">
-            <i aria-hidden="true"></i>
-            <span>Open Science Infra · Pixelogy v0.3.0 · MIT License · Offline Ready</span>
-          </div>
-          <h1>Pixelogy User Guide Book</h1>
+          <h1>Pixelogy Guide Book</h1>
           <p class="hero-lead">
-            Bench manual for the compact (<code>31.9 MiB</code> macOS) pure-Rust bio-imaging workbench. The same
-            deterministic math runs across Desktop, WebGPU Browser, Slurm HPC, and 58 MCP tools, without Java, Conda,
-            or license dongles.
+            Interactive bench manual for the compact (<code>31.9 MiB</code> macOS, <code>&lt; 35 MiB</code>)
+            pure-Rust bio-imaging workbench. One deterministic engine across Desktop, WebGPU Browser, Slurm HPC, and
+            58 MCP tools—with a compile-time Display &ne; Quantification firewall.
           </p>
-          <div class="hero-meta">
-            <span class="meta-pill"><strong>9</strong> Chapters</span>
-            <span class="meta-pill"><strong>8</strong> Studio Modes · 36 Formats</span>
-            <span class="meta-pill"><strong>16 Verified ONNX · 7-Pillar V&amp;V 203/205</strong></span>
-            <span class="meta-pill"><strong>0%</strong> GPL/LGPL/NC</span>
-            <span class="meta-pill">Press <kbd>/</kbd> to Search</span>
-          </div>
           <div class="hero-actions">
-            <a class="nav-btn nav-btn-primary" href="../">Open Web Studio &rarr;</a>
-            <a class="nav-btn" href="../download/">Download Desktop &amp; HPC</a>
-            <a class="nav-btn" href="#lab-cheat-sheet">Jump to 1-Page Cheat Sheet</a>
-            <button type="button" class="nav-btn" data-action="print-full">Save Full Guide as PDF</button>
+            <a class="btn btn-primary" href="../">Open Web Studio &rarr;</a>
+            <a class="btn" href="../download/">Download Desktop &amp; HPC</a>
+            <a class="btn" href="#walkthroughs">10 Walkthroughs</a>
+            <a class="btn" href="#cheatsheet">1-Page Cheat Sheet</a>
           </div>
-          <div class="pillar-strip">
-            <div class="pillar-item">
-              <strong>0-Bit Drift Core</strong>
-              <span>Same Rust math in Desktop, WebGPU WASM, and static HPC CLI.</span>
-            </div>
-            <div class="pillar-item">
-              <strong>Display &ne; Quant</strong>
-              <span>Contrast and gamma never alter raw 16-bit measurements.</span>
-            </div>
-            <div class="pillar-item">
-              <strong>Local Integrity</strong>
-              <span>Cross-folder duplicate &amp; splice screening with zero uploads.</span>
-            </div>
-            <div class="pillar-item">
-              <strong>Open Science Infra</strong>
-              <span>Live bridges with pStash, SigCurve, FlowCyto, and FigSmith.</span>
-            </div>
+          <div class="hero-meta" aria-label="Audited v0.3.0 highlights">
+            <span><strong>31.9 MiB</strong> macOS app (&lt; 35 MiB)</span>
+            <span><strong>368/368</strong> real files decoded</span>
+            <span><strong>35/35</strong> exact 3D BBBC024 stacks (700/700 nuclei, T2)</span>
+            <span><strong>0.0%</strong> clean forensics FPR (0/238)</span>
+            <span><strong>16</strong> verified ONNX packs</span>
+            <span><strong>58</strong> MCP tools</span>
           </div>
-        </section>
+        </div>
 
-        <!-- Live Search Results Banner -->
+        <div class="hero-plate-card" id="hero-plate"></div>
+      </section>
+
+      <!-- INLINE PAGE SEARCH & HIGHLIGHT STRIP -->
+      <div class="page no-print">
+        <div class="filter-bar">
+          <div class="search-wrap" id="guide-search-wrap">
+            <span class="search-icon" aria-hidden="true">
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+              >
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.5-3.5" />
+              </svg>
+            </span>
+            <input
+              type="search"
+              id="guide-search"
+              class="search-box"
+              aria-label="Highlight text across the Guide Book"
+              placeholder="Filter & highlight page (INT-009, ONNX, Coloc2, CLI)..."
+              autocomplete="off"
+            />
+            <span class="search-kbd" aria-hidden="true">/</span>
+            <button type="button" id="guide-search-clear" class="search-clear" aria-label="Clear search">
+              &#10005;
+            </button>
+          </div>
+          <span class="filter-count">Press <kbd>/</kbd> to highlight on page · <kbd>&#8984;K</kbd> for Spotlight</span>
+        </div>
+
         <div class="search-bar" id="guide-search-bar" role="status" aria-live="polite">
           <div class="search-bar-top">
             <strong id="guide-search-summary"></strong>
@@ -241,1086 +152,727 @@
           </div>
           <div class="search-chips" id="guide-search-chips"></div>
         </div>
+      </div>
 
-        <!-- CHAPTER 1 -->
-        <section
-          class="chapter"
-          id="quickstart"
-          data-chapter-num="01"
-          data-keywords="install macos windows linux xattr gatekeeper fiji imagej qupath migration fixtures starter western blot dna gel confocal"
-        >
-          <div class="chapter-eyebrow">
-            <span class="chapter-kicker">Chapter 01 · Getting Started</span>
-            <span class="read-time">4 min read</span>
-          </div>
-          <h2>5-Minute Quickstart &amp; Switching from Fiji / QuPath</h2>
+      <!-- 2. VIDEO & FEATURE ANIMATION THEATER -->
+      <section class="section searchable-section" id="media" data-section-title="Walkthrough Video & Demos">
+        <div class="section-head">
+          <h2>Guided Walkthrough &amp; Feature Clips</h2>
           <p>
-            Pixelogy runs locally on your machine with no accounts, cloud uploads, or Python/Java setup. Try an image in
-            the browser right away, install the desktop app for large files and local AI bridges, or run the static
-            Linux binary on a Slurm cluster.
+            Watch the full v0.3.0 video walkthrough or step through focused animations across 3D confocal volumes,
+            first-party MIT ONNX proofreading, SAM 2.1 prompting, and spatial omics.
           </p>
-
-          <div class="steps">
-            <div class="step-card">
-              <span class="step-num">1</span>
-              <h4>Launch or Drop a File</h4>
-              <p>Open Web Studio or Pixelogy Desktop and drag in any blot, TIFF/OME-TIFF, CZI, ND2, LIF, SVS, NDPI, MRXS, or DICOM file.</p>
-            </div>
-            <div class="step-card">
-              <span class="step-num">2</span>
-              <h4>Verify Raw Signal First</h4>
-              <p>Check the live HiLo saturation indicator, auto-detect lanes or cells, and review the 11-rule Reviewer #2 audit.</p>
-            </div>
-            <div class="step-card">
-              <span class="step-num">3</span>
-              <h4>Export or Hand Off</h4>
-              <p>Export journal Source Data packs, standalone Python/IJM scripts, or send tables straight to SigCurve or FlowCyto.</p>
-            </div>
+          <div>
+            <button
+              type="button"
+              class="plate-btn"
+              id="media-static-toggle"
+              aria-pressed="false"
+            >
+              Show static poster frame
+            </button>
           </div>
+        </div>
 
-          <div class="callout amber">
-            <div class="callout-title">macOS Signing Note (Ad-Hoc .dmg Download · Ed25519 In-App Updater)</div>
-            <p>
-              Initial macOS <code>.dmg</code> / <code>Pixelogy.app</code> downloads are ad-hoc signed rather than Apple
-              Developer ID notarized, whereas subsequent <strong>in-app Tauri updater bundles are Ed25519-cryptographically
-              signed</strong> and verified before installation. After dragging <code>Pixelogy.app</code> into
-              <code>/Applications</code>, allow it once in <strong>System Settings &rarr; Privacy &amp; Security &rarr;
-              Open Anyway</strong>, or clear the quarantine attribute once in Terminal:
-              <code>xattr -cr /Applications/Pixelogy.app</code>.
-            </p>
-          </div>
-
-          <figure class="figure">
-            <div class="figure-svg" role="img" aria-label="Architecture diagram showing one pure-Rust core powering Desktop, WebGPU Browser, Slurm HPC, and 58 MCP tools with 0-bit drift">
-              <svg viewBox="0 0 740 210" xmlns="http://www.w3.org/2000/svg">
-                <defs>
-                  <linearGradient id="coreGrad" x1="0" y1="0" x2="1" y2="1">
-                    <stop offset="0%" stop-color="#1648ac" />
-                    <stop offset="100%" stop-color="#076d69" />
-                  </linearGradient>
-                </defs>
-                <rect x="20" y="22" width="210" height="166" rx="14" fill="url(#coreGrad)" />
-                <text x="125" y="64" text-anchor="middle" fill="#ffffff" font-size="15" font-weight="700" font-family="system-ui, sans-serif">Pure-Rust Core</text>
-                <text x="125" y="88" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace, monospace">pixelogy-codecs</text>
-                <text x="125" y="106" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace, monospace">pixelogy-engine</text>
-                <text x="125" y="124" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace, monospace">MIT Core · 0% GPL</text>
-                <rect x="46" y="144" width="158" height="26" rx="13" fill="rgba(255,255,255,0.16)" />
-                <text x="125" y="161" text-anchor="middle" fill="#ffffff" font-size="11" font-weight="600" font-family="ui-monospace, monospace">0-bit SHA-256 Parity</text>
-
-                <path d="M230 62 L292 44 M230 92 L292 92 M230 122 L292 140 M230 152 L292 184" stroke="#38bdf8" stroke-width="2" fill="none" stroke-dasharray="4 3" />
-
-                <rect x="296" y="20" width="424" height="38" rx="9" fill="#121826" stroke="#334155" />
-                <text x="314" y="43" fill="#f8fafc" font-size="12.5" font-weight="700" font-family="system-ui, sans-serif">Desktop App (Tauri v2)</text>
-                <text x="704" y="43" text-anchor="end" fill="#5eead4" font-size="11" font-family="ui-monospace, monospace">31.9 MiB macOS · Win · Linux</text>
-
-                <rect x="296" y="68" width="424" height="38" rx="9" fill="#121826" stroke="#334155" />
-                <text x="314" y="91" fill="#f8fafc" font-size="12.5" font-weight="700" font-family="system-ui, sans-serif">WebGPU Browser Studio</text>
-                <text x="704" y="91" text-anchor="end" fill="#38bdf8" font-size="11" font-family="ui-monospace, monospace">WASM + SIMD128 · Zero Install</text>
-
-                <rect x="296" y="116" width="424" height="38" rx="9" fill="#121826" stroke="#334155" />
-                <text x="314" y="139" fill="#f8fafc" font-size="12.5" font-weight="700" font-family="system-ui, sans-serif">Static Slurm HPC CLI</text>
-                <text x="704" y="139" text-anchor="end" fill="#f59e0b" font-size="11" font-family="ui-monospace, monospace">pixelogy-hpc · musl Zero-GUI</text>
-
-                <rect x="296" y="164" width="424" height="38" rx="9" fill="#121826" stroke="#334155" />
-                <text x="314" y="187" fill="#f8fafc" font-size="12.5" font-weight="700" font-family="system-ui, sans-serif">AI Agent &amp; MCP Server</text>
-                <text x="704" y="187" text-anchor="end" fill="#cbd5e1" font-size="11" font-family="ui-monospace, monospace">58 Tools · 6 Hosts · Privacy Shield</text>
-              </svg>
-            </div>
-            <figcaption>
-              <strong>One deterministic engine across four environments:</strong> every lane trace, Coloc2 p-value,
-              deconvolution kernel, and manuscript scan produces bit-identical output whether run interactively in the
-              browser or across 500 Slurm array jobs.
-            </figcaption>
-          </figure>
-
-          <div class="sub-block">
-            <h3 id="starter-fixtures">5 Zero-Download 16-Bit Starter Fixtures</h3>
-            <p>
-              Click any starter fixture on the Studio Home screen (or inspect via CLI) to test a complete workflow
-              before loading your own lab data:
-            </p>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Fixture ID</th>
-                    <th>Modality</th>
-                    <th>Built-in Teaching Scenario</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <td><code>western_blot_dilution_v1</code></td>
-                    <td>Western Blot (3-ch 16-bit)</td>
-                    <td>8 lanes with MW ladder, 2-fold serial dilution, GAPDH, Total Protein Stain, plus a deliberate saturated lane (Lane 7) to test <code>INT-001</code>.</td>
-                  </tr>
-                  <tr>
-                    <td><code>dna_gel_digest_v1</code></td>
-                    <td>Agarose DNA Gel (16-bit)</td>
-                    <td>7 lanes: NEB 1 kb Plus ladder, <code>EcoRI + BamHI</code> digests, uncut supercoiled plasmid, <code>850 bp</code> PCR amplicon, and H2O NTC.</td>
-                  </tr>
-                  <tr>
-                    <td><code>confocal_4ch_3d_v1</code></td>
-                    <td>Confocal Z-Stack (4-ch 16-bit)</td>
-                    <td>DAPI / GFP / mCherry / Cy5 stack with ground-truth colocalized puncta and nuclear/cytoplasmic compartments.</td>
-                  </tr>
-                  <tr>
-                    <td><code>multiplex_12plex_roi_v1</code></td>
-                    <td>Multiplex IF Spatial (12-ch 16-bit)</td>
-                    <td>Clustered CD3+CD8+ immune nests adjacent to panCK+ tumor islands for Ripley's K/L and FlowCyto gating.</td>
-                  </tr>
-                  <tr>
-                    <td><code>assays_colony_wound_v1</code></td>
-                    <td>Colony &amp; Wound Assay (16-bit)</td>
-                    <td>Clonogenic plate colonies and a 0h / 6h / 12h / 24h scratch-wound closure time-series.</td>
-                  </tr>
-                </tbody>
-              </table>
+        <div class="media-theater reveal" id="media-theater">
+          <div class="media-stage">
+            <video
+              id="media-video"
+              controls
+              playsinline
+              preload="metadata"
+              poster="./media/pixelogy-commercial-poster.png"
+              data-motion
+            >
+              <source id="media-video-src" src="./media/pixelogy-guide-walkthrough.mp4" type="video/mp4" />
+            </video>
+            <img id="media-anim" alt="" data-motion hidden />
+            <img
+              id="media-poster"
+              class="media-poster is-fallback"
+              src="./media/pixelogy-commercial-poster.png"
+              alt="Pixelogy v0.3.0 walkthrough poster frame"
+            />
+            <div class="media-offline" role="status">
+              <strong>Offline Desktop Guide Mode</strong>
+              <p>
+                Large walkthrough video and animated clips are excluded from the offline Desktop bundle to keep the
+                installer under <code>35 MiB</code>. All interactive instruments on this page—the 12-bit optical plate,
+                clipping/Hann demos, and Guardrail Lab—run 100% locally offline.
+              </p>
+              <a
+                href="https://jameshyojaelee.github.io/Pixelogy/guide/#media"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Watch video clips on GitHub Pages &#8599;
+              </a>
             </div>
           </div>
 
-          <div class="sub-block">
-            <h3 id="fiji-qupath-migration">Switching from ImageJ / Fiji &amp; QuPath (Zero Lock-In)</h3>
-            <ul>
-              <li><strong>Fiji Classic Keymap:</strong> Open <strong>Workflow guides</strong> (<kbd>⌘ /</kbd> or <kbd>Ctrl + /</kbd>) or <strong>Preferences</strong> and enable <strong>Fiji Classic Keymap</strong> so familiar shortcuts (<kbd>⌘ K</kbd> Plot Profile, <kbd>⌘ ⇧ P</kbd> Command Finder) work from day one.</li>
-              <li><strong>Bidirectional ROI Interoperability:</strong> Drag ImageJ <code>.roi</code> / <code>.zip</code> archives or QuPath <code>.geojson</code> annotations straight onto an open image, or export Pixelogy detections back out for collaborators.</li>
-              <li><strong>Standalone Code Ejection:</strong> Every click records a deterministic <code>.pixelogy.recipe.json</code> that transpiles with one click into standalone Python (<code>scikit-image</code> + <code>tifffile</code>) or an ImageJ macro (<code>.ijm</code>).</li>
-            </ul>
-          </div>
-        </section>
+          <ul class="media-clips" id="media-clips" role="tablist" aria-label="Walkthrough video and feature clips"></ul>
+          <p class="media-caption" id="media-caption"></p>
+        </div>
+      </section>
 
-        <!-- CHAPTER 2 -->
-        <section
-          class="chapter"
-          id="formats"
-          data-chapter-num="02"
-          data-keywords="tiff ome-tiff zarr czi nd2 lif scn lsm svs ndpi mrxs qptiff gel licor dicom nifti avi mp4 webm roi geojson display quantification firewall hilo saturation"
-        >
-          <div class="chapter-eyebrow">
-            <span class="chapter-kicker">Chapter 02 · Data &amp; Architecture</span>
-            <span class="read-time">3 min read</span>
-          </div>
-          <h2>Native File Formats &amp; the Display &ne; Quantification Firewall</h2>
+      <!-- 3. QUICKSTART 4-SURFACE SWITCHER -->
+      <section class="section searchable-section" id="quickstart" data-section-title="5-Minute Quickstart">
+        <div class="section-head">
+          <h2>5-Minute Quickstart Across Four Surfaces</h2>
           <p>
-            Pixelogy decodes microscopy, gel, pathology, and medical containers natively in clean-room Rust with zero
-            JVM heap limits and zero GPL/LGPL Bio-Formats dependencies.
+            Run bit-identical pure-Rust quantification locally on your laptop, inside WebGPU Browser Studio, on a
+            headless Slurm cluster, or through 58 MCP AI tools.
           </p>
+        </div>
 
+        <div class="quickstart">
+          <div class="segmented" id="quickstart-tabs" role="tablist" aria-label="Quickstart environment"></div>
+          <div class="surface-panel" id="quickstart-panel"></div>
+        </div>
+
+        <div style="margin-top: 28px">
+          <h3>5 Zero-Download 16-Bit Starter Fixtures</h3>
+          <p style="margin-top: 6px">
+            Click any starter fixture on Studio Home (or run via <code>pixelogy-hpc fixtures list</code>) to test a
+            complete quantitative workflow before opening lab data.
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Fixture ID</th>
+                  <th>Modality</th>
+                  <th>Built-in Teaching Scenario</th>
+                </tr>
+              </thead>
+              <tbody id="fixtures-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. HOW IT WORKS: OPTICAL PIPELINE & FORMATS -->
+      <section class="section searchable-section" id="formats" data-section-title="Optical Pipeline & 36 Formats">
+        <div class="section-head">
+          <h2>Native Formats &amp; the Display &ne; Quantification Firewall</h2>
+          <p>
+            Pixelogy decodes 36 bio-imaging formats natively in clean-room Rust (35 without Java, zero GPL Bio-Formats)
+            and isolates GPU display shaders from immutable raw pixel buffers at compile time.
+          </p>
+        </div>
+
+        <div class="how-box reveal" id="display-firewall">
+          <ol class="how-flow">
+            <li>
+              <strong>1. Native Rust Decode</strong>
+              <span>36 formats (27 Tier-1 + 8 Tier-2 native + 1 Tier-3 bridge). Preserves physical &mu;m/px calibration and rejects unitless TIFF tags.</span>
+            </li>
+            <li class="is-locked">
+              <strong>2. Immutable Raw Buffer</strong>
+              <span><code>u16</code> / <code>f32</code> planes bound to a SHA-256 digest. Compile-time read-only contract guarantees display edits never mutate pixels.</span>
+            </li>
+            <li>
+              <strong>3. Parallel Paths</strong>
+              <span>Quantification (densitometry, Coloc2, H-score, HiLo ceiling) reads raw planes; WebGPU shaders render B&amp;C, gamma, and CVD-safe LUTs.</span>
+            </li>
+            <li>
+              <strong>4. Audited Export</strong>
+              <span>Journal Source Data packs, <code>.pixelogy-study</code> archives, Python/IJM scripts, and localhost bridges to SigCurve &amp; FlowCyto.</span>
+            </li>
+          </ol>
+        </div>
+
+        <div class="how-demos" id="how-demos"></div>
+
+        <div style="margin-top: 28px">
+          <h3>Supported Container Domains</h3>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
                   <th>Domain</th>
-                  <th>Supported Formats</th>
+                  <th>Recognized Formats</th>
                   <th>Scientific Handling Notes</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td><strong>Blots, Gels &amp; Raster</strong></td>
-                  <td>16-bit TIFF, Bio-Rad <code>.scn</code>, Cytiva <code>.gel</code>, LI-COR <code>.tif</code>/<code>.zip</code>, PNG/JPEG/GIF/Windows <code>.bmp</code></td>
-                  <td>Automatic square-root linearization (<code>I = raw^2 * scale</code>) on Cytiva Molecular Dynamics <code>.gel</code> files; exact raw detector ceiling tracking (8/12/14/16-bit).</td>
+                  <th>Blots, Gels &amp; Raster</th>
+                  <td>16-bit TIFF, Bio-Rad <code>.scn</code>, Cytiva <code>.gel</code>, LI-COR <code>.tif</code>/<code>.zip</code>, PNG, JPEG, GIF, Windows <code>.bmp</code></td>
+                  <td>Automatic square-root linearization (<code>I = raw&sup2; &times; scale</code>) on Cytiva <code>.gel</code>; exact raw detector ceilings (8/12/14/16-bit).</td>
                 </tr>
                 <tr>
-                  <td><strong>Microscopy, 3D &amp; WSI</strong></td>
-                  <td>OME-TIFF, BigTIFF, OME-Zarr v0.4/v0.5, Zeiss <code>.czi</code> &amp; <code>.lsm</code>, Nikon <code>.nd2</code>, Leica <code>.lif</code>, Olympus <code>.vsi</code>/<code>.oib</code> &amp; native <code>REF_LSM0</code> <code>.oir</code>, Aperio <code>.svs</code> (JPEG &amp; JP2), Hamamatsu <code>.ndpi</code>, 3DHISTECH <code>.mrxs</code>, Akoya <code>.qptiff</code>, HDF5, Imaris <code>.ims</code>, <code>.nrrd</code>, Leica <code>.scn</code> WSI (Tier-3 bridge)</td>
-                  <td>Preserves verified physical pixel calibration (um/px), Z/T/C axes, and multi-resolution pyramid tiles without downsampling raw intensities (rejecting unitless TIFF <code>ResolutionUnit=1</code>).</td>
+                  <th>Microscopy, 3D &amp; WSI</th>
+                  <td>OME-TIFF, BigTIFF, OME-Zarr v0.4/v0.5, Zeiss <code>.czi</code> &amp; <code>.lsm</code>, Nikon <code>.nd2</code>, Leica <code>.lif</code>, Olympus <code>.vsi</code>/<code>.oib</code>/<code>.oir</code>, Aperio <code>.svs</code>, Hamamatsu <code>.ndpi</code>, 3DHISTECH <code>.mrxs</code>, Akoya <code>.qptiff</code>, Imaris <code>.ims</code>, <code>.nrrd</code></td>
+                  <td>Preserves verified physical &mu;m/px calibration, Z/T/C axes, and multiscale pyramids without downsampling raw intensities.</td>
                 </tr>
                 <tr>
-                  <td><strong>Spatial Omics &amp; Studies</strong></td>
+                  <th>Spatial Omics &amp; Studies</th>
                   <td>10x Visium CytAssist, AnnData <code>.h5ad</code>, SpatialData <code>.zarr</code>, portable <code>.pixelogy-study</code> bundles</td>
-                  <td>Direct pure-Rust gene expression overlays, raw vs. normalized layer tracking, and SHA-256 + BLAKE3 verified study archives (+ Python/R SDK).</td>
+                  <td>Pure-Rust gene overlays honoring raw vs normalized layers, plus SHA-256 + BLAKE3 study manifests.</td>
                 </tr>
                 <tr>
-                  <td><strong>Medical &amp; Video</strong></td>
+                  <th>Medical &amp; Video</th>
                   <td>DICOM <code>.dcm</code>, NIfTI <code>.nii</code>/<code>.nii.gz</code>, RIFF <code>.avi</code> (<code>MJPG</code>/<code>BI_RGB</code>/<code>Y800</code>), browser <code>.mp4</code>/<code>.webm</code></td>
-                  <td>3D voxel spacing preserved for Micro-CT and tumor volume *(RUO)*; browser video frame sampling for behavior arenas and motility assays.</td>
+                  <td>3D voxel spacing for Micro-CT and tumor volume (RUO); frame sampling for arena behavior &amp; CASA motility.</td>
                 </tr>
                 <tr>
-                  <td><strong>ROIs &amp; Provenance</strong></td>
+                  <th>ROIs &amp; Provenance</th>
                   <td>ImageJ <code>.roi</code>/<code>.zip</code>, QuPath <code>.geojson</code>, <code>.pixelogy.json</code>, <code>.pixelogy.recipe.json</code></td>
-                  <td>Immutable SHA-256 source digest bound to every measurement table, figure panel, and journal Source Data pack.</td>
+                  <td>Bidirectional ROI exchange and immutable SHA-256 digests attached to every measurement table and figure.</td>
                 </tr>
               </tbody>
             </table>
           </div>
 
           <div class="callout amber">
-            <div class="callout-title">36-Format Codec Validation Status (27 Tier-1 Native + 8 Tier-2 Native + 1 Tier-3 Bridge)</div>
+            <div class="callout-title">36-Format Codec Audit (368 / 368 Real Files Decoded · 100.0%)</div>
             <p>
-              <strong>368 / 368 (100.0%)</strong> real cached bio-imaging files decoded cleanly, including native
-              Olympus FluoView <code>REF_LSM0</code> <code>.oir</code>, TIFF (16-bit 3D LZW), OME-TIFF, OME-Zarr v0.4
-              HCS plates, ImageJ 5D TIFF, PNG, JPEG, GIF, Windows <code>.bmp</code>, <code>.svs</code>,
-              <code>.qptiff</code>, <code>.czi</code>, <code>.lsm</code>, <code>.nd2</code>, <code>.lif</code>,
-              <code>.vsi</code>, DICOM, NIfTI, AVI, HDF5, Imaris <code>.ims</code>, <code>.nrrd</code>, 10x Visium
-              CytAssist, AnnData <code>.h5ad</code>, and SpatialData <code>.zarr</code>. Multi-GB <code>.vsi</code>
-              companion <code>.ets</code> pyramids and Tier-3 Leica <code>.scn</code> WSI return structured
-              <code>exit 3</code> (<code>ExternalBridgeRequired</code>) recommending 16-bit OME-TIFF export or
-              <code>bioformats2raw</code>.
+              All <strong>368 / 368</strong> real cached bio-imaging files decoded cleanly across 27 Tier-1 native and
+              8 Tier-2 native formats (including native Olympus FluoView <code>REF_LSM0</code> <code>.oir</code>, 16-bit
+              3D LZW TIFF, OME-Zarr v0.4 HCS, <code>.czi</code>, <code>.nd2</code>, <code>.lif</code>, <code>.svs</code>,
+              <code>.qptiff</code>, <code>.ims</code>, <code>.h5ad</code>, and Visium) with 0 crashes and 0 NaN/Inf
+              values. Multi-GB <code>.vsi</code> companion <code>.ets</code> pyramids and Tier-3 Leica <code>.scn</code>
+              WSI emit structured <code>exit 3</code> (<code>ExternalBridgeRequired</code>) recommending 16-bit OME-TIFF
+              or <code>bioformats2raw</code>.
             </p>
           </div>
+        </div>
+      </section>
 
-          <div class="sub-block">
-            <h3 id="display-firewall">How the Display &ne; Quantification Firewall Works</h3>
-            <p>
-              In legacy image editors, adjusting brightness/contrast or applying a lookup table (LUT) can accidentally
-              overwrite 8-bit or 16-bit pixel values before quantification. Pixelogy separates display state from raw
-              pixel buffers at compile time:
-            </p>
-
-            <figure class="figure">
-              <div class="figure-svg" role="img" aria-label="Diagram showing Raw 16-bit Pixel Buffer feeding Quantification directly, completely isolated from Display B&C, Gamma, and LUT shaders">
-                <svg viewBox="0 0 740 176" xmlns="http://www.w3.org/2000/svg">
-                  <rect x="20" y="54" width="176" height="68" rx="10" fill="#121826" stroke="#38bdf8" stroke-width="1.8" />
-                  <text x="108" y="83" text-anchor="middle" fill="#f8fafc" font-size="13" font-weight="700" font-family="system-ui, sans-serif">Raw Immutable Plane</text>
-                  <text x="108" y="103" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="ui-monospace, monospace">u16 / f32 + SHA-256</text>
-
-                  <path d="M196 74 L268 44" stroke="#2dd4bf" stroke-width="2" fill="none" />
-                  <path d="M196 102 L268 132" stroke="#f59e0b" stroke-width="2" fill="none" />
-
-                  <rect x="272" y="18" width="448" height="54" rx="10" fill="#0d2625" stroke="#2dd4bf" stroke-width="1.5" />
-                  <text x="290" y="42" fill="#5eead4" font-size="12.5" font-weight="700" font-family="system-ui, sans-serif">Quantification Path (Read-Only Raw Pixels)</text>
-                  <text x="290" y="60" fill="#cbd5e1" font-size="11" font-family="ui-monospace, monospace">Densitometry · Coloc2 · H-Score · HiLo Ceiling Check · TSV / SigCurve</text>
-
-                  <line x1="272" y1="88" x2="720" y2="88" stroke="#fb7185" stroke-width="1.6" stroke-dasharray="6 4" />
-                  <rect x="404" y="76" width="184" height="22" rx="11" fill="#2b121a" stroke="#fb7185" />
-                  <text x="496" y="91" text-anchor="middle" fill="#fda4af" font-size="10.5" font-weight="700" font-family="ui-monospace, monospace">COMPILE-TIME FIREWALL</text>
-
-                  <rect x="272" y="106" width="448" height="54" rx="10" fill="#1e1b14" stroke="#f59e0b" stroke-width="1.5" />
-                  <text x="290" y="130" fill="#fcd34d" font-size="12.5" font-weight="700" font-family="system-ui, sans-serif">Display Path (Non-Destructive GPU Shaders Only)</text>
-                  <text x="290" y="148" fill="#cbd5e1" font-size="11" font-family="ui-monospace, monospace">B&amp;C Window · Gamma · CVD-Safe LUTs · Composite Split · Scale Bars</text>
-                </svg>
-              </div>
-              <figcaption>
-                <strong>Guaranteed numeric integrity:</strong> turning up contrast to inspect dim bands or switching to
-                Light Print inverted grayscale can never change a single integrated density, Pearson r, or H-score value.
-              </figcaption>
-            </figure>
-          </div>
-        </section>
-
-        <!-- CHAPTER 3 -->
-        <section
-          class="chapter"
-          id="blot-gel"
-          data-chapter-num="03"
-          data-keywords="western blot densitometry viterbi curved lanes tpn total protein normalization housekeeping pchip ladder dna gel pstash emsa kd 2d-page dige cytokine array tlc rf plos nature source data"
-        >
-          <div class="chapter-eyebrow">
-            <span class="chapter-kicker">Chapter 03 · Mode 1</span>
-            <span class="read-time">4 min read</span>
-          </div>
-          <h2>Blot, Gel &amp; Molecular Biology Assays</h2>
+      <!-- 5. WHICH WORKFLOW DO I NEED? CHOOSER -->
+      <section class="section searchable-section" id="chooser" data-section-title="Workflow Chooser">
+        <div class="section-head">
+          <h2>Which Workflow Do I Need?</h2>
           <p>
-            Drop a 16-bit chemiluminescent or fluorescent blot (or open <code>western_blot_dilution_v1</code>) and
-            Pixelogy automatically enters <strong>Blot &amp; Gel Mode</strong> in Light Print theme with inverted
-            grayscale and pre-interpolation <strong>HiLo Clipping</strong> enabled.
+            Pick your starting data and analysis goal to see the right Studio Mode, validated engine, and first command.
           </p>
+        </div>
 
-          <div class="sub-block">
-            <h3 id="western-blot-playbook">Western Blot Densitometry Playbook</h3>
-            <ol>
-              <li><strong>Inspect raw sensor clipping first:</strong> Magenta pixels mark exact raw ceiling hits (<code>255</code>, <code>4095</code>, <code>16383</code>, or <code>65535</code>) detected before any display scaling. If a band is saturated, flag it immediately (<code>INT-001</code>) and re-expose or use a shorter exposure frame.</li>
-              <li><strong>Trace curved lanes &amp; detect bands:</strong> Press <kbd>⌘ 1</kbd> / <kbd>Ctrl + 1</kbd> or click <strong>Detect lanes</strong> to run Viterbi curved-lane tracking. Nudge individual lane boxes or band boundaries interactively without altering raw data.</li>
-              <li><strong>Subtract background cleanly:</strong> Choose Sliding Paraboloid, Rolling-Ball, lane-border median, or Valley-to-Valley background modeling depending on membrane tilt.</li>
-              <li><strong>Calibrate molecular weight &amp; normalize:</strong> Fit kDa standards with monotonic <strong>PCHIP</strong> interpolation, then normalize using <strong>Total Protein Normalization (TPN)</strong> or a housekeeping channel (automatically audited if housekeeping CV exceeds <code>15%</code>).</li>
-              <li><strong>Generate a 1-click journal Source Data Pack:</strong> Open <strong>Export &rarr; Figure composer</strong>, pick a journal preset (<code>Nature</code>, <code>Cell</code>, <code>Science</code>, <code>JBC</code>, <code>EMBO</code>, <code>eLife</code>, or <code>PLOS</code>), and exclude unused lanes. Pixelogy inserts non-removable structural splice dividers and automatic <strong>"X"</strong> excluded-lane markers required for PLOS <code>S1_raw_images.pdf</code>.</li>
-              <li><strong>Send replicates to SigCurve:</strong> Click <strong>Open Science Infra &rarr; SigCurve</strong> (<code>:47841</code>) to push normalized replicate tables straight into SuperPlots or dose-response curves.</li>
-            </ol>
-          </div>
+        <div class="chooser-grid">
+          <ul class="chooser-options" id="chooser-options" role="listbox" aria-label="Choose your assay"></ul>
+          <div class="route-panel" id="chooser-panel" aria-live="polite"></div>
+        </div>
+      </section>
 
-          <div class="sub-block">
-            <h3 id="gel-pstash">Agarose DNA / RNA Gel Verification with pStash</h3>
-            <p>
-              Send a restriction digest or PCR design directly from <strong>pStash</strong> (<code>:47851</code>,
-              <code>~/.pixelogy/inbox/</code>, or clipboard paste <kbd>⌘ V</kbd>). Pixelogy matches measured ladder-calibrated
-              fragments against expected construct lengths and labels each lane as <code>MATCH_OK</code>,
-              <code>MISSING_BAND</code>, <code>Likely Partial Digest</code>, <code>SUPERCOILED_SHIFT_EXPECTED</code>, or
-              <code>NTC_CONTAMINATION</code>.
-            </p>
-          </div>
-
-          <div class="sub-block">
-            <h3 id="molbio-subassays">Additional Molecular Biology Sub-Assays</h3>
-            <div class="card-grid">
-              <div class="info-card">
-                <h4>EMSA / Gel-Shift <span class="badge">Kd Fit</span></h4>
-                <p>Measures bound vs. free oligo fraction per titration lane and fits Hill/Langmuir binding dissociation constants (Kd).</p>
-              </div>
-              <div class="info-card">
-                <h4>2D-PAGE / DIGE <span class="badge">Spot Match</span></h4>
-                <p>Cross-gel 2D spot detection, landmark alignment, and differential Cy3/Cy5 abundance ratios with Cy2 internal standard.</p>
-              </div>
-              <div class="info-card">
-                <h4>Cytokine / Proteome Array <span class="badge">Tilted Grid</span></h4>
-                <p>Auto-registers rotated membrane arrays, averages duplicate spots, subtracts local reference controls, and exports fold-changes.</p>
-              </div>
-              <div class="info-card">
-                <h4>TLC Plate Densitometry <span class="badge">Rf</span></h4>
-                <p>Origin and solvent-front calibration, automatic retention factor (Rf) calculation, and integrated spot volumes.</p>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- CHAPTER 4 -->
-        <section
-          class="chapter"
-          id="fluorescence-3d"
-          data-chapter-num="04"
-          data-keywords="confocal 3d z-stack mip coloc2 pearson manders costes deconvolution richardson lucy psf 3d objects frap rnascope smfish fish flim phasor smlm dbscan frc"
-        >
-          <div class="chapter-eyebrow">
-            <span class="chapter-kicker">Chapter 04 · Mode 2</span>
-            <span class="read-time">4 min read</span>
-          </div>
-          <h2>Fluorescence, 3D Deconvolution &amp; Biophysics</h2>
+      <!-- 6. 10 WORKED INTERACTIVE WALKTHROUGHS -->
+      <section class="section searchable-section" id="walkthroughs" data-section-title="10 Worked Walkthroughs">
+        <div class="section-head">
+          <h2>10 Worked Lab Walkthroughs</h2>
           <p>
-            Drop multi-channel OME-TIFF, OME-Zarr, ImageJ hyperstacks, Zeiss <code>.czi</code>/<code>.lsm</code>, Nikon
-            <code>.nd2</code>, Leica <code>.lif</code>, or Olympus <code>.oir</code>/<code>.vsi</code> stacks to
-            enter <strong>Fluorescence &amp; 3D Mode</strong> with 60 fps 16-bit WebGPU rendering.
+            Every Studio mode and automation surface in one filterable shelf. Click any card to open its step-by-step
+            Reader Drawer with matched <strong>Studio</strong>, <strong>CLI</strong>, <strong>Python</strong>, and
+            <strong>MCP</strong> recipes.
           </p>
+        </div>
 
-          <figure class="figure">
-            <img
-              src="./studio-dark-confocal.webp"
-              alt="Pixelogy Dark Studio Mode displaying a 4-channel 16-bit confocal Z-stack with live Coloc2 metrics and non-destructive channel controls"
-              decoding="async"
-            />
-            <figcaption>
-              <strong>Dark Studio Mode (Fluorescence &amp; 3D):</strong> 4-channel 16-bit confocal Z-stack showing
-              real-time Costes Coloc2 metrics (Pearson r, Manders tM1, Costes p-value, Li ICQ), LoG puncta counts, and
-              raw center-row intensity profile.
-            </figcaption>
-          </figure>
+        <div class="filter-bar" id="walkthrough-filter-bar" role="group" aria-label="Filter walkthroughs by domain">
+          <button type="button" class="filter-chip" data-filter="all" aria-pressed="true">All (10)</button>
+          <button type="button" class="filter-chip" data-filter="blots" aria-pressed="false">Blots &amp; Gels</button>
+          <button type="button" class="filter-chip" data-filter="microscopy" aria-pressed="false">Fluorescence &amp; 3D</button>
+          <button type="button" class="filter-chip" data-filter="spatial-ai" aria-pressed="false">Spatial &amp; ONNX</button>
+          <button type="button" class="filter-chip" data-filter="pathology-assays" aria-pressed="false">Pathology &amp; Assays</button>
+          <button type="button" class="filter-chip" data-filter="integrity-hpc" aria-pressed="false">Integrity, AI &amp; HPC</button>
+          <span class="filter-count" id="walkthrough-count" role="status" aria-live="polite">Showing 10 of 10</span>
+        </div>
 
-          <div class="sub-block">
-            <h3 id="fluoro-navigation">Fast 16-Bit Multi-Channel &amp; 3D Navigation</h3>
-            <ul>
-              <li><strong>Channels:</strong> Press <kbd>1</kbd> through <kbd>9</kbd> to toggle channels, <kbd>0</kbd> for composite view, and <kbd>Alt + Click</kbd> any channel eye (or <kbd>Alt + 1..9</kbd>) to solo one channel immediately.</li>
-              <li><strong>Z &amp; T Scrubbing:</strong> Step through Z-slices with <kbd>,</kbd> / <kbd>.</kbd> and timepoints with <kbd>[</kbd> / <kbd>]</kbd>. Switch between single slice, MIP, Sum, Mean, StdDev, 3D Volume MIP, and synchronized XY/XZ/YZ orthogonal views.</li>
-              <li><strong>Line Profiles:</strong> Draw a line ROI (<kbd>L</kbd>) and press <kbd>⇧ K</kbd> to inspect exact raw pixel profiles along the segment.</li>
-            </ul>
-          </div>
+        <div class="vignette-grid" id="walkthrough-grid"></div>
+      </section>
 
-          <div class="sub-block">
-            <h3 id="fluoro-engines">Core Quantitative Engines (Rust Native &amp; WASM)</h3>
-            <div class="card-grid">
-              <div class="info-card">
-                <h4>Coloc2 (Costes + PSF Blocks) <span class="badge teal">0-Bit Parity</span></h4>
-                <p>Computes Pearson r, Manders tM1/tM2, Li ICQ, Costes orthogonal auto-threshold, and deterministic <code>ChaCha8Rng</code> PSF-block randomization p-values on raw pixels.</p>
-              </div>
-              <div class="info-card">
-                <h4>Richardson-Lucy 2D/3D Deconv <span class="badge">TV Reg</span></h4>
-                <p>Pure-Rust iterative deconvolution with Gaussian or Gibson-Lanni PSF models and optional Total Variation regularization.</p>
-              </div>
-              <div class="info-card">
-                <h4>3D Objects &amp; Morphometry <span class="badge">~8.4 s · F1 0.999</span></h4>
-                <p>3D connected-components and watershed reporting calibrated volume (um3), Crofton surface area, and sphericity (~8.4 s single-thread vs. 19.8 s scikit-image &amp; 2.6&times; less RAM on BBBC024 simulated 3D phantoms).</p>
-              </div>
-              <div class="info-card">
-                <h4>FRAP, FISH (RUO), FLIM &amp; SMLM <span class="badge amber">Biophysics</span></h4>
-                <p>Double-normalized FRAP (Mf, t1/2), RNAscope/smFISH/DNA-FISH dot ratios (RUO), FLIM (g, s) phasor plots &amp; lifetimes, and SMLM DBSCAN + FRC resolution.</p>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- CHAPTER 5 -->
-        <section
-          class="chapter"
-          id="spatial-ai"
-          data-chapter-num="05"
-          data-keywords="spatial if multiplex flowcyto fcs ripley k l neighborhood brush random forest pixel classifier onnx byo instanseg spotiflow stardist careamics panseg nnunet sam2 cellseg3d trackastra"
-        >
-          <div class="chapter-eyebrow">
-            <span class="chapter-kicker">Chapter 05 · Mode 3</span>
-            <span class="read-time">4 min read</span>
-          </div>
-          <h2>Spatial IF, Interactive Brush Classifier &amp; Local BYO-ONNX</h2>
+      <!-- 7. INTERACTIVE ASSAY & INTEGRITY GUARDRAIL LAB + INT-001..011 TABLE -->
+      <section class="section searchable-section" id="guardrail-lab" data-section-title="Assay & Integrity Guardrail Lab">
+        <div class="section-head">
+          <h2>Assay &amp; Integrity Guardrail Lab</h2>
           <p>
-            Analyze high-plex tissue images (up to 40+ channels on GPU via <code>texture_2d_array</code>), train a
-            zero-code Random Forest pixel classifier with brush strokes, or run commercial-safe local ONNX deep
-            learning models without bloating your app install.
+            Stress-test Pixelogy’s Reviewer #2 checks live on simulated pixels. Adjust exposure, display gamma,
+            unmarked lane splices, mirrored duplications (<code>INT-009</code>), or nuclear seed thresholds and watch
+            both findings and the CLI command update in real time.
           </p>
+        </div>
 
-          <div class="sub-block">
-            <h3 id="spatial-flowcyto">Multiplex IF &amp; Live FlowCyto Sync</h3>
-            <ul>
-              <li><strong>Spatial Statistics &amp; Tumor-Margin Bands:</strong> Compute nearest-neighbor distances (NND), spatial interaction neighborhoods, tissue-mask edge-corrected <strong>Ripley's K(r)</strong> and <strong>Besag's L(r) - r</strong> clustering curves, signed <strong>Tumor-Margin Distance Bands</strong> (<code>cells/mm^2</code> when calibrated), and multi-class <strong>Cell Phenotyping</strong> with spatial-gap buffer holdout.</li>
-              <li><strong>Lossless FCS 3.1/3.2 Export &amp; Back-Sync:</strong> Push single-cell feature tables as lossless float32 ISAC FCS files directly to <strong>FlowCyto</strong> (<code>:47831</code>). Polygon and cluster gates drawn in FlowCyto stream back onto Pixelogy's tissue map on <code>:47851</code> in under <code>22 ms</code>.</li>
-            </ul>
-          </div>
-
-          <div class="sub-block">
-            <h3 id="brush-classifier">Interactive Brush-to-Train Random Forest</h3>
-            <p>
-              Select the Brush tool (<kbd>B</kbd>), paint sparse strokes for two or more classes (for example:
-              background, nuclei, tumor stroma), and train a deterministic multi-scale pure-Rust Random Forest using
-              Gaussian, LoG, Hessian, Sobel, and local standard-deviation filter banks. Inspect live probability heatmaps
-              and out-of-bag (OOB) accuracy, then export the trained classifier JSON for batch runs.
-            </p>
-          </div>
-
-          <div class="sub-block">
-            <h3 id="byo-onnx">Verified Model Zoo (16 Pinned Hugging Face ONNX Packs + BioImage.IO, 0 Bundled Weights)</h3>
-            <p>
-              To keep Pixelogy's macOS bundle at <code>31.9 MiB</code> and strictly <code>0%</code> GPL/NC, Pixelogy
-              ships no bundled model weights. Instead, opt-in 1-click downloads pull from <strong>16 verified ONNX
-              packs</strong> on Hugging Face (pinned at immutable commit <code>9a3455f9</code>: 8 first-party MIT +
-              8 permissive upstream) or import BioImage.IO <code>rdf.yaml</code>/ZIP packages into
-              <code>~/.pixelogy/models/</code> (<code>0700</code> dir, <code>0600</code> files) with mandatory
-              constant-time SHA-256 verification.
-            </p>
-
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Runtime Backend</th>
-                    <th>Execution Mode</th>
-                    <th>Verified Model Zoo &amp; BYO Catalog</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <td><strong>Built-in <code>tract-onnx</code></strong></td>
-                    <td>Pure-Rust CPU (0 extra downloads; Desktop, Web &amp; HPC)</td>
-                    <td>First-party MIT packs (<code>pixelogy-nuclei-2d-fluo</code>, <code>pixelogy-nuclei-2d-brightfield</code>, <code>pixelogy-nuclei-3d</code>, <code>pixelogy-ki67-2d</code>, <code>pixelogy-denoise-2d</code>, <code>pixelogy-denoise-3d</code>, <code>pixelogy-scratch-2d</code>, <code>pixelogy-blot-2d</code>) plus permissive upstream <code>InstanSeg 2D</code>, <code>Spotiflow 2D</code>, <code>StarDist 2D</code>, <code>CAREamics 2D</code>, and <code>PanSeg 2D</code>.</td>
-                  </tr>
-                  <tr>
-                    <td><strong>Live <code>pixelogy-ort</code></strong></td>
-                    <td>Opt-in SHA-256-verified dynamic GPU (<code>CoreML</code> / <code>DirectML</code> / <code>CUDA</code> / <code>CPU</code>) + browser <code>onnxruntime-web</code></td>
-                    <td>Accelerates all 15 ONNX tasks including interactive <code>SAM 2.1</code> prompting &amp; Z-propagation, 3D volumes (<code>CellSeg3D</code>, <code>Spotiflow 3D</code>, <code>PanSeg 3D</code>), and BioImage.IO <code>rdf.yaml</code> imports.</td>
-                  </tr>
-                </tbody>
-              </table>
+        <div class="sandbox-grid reveal">
+          <div class="sandbox-controls">
+            <div class="segmented" id="guardrail-assay-tabs" role="group" aria-label="Guardrail assay">
+              <button type="button" data-assay="blot" aria-pressed="true">Blot (INT-001)</button>
+              <button type="button" data-assay="splice" aria-pressed="false">Splice (INT-004)</button>
+              <button type="button" data-assay="duplication" aria-pressed="false">Duplicate (INT-009)</button>
+              <button type="button" data-assay="nuclei" aria-pressed="false">Nuclei Seeds</button>
             </div>
 
-            <div class="callout teal">
-              <div class="callout-title">License Metadata Lint &amp; Constant-Time SHA-256 Verification</div>
-              <p>
-                Every user-supplied ONNX model passes a manifest license lint (blocking copyleft, non-commercial, or
-                restricted dataset tokens) plus constant-time SHA-256 verification on install and before every execution.
-                Verifying true upstream training-data provenance for custom checkpoints remains the researcher's
-                responsibility.
-              </p>
+            <div id="ctrl-blot">
+              <label class="param-row" for="in-exposure">
+                <span>Exposure gain</span>
+                <output id="out-exposure">1.00&times;</output>
+                <input
+                  class="param-range"
+                  id="in-exposure"
+                  type="range"
+                  min="0.25"
+                  max="2.20"
+                  step="0.05"
+                  value="1.00"
+                  data-zones="warn ok fail"
+                  style="--zone-lo: 0.15; --zone-hi: 0.42"
+                />
+                <small>Above ~0.85&times;, bright bands reach the raw detector ceiling (magenta) and trigger INT-001.</small>
+              </label>
             </div>
 
-            <div class="code-block">
-              <div class="code-head">
-                <span>Inspect templates &amp; run a verified local ONNX model</span>
-                <button type="button" class="copy-btn">Copy</button>
-              </div>
-              <pre><code>pixelogy models list --json
-pixelogy models inspect instanseg-2d-brightfield-nuclei-onnx --json
-pixelogy-hpc v2 onnx-run --input ./he_biopsy_rgb.tif --model ./instanseg-2d-brightfield-nuclei-onnx.onnx --manifest ./instanseg-2d-brightfield-nuclei-onnx.manifest.json --mode instanseg2d --json</code></pre>
-            </div>
-            <p>
-              See <a href="https://github.com/jameshyojaelee/Pixelogy/blob/main/docs/BYO_ONNX_EXPORT_GUIDE.md" target="_blank" rel="noopener noreferrer"><code>docs/BYO_ONNX_EXPORT_GUIDE.md</code></a>
-              and <code>scripts/export_byo_onnx.py</code> for step-by-step PyTorch-to-ONNX export commands.
-            </p>
-          </div>
-        </section>
-
-        <!-- CHAPTER 6 -->
-        <section
-          class="chapter"
-          id="pathology-micro-live"
-          data-chapter-num="06"
-          data-keywords="histology pathology ruo h-dab ihc ki-67 her2 allred pd-l1 stereology trichrome picrosirius oil red o colony wound kirby bauer plaque elispot hemocytometer organoid live tracking calcium fret miniscope arena behavior casa em mitochondria myelin frangi neurite sholl comet droplets"
-        >
-          <div class="chapter-eyebrow">
-            <span class="chapter-kicker">Chapter 06 · Modes 4 to 7</span>
-            <span class="read-time">3 min read</span>
-          </div>
-          <h2>Pathology (RUO), Microbiology, Live Kinetics &amp; EM / Bioengineering</h2>
-
-          <div class="callout rose">
-            <div class="callout-title">Research Use Only (RUO) Notice</div>
-            <p>
-              All pathology (IHC scoring for Ki-67, HER2, ER/PR Allred, PD-L1, special stains, stereology, pathology AI),
-              cytogenetics (FISH, micronucleus), and preclinical imaging (IVIS, Micro-CT, 3D tumor volume) tools are
-              strictly for <strong>Research Use Only</strong> and are not cleared for clinical diagnosis. V2 pathology,
-              FISH, preclinical, similarity, and margin-band CLI/MCP tools embed <code>ruo_notice</code> in outputs.
-            </p>
-          </div>
-
-          <figure class="figure">
-            <img
-              src="./studio-real-histology-hdab.webp"
-              alt="Pixelogy Light Print Mode analyzing an H-DAB histology section with Ruifrok-Johnston stain unmixing, 4-tier DAB OD H-score, and Allred scoring"
-              decoding="async"
-            />
-            <figcaption>
-              <strong>Light Print Mode (Histology &amp; Pathology, RUO):</strong> Pure-Rust Ruifrok-Johnston H-DAB
-              stain deconvolution on CMMI colonic glands showing custom stain eyedropper controls, 4-tier DAB optical
-              density thresholds, Pixel H-score (152.2), Allred score (7/8), and tissue area coverage.
-            </figcaption>
-          </figure>
-
-          <div class="sub-block">
-            <h3 id="modes-4-to-7-catalog">Complete Assay Catalog Across Modes 4 to 7</h3>
-            <div class="card-grid">
-              <div class="info-card">
-                <h4>Mode 4: Histology &amp; Pathology <span class="badge amber">RUO</span></h4>
-                <p>Aperio <code>.svs</code>, Hamamatsu <code>.ndpi</code>, and 3DHISTECH <code>.mrxs</code> pyramid viewing, Beer-Lambert H&amp;E / H-DAB + Custom Stain Eyedropper, IHC scoring (Ki-67 %, HER2 0-3+, ER/PR Allred, PD-L1 TPS/CPS), 5 brightfield stains (Masson's Trichrome, Picrosirius Red, Oil Red O, Alizarin Red, SA-beta-gal), Cavalieri / Optical Fractionator stereology with Gundersen CE, tissue patch embeddings &amp; morphology search, slide Attention-MIL, serial-section registration, and Smart Tissue Wand.</p>
-              </div>
-              <div class="info-card">
-                <h4>Mode 5: Microbiology &amp; Plates <span class="badge">9 Assays</span></h4>
-                <p>Clonogenic Colony (PE%/SF), Scratch-Wound closure kinetics, Kirby-Bauer disk diffusion (halo mm), Viral Plaque / FFU (PFU/mL), Blue-White (X-Gal) &amp; GFP colony screening, 96-Well ELISPOT / FluoroSpot, Hemocytometer &amp; Trypan Blue viability, Transwell Invasion, and Organoid Core-Shell viability.</p>
-              </div>
-              <div class="info-card">
-                <h4>Mode 6: Live, Kinetics &amp; Behavior <span class="badge">6 Assays</span></h4>
-                <p>Calcium dF/F0 &amp; ratiometric FRET traces, Miniscope spatial footprint extraction, LAP multi-object Live-Cell Tracking, Cardiomyocyte &amp; Cilia beat frequency/contraction kinetics, Overhead Arena Behavior Tracking (polygon zones, speed, freezing %, occupancy heatmaps), and CASA Motility (VCL, VSL, VAP, LIN).</p>
-              </div>
-              <div class="info-card">
-                <h4>Mode 7: Morphology, EM &amp; Bioeng <span class="badge">9 Assays</span></h4>
-                <p>Frangi 2D/3D Vesselness, Neurite Skeleton / Sholl &amp; Dendritic Spine Typing, Comet Assay (% Tail DNA, Olive Tail Moment), Cell-Cycle &amp; Micronucleus, 96/384-Well HCS QC, TEM/SEM Suite (mitochondria, myelin g-ratio, vesicles, 2D FFT radial d-spacing), Plant Root/Leaf, and Microfluidic Droplets / Contact Angle.</p>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- CHAPTER 7 -->
-        <section
-          class="chapter"
-          id="integrity-preclinical"
-          data-chapter-num="07"
-          data-keywords="reviewer 2 audit int-001 int-011 manuscript integrity scanner duplicate splice preclinical ivis micro-ct tumor volume benchmark bbbc039 bbbc038 validation"
-        >
-          <div class="chapter-eyebrow">
-            <span class="chapter-kicker">Chapter 07 · Mode 8 &amp; Validation</span>
-            <span class="read-time">5 min read</span>
-          </div>
-          <h2>Local Manuscript Integrity Scanner, Preclinical 3D &amp; Benchmarks</h2>
-          <p>
-            Screen entire manuscript folders for accidental panel duplications, flips, rotations, partial crops, and
-            blot splices locally without uploading unpublished figures to cloud servers.
-          </p>
-
-          <div class="sub-block">
-            <h3 id="integrity-rules">11-Rule Reviewer #2 Integrity Auditor (INT-001 to INT-011)</h3>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Rule</th>
-                    <th>Check</th>
-                    <th>What It Catches &amp; How to Resolve</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr><td><code>INT-001</code></td><td>Detector saturation</td><td>Raw pixels hitting the sensor ceiling (8/12/14/16-bit). Re-acquire at shorter exposure or disclose excluded saturated lane.</td></tr>
-                  <tr><td><code>INT-002</code></td><td>Linear display gamma</td><td>Non-linear gamma (&ne; 1.0) applied to a quantitative figure without explicit Methods disclosure.</td></tr>
-                  <tr><td><code>INT-003</code></td><td>Matched display windows</td><td>Unequal B&amp;C min/max windows across panels belonging to a locked comparison <code>DisplayGroup</code>.</td></tr>
-                  <tr><td><code>INT-004</code></td><td>Lane continuity &amp; splicing</td><td>Non-adjacent lanes stitched together without a non-removable structural splice divider.</td></tr>
-                  <tr><td><code>INT-005</code></td><td>Blot crop margins</td><td>Tight blot crops failing journal 5-band-width vertical margin guidelines.</td></tr>
-                  <tr><td><code>INT-006</code></td><td>Calibrated scale bar</td><td>Missing physical um/px calibration or illegible scale bar font size for the target journal column width.</td></tr>
-                  <tr><td><code>INT-007</code></td><td>CVD palette safety</td><td>Red/green-only fluorescence merges that fail deuteranopia/protanopia accessibility (switch to magenta/cyan/green/amber).</td></tr>
-                  <tr><td><code>INT-008</code></td><td>Background &amp; clipping bias</td><td>Zero-clamped backgrounds or display-modified values leaking into quantification.</td></tr>
-                  <tr><td><code>INT-009</code></td><td>Duplication screening</td><td>Cross-panel, cross-folder, or intra-panel near-duplicate patches detected across all 8 dihedral symmetries.</td></tr>
-                  <tr><td><code>INT-010</code></td><td>Normalization &amp; provenance</td><td>Missing source SHA-256 digest, housekeeping CV &gt; 15%, or anti-pseudoreplication replicate warning.</td></tr>
-                  <tr><td><code>INT-011</code></td><td>Journal technical preflight</td><td>Final figure physical width (mm), minimum font pt, and vector/DPI compliance check for Nature, Cell, Science, JBC, EMBO, eLife, PLOS.</td></tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <div class="sub-block">
-            <h3 id="manuscript-scanner">Running the Local Manuscript Integrity Scanner</h3>
-            <p>
-              Drop either a <strong>folder of separate figure panels</strong> or a <strong>single multi-panel composite
-              figure</strong> into Mode 8 inside Studio, or run <code>scan-manuscript</code> from the CLI or CI
-              pipeline. The scanner detects duplicates across all <strong>8 orthogonal dihedral symmetries</strong>
-              (0&deg;/90&deg;/180&deg;/270&deg; rotations + H/V flips), partial sub-panel crops, rescaling, contrast
-              shifts, JPEG recompression, intra-panel clone stamping, and 1D vertical/horizontal blot-splice seams
-              (note: matching covers 90&deg;-increment dihedral symmetries, <strong>not arbitrary non-90&deg; free-angle
-              rotations</strong>).
-            </p>
-
-            <div class="callout teal">
-              <div class="callout-title">Multi-Panel Composites, Lossless TIFF &amp; <code>--no-splice</code> Tip</div>
-              <p>
-                Verified at <strong>0/60 (0.0%) clean multi-modality FPR</strong>, <strong>0/30 (0.0%) clean FPR on
-                zero-gutter (0 px) and padded (6 px) 4-panel composites</strong> (Tweet 5 audit), <strong>0.0% (0/120)
-                lossless 16-bit TIFF FPR</strong> (Pillar 4), and <strong>100% recall on 90&deg;/180&deg;/270&deg;
-                rotations (16/16) and JPEG Q = 60&ndash;90 (18/18)</strong> (92.37% overall recall). Pass
-                <code>--no-splice</code> when screening abutting non-blot multi-panel composites or lossy 8-bit
-                JPEG/GIF figures so panel borders and 8&times;8 JPEG DCT blocks are not flagged as 1D blot splices.
-              </p>
+            <div id="ctrl-splice" hidden>
+              <label class="toggle-row">
+                <span>Insert visible structural splice divider</span>
+                <input type="checkbox" id="in-splice-divider" />
+              </label>
             </div>
 
-            <div class="code-block">
-              <div class="code-head">
-                <span>Local pre-submission folder / composite scan &amp; CI audit gate</span>
-                <button type="button" class="copy-btn">Copy</button>
-              </div>
-              <pre><code># Exits with code 4 if duplicates or splices are detected (override after human review via --allow-flagged)
-pixelogy-hpc scan-manuscript ./manuscript_panels/ --json
-
-# Recommended for single multi-panel non-blot composites or lossy JPEG/GIF mixed folders
-pixelogy-hpc scan-manuscript ./figure2_composite.png --no-splice --json
-pixelogy scan-manuscript ./mixed_figures/ --no-splice --json
-
-# Enforce 11-rule journal preflight in CI
-pixelogy audit ./study.pixelogy.json --journal jbc --json</code></pre>
+            <div id="ctrl-duplication" hidden>
+              <label class="toggle-row">
+                <span>Repeat mirrored region from Panel A in Panel B</span>
+                <input type="checkbox" id="in-duplicated" checked />
+              </label>
             </div>
-          </div>
 
-          <div class="sub-block">
-            <h3 id="preclinical-3d">Preclinical 3D (RUO) &amp; Sandboxed Plugins</h3>
-            <ul>
-              <li><strong>Preclinical 3D (RUO):</strong> Open DICOM (<code>.dcm</code>) or NIfTI (<code>.nii</code>/<code>.nii.gz</code>) volumes for <strong>IVIS</strong> photon flux (p/s, p/s/cm2/sr), <strong>Micro-CT</strong> bone morphometry (BV/TV, Tb.Th, Tb.Sp, Tb.N, BMD), and <strong>3D Tumor Volume</strong>.</li>
-              <li><strong>Sandboxed <code>@pixelogy/plugin-sdk</code>:</strong> Write permissive-licensed JS/WASM plugins receiving an immutable read-only <code>RawPlaneView</code> inside Worker + VM isolation (ships with built-in <code>radial-intensity-profile</code> and <code>line-gradient-profile</code> reference plugins).</li>
-            </ul>
-          </div>
+            <div id="ctrl-nuclei" hidden>
+              <label class="param-row" for="in-threshold">
+                <span>Detection threshold</span>
+                <output id="out-threshold">0.34</output>
+                <input
+                  class="param-range"
+                  id="in-threshold"
+                  type="range"
+                  min="0.08"
+                  max="0.85"
+                  step="0.02"
+                  value="0.34"
+                  data-zones="warn ok warn"
+                  style="--zone-lo: 0.28; --zone-hi: 0.56"
+                />
+                <small>Too low picks dim background debris; too high misses faint nuclei.</small>
+              </label>
+              <label class="param-row" for="in-seed-dist" style="margin-top: 12px">
+                <span>Min seed distance</span>
+                <output id="out-seed-dist">10 px</output>
+                <input
+                  class="param-range"
+                  id="in-seed-dist"
+                  type="range"
+                  min="4"
+                  max="26"
+                  step="1"
+                  value="10"
+                  data-zones="warn ok warn"
+                  style="--zone-lo: 0.22; --zone-hi: 0.48"
+                />
+                <small>Too small splits single nuclei; too large merges touching pairs.</small>
+              </label>
+            </div>
 
-          <div class="sub-block">
-            <h3 id="verified-benchmarks">Public Benchmarks: <code>T1a</code> Ground-Truth Accuracy vs. <code>T1b</code> Execution Checks</h3>
-            <ul>
-              <li><strong><code>T1a</code> 2D Fluorescence &amp; Brightfield Ground-Truth Accuracy (human-annotated masks, pure deterministic Rust):</strong> Broad <code>BBBC039v1</code> (<code>n = 200</code> fields, 23,617 nuclei, <strong>AP@0.5 = 0.8586</strong>, <strong>PQ = 0.8425</strong>, F1@0.5 = 0.9199, count Pearson <strong>r = 0.9775</strong>), Broad <code>BBBC038v1</code> Stage-1 train fluorescence (<code>n = 549</code>, <strong>AP@0.5 = 0.7891</strong>, PQ = 0.7426, <strong>r = 0.9683</strong>), Broad <code>BBBC038v1</code> brightfield H&amp;E (<code>n = 121</code>, <strong>AP@0.5 = 0.4232&ndash;0.4254</strong>, PQ = 0.4377, <strong>r = 0.7679&ndash;0.7701</strong>; classical zero-ML baseline across heterogeneous H&amp;E/Giemsa/phase slides&mdash;use opt-in local BYO-ONNX <code>InstanSeg</code> DL for higher dense-histology precision), and held-out Random Forest pixel-classifier transfer on <code>BBBC039v1</code> (GT <code>4.53%</code> vs. predicted <code>4.48%</code>).</li>
-              <li><strong><code>T1a</code> DeepLIIF Breast Ki-67 IHC *(RUO)* (<code>451</code> tiles across held-out OOS train + validation, <code>41</code> base fields):</strong> Dual-channel H+DAB scoring achieves <strong>MAE = 8.11&ndash;8.59 percentage points</strong>, <strong>0.0% false-100% tiles</strong>, median object nuclear recall <strong>0.759</strong>, and median Ki-67+ object recall <strong>0.832</strong> (<code>r = 0.9514&ndash;0.9596</code>; supports external/BYO-ONNX <code>--mask</code>).</li>
-              <li><strong>3D Volumetric (<code>T2</code> Simulated Phantoms vs. <code>T1b</code> Real Wet-Lab Confocal):</strong> On <strong><code>BBBC024</code> simulated 3D HL60 phantoms</strong> (<code>129</code> Z; alongside <strong><code>BBBC035</code> simulated 3D phantoms</strong>), <code>v2 objects3d</code> reaches <strong>F1 = 0.999</strong> in <strong>~8.4 s single-thread vs. 19.8 s <code>scikit-image</code></strong> (2.4&times; faster, <strong>2.6&times; lower peak RAM</strong>), and decodes/segments real wet-lab confocal stacks (<code>BBBC034</code> hiPSC <code>52</code> Z, NIH ImageJ <code>confocal-series.tif</code> <code>25</code> Z).</li>
-              <li><strong><code>T1b</code> Execution &amp; Format Checks (7-Pillar V&amp;V Suite: 203/205 PASS = 99.02%):</strong> <code>368 / 368</code> (<code>100.0%</code>) real cached bio-imaging files decoded cleanly across all 36 formats (including native Olympus FluoView <code>REF_LSM0</code> <code>.oir</code>, HDF5, <code>.ims</code>, <code>.nrrd</code>, Visium, <code>.h5ad</code>, and SpatialData <code>.zarr</code>) with <code>0</code> crashes and <code>0</code> NaN/Inf outputs. <strong>Never conflate <code>T1b</code> format/execution checks with clinical or diagnostic accuracy.</strong></li>
-            </ul>
-
-            <figure class="figure">
-              <img
-                src="./ground-truth-nuclei-accuracy.webp"
-                alt="Scatter plots showing Pixelogy pure-Rust nuclear count accuracy on Broad BBBC039v1 and BBBC038v1 (pure-Rust classical reaches r = 0.9775 on BBBC039v1 and r = 0.9683 on BBBC038v1 fluorescence; v0.3.0 MIT neural adds calibrated H&E and Ki-67 segmentation)"
-                decoding="async"
+            <label class="param-row" for="in-gamma">
+              <span>Display gamma (INT-002)</span>
+              <output id="out-gamma">1.00</output>
+              <input
+                class="param-range"
+                id="in-gamma"
+                type="range"
+                min="0.50"
+                max="1.80"
+                step="0.05"
+                value="1.00"
+                data-zones="warn ok warn"
+                style="--zone-lo: 0.36; --zone-hi: 0.42"
               />
-              <figcaption>
-                <strong>Ground-truth accuracy across classical pure-Rust &amp; MIT neural models:</strong> pure-Rust
-                watershed achieves <strong>AP@0.5 = 0.8586</strong> (PQ = 0.8425, <strong>r = 0.9775</strong>) on Broad
-                <code>BBBC039v1</code> (23,617 human-annotated nuclei) and <strong>AP@0.5 = 0.7891</strong>
-                (<strong>r = 0.9683</strong>) across 549 fluorescence images in <code>BBBC038v1</code>, while
-                <code>v0.3.0</code> first-party MIT neural models raise held-out brightfield H&amp;E to
-                <strong>0.752 F1</strong> (<code>0.629</code> AP@0.5), DeepLIIF Ki-67 IHC *(RUO)* to
-                <strong>4.99 pp MAE</strong>, and crowded 3D <code>BBBC024</code> stacks to <strong>35/35 exact counts
-                (F1 = 1.000)</strong>.
-              </figcaption>
-            </figure>
-          </div>
-        </section>
+              <small>Any value &ne; 1.00 triggers an INT-002 disclosure notice; raw measurements never change.</small>
+            </label>
 
-        <!-- CHAPTER 8 -->
-        <section
-          class="chapter"
-          id="ai-hpc-biosuite"
-          data-chapter-num="08"
-          data-keywords="ai mcp claude chatgpt codex gemini ollama privacy shield air-gapped metrics-only open local slurm hpc batch array recipe python ijm open science infra pstash sigcurve flowcyto figsmith"
-        >
-          <div class="chapter-eyebrow">
-            <span class="chapter-kicker">Chapter 08 · AI, Privacy, HPC &amp; Open Science Infra</span>
-            <span class="read-time">4 min read</span>
+            <label class="toggle-row">
+              <span>On-device Air-Gapped mode (<code>--airgapped</code>)</span>
+              <input type="checkbox" id="in-airgapped" checked />
+            </label>
+
+            <div class="code-card" style="margin: 4px 0 0">
+              <div class="code-head">
+                <span>Live equivalent CLI command</span>
+                <button type="button" class="copy-btn">Copy</button>
+              </div>
+              <pre><code id="guardrail-cli"></code></pre>
+            </div>
           </div>
-          <h2>Personal AI (58 MCP Tools), Privacy Shield, Slurm HPC &amp; Open Science Infra</h2>
+
+          <div class="sandbox-preview">
+            <div class="sandbox-canvas">
+              <canvas id="guardrail-canvas"></canvas>
+            </div>
+            <ul class="guardrail-feed" id="guardrail-feed" aria-live="polite"></ul>
+          </div>
+        </div>
+
+        <div id="integrity-rules" style="margin-top: 36px">
+          <h3>11-Rule Reviewer #2 Integrity Auditor (INT-001 to INT-011)</h3>
+          <p style="margin-top: 6px">
+            Every rule runs deterministically on raw pixels, metadata, and figure geometry before submission.
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Rule</th>
+                  <th>Check</th>
+                  <th>What It Catches &amp; How to Resolve</th>
+                </tr>
+              </thead>
+              <tbody id="integrity-rules-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 8. AUDITED BENCHMARK EXPLORER & SAME-CLOCK REPLAY -->
+      <section class="section searchable-section" id="benchmarks" data-section-title="Audited Benchmarks & V&V">
+        <div class="section-head">
+          <h2>Audited v0.3.0 Benchmarks &amp; 7-Pillar V&amp;V</h2>
           <p>
-            Use the AI subscriptions you already have (Claude, Codex / ChatGPT, Gemini) or offline local Ollama models
-            via <strong>58 MCP tools</strong> (30 core tools, 21 V2 tools including pathology AI, plus 7
-            <code>v0.3.0</code> audited ONNX model, <code>.pixelogy-study</code>, and spatial omics tools), with no
-            extra API keys or macro syntax required.
+            100% locally measured on identical public datasets with strict zero-leakage held-out splits, 1 CPU thread
+            per run, and zero borrowed literature numbers. Histology/IHC modules are Research Use Only (RUO).
           </p>
+        </div>
 
-          <div class="sub-block">
-            <h3 id="mcp-setup">One-Time Source-Linked CLI &amp; MCP Setup</h3>
-            <p>
-              Pixelogy's CLI and MCP server link directly from your local repository checkout (Node.js &ge; 20) with zero
-              external npm registry account required:
-            </p>
-            <div class="code-block">
-              <div class="code-head">
-                <span>Install CLI + MCP locally &amp; connect your AI hosts</span>
-                <button type="button" class="copy-btn">Copy</button>
-              </div>
-              <pre><code>git clone https://github.com/jameshyojaelee/Pixelogy.git &amp;&amp; cd Pixelogy
-npm install &amp;&amp; npm run build &amp;&amp; npm link -w @pixelogy/cli -w @pixelogy/mcp-server
-
-# Optional: scaffold project-local AGENTS.md, CLAUDE.md, SKILL.md, and .mcp.json
-pixelogy init-agent . --with-project-mcp
-
-# Preview, then register supported hosts (creates atomic .bak backups first)
-# Hosts: claude-code | claude-desktop | codex | antigravity | chatgpt | ollama | all
-pixelogy install-agent --host all --dry-run
-pixelogy install-agent --host all
-pixelogy doctor --json</code></pre>
+        <div class="how-box" style="margin-bottom: 16px">
+          <dl class="telemetry-strip" style="border-block: 0">
+            <div class="is-ok">
+              <dt>7-Pillar V&amp;V Executed</dt>
+              <dd>203 / 205 (99.02%)</dd>
             </div>
-            <p>
-              Every AI-proposed lane, mask, or ROI enters Pixelogy via <code>push_proposed_overlay</code> as dashed
-              <strong>Proposed</strong> geometry. Researchers always click <strong>Accept</strong>,
-              <strong>Edit/Nudge</strong>, or <strong>Reject</strong>. AI agents can never unlock shared contrast
-              groups or waive integrity blockers.
-            </p>
-          </div>
-
-          <div class="sub-block">
-            <h3 id="privacy-shield">3-Tier Privacy Shield &amp; Network Transparency</h3>
-            <p>
-              <strong>Zero image data, file paths, pixel statistics, or personal identifiers ever leave your device</strong>
-              during local analysis. On deployed HTTPS web origins, the browser Web Studio sends one anonymous,
-              cookie-free <code>studio_open</code> session ping per tab session to
-              <code>https://openscienceinfra.com/api/event</code> (plus optional cookie-free Cloudflare Web Analytics on
-              hosted GitHub Pages); Desktop update checks query the Ed25519-signed manifest at
-              <code>https://openscienceinfra.com/api/updates/pixelogy/latest.json</code> with version, OS, and CPU arch
-              only (opt-out in Preferences, hard-blocked in Air-Gapped mode, and absent from <code>pixelogy-hpc</code>).
-            </p>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Privacy Tier</th>
-                    <th>Pixel Previews to MCP</th>
-                    <th>PHI &amp; Network Policy</th>
-                    <th>Best For</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <td><strong>Open Local</strong><br /><code>--privacy open</code></td>
-                    <td>Calibrated downsampled PNG previews allowed only to your chosen host</td>
-                    <td>Zero image telemetry; Desktop signed-release update checks query <code>openscienceinfra.com/api/updates/pixelogy/latest.json</code> (version, OS, CPU arch; disableable in Preferences and disabled in Air-Gapped mode)</td>
-                    <td>Interactive academic bench work with personal Claude/ChatGPT/Gemini</td>
-                  </tr>
-                  <tr>
-                    <td><strong>Metrics-Only</strong><br /><code>--privacy metrics_only</code><br />(<code>metrics_only_redaction</code>)</td>
-                    <td>Hard-blocked (<code>PRIVACY_PIXEL_REDACTED</code>)</td>
-                    <td>Scrubs PHI tags (<code>PatientName</code>, <code>Operator</code>, <code>AcquisitionDate</code>, local paths); sends summary numbers only</td>
-                    <td><strong>Default across Desktop, MCP, and cloud agent installs</strong> for unpublished figures or sensitive samples</td>
-                  </tr>
-                  <tr>
-                    <td><strong>Air-Gapped</strong><br /><code>--privacy airgapped</code><br />(<code>airgapped_local_only</code>)</td>
-                    <td>Loopback Ollama / LM Studio / vLLM only</td>
-                    <td>Blocks all non-loopback network traffic, cloud CLIs, and update checks; writes metadata-only <code>0600</code> audit log (<code>~/.pixelogy/mcp-audit.jsonl</code>)</td>
-                    <td>Regulated pharma R&amp;D, core facilities, and strictly offline workstations (default for Ollama; selectable anytime)</td>
-                  </tr>
-                </tbody>
-              </table>
+            <div class="is-ok">
+              <dt>T1a Quantitative GT</dt>
+              <dd>10 / 10 (100%)</dd>
             </div>
-          </div>
-
-          <div class="sub-block">
-            <h3 id="slurm-hpc">Headless Slurm HPC &amp; Recipe Code Ejection</h3>
-            <p>
-              <code>pixelogy-hpc v2</code> exposes <strong>22 native Rust subcommands</strong> (including the 4
-              <code>v0.2.3</code> pathology AI commands <code>similar-tissue</code>, <code>tumor-margin-bands</code>,
-              <code>register-slides</code>, and <code>smart-wand</code>), while <code>@pixelogy/cli v2</code> exposes
-              <strong>17 WASM engines</strong>.
-            </p>
-            <div class="code-block">
-              <div class="code-head">
-                <span>First-run CLI recipes, static Linux HPC CLI &amp; standalone script ejection</span>
-                <button type="button" class="copy-btn">Copy</button>
-              </div>
-              <pre><code># Unpack static musl binary on any Linux cluster node (no root, glibc, or Conda required)
-tar -xzf pixelogy-hpc-linux-x64.tar.gz
-
-# First-run CLI essentials: fluorescence nuclei, brightfield H&amp;E, Ki-67 (RUO) default &amp; --mask, 3D, and scanner
-./pixelogy-hpc quantify ./nuclei_16bit.tif --mode segment --json
-./pixelogy-hpc quantify ./biopsy_he.tif --mode histology --stain he --json
-./pixelogy-hpc v2 pathology --assay ihc --input ./ki67_tile.png --params '{"mode":"ki67"}' --json
-./pixelogy-hpc v2 pathology --assay ihc --input ./ki67_tile.png --mask ./nuclei_labels.tif --params '{"mode":"ki67"}' --json
-./pixelogy-hpc v2 objects3d ./confocal.ome.tif --json
-./pixelogy-hpc scan-manuscript ./manuscript_panels/ --json
-./pixelogy-hpc scan-manuscript ./figure2_composite.png --no-splice --json
-
-# Additional V2 engines (22 native Rust subcommands) &amp; Slurm array shards
-./pixelogy-hpc v2 deconv ./confocal.ome.tif --iterations 10 --json
-./pixelogy-hpc v2 similar-tissue ./ihc.png --positive '[[300,360]]' --json
-./pixelogy-hpc v2 smart-wand ./ihc.png --seeds '[[320,410]]' --json
-./pixelogy-hpc batch --manifest samples.json --out ./batch_out --json
-
-# Eject standalone Python (scikit-image) or ImageJ macro (.ijm)
-pixelogy recipe transpile analysis.recipe.json --target python --out run_analysis.py
-pixelogy recipe transpile analysis.recipe.json --target ijm --out run_analysis.ijm</code></pre>
+            <div>
+              <dt>T1b Execution Smoke</dt>
+              <dd>51 / 54 (94.44%)</dd>
             </div>
-          </div>
-
-          <div class="sub-block">
-            <h3 id="open-biosuite">Connected Open Science Infra Pipeline</h3>
-            <p>
-              Pixelogy can also pass data directly over authenticated localhost bridges to companion Open Science Infra
-              apps (<code>pStash</code>, <code>SigCurve</code>, <code>FlowCyto</code>, and <code>FigSmith</code>):
-            </p>
-
-            <figure class="figure">
-              <div class="figure-svg" role="img" aria-label="Open Science Infra pipeline diagram connecting pStash to Pixelogy, and Pixelogy to SigCurve and FlowCyto over localhost bridges">
-                <svg viewBox="0 0 740 166" xmlns="http://www.w3.org/2000/svg">
-                  <rect x="18" y="48" width="150" height="72" rx="11" fill="#121826" stroke="#38bdf8" stroke-width="1.5" />
-                  <text x="93" y="76" text-anchor="middle" fill="#f8fafc" font-size="13.5" font-weight="700" font-family="system-ui, sans-serif">pStash</text>
-                  <text x="93" y="96" text-anchor="middle" fill="#94a3b8" font-size="10.5" font-family="ui-monospace, monospace">Digest &amp; PCR Plans</text>
-                  <text x="93" y="111" text-anchor="middle" fill="#38bdf8" font-size="10" font-family="ui-monospace, monospace">DNA Gel Ladders</text>
-
-                  <path d="M168 84 L236 84" stroke="#38bdf8" stroke-width="2" />
-                  <polygon points="236,79 246,84 236,89" fill="#38bdf8" />
-                  <text x="204" y="74" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="ui-monospace, monospace">:47851</text>
-
-                  <rect x="248" y="34" width="194" height="100" rx="13" fill="#0d2625" stroke="#2dd4bf" stroke-width="2" />
-                  <text x="345" y="66" text-anchor="middle" fill="#ffffff" font-size="15" font-weight="700" font-family="system-ui, sans-serif">Pixelogy</text>
-                  <text x="345" y="88" text-anchor="middle" fill="#5eead4" font-size="11" font-family="ui-monospace, monospace">8 Studio Modes · 0-Bit Core</text>
-                  <text x="345" y="108" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-monospace, monospace">Blots · 3D · Spatial · WSI</text>
-
-                  <path d="M442 64 L526 42" stroke="#2dd4bf" stroke-width="2" />
-                  <polygon points="524,37 535,40 526,47" fill="#2dd4bf" />
-                  <text x="486" y="42" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="ui-monospace, monospace">:47841</text>
-
-                  <path d="M442 104 L526 124" stroke="#f59e0b" stroke-width="2" />
-                  <polygon points="526,119 535,126 524,129" fill="#f59e0b" />
-                  <path d="M530 136 L446 116" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="4 3" />
-                  <text x="486" y="142" text-anchor="middle" fill="#fcd34d" font-size="10" font-family="ui-monospace, monospace">:47831 &lt;-&gt; :47851</text>
-
-                  <rect x="538" y="14" width="184" height="58" rx="11" fill="#121826" stroke="#2dd4bf" stroke-width="1.5" />
-                  <text x="630" y="38" text-anchor="middle" fill="#f8fafc" font-size="13.5" font-weight="700" font-family="system-ui, sans-serif">SigCurve</text>
-                  <text x="630" y="57" text-anchor="middle" fill="#94a3b8" font-size="10.5" font-family="ui-monospace, monospace">SuperPlots · Kd / IC50</text>
-
-                  <rect x="538" y="96" width="184" height="58" rx="11" fill="#121826" stroke="#f59e0b" stroke-width="1.5" />
-                  <text x="630" y="120" text-anchor="middle" fill="#f8fafc" font-size="13.5" font-weight="700" font-family="system-ui, sans-serif">FlowCyto</text>
-                  <text x="630" y="139" text-anchor="middle" fill="#94a3b8" font-size="10.5" font-family="ui-monospace, monospace">Live Spatial FCS Gating</text>
-                </svg>
-              </div>
-              <figcaption>
-                <strong>Live local ecosystem:</strong> all bridges run strictly over loopback (<code>127.0.0.1</code>)
-                with zero cloud servers required.
-              </figcaption>
-            </figure>
-          </div>
-        </section>
-
-        <!-- CHAPTER 9 -->
-        <section
-          class="chapter"
-          id="cheatsheet"
-          data-chapter-num="09"
-          data-keywords="cheat sheet shortcuts keyboard hotkeys print pdf reference quick commands fiji keymap faq troubleshooting damaged gatekeeper hilo jpeg splice"
-        >
-          <div class="chapter-eyebrow">
-            <span class="chapter-kicker">Chapter 09 · Printable Reference &amp; FAQ</span>
-            <span class="read-time">3 min read</span>
-          </div>
-          <h2>1-Page Lab Cheat Sheet, Shortcuts &amp; Troubleshooting FAQ</h2>
-          <p class="no-print">
-            Designed to print cleanly onto a single US Letter or A4 sheet to tape beside a microscope, ChemiDoc, or
-            air-gapped workstation. Use <kbd>Ctrl</kbd> in place of <kbd>⌘</kbd> on Windows and Linux.
+            <div class="is-warn">
+              <dt>Pillars Passed</dt>
+              <dd>5 / 7 (2 honest limits)</dd>
+            </div>
+          </dl>
+          <p class="plate-note">
+            Two disclosed failures in <code>VV_MASTER_VERDICT.json</code>: Pillar 3 (8/9 pass) reflects 3 strict
+            anti-collapse zero-object T1b smoke failures (51/54 pass; T1a quantitative GT is 10/10), and Pillar 4
+            (46/47 pass) reflects lossy JPEG 8&times;8 DCT seam sensitivity (pass <code>--no-splice</code> on lossy
+            JPEG/GIF figures). Never conflate <code>T1b</code> format/execution checks with clinical accuracy.
           </p>
+        </div>
 
-          <div class="cheatsheet-actions no-print">
-            <button type="button" class="nav-btn nav-btn-primary" data-action="print-cheatsheet">
-              Print / Save 1-Page Cheat Sheet (PDF)
-            </button>
-            <button type="button" class="nav-btn" data-action="print-full">
-              Print Full Guide Book (PDF)
-            </button>
+        <div class="bench-shell reveal">
+          <div class="bench-toolbar">
+            <div class="segmented" id="bench-tabs" role="tablist" aria-label="Benchmark cohort"></div>
+            <span class="filter-count" id="bench-metric-note"></span>
           </div>
+          <ul class="bench-rows" id="bench-rows"></ul>
+          <p class="bench-foot" id="bench-foot"></p>
+        </div>
 
-          <!-- Compact 6-Box 1-Page Printable Cheat Sheet Card -->
-          <div class="lab-cheatsheet" id="lab-cheat-sheet">
-            <div class="lab-cheatsheet-head">
-              <div class="lab-cheatsheet-brand">
-                <img src="../pixelogy-icon.svg" alt="Pixelogy" />
-                <div>
-                  <h4>Pixelogy Lab Cheat Sheet</h4>
-                  <div class="lab-cheatsheet-sub">Mod = ⌘ (macOS) / Ctrl (Win·Linux) · MIT · 0-Bit Rust Core · Research Use Only</div>
+        <div style="margin-top: 32px">
+          <h3>Same CPU, Same Clock — 1-Thread Speedup Replay</h3>
+          <p style="margin-top: 6px">
+            Pixelogy CLI beats a <strong>fresh Python subprocess on 10/10</strong> single-task 1-thread CPU benchmarks,
+            versus a <strong>warm in-process Python interpreter on 4/8</strong> measured tasks (the remaining 2 are
+            end-to-end 3D CLI runs against SimpleITK and scikit-image). Switch to <strong>Warm Python</strong> below to
+            see where an already-running Python session is faster.
+          </p>
+          <div id="same-clock-host"></div>
+        </div>
+
+        <div style="margin-top: 28px">
+          <h3>Audited Figure Proofs</h3>
+          <p style="margin-top: 6px">
+            Click any high-resolution proof plate to inspect full benchmark tables, ROC curves, and held-out crop
+            comparisons.
+          </p>
+          <div class="proof-grid" id="proof-grid"></div>
+        </div>
+      </section>
+
+      <!-- 9. HONEST "WHEN TO USE SOMETHING ELSE" TABLE -->
+      <section class="section searchable-section" id="when-else" data-section-title="When to Use Something Else">
+        <div class="section-head">
+          <h2>When to Use Something Else</h2>
+          <p>
+            Pixelogy aims to replace fragile glue scripts and bloated installs—not every specialized tool in bio-imaging.
+            Here is where another tool is the better choice today.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="honest-table">
+            <thead>
+              <tr>
+                <th>Situation</th>
+                <th>Better Tool</th>
+                <th>Why &amp; How Pixelogy Interoperates</th>
+              </tr>
+            </thead>
+            <tbody id="honest-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 10. SEARCHABLE REFERENCE CATALOG & MIGRATION TABLE -->
+      <section class="section searchable-section" id="reference" data-section-title="Reference Catalog & Migration">
+        <div class="section-head">
+          <h2>Searchable Reference Catalog</h2>
+          <p>
+            Filter every CLI command, all 58 MCP tools, the 16 pinned Hugging Face ONNX packs (+ 6 BYO templates),
+            all 36 recognized bio-imaging formats, and Studio keyboard shortcuts.
+          </p>
+        </div>
+
+        <div class="catalog-toolbar">
+          <div class="segmented" id="catalog-tabs" role="tablist" aria-label="Reference catalog category">
+            <button type="button" role="tab" data-cat="cli" aria-selected="true">CLI Commands</button>
+            <button type="button" role="tab" data-cat="mcp" aria-selected="false">58 MCP Tools</button>
+            <button type="button" role="tab" data-cat="models" aria-selected="false">16 HF Packs (+6 BYO)</button>
+            <button type="button" role="tab" data-cat="formats" aria-selected="false">36 Bio Formats</button>
+            <button type="button" role="tab" data-cat="shortcuts" aria-selected="false">Shortcuts</button>
+          </div>
+          <input
+            type="search"
+            class="catalog-search"
+            id="catalog-search"
+            aria-label="Filter reference catalog"
+            placeholder="Filter commands, MCP tools, models, formats..."
+            autocomplete="off"
+          />
+          <span class="filter-count" id="catalog-count" role="status" aria-live="polite"></span>
+        </div>
+
+        <ul class="catalog-list" id="catalog-list"></ul>
+
+        <div style="margin-top: 40px" id="fiji-qupath-migration">
+          <h3>Switching from Fiji / ImageJ, QuPath &amp; CellProfiler</h3>
+          <p style="margin-top: 6px">
+            Zero lock-in: keep collaborating across tools with 1-click Fiji Classic Keymap (<kbd>&#8984; /</kbd>),
+            bidirectional <code>.roi</code>/<code>.zip</code> and <code>.geojson</code> exchange, and Python/IJM recipe
+            ejection.
+          </p>
+          <div class="table-wrap">
+            <table class="migration-table">
+              <thead>
+                <tr>
+                  <th>Fiji / QuPath / CellProfiler Habit</th>
+                  <th>Pixelogy Equivalent</th>
+                  <th>Key Difference</th>
+                </tr>
+              </thead>
+              <tbody id="migration-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 11. PRINTABLE 6-BOX 1-PAGE CHEAT SHEET & FAQ -->
+      <section class="section searchable-section" id="cheatsheet" data-section-title="1-Page Cheat Sheet & FAQ">
+        <div class="section-head no-print">
+          <h2>1-Page Lab Cheat Sheet &amp; Troubleshooting FAQ</h2>
+          <p>
+            Prints cleanly onto a single US Letter or A4 sheet to tape beside a microscope, ChemiDoc, or air-gapped
+            workstation. Use <kbd>Ctrl</kbd> in place of <kbd>&#8984;</kbd> on Windows and Linux.
+          </p>
+        </div>
+
+        <div class="cheatsheet-actions no-print">
+          <button type="button" class="btn btn-primary" data-action="print-cheatsheet">
+            Print / Save 1-Page Cheat Sheet (PDF)
+          </button>
+          <button type="button" class="btn" data-action="print-full">
+            Print Full Guide Book (PDF)
+          </button>
+        </div>
+
+        <div class="lab-cheatsheet" id="lab-cheat-sheet">
+          <div class="lab-cheatsheet-head">
+            <div class="lab-cheatsheet-brand">
+              <img src="../pixelogy-icon.svg" alt="Pixelogy" />
+              <div>
+                <h3>Pixelogy Lab Cheat Sheet</h3>
+                <div class="lab-cheatsheet-sub">
+                  Mod = &#8984; (macOS) / Ctrl (Win · Linux) · MIT · 0-Bit Rust Core · Research Use Only
                 </div>
               </div>
-              <div class="lab-cheatsheet-sub">
-                Palette <kbd>⌘K</kbd> · Copilot <kbd>⌘J</kbd> · Guides <kbd>⌘/</kbd> · Fiji Mode in <kbd>?</kbd>
-              </div>
             </div>
-
-            <div class="cheat-grid">
-              <div class="cheat-box">
-                <h5>Navigation &amp; Channels</h5>
-                <ul class="cheat-list">
-                  <li><span>Command Palette (Fiji)</span><span><kbd>⌘K</kbd> (<kbd>⌘⇧P</kbd>)</span></li>
-                  <li><span>Open Image / Copilot</span><span><kbd>⌘O</kbd> / <kbd>⌘J</kbd></span></li>
-                  <li><span>Toggle Channels 1 to 9</span><span><kbd>1</kbd>-<kbd>9</kbd></span></li>
-                  <li><span>Solo / Composite</span><span><kbd>Alt+1-9</kbd> / <kbd>0</kbd></span></li>
-                  <li><span>Scrub Z-Slice / Time</span><span><kbd>,</kbd> <kbd>.</kbd> / <kbd>[</kbd> <kbd>]</kbd></span></li>
-                  <li><span>Fit View / 1:1 Actual</span><span><kbd>⌘0</kbd> / <kbd>⌘1</kbd></span></li>
-                  <li><span>Display Channels / Undo</span><span><kbd>⇧Z</kbd> / <kbd>⌘Z</kbd></span></li>
-                </ul>
-              </div>
-
-              <div class="cheat-box">
-                <h5>ROI, Plot &amp; Brush Tools</h5>
-                <ul class="cheat-list">
-                  <li><span>Select / Pan Hand</span><span><kbd>V</kbd> / <kbd>H</kbd></span></li>
-                  <li><span>Rect / Oval / Line</span><span><kbd>R</kbd> <kbd>O</kbd> <kbd>L</kbd></span></li>
-                  <li><span>Polygon / Freehand</span><span><kbd>P</kbd> / <kbd>F</kbd></span></li>
-                  <li><span>Brush RF / Wand / Points</span><span><kbd>B</kbd> <kbd>W</kbd> <kbd>C</kbd></span></li>
-                  <li><span>Plot Profile (Fiji)</span><span><kbd>⇧K</kbd> (<kbd>⌘K</kbd>)</span></li>
-                  <li><span>Measure Raw ROI</span><span><kbd>⌘M</kbd></span></li>
-                  <li><span>ROI Import / Export</span><span><code>.roi</code> <code>.geojson</code></span></li>
-                </ul>
-              </div>
-
-              <div class="cheat-box">
-                <h5>Blots, Gels &amp; Source Data</h5>
-                <ul class="cheat-list">
-                  <li><span>Catch 12/16-bit Clipping</span><span>HiLo Magenta</span></li>
-                  <li><span>Viterbi Curved Lanes</span><span><kbd>⌘1</kbd></span></li>
-                  <li><span>MW Ladder</span><span>Monotonic PCHIP</span></li>
-                  <li><span>Normalization Audit</span><span>TPN / CV &le; 15%</span></li>
-                  <li><span>PLOS Excluded Lanes</span><span>Auto <code>"X"</code> Mark</span></li>
-                  <li><span>Structural Splice Lines</span><span>Non-Removable</span></li>
-                  <li><span>Display &ne; Quant Firewall</span><span>Compile-Time</span></li>
-                </ul>
-              </div>
-
-              <div class="cheat-box">
-                <h5>Integrity Rules (INT-001..011)</h5>
-                <ul class="cheat-list">
-                  <li><span><code>001</code> Sensor Saturation</span><span>Ceiling Check</span></li>
-                  <li><span><code>002/003</code> Gamma / B&amp;C</span><span>Locked Group</span></li>
-                  <li><span><code>004/005</code> Splice / Crop</span><span>5x Margin</span></li>
-                  <li><span><code>006</code> / <code>007</code> Scale / CVD</span><span>Colorblind Safe</span></li>
-                  <li><span><code>008</code> Background Bias</span><span>No Zero Clamp</span></li>
-                  <li><span><code>009</code> Duplicate Scan</span><span>8 Dihedral Ops</span></li>
-                  <li><span><code>010</code> / <code>011</code> SHA / Journal</span><span>Nature..PLOS</span></li>
-                </ul>
-              </div>
-
-              <div class="cheat-box">
-                <h5>CLI, Slurm HPC &amp; ONNX</h5>
-                <ul class="cheat-list">
-                  <li><span>macOS First-Launch</span><span><code>xattr -cr ...</code></span></li>
-                  <li><span>Scan Folder (TIFF)</span><span><code>scan-manuscript</code></span></li>
-                  <li><span>Scan Mixed JPEG/GIF</span><span><code>--no-splice</code></span></li>
-                  <li><span>CI Journal Audit</span><span><code>pixelogy audit</code></span></li>
-                  <li><span>BYO-ONNX Templates</span><span><code>models list</code></span></li>
-                  <li><span>Eject Python / IJM</span><span><code>recipe transpile</code></span></li>
-                  <li><span>Zero-GUI HPC Static</span><span><code>pixelogy-hpc</code></span></li>
-                </ul>
-              </div>
-
-              <div class="cheat-box">
-                <h5>AI MCP &amp; Open Science Infra</h5>
-                <ul class="cheat-list">
-                  <li><span>Connect 6 AI Hosts</span><span><code>install-agent</code></span></li>
-                  <li><span>Diagnostics Check</span><span><code>pixelogy doctor</code></span></li>
-                  <li><span>Privacy Shield</span><span>Open/Metrics/Air</span></li>
-                  <li><span>pStash Digest Bridge</span><span><code>127.0.0.1:47851</code></span></li>
-                  <li><span>SigCurve SuperPlots</span><span><code>127.0.0.1:47841</code></span></li>
-                  <li><span>FlowCyto Spatial FCS</span><span><code>127.0.0.1:47831</code></span></li>
-                  <li><span>AI Overlays Safety</span><span>Accept / Reject</span></li>
-                </ul>
-              </div>
+            <div class="lab-cheatsheet-sub">
+              Palette <kbd>&#8984;K</kbd> · Copilot <kbd>&#8984;J</kbd> · Guides <kbd>&#8984;/</kbd> · Fiji Mode in
+              <kbd>?</kbd>
             </div>
           </div>
 
-          <div class="sub-block">
-            <h3 id="shortcuts-table">Complete Studio Keyboard Shortcuts</h3>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Action</th>
-                    <th>Pixelogy Default</th>
-                    <th>Fiji Classic Mode</th>
-                    <th>Notes</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr><td><strong>Command Palette</strong></td><td><kbd>⌘ K</kbd></td><td><kbd>⌘ ⇧ P</kbd></td><td>Search all 8 modes, 35+ assays, samples &amp; commands</td></tr>
-                  <tr><td><strong>Open Image / Copilot</strong></td><td><kbd>⌘ O</kbd> / <kbd>⌘ J</kbd></td><td><kbd>⌘ O</kbd> / <kbd>⌘ J</kbd></td><td>Drop files directly or open AI Copilot drawer</td></tr>
-                  <tr><td><strong>Workflow Guides &amp; Shortcuts</strong></td><td><kbd>⌘ /</kbd> or <kbd>?</kbd></td><td><kbd>⌘ /</kbd> or <kbd>?</kbd></td><td>Toggle Fiji Classic Keymap &amp; open offline Guide Book</td></tr>
-                  <tr><td><strong>Plot Profile / Channels / Measure</strong></td><td><kbd>⇧ K</kbd> / <kbd>⇧ Z</kbd> / <kbd>⌘ M</kbd></td><td><kbd>⌘ K</kbd> / <kbd>⇧ Z</kbd> / <kbd>⌘ M</kbd></td><td>Always quantifies raw immutable pixel values</td></tr>
-                  <tr><td><strong>Channels / Solo / Composite</strong></td><td><kbd>1-9</kbd> / <kbd>Alt+1-9</kbd> / <kbd>0</kbd></td><td><kbd>1-9</kbd> / <kbd>Alt+1-9</kbd> / <kbd>0</kbd></td><td><code>Alt+Click</code> channel eye to solo instantly</td></tr>
-                  <tr><td><strong>Scrub Z-Slice / Timepoint</strong></td><td><kbd>,</kbd> &amp; <kbd>.</kbd> / <kbd>[</kbd> &amp; <kbd>]</kbd></td><td><kbd>,</kbd> &amp; <kbd>.</kbd> / <kbd>[</kbd> &amp; <kbd>]</kbd></td><td>60 fps cached scrubbing</td></tr>
-                  <tr><td><strong>Fit / 1:1 / Undo / Redo</strong></td><td><kbd>⌘ 0</kbd> / <kbd>⌘ 1</kbd> / <kbd>⌘ Z</kbd> / <kbd>⌘ ⇧ Z</kbd></td><td><kbd>⌘ 0</kbd> / <kbd>⌘ 1</kbd> / <kbd>⌘ Z</kbd> / <kbd>⌘ ⇧ Z</kbd></td><td>Unlimited event-sourced undo history</td></tr>
-                  <tr><td><strong>ROI &amp; Brush Tools</strong></td><td><kbd>V</kbd> <kbd>R</kbd> <kbd>O</kbd> <kbd>L</kbd> <kbd>P</kbd> <kbd>F</kbd> <kbd>B</kbd> <kbd>W</kbd> <kbd>C</kbd> <kbd>H</kbd></td><td>Same</td><td>Select, Rect, Oval, Line, Polygon, Freehand, Brush, Wand, Points, Pan</td></tr>
-                </tbody>
-              </table>
+          <div class="cheat-grid">
+            <div class="cheat-box">
+              <h4>Navigation &amp; Channels</h4>
+              <ul class="cheat-list">
+                <li><span>Command Palette (Fiji)</span><span><kbd>&#8984;K</kbd> (<kbd>&#8984;&#8679;P</kbd>)</span></li>
+                <li><span>Open Image / Copilot</span><span><kbd>&#8984;O</kbd> / <kbd>&#8984;J</kbd></span></li>
+                <li><span>Toggle Channels 1 to 9</span><span><kbd>1</kbd>-<kbd>9</kbd></span></li>
+                <li><span>Solo / Composite</span><span><kbd>Alt+1-9</kbd> / <kbd>0</kbd></span></li>
+                <li><span>Scrub Z-Slice / Time</span><span><kbd>,</kbd> <kbd>.</kbd> / <kbd>[</kbd> <kbd>]</kbd></span></li>
+                <li><span>Fit View / 1:1 Actual</span><span><kbd>&#8984;0</kbd> / <kbd>&#8984;1</kbd></span></li>
+                <li><span>Display Channels / Undo</span><span><kbd>&#8679;Z</kbd> / <kbd>&#8984;Z</kbd></span></li>
+              </ul>
+            </div>
+
+            <div class="cheat-box">
+              <h4>ROI, Plot &amp; Brush Tools</h4>
+              <ul class="cheat-list">
+                <li><span>Select / Pan Hand</span><span><kbd>V</kbd> / <kbd>H</kbd></span></li>
+                <li><span>Rect / Oval / Line</span><span><kbd>R</kbd> <kbd>O</kbd> <kbd>L</kbd></span></li>
+                <li><span>Polygon / Freehand</span><span><kbd>P</kbd> / <kbd>F</kbd></span></li>
+                <li><span>Brush RF / Wand / Points</span><span><kbd>B</kbd> <kbd>W</kbd> <kbd>C</kbd></span></li>
+                <li><span>Plot Profile (Fiji)</span><span><kbd>&#8679;K</kbd> (<kbd>&#8984;K</kbd>)</span></li>
+                <li><span>Measure Raw ROI</span><span><kbd>&#8984;M</kbd></span></li>
+                <li><span>ROI Import / Export</span><span><code>.roi</code> <code>.geojson</code></span></li>
+              </ul>
+            </div>
+
+            <div class="cheat-box">
+              <h4>Blots, Gels &amp; Source Data</h4>
+              <ul class="cheat-list">
+                <li><span>Catch 12/16-bit Clipping</span><span>HiLo Magenta</span></li>
+                <li><span>Viterbi Curved Lanes</span><span><kbd>&#8984;1</kbd></span></li>
+                <li><span>MW Ladder</span><span>Monotonic PCHIP</span></li>
+                <li><span>Normalization Audit</span><span>TPN / CV &le; 15%</span></li>
+                <li><span>PLOS Excluded Lanes</span><span>Auto <code>"X"</code> Mark</span></li>
+                <li><span>Structural Splice Lines</span><span>Non-Removable</span></li>
+                <li><span>Display &ne; Quant Firewall</span><span>Compile-Time</span></li>
+              </ul>
+            </div>
+
+            <div class="cheat-box">
+              <h4>Integrity Rules (INT-001..011)</h4>
+              <ul class="cheat-list">
+                <li><span><code>001</code> Sensor Saturation</span><span>Ceiling Check</span></li>
+                <li><span><code>002/003</code> Gamma / B&amp;C</span><span>Locked Group</span></li>
+                <li><span><code>004/005</code> Splice / Crop</span><span>5&times; Margin</span></li>
+                <li><span><code>006</code> / <code>007</code> Scale / CVD</span><span>Colorblind Safe</span></li>
+                <li><span><code>008</code> Background Bias</span><span>No Zero Clamp</span></li>
+                <li><span><code>009</code> Duplicate Scan</span><span>8 Dihedral Ops</span></li>
+                <li><span><code>010</code> / <code>011</code> SHA / Journal</span><span>Nature..PLOS</span></li>
+              </ul>
+            </div>
+
+            <div class="cheat-box">
+              <h4>CLI, Slurm HPC &amp; ONNX</h4>
+              <ul class="cheat-list">
+                <li><span>macOS First-Launch</span><span><code>xattr -cr ...</code></span></li>
+                <li><span>Scan Folder (TIFF)</span><span><code>scan-manuscript</code></span></li>
+                <li><span>Scan Mixed JPEG/GIF</span><span><code>--no-splice</code></span></li>
+                <li><span>CI Journal Audit</span><span><code>pixelogy audit</code></span></li>
+                <li><span>Verified ONNX Packs</span><span><code>models list</code></span></li>
+                <li><span>Eject Python / IJM</span><span><code>recipe transpile</code></span></li>
+                <li><span>Zero-GUI HPC Static</span><span><code>pixelogy-hpc</code></span></li>
+              </ul>
+            </div>
+
+            <div class="cheat-box">
+              <h4>AI MCP &amp; Open Science Infra</h4>
+              <ul class="cheat-list">
+                <li><span>Connect 6 AI Hosts</span><span><code>install-agent</code></span></li>
+                <li><span>Diagnostics Check</span><span><code>pixelogy doctor</code></span></li>
+                <li><span>Privacy Shield</span><span>Open / Metrics / Air</span></li>
+                <li><span>pStash Digest Bridge</span><span><code>127.0.0.1:47851</code></span></li>
+                <li><span>SigCurve SuperPlots</span><span><code>127.0.0.1:47841</code></span></li>
+                <li><span>FlowCyto Spatial FCS</span><span><code>127.0.0.1:47831</code></span></li>
+                <li><span>AI Overlays Safety</span><span>Accept / Reject</span></li>
+              </ul>
             </div>
           </div>
+        </div>
 
-          <div class="sub-block">
-            <h3 id="troubleshooting-faq">Local-First Privacy &amp; Troubleshooting FAQ</h3>
-            <div class="faq-list">
-              <details>
-                <summary><span>macOS says "Pixelogy.app is damaged" or blocks first launch</span><span>&#9662;</span></summary>
-                <p>
-                  Initial macOS <code>.dmg</code> / <code>Pixelogy.app</code> downloads are ad-hoc signed (not Apple
-                  Developer ID notarized; subsequent in-app Tauri updater bundles are Ed25519-cryptographically signed)
-                  and receive a browser quarantine flag. After dragging <code>Pixelogy.app</code> into
-                  <code>/Applications</code>, run <code>xattr -cr /Applications/Pixelogy.app</code> in Terminal once, or
-                  open <strong>System Settings &rarr; Privacy &amp; Security &rarr; Open Anyway</strong>.
-                </p>
-              </details>
-              <details>
-                <summary><span>My 12-bit blot shows magenta HiLo pixels even though bands look dim</span><span>&#9662;</span></summary>
-                <p>
-                  Many scientific cameras store 12-bit (max <code>4,095</code>) or 14-bit (max <code>16,383</code>)
-                  sensor readings inside a 16-bit TIFF container. Pixelogy checks exact raw detector ceilings before
-                  interpolation so hidden saturation is never missed. Verify the detector bit-depth selector in Display
-                  settings, and re-expose or use a shorter exposure frame if raw counts hit the ceiling.
-                </p>
-              </details>
-              <details>
-                <summary><span>Does adjusting Brightness/Contrast, Gamma, or LUT alter my measurements?</span><span>&#9662;</span></summary>
-                <p>
-                  Never. Pixelogy enforces a compile-time <strong>Display &ne; Quantification firewall</strong>: display
-                  sliders run purely in GPU shaders, while densitometry, Coloc2, H-scores, and TSV/SigCurve exports
-                  always read the immutable raw 16-bit/float32 buffer bound to its SHA-256 source hash.
-                </p>
-              </details>
-              <details>
-                <summary><span>My multi-panel composite or mixed JPEG/GIF folder shows blot-splice warnings</span><span>&#9662;</span></summary>
-                <p>
-                  Abutting multi-panel microscopy/histology composites have sharp panel borders, and lossy 8-bit JPEG
-                  compression introduces 8&times;8 DCT block seams that resemble vertical membrane splices. Pass
-                  <code>--no-splice</code> when screening single multi-panel non-blot composites or lossy JPEG/GIF
-                  figures (<code>pixelogy-hpc scan-manuscript ./figure2_composite.png --no-splice --json</code>), and
-                  keep full blot-splice detection enabled on lossless 16-bit TIFF or PNG source blots.
-                </p>
-              </details>
-              <details>
-                <summary><span>AI Studio doesn't detect my Claude, Codex, or Gemini CLI</span><span>&#9662;</span></summary>
-                <p>
-                  First confirm you are not in <strong>Air-Gapped</strong> mode (which intentionally blocks cloud CLIs
-                  and permits loopback Ollama / LM Studio / vLLM only). Then link the local CLI from your checkout
-                  (<code>npm install &amp;&amp; npm run build &amp;&amp; npm link -w @pixelogy/cli -w @pixelogy/mcp-server</code>)
-                  and run <code>pixelogy doctor --json</code> to verify detected host paths.
-                </p>
-              </details>
-              <details>
-                <summary><span>Can collaborators keep using ImageJ / Fiji or QuPath on the same project?</span><span>&#9662;</span></summary>
-                <p>
-                  Yes. Pixelogy imports and exports ImageJ <code>.roi</code>/<code>.zip</code> archives and QuPath
-                  <code>.geojson</code> annotations bidirectionally, supports a 1-click <strong>Fiji Classic Keymap</strong>
-                  (<kbd>⌘ /</kbd>), and transpiles every recorded <code>.pixelogy.recipe.json</code> into standalone
-                  Python (<code>scikit-image</code>) or ImageJ macro (<code>.ijm</code>) scripts.
-                </p>
-              </details>
-            </div>
-          </div>
-        </section>
+        <div id="troubleshooting-faq" class="no-print" style="margin-top: 36px">
+          <h3>Local-First Privacy &amp; Troubleshooting FAQ</h3>
+          <div class="faq-list" id="faq-list"></div>
+        </div>
+      </section>
+    </main>
 
-        <footer class="guide-footer">
-          <div>
-            <strong>Pixelogy v0.3.0</strong> · MIT-Licensed Clean-Room Core · 0% GPL/LGPL/AGPL/CC-BY-NC (permissive
-            transitive crates &amp; Linux system GTK/WebKitGTK per <code>NOTICE</code>) · Works Offline · Part of the
-            <strong>Open Science Infra</strong> suite.
-          </div>
-          <div class="guide-footer-links">
-            <a href="../">Web Studio</a> ·
-            <a href="../download/">Download Portal</a> ·
-            <a href="https://github.com/jameshyojaelee/Pixelogy" target="_blank" rel="noopener noreferrer">GitHub</a> ·
-            <a href="https://openscienceinfra.com" target="_blank" rel="noopener noreferrer">Open Science Infra</a>
-          </div>
-          <div>
-            Research Use Only (Not for Clinical Diagnosis). All third-party product names are trademarks of their
-            respective owners. Pixelogy is an independent open-source project and is not affiliated with or endorsed by
-            any commercial vendor.
-          </div>
-        </footer>
-      </main>
+    <footer class="page guide-footer no-print">
+      <div>
+        <strong>Pixelogy v0.3.0</strong> · MIT-Licensed Clean-Room Core · 0% GPL/LGPL/AGPL/CC-BY-NC (permissive
+        transitive crates &amp; Linux system GTK/WebKitGTK per <code>NOTICE</code>) · Works Offline · Part of the
+        <strong>Open Science Infra</strong> suite.
+      </div>
+      <div class="guide-footer-links">
+        <a href="../">Web Studio</a>
+        <a href="../download/">Download Portal</a>
+        <a href="https://github.com/jameshyojaelee/Pixelogy" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://openscienceinfra.com" target="_blank" rel="noopener noreferrer">Open Science Infra</a>
+        <a href="https://github.com/jameshyojaelee/pStash" target="_blank" rel="noopener noreferrer">pStash</a>
+        <a href="https://jameshyojaelee.github.io/SigCurve/guide/" target="_blank" rel="noopener noreferrer">SigCurve</a>
+        <a href="https://github.com/jameshyojaelee/FlowCyto" target="_blank" rel="noopener noreferrer">FlowCyto</a>
+        <a href="https://github.com/jameshyojaelee/FigSmith" target="_blank" rel="noopener noreferrer">FigSmith</a>
+      </div>
+      <div>
+        Research Use Only (Not for Clinical Diagnosis). All third-party product names are trademarks of their
+        respective owners. Pixelogy is an independent open-source project and is not affiliated with or endorsed by any
+        commercial vendor.
+      </div>
+    </footer>
 
-      <aside class="toc" aria-label="On this page">
-        <div class="toc-title">On this page</div>
-        <ul class="toc-list" id="toc-list"></ul>
-      </aside>
+    <!-- WALKTHROUGH READER DRAWER -->
+    <div class="reader-backdrop" id="reader-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="reader-title">
+      <div class="reader-shell">
+        <div class="reader-head">
+          <h2 id="reader-title"></h2>
+          <div class="segmented" id="reader-surface-tabs" role="tablist" aria-label="Walkthrough recipe surface">
+            <button type="button" role="tab" data-surface="studio" aria-selected="true">Studio</button>
+            <button type="button" role="tab" data-surface="cli" aria-selected="false">CLI</button>
+            <button type="button" role="tab" data-surface="python" aria-selected="false">Python</button>
+            <button type="button" role="tab" data-surface="mcp" aria-selected="false">MCP</button>
+          </div>
+          <button type="button" class="reader-close" id="reader-close" aria-label="Close walkthrough reader">
+            &#10005;
+          </button>
+        </div>
+        <nav class="reader-toc" id="reader-toc" aria-label="Walkthrough steps"></nav>
+        <article class="reader-content" id="reader-content"></article>
+      </div>
     </div>
+
+    <!-- COMMAND-K SPOTLIGHT MODAL -->
+    <div class="spotlight-backdrop" id="spotlight-backdrop" hidden role="dialog" aria-modal="true" aria-label="Spotlight search">
+      <div class="spotlight-box">
+        <input
+          type="search"
+          class="spotlight-input"
+          id="spotlight-input"
+          aria-label="Search guide book"
+          role="combobox"
+          aria-expanded="true"
+          aria-autocomplete="list"
+          aria-controls="spotlight-results"
+          placeholder="Jump to walkthrough, INT rule, MCP tool, ONNX model, format..."
+          autocomplete="off"
+        />
+        <ul class="spotlight-results" id="spotlight-results" role="listbox" aria-label="Spotlight search results"></ul>
+        <div class="spotlight-foot">
+          <span><kbd>&uarr;</kbd> <kbd>&darr;</kbd> navigate</span>
+          <span><kbd>&crarr;</kbd> open</span>
+          <span><kbd>Esc</kbd> close</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- HIGH-RES PROOF LIGHTBOX -->
+    <dialog class="proof-dialog" id="proof-dialog" aria-labelledby="proof-dialog-title">
+      <div class="proof-head">
+        <strong id="proof-dialog-title"></strong>
+        <button type="button" class="reader-close" id="proof-dialog-close" aria-label="Close proof figure">
+          &#10005;
+        </button>
+      </div>
+      <div class="proof-body">
+        <img id="proof-dialog-img" alt="" />
+        <p id="proof-dialog-caption" style="padding: 12px 18px; font-size: 13px; color: #434548; max-width: none"></p>
+      </div>
+    </dialog>
   </body>
 </html>
