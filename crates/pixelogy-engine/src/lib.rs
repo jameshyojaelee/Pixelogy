@@ -38,6 +38,7 @@ pub mod skeleton;
 pub mod spatial;
 pub mod study;
 pub mod tracking;
+pub mod uncertainty;
 pub mod vesselness;
 pub mod wand;
 
