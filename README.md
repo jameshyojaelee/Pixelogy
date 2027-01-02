@@ -11,7 +11,10 @@
     <a href="#cli-and-ai-agents"><img src="assets/btn-cli.svg" alt="CLI &amp; MCP Setup" height="40" /></a>
   </p>
 
-  <video src="https://github.com/user-attachments/assets/fcf86f18-eebc-458c-be49-232600adc21e" controls width="100%"></video>
+
+
+https://github.com/user-attachments/assets/7995472d-31a8-40b0-97a2-e3a96d4e43dd
+
 
   <p>
     <img src="https://img.shields.io/badge/v0.4-preview-1d4ed8.svg" alt="Pixelogy v0.4 preview" />
