@@ -31,6 +31,7 @@ export {
   PluginTableSchema,
   PluginMetricValueSchema,
   PluginOutputSchema,
+  LOCAL_COPY_MUTATED_WARNING,
   PluginRuntimeKindSchema,
   PluginProvenanceSchema,
   PluginResultSchema,
@@ -103,3 +104,39 @@ export {
   type PluginCliOptions,
   type PluginCliResult,
 } from './cli-commands.js';
+
+export {
+  WASM_PLUGIN_ABI_VERSION,
+  WASM_PAGE_BYTES,
+  DEFAULT_MAX_WASM_BYTES,
+  MIN_WASM_MAX_MEMORY_MB,
+  PluginWasmError,
+  PluginWasmImportError,
+  PluginWasmMemoryLimitError,
+  PluginWasmIntegrityError,
+  PluginWasmAbiError,
+  computeWasmSha256,
+  inspectWasmBinaryMemoryLimits,
+  executeWasmPlugin,
+  type WasmSandboxLimits,
+  type WasmPluginProvenance,
+  type WasmPluginResult,
+} from './wasm-sandbox.js';
+
+export {
+  PHANTOM_CERTIFICATE_SCHEMA_VERSION,
+  PHANTOM_CHECK_IDS,
+  PhantomCheckIdSchema,
+  PhantomCheckResultSchema,
+  PluginVerificationCertificateSchema,
+  createSyntheticPhantomPlanes,
+  verifyPluginCertificateSignature,
+  verifyPluginOnPhantoms,
+  type WasmPluginBundle,
+  type VerifiablePluginInput,
+  type PhantomCheckId,
+  type PhantomCheckResult,
+  type PluginVerificationCertificate,
+  type PhantomVerificationOptions,
+  type SyntheticPhantomSuite,
+} from './phantom-verifier.js';

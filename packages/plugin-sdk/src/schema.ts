@@ -616,10 +616,14 @@ export const PluginOutputSchema = z
 export type PluginOutput = z.input<typeof PluginOutputSchema>;
 export type NormalizedPluginOutput = z.infer<typeof PluginOutputSchema>;
 
+export const LOCAL_COPY_MUTATED_WARNING =
+  'Plugin modified its isolated local copy of raw plane data; host raw pixel buffer remained unmodified.' as const;
+
 export const PluginRuntimeKindSchema = z.enum([
   'node-worker-vm',
   'browser-worker',
   'in-process-builtin',
+  'wasm-sandbox',
 ]);
 
 export type PluginRuntimeKind = z.infer<typeof PluginRuntimeKindSchema>;
@@ -636,6 +640,8 @@ export const PluginProvenanceSchema = z
     inputUnmodified: z.literal(true),
     parameters: z.record(z.string(), z.unknown()),
     ruoNotice: z.string().min(1).max(500).optional(),
+    wasmSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+    abiVersion: z.literal('pixelogy_plugin_abi_v1').optional(),
   })
   .strict();
 
