@@ -1,0 +1,280 @@
+# syntax=docker/dockerfile:1.7
+# Minimal multi-stage BioContainers OCI image for pixelogy-vault:
+#   ghcr.io/jameshyojaelee/pixelogy-vault
+#
+# Build (repo root as build context):
+#   docker build -f packaging/biocontainers/Dockerfile.vault \
+#     --build-arg VERSION=0.3.0 \
+#     --build-arg VCS_REF=$(git rev-parse --short HEAD) \
+#     --build-arg BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+#     -t ghcr.io/jameshyojaelee/pixelogy-vault:0.3.0 .
+#
+# Run (100% local zero-cloud indexing & pre-submission duplication shield):
+#   docker run --rm -v "/mnt/lab-archive:/data:ro" -v "$PWD/vault-store:/vault" \
+#     ghcr.io/jameshyojaelee/pixelogy-vault:0.3.0 index --root /data --store /vault
+#   docker run --rm -v "$PWD/vault-store:/vault:ro" -v "$PWD/drafts:/drafts:ro" \
+#     ghcr.io/jameshyojaelee/pixelogy-vault:0.3.0 check-draft --store /vault /drafts/fig1.tif
+
+ARG RUST_VERSION=1.85
+
+FROM rust:${RUST_VERSION}-alpine AS builder
+
+ARG TARGETARCH
+ENV CARGO_INCREMENTAL=0 \
+    CARGO_TARGET_DIR=/tmp/cargo-target
+
+RUN apk add --no-cache \
+      build-base \
+      musl-dev \
+      g++ \
+      libstdc++-dev \
+      binutils
+
+WORKDIR /src
+
+# Copy workspace manifests, license notices, and crate sources
+COPY Cargo.toml Cargo.lock LICENSE NOTICE ./
+COPY crates/ crates/
+
+# Stage thin zero-extra-dep CLI entrypoint used when crates/pixelogy-vault ships as a library crate.
+# If crates/pixelogy-vault/src/main.rs is present, the native crate binary is built directly instead.
+COPY <<'EOF' /tmp/vault-cli/Cargo.toml
+[workspace]
+
+[package]
+name = "pixelogy-vault-cli"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+
+[[bin]]
+name = "pixelogy-vault"
+path = "src/main.rs"
+
+[dependencies]
+pixelogy-vault = { path = "/src/crates/pixelogy-vault" }
+serde_json = "1.0"
+EOF
+
+COPY <<'EOF' /tmp/vault-cli/src/main.rs
+#![forbid(unsafe_code)]
+
+use pixelogy_vault::{DraftFigureInput, DuplicationGuardOptions, MetadataQuery, VaultIndex};
+use std::env;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+fn print_help() {
+    println!(
+        "pixelogy-vault {ver}\n\
+Zero-cloud incremental bio-image vault & pre-submission lab duplication shield\n\n\
+USAGE:\n  \
+  pixelogy-vault --version\n  \
+  pixelogy-vault --help\n  \
+  pixelogy-vault index --root <DATA_DIR> --store <VAULT_DIR>\n  \
+  pixelogy-vault search --store <VAULT_DIR> [--regex <PATTERN>] [--folder <PREFIX>] [--limit <N>]\n  \
+  pixelogy-vault check-draft --store <VAULT_DIR> <DRAFT_IMAGE> [<DRAFT_IMAGE>...]",
+        ver = env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn next_arg(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("Missing value for {flag}"))
+}
+
+fn run() -> Result<ExitCode, String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_help();
+        return Ok(ExitCode::SUCCESS);
+    }
+    if matches!(args[0].as_str(), "-V" | "--version") {
+        println!("pixelogy-vault {}", env!("CARGO_PKG_VERSION"));
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    match args[0].as_str() {
+        "index" => {
+            let mut root = PathBuf::from("/data");
+            let mut store = PathBuf::from("/vault");
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--root" => root = PathBuf::from(next_arg(&args, &mut i, "--root")?),
+                    "--store" => store = PathBuf::from(next_arg(&args, &mut i, "--store")?),
+                    other => return Err(format!("Unknown argument for index: {other}")),
+                }
+                i += 1;
+            }
+            let mut vault = VaultIndex::open(&store).map_err(|e| e.to_string())?;
+            let report = vault.index_directory(&root).map_err(|e| e.to_string())?;
+            vault.save(&store).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        "search" => {
+            let mut store = PathBuf::from("/vault");
+            let mut query = MetadataQuery::default();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--store" => store = PathBuf::from(next_arg(&args, &mut i, "--store")?),
+                    "--regex" => query.filename_regex = Some(next_arg(&args, &mut i, "--regex")?),
+                    "--folder" => query.folder_prefix = Some(next_arg(&args, &mut i, "--folder")?),
+                    "--limit" => {
+                        let raw = next_arg(&args, &mut i, "--limit")?;
+                        query.limit = Some(raw.parse::<usize>().map_err(|e| e.to_string())?);
+                    }
+                    other => return Err(format!("Unknown argument for search: {other}")),
+                }
+                i += 1;
+            }
+            let vault = VaultIndex::open(&store).map_err(|e| e.to_string())?;
+            let hits = vault.search_metadata(&query).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        "check-draft" => {
+            let mut store = PathBuf::from("/vault");
+            let mut inputs: Vec<PathBuf> = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--store" => store = PathBuf::from(next_arg(&args, &mut i, "--store")?),
+                    other if other.starts_with('-') => {
+                        return Err(format!("Unknown argument for check-draft: {other}"))
+                    }
+                    path => inputs.push(PathBuf::from(path)),
+                }
+                i += 1;
+            }
+            if inputs.is_empty() {
+                return Err("check-draft requires at least one draft image path".to_string());
+            }
+            let vault = VaultIndex::open(&store).map_err(|e| e.to_string())?;
+            let mut drafts = Vec::with_capacity(inputs.len());
+            for p in &inputs {
+                let id = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("draft")
+                    .to_string();
+                drafts.push(DraftFigureInput::from_path(id, p).map_err(|e| e.to_string())?);
+            }
+            let report = vault
+                .check_draft_against_vault(&drafts, &DuplicationGuardOptions::default())
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+            if report.clean {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(4))
+            }
+        }
+        other => Err(format!("Unknown subcommand '{other}'. Run --help for usage.")),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+EOF
+
+# Build a fully static musl pixelogy-vault binary for the target architecture
+RUN set -eux; \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) RUST_TARGET="x86_64-unknown-linux-musl" ;; \
+      arm64) RUST_TARGET="aarch64-unknown-linux-musl" ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    rustup target add "${RUST_TARGET}"; \
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=g++; \
+    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=g++; \
+    export RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static -C link-arg=-static"; \
+    if [ -f crates/pixelogy-vault/src/main.rs ]; then \
+      cargo build --release --locked \
+        --manifest-path crates/pixelogy-vault/Cargo.toml \
+        --target "${RUST_TARGET}" \
+        --bin pixelogy-vault; \
+      BIN_PATH="${CARGO_TARGET_DIR}/${RUST_TARGET}/release/pixelogy-vault"; \
+    else \
+      cp crates/pixelogy-vault/Cargo.lock /tmp/vault-cli/Cargo.lock; \
+      cargo build --release \
+        --manifest-path /tmp/vault-cli/Cargo.toml \
+        --target "${RUST_TARGET}" \
+        --bin pixelogy-vault; \
+      BIN_PATH="${CARGO_TARGET_DIR}/${RUST_TARGET}/release/pixelogy-vault"; \
+    fi; \
+    strip "${BIN_PATH}"; \
+    install -Dm755 "${BIN_PATH}" /out/usr/local/bin/pixelogy-vault; \
+    install -Dm644 LICENSE /out/usr/share/licenses/pixelogy/LICENSE; \
+    install -Dm644 NOTICE /out/usr/share/licenses/pixelogy/NOTICE; \
+    mkdir -p /out/data /out/vault /out/tmp; \
+    chown -R 65532:65532 /out/data /out/vault /out/tmp
+
+# Minimal distroless runtime image (non-root UID/GID 65532, zero shell, zero package manager)
+FROM gcr.io/distroless/static-debian12:nonroot AS runtime
+
+ARG VERSION=0.3.0
+ARG VCS_REF=unknown
+ARG BUILD_DATE=unknown
+
+# Standard OCI Image Spec metadata
+LABEL org.opencontainers.image.title="pixelogy-vault" \
+      org.opencontainers.image.description="Zero-cloud local bio-image vault, morphology similarity search, and lab-wide pre-submission duplication shield" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.created="${BUILD_DATE}" \
+      org.opencontainers.image.authors="James Hyojae Lee" \
+      org.opencontainers.image.vendor="Open Science Infra" \
+      org.opencontainers.image.source="https://github.com/jameshyojaelee/Pixelogy" \
+      org.opencontainers.image.url="https://ghcr.io/jameshyojaelee/pixelogy-vault" \
+      org.opencontainers.image.documentation="https://jameshyojaelee.github.io/Pixelogy/guide/" \
+      org.opencontainers.image.licenses="MIT"
+
+# BioContainers metadata conventions
+LABEL base_image="gcr.io/distroless/static-debian12:nonroot" \
+      software="pixelogy-vault" \
+      software.version="${VERSION}" \
+      about.summary="Zero-cloud incremental pure-Rust microscopy vault and pre-submission duplication shield" \
+      about.home="https://github.com/jameshyojaelee/Pixelogy" \
+      about.documentation="https://jameshyojaelee.github.io/Pixelogy/guide/" \
+      about.license="SPDX:MIT" \
+      about.license_file="/usr/share/licenses/pixelogy/LICENSE" \
+      about.tags="Biology,Imaging,Microscopy,Research-Integrity,Forensics,Indexing" \
+      maintainer="James Hyojae Lee <https://github.com/jameshyojaelee>"
+
+COPY --from=builder /out/usr/local/bin/pixelogy-vault /usr/local/bin/pixelogy-vault
+COPY --from=builder /out/usr/share/licenses/pixelogy /usr/share/licenses/pixelogy
+COPY --from=builder --chown=65532:65532 /out/data /data
+COPY --from=builder --chown=65532:65532 /out/vault /vault
+COPY --from=builder --chown=65532:65532 /out/tmp /tmp
+
+# Strict air-gapped zero-cloud default (all indexing and duplication screening stays local)
+ENV PIXELOGY_AIRGAPPED="1" \
+    PIXELOGY_VAULT_DIR="/vault" \
+    TMPDIR="/tmp"
+
+USER 65532:65532
+WORKDIR /data
+
+ENTRYPOINT ["/usr/local/bin/pixelogy-vault"]
+CMD ["--help"]

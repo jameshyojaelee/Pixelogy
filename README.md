@@ -24,7 +24,7 @@
     <img src="https://img.shields.io/badge/MCP-58%20Tools%20%C2%B7%206%20Hosts-b45309.svg" alt="MCP 58 Tools · 6 AI Hosts" />
   </p>
   <p>
-    <sub><a href="https://jameshyojaelee.github.io/Pixelogy/guide/">Guide book</a> · <a href="docs/USER_GUIDE.md">User Guide</a> · <a href="docs/BYO_ONNX_EXPORT_GUIDE.md">Model Zoo &amp; ONNX</a> · <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest">Releases</a> · <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/SHA256SUMS.txt">Checksums</a></sub>
+    <sub><a href="https://jameshyojaelee.github.io/Pixelogy/guide/">Guide book</a> · <a href="docs/USER_GUIDE.md">User Guide</a> · <a href="docs/ARCHITECTURE_V04.md">v0.4 Architecture</a> · <a href="docs/BYO_ONNX_EXPORT_GUIDE.md">Model Zoo &amp; ONNX</a> · <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest">Releases</a> · <a href="https://github.com/jameshyojaelee/Pixelogy/releases/latest/download/SHA256SUMS.txt">Checksums</a></sub>
   </p>
 </div>
 
@@ -71,8 +71,15 @@ Display brightness, contrast, and LUT changes never alter underlying pixel measu
 - **36 bio-imaging formats (`35` native zero-Java + `1` Leica `.scn` WSI bridge):** TIFF/BigTIFF, OME-TIFF, OME-Zarr (v0.4/v0.5), ImageJ TIFF/`.roi`/`.zip`, PNG/JPEG/GIF/`.bmp`, Zeiss `.czi`/`.lsm`, Nikon `.nd2`, Leica `.lif`, Bio-Rad `.scn`, Aperio `.svs`, Hamamatsu `.ndpi`, 3DHISTECH `.mrxs`, Akoya `.qptiff`, Cytiva `.gel`, LI-COR, Olympus `.vsi`/`.oib` & **native `REF_LSM0` `.oir`** (`368 / 368` = `100.0%` real cached bio-imaging files decoded cleanly), DICOM, NIfTI, AVI, plus new pure-Rust **HDF5**, **Imaris `.ims`**, **`.nrrd`**, **10x Visium CytAssist**, **AnnData `.h5ad`**, and **SpatialData `.zarr`**.
 - **16 verified ONNX packs on [Hugging Face](https://huggingface.co/jameshyojaelee/pixelogy-models)** (pinned at immutable commit `9a3455f9e03124e1d53ecef528d6839fa35ae121`, **`8` first-party MIT + `8` permissive upstream**; zero bundled weights keeping the app `< 35 MiB`), plus optional SHA-256-verified `pixelogy-ort` GPU acceleration (CoreML / DirectML / CUDA) and BioImage.IO `rdf.yaml` import — see the [Model Zoo & ONNX guide](docs/BYO_ONNX_EXPORT_GUIDE.md).
 - **Reproducible outputs:** 1-click channel-strip & zoom-inset figure composer, uncropped journal Source Data PDFs, Fiji `.roi`/`.zip` & QuPath `.geojson` interop, Python (`scikit-image`) & ImageJ `.ijm` code ejection, and cryptographically verified `.pixelogy-study` bundles (+ Python/R SDK).
+- **v0.4 Modular Platform & Ecosystem Crates ([Architecture Guide](docs/ARCHITECTURE_V04.md)):**
+  - `pixelogy-verify` — Ed25519 Verified Figure Protocol (`C2PA-for-Science`) with lossless receipt embedding/extraction in PNG (`iTXt`), SVG (`<metadata>`), PDF, and JSON.
+  - `pixelogy-wgpu` — Shared WGSL GPU compute crate (Metal/Vulkan/DX12 + Browser WebGPU mirror) with automatic deterministic CPU fallback (`fft3d_rl`, `hessian3d_frangi`, `basic_shading`, `optflow_reg`).
+  - `pixelogy-serve` — Single-binary read-only lab NAS pyramid tile & OME-Zarr HTTP server with bounded LRU cache, Bearer token auth, and loopback default (`127.0.0.1:47860`).
+  - `pixelogy-vault` — Zero-cloud incremental bio-image vault, 64-dim morphology patch search, and lab-wide pre-submission cross-paper duplication shield.
+  - `pixelogy-py` & `napari-pixelogy` — Zero-JVM PyO3 + Maturin Python/NumPy bindings (`pixelogy`) and lightweight `npe2` napari plugin with QuPath GeoJSON ↔ `.pixelogy-study` interop.
+  - `osi-live-v2` — Signed loopback-only HMAC-SHA256 bridge connecting Pixelogy with `FlowCyto`, `pStash`, `FigSmith`, `SigCurve`, and `OpenScienceInfra-iOS`.
 
-## Benchmarks
+## Benchmarks (Verified `v0.3.0`)
 
 Evaluated locally on strict zero-leakage held-out public splits (`1` CPU thread, zero borrowed literature numbers), backed by our 7-pillar V&V suite (**`203 / 205` executed checks PASS = `99.02%`**, `5 / 7` pillars PASS, `6` skipped uncached; `0` panics, `0` NaN/Inf). Full methodology, known limits, and tables live in [`VV_MASTER_VERDICT.json`](docs/benchmarks/VV_MASTER_VERDICT.json), [`audited_benchmark_data.json`](docs/benchmarks/audited_benchmark_data.json), [`PUBLIC_DATASET_VERIFICATION.md`](docs/PUBLIC_DATASET_VERIFICATION.md), and [`VALIDATION_MATRIX.md`](docs/VALIDATION_MATRIX.md).
 
