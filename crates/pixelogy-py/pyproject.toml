@@ -1,0 +1,57 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "pixelogy"
+version = "0.3.0"
+description = "Zero-JVM, pure-Rust bio-imaging I/O (36 formats), segmentation, 3D FFT deconvolution, and manuscript forensics for Python & NumPy"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Pixelogy Contributors" }]
+keywords = [
+    "microscopy",
+    "bio-imaging",
+    "ome-tiff",
+    "ome-zarr",
+    "czi",
+    "nd2",
+    "lif",
+    "deconvolution",
+    "segmentation",
+    "forensics",
+    "numpy",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Image Processing",
+]
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+dataframes = ["pandas>=2.0", "pyarrow>=14.0", "polars>=1.0"]
+dev = ["pytest>=8.0", "maturin>=1.7"]
+
+[project.urls]
+Homepage = "https://github.com/jameshyojaelee/Pixelogy"
+Repository = "https://github.com/jameshyojaelee/Pixelogy"
+
+[tool.maturin]
+python-source = "python"
+module-name = "pixelogy._pixelogy_native"
+features = ["extension-module"]
+bindings = "pyo3"
+strip = true
