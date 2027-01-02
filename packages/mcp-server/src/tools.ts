@@ -64,6 +64,7 @@ import {
   type ToolExecutionContext,
 } from './types.js';
 import { createV2Tools } from './v2-tools.js';
+import { createGrandPlanTools } from './grandplan-tools.js';
 
 export interface RegisteredTool {
   descriptor: McpToolDescriptor;
@@ -2527,7 +2528,10 @@ export function createToolRegistry(): Map<string, RegisteredTool> {
   ];
 
   const map = new Map<string, RegisteredTool>();
-  for (const tool of [...tools, ...createV2Tools()]) {
+  for (const tool of [...tools, ...createV2Tools(), ...createGrandPlanTools()]) {
+    if (map.has(tool.descriptor.name)) {
+      throw new Error(`DUPLICATE_MCP_TOOL_NAME: Tool "${tool.descriptor.name}" is registered more than once.`);
+    }
     map.set(tool.descriptor.name, tool);
   }
   return map;
@@ -3038,7 +3042,19 @@ export async function executeRegisteredTool(
                                       ? 'WORKSPACE_BOUNDARY_VIOLATION'
                                       : rawMessage.startsWith('WSI_DOWNSAMPLE_REFUSED:')
                                         ? 'WSI_DOWNSAMPLE_REFUSED'
-                                        : 'TOOL_EXECUTION_ERROR';
+                                        : rawMessage.startsWith('PRIVACY_AIRGAP_EXTERNAL_URL_BLOCKED:')
+                                          ? 'PRIVACY_AIRGAP_EXTERNAL_URL_BLOCKED'
+                                          : rawMessage.startsWith('PRIVACY_PIXEL_REDACTED:')
+                                            ? 'PRIVACY_PIXEL_REDACTED'
+                                            : rawMessage.startsWith('HUMAN_APPROVAL_REQUIRED:')
+                                              ? 'HUMAN_APPROVAL_REQUIRED'
+                                              : rawMessage.startsWith('PILOT_WORKFLOW_NOT_FOUND:')
+                                                ? 'PILOT_WORKFLOW_NOT_FOUND'
+                                                : rawMessage.startsWith('PILOT_QC_REQUIRED_BEFORE_APPROVAL:')
+                                                  ? 'PILOT_QC_REQUIRED_BEFORE_APPROVAL'
+                                                  : rawMessage.startsWith('ZOD_VALIDATION_ERROR')
+                                                    ? 'INVALID_TOOL_ARGUMENTS'
+                                                    : 'TOOL_EXECUTION_ERROR';
     const structuredContent = {
       error: code,
       code,

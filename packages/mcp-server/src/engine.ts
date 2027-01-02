@@ -48,6 +48,13 @@ import {
   type OsiPanelSvgHandoffBundle,
 } from '@pixelogy/core';
 import { type PreviewLutName } from './png.js';
+import type { PilotWorkflowState } from './pilot-agent.js';
+import type {
+  BlindedStudyRecord,
+  TriageItemRecord,
+  VaultAssetRecord,
+} from './grandplan-tools.js';
+import { SmartMicroscopyBridge } from './smart-microscopy.js';
 import {
   redactFilePath,
   scrubImageMetadataAllowlist,
@@ -4187,6 +4194,11 @@ export class PixelogyMcpState {
   }> = [];
   readonly demoAssetIds = new Set<string>();
   lastAuditRunId: string | undefined;
+  readonly pilotWorkflows = new Map<string, PilotWorkflowState>();
+  readonly smartMicroscopy = new SmartMicroscopyBridge();
+  readonly blindedStudies = new Map<string, BlindedStudyRecord>();
+  readonly triageQueue = new Map<string, TriageItemRecord>();
+  readonly vaultIndex = new Map<string, VaultAssetRecord>();
 
   constructor(options?: { preloadStarterFixture?: boolean }) {
     // Default to an empty workspace (--no-demo) so tools NEVER silently analyze a preloaded demo blot!
