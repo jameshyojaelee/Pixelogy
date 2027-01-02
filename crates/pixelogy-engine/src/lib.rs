@@ -13,6 +13,7 @@ pub mod deconv;
 pub mod em;
 pub mod embeddings;
 pub mod error;
+pub mod fewshot_adapt;
 pub mod fixtures;
 pub mod hcs;
 pub mod histogram;
