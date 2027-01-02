@@ -1,0 +1,39 @@
+# Created with Pixelogy release packaging infrastructure
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: JamesHyojaeLee.Pixelogy
+PackageVersion: 0.3.0
+PackageLocale: en-US
+Publisher: James Hyojae Lee
+PublisherUrl: https://github.com/jameshyojaelee
+PublisherSupportUrl: https://github.com/jameshyojaelee/Pixelogy/issues
+Author: James Hyojae Lee
+PackageName: Pixelogy
+PackageUrl: https://github.com/jameshyojaelee/Pixelogy
+License: MIT
+LicenseUrl: https://github.com/jameshyojaelee/Pixelogy/blob/main/LICENSE
+Copyright: Copyright (c) James Hyojae Lee and Pixelogy Contributors
+CopyrightUrl: https://github.com/jameshyojaelee/Pixelogy/blob/main/LICENSE
+ShortDescription: Open-source, local-first pure-Rust bio-imaging and quantitative analysis workbench.
+Description: >-
+  Pixelogy is an MIT-licensed, compact (< 35 MiB, zero bundled ML weights) pure-Rust scientific
+  bio-imaging workbench for Western blots, fluorescence, 3D confocal stacks, whole-slide histology
+  (RUO), and spatial omics. It enforces a Display-vs-Quantification firewall, decodes 36
+  bio-imaging formats natively without Java or Conda, includes 100% local manuscript integrity
+  screening, and pairs with the pixelogy-hpc Slurm CLI and 58-tool MCP server.
+Moniker: pixelogy
+Tags:
+  - bioimaging
+  - microscopy
+  - image-analysis
+  - western-blot
+  - spatial-omics
+  - rust
+  - science
+  - open-source
+ReleaseNotesUrl: https://github.com/jameshyojaelee/Pixelogy/releases/tag/v0.3.0
+Documentations:
+  - DocumentLabel: User Guide
+    DocumentUrl: https://jameshyojaelee.github.io/Pixelogy/guide/
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
