@@ -39,8 +39,69 @@ fn standard_channels(spp: usize, prefix: &str) -> Vec<ChannelMeta> {
         .collect()
 }
 
+/// Nominal screen / print densities (DPI) that image editors, screenshot tools, and exporters stamp
+/// into PNG `pHYs` and BMP `XPelsPerMeter` fields. They describe how large to *display* the picture,
+/// not how large the specimen is.
+const NOMINAL_DISPLAY_DPI: [f64; 26] = [
+    72.0, 75.0, 90.0, 96.0, 100.0, 110.0, 120.0, 144.0, 150.0, 160.0, 180.0, 192.0, 200.0, 216.0,
+    220.0, 240.0, 250.0, 288.0, 300.0, 320.0, 360.0, 400.0, 600.0, 1200.0, 2400.0, 4800.0,
+];
+
+/// Return the nominal DPI when a pixels-per-meter density is a screen / print default.
+///
+/// Densities are stored as integers, so a match allows +/- 1 pixel per meter of rounding. Genuine
+/// metric densities (for example 10 000 px/m = 100 µm/px, or 2 000 000 px/m = 0.5 µm/px) never
+/// fall within that window of any nominal DPI.
+fn nominal_display_dpi(pixels_per_meter: f64) -> Option<f64> {
+    NOMINAL_DISPLAY_DPI
+        .iter()
+        .copied()
+        .find(|dpi| (pixels_per_meter - dpi / 0.0254).abs() <= 1.0)
+}
+
+/// Convert a raster header density into a physical calibration, refusing screen / print defaults.
+///
+/// A 96 DPI tag would otherwise read as 264.6 µm/px and put a fabricated millimeter scale bar on a
+/// microscopy image. Such images stay uncalibrated (`px`), and the original tag is kept in
+/// `metadata["<prefix>.display_dpi"]` for provenance.
+fn calibration_from_density(
+    x_ppm: f64,
+    y_ppm: f64,
+    source: &str,
+    prefix: &str,
+    metadata: &mut BTreeMap<String, String>,
+) -> PhysicalCalibration {
+    let uncalibrated = PhysicalCalibration {
+        unit: "px".to_string(),
+        source: "uncalibrated".to_string(),
+        ..PhysicalCalibration::default()
+    };
+    if !(x_ppm > 0.0 && y_ppm > 0.0) {
+        return uncalibrated;
+    }
+    if let (Some(x_dpi), Some(y_dpi)) = (nominal_display_dpi(x_ppm), nominal_display_dpi(y_ppm)) {
+        metadata.insert(
+            format!("{prefix}.display_dpi"),
+            if x_dpi == y_dpi {
+                format!("{x_dpi}")
+            } else {
+                format!("{x_dpi}x{y_dpi}")
+            },
+        );
+        return uncalibrated;
+    }
+    PhysicalCalibration {
+        size_x: Some(1_000_000.0 / x_ppm),
+        size_y: Some(1_000_000.0 / y_ppm),
+        size_z: None,
+        unit: "\u{00b5}m".to_string(),
+        time_increment_s: None,
+        source: source.to_string(),
+    }
+}
+
 /// Decode a PNG image (8-bit or 16-bit grayscale/indexed/RGB/RGBA), preserving 16-bit precision
-/// and reading optional `pHYs` metric calibration chunks.
+/// and reading optional `pHYs` metric calibration chunks (nominal screen/print DPI is ignored).
 pub fn decode_png(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> {
     decode_png_with_alpha(bytes, name, None)
 }
@@ -169,23 +230,11 @@ pub(crate) fn decode_png_with_alpha(
         }
     };
 
-    let calibration = match pixel_dims {
-        Some(dims) if dims.unit == png::Unit::Meter && dims.xppu > 0 && dims.yppu > 0 => {
-            PhysicalCalibration {
-                size_x: Some(1_000_000.0 / f64::from(dims.xppu)),
-                size_y: Some(1_000_000.0 / f64::from(dims.yppu)),
-                size_z: None,
-                unit: "µm".to_string(),
-                time_increment_s: None,
-                source: "png_phys".to_string(),
-            }
-        }
-        _ => PhysicalCalibration {
-            unit: "px".to_string(),
-            source: "uncalibrated".to_string(),
-            ..PhysicalCalibration::default()
-        },
+    let (x_ppm, y_ppm) = match pixel_dims {
+        Some(dims) if dims.unit == png::Unit::Meter => (f64::from(dims.xppu), f64::from(dims.yppu)),
+        _ => (0.0, 0.0),
     };
+    let calibration = calibration_from_density(x_ppm, y_ppm, "png_phys", "png", &mut metadata);
 
     let spp_usize = usize::from(spp);
     let plane = ImagePlane {
@@ -738,22 +787,13 @@ pub fn decode_bmp(bytes: &[u8], name: &str) -> Result<DecodedImage, CodecError> 
         }
     };
 
-    let calibration = if x_ppm > 0 && y_ppm > 0 {
-        PhysicalCalibration {
-            size_x: Some(1_000_000.0 / f64::from(x_ppm)),
-            size_y: Some(1_000_000.0 / f64::from(y_ppm)),
-            size_z: None,
-            unit: "\u{00b5}m".to_string(),
-            time_increment_s: None,
-            source: "bmp_pels_per_meter".to_string(),
-        }
-    } else {
-        PhysicalCalibration {
-            unit: "px".to_string(),
-            source: "uncalibrated".to_string(),
-            ..PhysicalCalibration::default()
-        }
-    };
+    let calibration = calibration_from_density(
+        f64::from(x_ppm),
+        f64::from(y_ppm),
+        "bmp_pels_per_meter",
+        "bmp",
+        &mut metadata,
+    );
 
     let spp_usize = usize::from(spp);
     let plane = ImagePlane {

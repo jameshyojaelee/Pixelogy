@@ -6,12 +6,14 @@ Renders strictly from real locally-measured microscopy arrays in `--qual-dir`
   1. assets/demo-3d-volume-nuclei.webp      (3D rotating BBBC034 hiPSC volume + Z-clip + XY/XZ)
   2. assets/demo-dense-nuclei-proofread.webp (BBBC038 H&E + BBBC039 scanline + interactive split-knife)
   3. assets/demo-sam-linked-plot.webp        (SAM 2.1 single-box lock + bidirectional lasso scatter plot)
-  4. assets/demo-model-zoo-spatial.webp      (Denoise 2D wipe + Scratch 2D mask + 10x Visium spatial sweep)
+  4. assets/demo-model-zoo-spatial.webp      (Denoise 2D wipe + Scratch 2D mask + real 10x mouse brain Visium)
 
 All WebPs are 960x540, 18 fps, seamless cycle, non-black frame 0, and strictly < 3.8 MB.
 
 Usage:
-  python3 scripts/render_feature_animations.py --qual-dir PATH [--out-dir assets]
+  python3 scripts/render_feature_animations.py --qual-dir PATH [--out-dir assets] [--only model-zoo-spatial]
+
+The Visium bundle (06_spatial_visium_overlay) comes from scripts/visium_mouse_brain.py.
 """
 
 from __future__ import annotations
@@ -790,19 +792,20 @@ def render_demo_model_zoo_spatial(qual_dir: Path, out_path: Path) -> dict[str, A
     scr_neu_img[neu_edge] = np.array([56.0, 189.0, 248.0])
     scr_neu_u8 = np.clip(scr_neu_img, 0, 255).astype(np.uint8)
 
-    # 3) 10x Visium Spatial Omics
+    # 3) 10x Visium mouse brain, counts read by `pixelogy-hpc v2 spatial-omics query-gene`
     vis_he = Image.open(qual_dir / "06_spatial_visium_overlay" / "spatial_visium_he.png").convert("RGB")
     vis_mat = np.load(qual_dir / "06_spatial_visium_overlay" / "spatial_visium_matrix.npz")
-    coords = vis_mat["coords_xy"]  # (483, 2) in [0, 512]
-    expr = vis_mat["expr"]         # (483, 6)
+    coords = vis_mat["coords_xy"]  # (n_spots, 2) in H&E pixels
+    expr = vis_mat["expr"]  # (n_spots, 3) raw UMI counts
     genes = [str(g) for g in vis_mat["genes"]]
-    cycle_genes = [g for g in ("EPCAM", "COL1A1", "CD3D") if g in genes]
-    gene_idxs = [genes.index(g) for g in cycle_genes]
-    # Normalize each gene to [0, 1] using 99th percentile
-    gene_norm = [
-        np.clip(expr[:, gi] / max(float(np.percentile(expr[:, gi], 99)), 1e-6), 0.0, 1.0)
-        for gi in gene_idxs
-    ]
+    cycle = [("Hpca", "hippocampus"), ("Prkcd", "thalamus"), ("Mbp", "white matter")]
+    # Display level per gene: log1p(UMI) between the section median and 99th percentile
+    gene_norm, gene_range = [], []
+    for gene, _ in cycle:
+        counts = expr[:, genes.index(gene)]
+        lo, hi = (float(np.percentile(counts, p)) for p in (50, 99))
+        gene_norm.append(np.clip((np.log1p(counts) - math.log1p(lo)) / (math.log1p(hi) - math.log1p(lo)), 0.0, 1.0))
+        gene_range.append(f"{lo:.0f} to {hi:.0f} UMI, log")
     viridis = matplotlib.colormaps["viridis"]
 
     # Pre-resize square tiles (280x280) for the 3-column studio grid
@@ -811,9 +814,14 @@ def render_demo_model_zoo_spatial(qual_dir: Path, out_path: Path) -> dict[str, A
     dn_rest_rs = np.asarray(Image.fromarray(dn_rest).resize((ts, ts), Image.Resampling.BILINEAR))
     scr_cls_rs = np.asarray(Image.fromarray(scr_cls_u8).resize((ts, ts), Image.Resampling.BILINEAR))
     scr_neu_rs = np.asarray(Image.fromarray(scr_neu_u8).resize((ts, ts), Image.Resampling.BILINEAR))
-    vis_he_rs = vis_he.resize((ts, ts), Image.Resampling.BILINEAR)
-    vis_scale = ts / float(vis_he.size[0])
-    spot_xy = coords * vis_scale
+    # Square crop around the capture area; overlays are drawn 4x larger, then reduced
+    ss = 4
+    mid, half = (coords.min(axis=0) + coords.max(axis=0)) / 2.0, float(np.ptp(coords, axis=0).max()) / 2.0 + 34.0
+    crop = tuple(float(v) for v in (*(mid - half), *(mid + half)))
+    vis_he_rs = vis_he.resize((ts, ts), Image.Resampling.LANCZOS, box=crop)
+    vis_scale = ts / (2.0 * half)
+    spot_xy = (coords - (mid - half)) * vis_scale
+    r_sp = float(vis_mat["spot_radius_px"]) * vis_scale * 1.55
     # Radial distance from upper-left to bottom-right for sweeping gene gradient
     spot_sweep = (spot_xy[:, 0] + spot_xy[:, 1]) / (2.0 * ts)
 
@@ -838,27 +846,28 @@ def render_demo_model_zoo_spatial(qual_dir: Path, out_path: Path) -> dict[str, A
         scr_comp = np.concatenate([scr_neu_rs[:, :sx], scr_cls_rs[:, sx:]], axis=1)
         draw_glow_scanline(scr_comp, sx, HERO_BLUE)
 
-        # Visium smooth 3-gene radial sweep cycle (EPCAM -> COL1A1 -> CD3D -> EPCAM)
-        g_phase = t * len(cycle_genes)
-        g0 = int(math.floor(g_phase)) % len(cycle_genes)
-        g1 = (g0 + 1) % len(cycle_genes)
+        # Visium 3-gene sweep cycle (Hpca -> Prkcd -> Mbp -> Hpca)
+        g_phase = t * len(cycle)
+        g0 = int(math.floor(g_phase)) % len(cycle)
+        g1 = (g0 + 1) % len(cycle)
         local_u = g_phase - math.floor(g_phase)
         # Sweep front crosses spots from 0 -> 1 during [0.25, 0.85]
         wf = (local_u - 0.20) / 0.65
         blend_per_spot = np.clip((wf - spot_sweep) * 4.5 + 0.5, 0.0, 1.0)
         vals_cur = (1.0 - blend_per_spot) * gene_norm[g0] + blend_per_spot * gene_norm[g1]
-        active_gene = cycle_genes[g1] if local_u > 0.52 else cycle_genes[g0]
+        shown = g1 if local_u > 0.52 else g0
+        active_gene, region = cycle[shown]
 
-        vis_frame = vis_he_rs.copy().convert("RGBA")
-        ov_layer = Image.new("RGBA", (ts, ts), (0, 0, 0, 0))
+        ov_layer = Image.new("RGBA", (ts * ss, ts * ss), (0, 0, 0, 0))
         od = ImageDraw.Draw(ov_layer)
         rgba_cols = (viridis(vals_cur) * 255).astype(np.uint8)
-        r_sp = 3.2
-        for si in range(len(spot_xy)):
-            x_s, y_s = float(spot_xy[si, 0]), float(spot_xy[si, 1])
-            c_r, c_g, c_b = int(rgba_cols[si, 0]), int(rgba_cols[si, 1]), int(rgba_cols[si, 2])
-            od.ellipse([x_s - r_sp, y_s - r_sp, x_s + r_sp, y_s + r_sp], fill=(c_r, c_g, c_b, 212), outline=(15, 23, 42, 140))
-        vis_rgb = Image.alpha_composite(vis_frame, ov_layer).convert("RGB")
+        # Low counts stay transparent so the H&E remains readable underneath
+        alpha = (70 + 180 * vals_cur).astype(np.uint8)
+        for (x_s, y_s), (c_r, c_g, c_b, _), a_s in zip(spot_xy * ss, rgba_cols, alpha):
+            rr = r_sp * ss
+            od.ellipse([x_s - rr, y_s - rr, x_s + rr, y_s + rr], fill=(int(c_r), int(c_g), int(c_b), int(a_s)))
+        ov_small = ov_layer.resize((ts, ts), Image.Resampling.BOX)
+        vis_rgb = Image.alpha_composite(vis_he_rs.convert("RGBA"), ov_small).convert("RGB")
 
         pill = f"MIT MODEL ZOO + SPATIAL  ·  GENE: {active_gene}"
         frame, draw = new_studio_frame("Pixelogy 0.3.0  ·  Denoise 2D · Scratch 2D · 10x Visium Spatial", pill, EMERALD, t)
@@ -884,12 +893,12 @@ def render_demo_model_zoo_spatial(qual_dir: Path, out_path: Path) -> dict[str, A
         # Card 3: 10x Visium Spatial
         draw_panel_box(draw, 642, 54, 946, 524, f"3. 10x Visium Spatial ({active_gene})", accent=EMERALD)
         frame.paste(vis_rgb, (654, 92))
-        draw.text((654, 384), "483 Hex Spots Registered on H&E", font=FONT_H2, fill=TXT_BRIGHT)
-        draw.text((654, 408), f"Active Gene: {active_gene} (Viridis)", font=FONT_H2, fill=EMERALD)
+        draw.text((654, 384), f"Mouse Brain: {len(coords):,} Spots on H&E", font=FONT_H2, fill=TXT_BRIGHT)
+        draw.text((654, 408), f"{active_gene}: {region}", font=FONT_H2, fill=EMERALD)
         frame.paste(bar_img, (654, 436))
-        draw.text((804, 433), "0 → 4.6 log1p", font=FONT_SMALL, fill=TXT_MUTED)
-        draw.text((654, 458), "Native AnnData .h5ad + SpatialData", font=FONT_SMALL_B, fill=CYAN_GLOW)
-        draw.text((654, 480), "Zero Python or JVM runtime required", font=FONT_SMALL, fill=TXT_MUTED)
+        draw.text((802, 433), gene_range[shown], font=FONT_SMALL, fill=TXT_MUTED)
+        draw.text((654, 458), "Counts read by pixelogy-hpc", font=FONT_SMALL_B, fill=CYAN_GLOW)
+        draw.text((654, 480), "10x Genomics V1_Adult_Mouse_Brain", font=FONT_SMALL, fill=TXT_MUTED)
 
         frames.append(frame)
 
@@ -900,12 +909,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qual-dir", type=Path, default=Path("qualitative"), help="Directory containing the 6 qualitative bundles")
     parser.add_argument("--out-dir", type=Path, default=Path("assets"), help="Output directory for animated WebPs")
+    demos = {
+        "3d-volume-nuclei": render_demo_3d_volume,
+        "dense-nuclei-proofread": render_demo_dense_proofread,
+        "sam-linked-plot": render_demo_sam_linked,
+        "model-zoo-spatial": render_demo_model_zoo_spatial,
+    }
+    parser.add_argument("--only", choices=sorted(demos), help="Render one demo and leave the others untouched")
     args = parser.parse_args()
 
-    render_demo_3d_volume(args.qual_dir, args.out_dir / "demo-3d-volume-nuclei.webp")
-    render_demo_dense_proofread(args.qual_dir, args.out_dir / "demo-dense-nuclei-proofread.webp")
-    render_demo_sam_linked(args.qual_dir, args.out_dir / "demo-sam-linked-plot.webp")
-    render_demo_model_zoo_spatial(args.qual_dir, args.out_dir / "demo-model-zoo-spatial.webp")
+    for name, render in demos.items():
+        if args.only in (None, name):
+            render(args.qual_dir, args.out_dir / f"demo-{name}.webp")
 
 
 if __name__ == "__main__":

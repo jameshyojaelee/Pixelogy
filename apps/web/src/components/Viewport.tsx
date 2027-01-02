@@ -1986,6 +1986,11 @@ export function Viewport({
             {bar >= 1000 ? `${bar / 1000} mm` : `${bar} µm`}
           </div>
         )}
+        {!pixSize && !v.split && !s.volume3d && (
+          <div className="scalebar" title="No pixel size in this file. Set scale with a Line ROI.">
+            UNCALIBRATED (px only)
+          </div>
+        )}
         <motion.div className="camera" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}>
           <IconButton label="Zoom out" icon={Minus} click={() => v.camera.current('-')} />
           <button title="Native pixels" onClick={() => v.camera.current('native')}>

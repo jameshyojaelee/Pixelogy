@@ -3,6 +3,7 @@
 //! - OME-TIFF missing external companion fallback to local IFDs (Fluorescein.tif)
 //! - Windows BMP decoder (8-bit grayscale/palette, 24-bit BGR, 32-bit BGRA, top-down/bottom-up, calibration)
 //! - AVI stride/padding & monochrome MJPEG handling
+//! - PNG `pHYs` / BMP `XPelsPerMeter` screen-DPI tags never become a microscopy calibration
 //! - Olympus .vsi with "<OME-metadata not available>" ImageDescription
 //! - OME-Zarr HCS plate root resolution & uint32 label array decoding
 
@@ -546,6 +547,96 @@ fn bmp_decoder_supports_8bit_24bit_32bit_padding_orientation_and_calibration() {
     assert_eq!(
         dec32.planes[0].pixels,
         PixelBuffer::U8(vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120])
+    );
+}
+
+fn build_test_png_with_density(xppu: u32, yppu: u32, unit: png::Unit) -> Vec<u8> {
+    let mut buf = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut buf, 2, 2);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_pixel_dims(Some(png::PixelDimensions { xppu, yppu, unit }));
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&[10, 20, 30, 40]).unwrap();
+    }
+    buf
+}
+
+#[test]
+fn png_and_bmp_screen_dpi_density_is_never_reported_as_microscopy_calibration() {
+    // Screen / print densities as written by editors (rounded up or down to whole px per meter).
+    for (ppm, dpi) in [
+        (2834, "72"),
+        (2835, "72"),
+        (3779, "96"),
+        (3780, "96"),
+        (5669, "144"),
+        (5906, "150"),
+        (11811, "300"),
+        (23622, "600"),
+    ] {
+        let png = build_test_png_with_density(ppm, ppm, png::Unit::Meter);
+        let dec = decode_bytes(&png, Some("screen.png")).unwrap();
+        assert_eq!(
+            dec.calibration.size_x, None,
+            "{ppm} px/m must stay uncalibrated"
+        );
+        assert_eq!(dec.calibration.size_y, None);
+        assert_eq!(dec.calibration.unit, "px");
+        assert_eq!(dec.calibration.source, "uncalibrated");
+        assert_eq!(
+            dec.metadata.get("png.display_dpi").map(String::as_str),
+            Some(dpi)
+        );
+
+        let rows = [10u8, 20, 0, 0, 30, 40, 0, 0];
+        let gray: Vec<[u8; 4]> = (0..=255u8).map(|v| [v, v, v, 0]).collect();
+        let bmp = build_test_bmp(2, 2, 8, ppm as i32, ppm as i32, &gray, &rows);
+        let dec = decode_bytes(&bmp, Some("screen.bmp")).unwrap();
+        assert_eq!(dec.calibration.size_x, None);
+        assert_eq!(dec.calibration.unit, "px");
+        assert_eq!(
+            dec.metadata.get("bmp.display_dpi").map(String::as_str),
+            Some(dpi)
+        );
+    }
+
+    // Genuine metric densities keep their calibration: 0.5, 25, 50 and 100 um/px.
+    for (ppm, um) in [
+        (2_000_000u32, 0.5f64),
+        (40_000, 25.0),
+        (20_000, 50.0),
+        (10_000, 100.0),
+    ] {
+        let png = build_test_png_with_density(ppm, ppm, png::Unit::Meter);
+        let dec = decode_bytes(&png, Some("scan.png")).unwrap();
+        assert!((dec.calibration.size_x.unwrap() - um).abs() < 1e-9);
+        assert_eq!(dec.calibration.unit, "\u{00b5}m");
+        assert_eq!(dec.calibration.source, "png_phys");
+        assert!(!dec.metadata.contains_key("png.display_dpi"));
+    }
+
+    // A unitless pHYs chunk is only a pixel aspect ratio.
+    let png = build_test_png_with_density(2_000_000, 2_000_000, png::Unit::Unspecified);
+    let dec = decode_bytes(&png, Some("aspect.png")).unwrap();
+    assert_eq!(dec.calibration.size_x, None);
+}
+
+#[test]
+fn bundled_hdab_sample_with_96_dpi_tag_is_uncalibrated() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../apps/web/public/samples/cmmi_ihc_hdab.png"
+    );
+    let dec = decode_bytes(&std::fs::read(path).unwrap(), Some("cmmi_ihc_hdab.png")).unwrap();
+    assert_eq!((dec.size_x, dec.size_y), (512, 512));
+    assert_eq!(dec.calibration.size_x, None);
+    assert_eq!(dec.calibration.size_y, None);
+    assert_eq!(dec.calibration.unit, "px");
+    assert_eq!(
+        dec.metadata.get("png.display_dpi").map(String::as_str),
+        Some("96")
     );
 }
 

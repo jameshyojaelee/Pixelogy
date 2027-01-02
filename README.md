@@ -13,7 +13,7 @@
 
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="assets/pixelogy-commercial-poster.png" />
-    <img src="assets/pixelogy-commercial.webp" alt="Pixelogy v0.3.0 launch showcase: 3D volumes, neural nuclei segmentation, SAM 2.1 interactive prompting, linked plots, spatial omics, and local manuscript integrity checks" width="100%" />
+    <img src="assets/pixelogy-commercial.webp" alt="Pixelogy v0.3.0 film: a 3 by 3 wall of real assay results. It visits Western blots, clipped-pixel flags, single-cell gating with a SAM 2.1 click, 221 counted colonies, 3D hiPSC nuclei, H-DAB tissue (research use only), mouse brain Visium genes, duplicate-panel detection, and a local MCP agent call" width="100%" />
   </picture>
 
   <p>
@@ -48,8 +48,8 @@
       <sub>SAM 2.1 box/click prompting linked to bidirectional biaxial plot lasso gating</sub>
     </td>
     <td width="50%" align="center">
-      <img src="assets/demo-model-zoo-spatial.webp" alt="One-click Model Zoo denoising, scratch-wound segmentation, and 10x Visium spatial gene expression overlays" width="100%" /><br/>
-      <sub>Model Zoo restoration, phase-contrast scratch assays, and Visium spatial overlays</sub>
+      <img src="assets/demo-model-zoo-spatial.webp" alt="One-click Model Zoo denoising, scratch-wound segmentation, and Hpca, Prkcd, and Mbp expression on a real 10x Visium mouse brain section" width="100%" /><br/>
+      <sub>Model Zoo restoration, scratch assays, and real 10x Visium mouse brain (<code>Hpca</code>, <code>Prkcd</code>, <code>Mbp</code>)</sub>
     </td>
   </tr>
 </table>
@@ -90,8 +90,8 @@ Evaluated locally on strict zero-leakage held-out public splits (`1` CPU thread,
 </p>
 
 <p align="center">
-  <img src="docs/benchmarks/pixelogy-qualitative-visual-grid.png" alt="Six-panel real-data visual showcase: BBBC038 H&E nuclei, BBBC039 crowded fluorescence, BBBC024 and real hiPSC BBBC034 3D stacks, SAM 2.1 single-box prompt, denoising and scratch wound, and Visium spatial gene overlays" width="100%" /><br/>
-  <sub>Real-data qualitative gallery: dense H&amp;E &amp; fluorescence nuclei, crowded 3D <code>BBBC024</code> &amp; real <code>BBBC034</code> hiPSC volumes, <code>SAM 2.1</code> 1-box mask (<code>IoU 0.921</code>), <code>+11–13 dB</code> denoising &amp; scratch closure (<code>IoU 0.913</code>), and Visium gene overlays.</sub>
+  <img src="docs/benchmarks/pixelogy-qualitative-visual-grid.png" alt="Six-panel visual showcase: BBBC038 H&E nuclei, BBBC039 crowded fluorescence, simulated BBBC024 and real hiPSC BBBC034 3D stacks, SAM 2.1 single-box prompt, denoising and scratch wound, and Hpca and Mbp counts on a real 10x Visium mouse brain section" width="100%" /><br/>
+  <sub>Qualitative gallery: dense H&amp;E &amp; fluorescence nuclei, crowded 3D <code>BBBC024</code> (simulated) &amp; real <code>BBBC034</code> hiPSC volumes, <code>SAM 2.1</code> 1-box mask (<code>IoU 0.921</code>), <code>+11–13 dB</code> denoising &amp; scratch closure (<code>IoU 0.913</code>), and <code>Hpca</code> / <code>Mbp</code> raw counts on a real 10x Visium mouse brain section (<code>2,702</code> spots, read by <code>pixelogy-hpc</code>).</sub>
 </p>
 
 ## CLI and AI Agents
@@ -112,7 +112,7 @@ pixelogy-hpc quantify ./nuclei_16bit.tif --mode segment --engine neural --json  
 pixelogy-hpc v2 objects3d ./confocal_zstack.tif --engine neural-3d --json                           # 3D anisotropic neural nuclei & morphometry
 pixelogy-hpc v2 restore ./noisy_fluo.tif --mode denoise-2d --out ./denoised.tif --json              # Neural 2D/3D denoising or virtual DAPI staining
 pixelogy-hpc v2 spatial-omics inspect ./visium_sample/ --json                                       # Inspect Visium, .h5ad, or SpatialData .zarr
-pixelogy-hpc v2 spatial-omics query-gene ./visium_sample/ --gene EPCAM --json                       # Query raw or normalized gene expression
+pixelogy-hpc v2 spatial-omics query-gene ./visium_sample/ --gene Hpca --json                        # Query raw or normalized gene expression
 pixelogy-hpc study inspect ./experiment.pixelogy-study --json                                       # Inspect & verify portable .pixelogy-study bundle
 pixelogy-hpc scan-manuscript ./manuscript_panels/ --json                                            # Local manuscript scanner (exit 4 on dup/splice; --no-splice for abutting/JPEG)
 ```

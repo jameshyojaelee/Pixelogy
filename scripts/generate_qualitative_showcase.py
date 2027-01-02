@@ -11,7 +11,7 @@ Panels:
   c) Crowded 3D BBBC024 c75 (XY + XZ) + Real BBBC034 hiPSC confocal 3D nuclei
   d) Interactive SAM 2.1 Hiera-Tiny single-box prompt + mask zoom
   e) Pixelogy Denoise 2D split wipe + Pixelogy Scratch 2D wound boundary
-  f) 10x Visium spatial gene expression (EPCAM, Viridis) overlaid on H&E
+  f) 10x Visium mouse brain: Hpca and Mbp raw UMI counts on the real H&E image
 
 Enforces MIN_FONT_PT >= 9.5 and 0 pairwise text bounding-box overlaps.
 
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import colorsys
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -32,7 +33,7 @@ matplotlib.use("Agg")
 import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.colors import Normalize
+from matplotlib.colors import LogNorm
 from PIL import Image
 from scipy import ndimage
 
@@ -260,7 +261,7 @@ def build_qualitative_grid(qual_dir: Path, out_path: Path) -> dict[str, Any]:
     draw_card(
         fig, x0, y0, col_w, row_h,
         "c", "3D BBBC024 c75 + Real hiPSC",
-        "BBBC024: 35/35 exact · hiPSC: 115 3D nuclei",
+        "BBBC024 (simulated): 35/35 · hiPSC: 115 objects",
     )
     v24 = np.load(qual_dir / "03_vol3d_crowded_bbbc024_034" / "bbbc024_c75_xy_xz_slices.npz")
     v24_xy_raw = stretch_gray_to_rgb(v24["raw_xy"], p_lo=0.5, p_hi=99.7, gamma=0.85)
@@ -382,53 +383,51 @@ def build_qualitative_grid(qual_dir: Path, out_path: Path) -> dict[str, Any]:
     ax_e2.set_title("Neural (blue) vs Class. (red)", fontsize=9.5, fontweight="bold", color=HERO_BLUE, pad=5)
 
     # =========================================================================
-    # PANEL f: 10x Visium Spatial Omics on H&E Tissue (2 genes or full + tight colorbar)
+    # PANEL f: real 10x Visium mouse brain on H&E (2 genes + docked colorbar)
     # =========================================================================
-    x0, y0 = col_xs[2], row_ys[1]
-    draw_card(
-        fig, x0, y0, col_w, row_h,
-        "f", "10x Visium Spatial Overlay",
-        "483 spots · EPCAM & COL1A1 Viridis on H&E",
-        badge_accent=EMERALD,
-    )
-    vis_img = np.asarray(Image.open(qual_dir / "06_spatial_visium_overlay" / "spatial_visium_he.png").convert("RGB"))
+    vis_img = Image.open(qual_dir / "06_spatial_visium_overlay" / "spatial_visium_he.png").convert("RGB")
     vis_mat = np.load(qual_dir / "06_spatial_visium_overlay" / "spatial_visium_matrix.npz")
     coords = vis_mat["coords_xy"]
     genes = [str(g) for g in vis_mat["genes"]]
-
-    # Side-by-side spatial gene views (EPCAM epithelial + COL1A1 stromal) + docked colorbar
-    # fills the card horizontally just like Panels d and e!
-    vis_pair_w = (col_w - 2 * pad_x - 0.036) / 2.0
-    gene_pair = ["EPCAM", "COL1A1"]
-    vmax_shared = max(
-        float(np.percentile(vis_mat["expr"][:, genes.index(g)], 99))
-        for g in gene_pair if g in genes
+    x0, y0 = col_xs[2], row_ys[1]
+    draw_card(
+        fig, x0, y0, col_w, row_h,
+        "f", "10x Visium Mouse Brain",
+        f"{len(coords):,} spots · raw UMI counts on real H&E",
+        badge_accent=EMERALD,
     )
-    norm = Normalize(vmin=0.0, vmax=vmax_shared)
-    sc_last = None
-    for gi, gname in enumerate(gene_pair):
-        gidx = genes.index(gname) if gname in genes else gi
-        vals = vis_mat["expr"][:, gidx]
-        ax_g = fig.add_axes(
-            [x0 + pad_x + gi * (vis_pair_w + 0.006), y0 + 0.062, vis_pair_w, 0.285],
-            zorder=3,
-        )
+    vis_pair_w = (col_w - 2 * pad_x - 0.036) / 2.0
+    tile_h = 0.285
+    # Crop the section to the tile shape so both views fill the card without distortion
+    fig_w, fig_h = fig.get_size_inches()
+    aspect = (vis_pair_w * fig_w) / (tile_h * fig_h)
+    (cx, cy), (span_x, span_y) = (coords.min(axis=0) + coords.max(axis=0)) / 2.0, np.ptp(coords, axis=0) + 70.0
+    crop_h = max(span_y, span_x / aspect)
+    crop_w = crop_h * aspect
+    gene_pair = [("Hpca", "hippocampus"), ("Mbp", "white matter")]
+    norm = LogNorm(vmin=10.0, vmax=600.0, clip=True)
+    # Marker area in points^2 for a disc 1.5x the physical spot radius
+    pt_per_px = tile_h * fig_h * 72.0 / crop_h
+    spot_area = math.pi * (float(vis_mat["spot_radius_px"]) * 1.5 * pt_per_px) ** 2
+    for gi, (gname, region) in enumerate(gene_pair):
+        vals = np.maximum(vis_mat["expr"][:, genes.index(gname)], 1.0)
+        ax_g = fig.add_axes([x0 + pad_x + gi * (vis_pair_w + 0.006), y0 + 0.062, vis_pair_w, tile_h], zorder=3)
         ax_g.imshow(vis_img, interpolation="bilinear")
-        sc_last = ax_g.scatter(
-            coords[:, 0], coords[:, 1], c=vals, cmap="viridis", norm=norm,
-            s=14, marker="h", alpha=0.84, edgecolors="#0F172A", linewidths=0.18, zorder=4,
-        )
-        ax_g.set_xlim(0, vis_img.shape[1])
-        ax_g.set_ylim(vis_img.shape[0], 0)
+        # Low counts stay transparent so the tissue remains visible
+        alpha = 0.22 + 0.74 * np.asarray(norm(vals))
+        ax_g.scatter(coords[:, 0], coords[:, 1], c=vals, cmap="viridis", norm=norm, s=spot_area, alpha=alpha, linewidths=0, zorder=4)
+        ax_g.set_xlim(cx - crop_w / 2.0, cx + crop_w / 2.0)
+        ax_g.set_ylim(cy + crop_h / 2.0, cy - crop_h / 2.0)
         setup_img_ax(ax_g, border_color=EMERALD if gi == 0 else HAIRLINE, lw=1.2 if gi == 0 else 0.85)
-        ax_g.set_title(gname, fontsize=9.5, fontweight="bold", color=EMERALD if gi == 0 else COMP_TEXT, pad=5)
+        ax_g.set_title(f"{gname} ({region})", fontsize=9.5, fontweight="bold", color=EMERALD if gi == 0 else COMP_TEXT, pad=5)
 
     cax = fig.add_axes([x0 + pad_x + 2 * vis_pair_w + 0.013, y0 + 0.088, 0.0085, 0.232], zorder=4)
-    cb = fig.colorbar(sc_last, cax=cax)
+    cb = fig.colorbar(matplotlib.cm.ScalarMappable(norm=norm, cmap="viridis"), cax=cax)
     cb.outline.set_edgecolor(HAIRLINE)
     cb.outline.set_linewidth(0.8)
+    cb.set_ticks([10, 50, 200, 600], labels=["10", "50", "200", "600"])
+    cb.ax.minorticks_off()
     cb.ax.tick_params(labelsize=9.5, colors=MUTED, length=2.5, pad=2.0)
-    cb.set_ticks([0, 2, 4])
 
     return finish_figure(fig, out_path)
 

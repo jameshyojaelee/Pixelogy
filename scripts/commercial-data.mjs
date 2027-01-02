@@ -1,24 +1,40 @@
 #!/usr/bin/env node
 /**
- * Deterministic real-engine asset generator for Pixelogy's 28-second commercial.
+ * Deterministic real-engine data layers for the Pixelogy flagship commercial ("The Wall").
  *
- * Runs Pixelogy's compiled Rust WASM engines and local MCP server directly on the
- * repository's bundled permissive samples (no ephemeral /tmp dependencies, zero fake data).
+ * Every picture, outline, count, and number in the film comes from here. Images are decoded by
+ * Pixelogy's codecs and measured by Pixelogy's Rust/WASM engines and local MCP server. Nothing is
+ * painted by hand. Three inputs are constructed on purpose and carry an on-screen label in the film:
+ * the built-in `western_blot_dilution_v1` fixture ("DEMO 16-BIT BLOT"), the rotated copy of one
+ * panel ("DEMO DUPLICATE"), and photon noise added to a real field ("SIMULATED LOW LIGHT").
+ *
+ * Inputs
+ *   apps/web/public/samples/*   bundled CC0 / public-domain specimens
+ *   --blot FILE                 16-bit Western blot, CC BY 4.0 (fetched and checked when omitted)
+ *   --visium DIR                bundle from scripts/visium_mouse_brain.py (10x Genomics, CC BY 4.0)
+ *   --ai DIR                    bundle from scripts/commercial_ai_layers.py (denoise, SAM 2.1,
+ *                               and BBBC034 3D nuclei, CC BY 4.0)
+ *
+ * Usage
+ *   node scripts/commercial-data.mjs --out DIR --visium DIR --ai DIR [--blot FILE]
  */
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import {
   computeTumorMarginBandsWasm,
   decodeBytesWasm,
+  decodeSam2PromptWasm,
   detectSaturationWasm,
   extractPatchEmbeddingsWasm,
   findSimilarTissueWasm,
   generateFixtureWasm,
   rasterizePolygonMaskWasm,
   runBlotDensitometryWasm,
-  runDetectPunctaWasm,
+  runColonyAssayWithMaskWasm,
   runHistologyDeconvolutionWasm,
   runSegmentationWasm,
   runSmartTissueWandWasm,
@@ -27,538 +43,429 @@ import {
 import { PixelogyMcpServer } from '../packages/mcp-server/dist/index.js';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const samplesDir = join(root, 'apps/web/public/samples');
+const samples = join(root, 'apps/web/public/samples');
 
-function savePngViaPython(outPath, width, height, channels, bytes) {
-  const rawPath = outPath + '.raw';
-  writeFileSync(rawPath, bytes);
-  const mode = channels === 1 ? 'L' : channels === 3 ? 'RGB' : 'RGBA';
-  execFileSync('python3', [
-    '-c',
-    `
-import sys, os
-from PIL import Image
-raw_p, out_p, w, h, mode = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
-data = open(raw_p, 'rb').read()
-Image.frombytes(mode, (w, h), data).save(out_p)
-os.remove(raw_p)
-`,
-    rawPath,
-    outPath,
-    String(width),
-    String(height),
-    mode,
-  ]);
+const BLOT = {
+  url: 'https://zenodo.org/records/1424619/files/Fig4A_Western_Blot1_whole_cell_lysate_raw_image.tif?download=1',
+  sha256: 'abb96ed390f419e62c087c75262633c0af3f3a8cf5644297ec47fe8eeb4e0e33',
+};
+export const COLONY_MIN_AREA_PX = 8;
+const MARGIN_EDGES_PX = [-40, -15, 0, 25, 60, 100];
+
+/** Lasso in normalized (area, intensity) plot space. */
+const LASSO = [
+  [0.72, 0.52],
+  [0.68, 0.38],
+  [0.79, 0.27],
+  [0.95, 0.27],
+  [1.03, 0.36],
+  [1.02, 0.5],
+  [0.9, 0.58],
+];
+
+const bytesOf = (a) => Buffer.from(a.buffer, a.byteOffset, a.byteLength);
+const sha256 = (b) => createHash('sha256').update(b).digest('hex');
+
+async function decodeSample(name) {
+  const dec = await decodeBytesWasm(new Uint8Array(readFileSync(join(samples, name))), name);
+  return dec;
 }
 
-function readRgbViaPython(inPath) {
-  const out = execFileSync(
-    'python3',
-    [
-      '-c',
-      `
-import sys, json
-from PIL import Image
-im = Image.open(sys.argv[1]).convert('RGB')
-w, h = im.size
-sys.stdout.buffer.write(json.dumps({'w': w, 'h': h}).encode() + b'\\n')
-sys.stdout.buffer.write(im.tobytes())
-`,
-      inPath,
-    ],
-    { maxBuffer: 64 * 1024 * 1024 },
-  );
-  const nl = out.indexOf(10);
-  const meta = JSON.parse(out.subarray(0, nl).toString('utf8'));
-  return { width: meta.w, height: meta.h, rgb: new Uint8Array(out.subarray(nl + 1)) };
-}
-
-/** Exact O(W*H) 1D Felzenszwalb-Huttenlocher squared distance transform. */
-function edt1d(f, n, out) {
-  const v = new Int32Array(n);
-  const z = new Float64Array(n + 1);
-  let k = 0;
-  v[0] = 0;
-  z[0] = -1e18;
-  z[1] = 1e18;
-  for (let q = 1; q < n; q++) {
-    let s;
-    while (true) {
-      const r = v[k];
-      s = ((f[q] + q * q) - (f[r] + r * r)) / (2 * q - 2 * r);
-      if (s <= z[k]) {
-        k--;
-      } else {
-        break;
-      }
-    }
-    k++;
-    v[k] = q;
-    z[k] = s;
-    z[k + 1] = 1e18;
+/** Split an interleaved or planar RGB decode into three Float64 planes. */
+function rgbPlanes(dec) {
+  const { size_x: w, size_y: h } = dec.summary;
+  const n = w * h;
+  if (dec.planes.length >= 3) {
+    return { w, h, planes: dec.planes.slice(0, 3).map((p) => Float64Array.from(p.pixels)) };
   }
-  k = 0;
-  for (let q = 0; q < n; q++) {
-    while (z[k + 1] < q) k++;
-    const d = q - v[k];
-    out[q] = d * d + f[v[k]];
-  }
+  const px = dec.planes[0].pixels;
+  assert.equal(px.length, n * 3, 'expected interleaved RGB');
+  return { w, h, planes: [0, 1, 2].map((c) => Float64Array.from({ length: n }, (_, i) => px[i * 3 + c])) };
 }
 
-function edt2d(binaryZeroIsFeature, w, h) {
+function interleave(planes, n) {
+  const out = new Uint8Array(n * 3);
+  for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) out[i * 3 + c] = planes[c][i];
+  return out;
+}
+
+/** Exact squared Euclidean distance transform (Felzenszwalb-Huttenlocher), distance to `feature`. */
+function distanceTo(feature, w, h) {
   const INF = 1e12;
+  const pass = (f, n, out) => {
+    const v = new Int32Array(n);
+    const z = new Float64Array(n + 1);
+    let k = 0;
+    z[0] = -1e18;
+    z[1] = 1e18;
+    for (let q = 1; q < n; q++) {
+      let s = (f[q] + q * q - (f[v[k]] + v[k] * v[k])) / (2 * (q - v[k]));
+      while (s <= z[k]) {
+        k--;
+        s = (f[q] + q * q - (f[v[k]] + v[k] * v[k])) / (2 * (q - v[k]));
+      }
+      v[++k] = q;
+      z[k] = s;
+      z[k + 1] = 1e18;
+    }
+    k = 0;
+    for (let q = 0; q < n; q++) {
+      while (z[k + 1] < q) k++;
+      out[q] = (q - v[k]) ** 2 + f[v[k]];
+    }
+  };
   const g = new Float64Array(w * h);
-  const colIn = new Float64Array(h);
-  const colOut = new Float64Array(h);
+  const inC = new Float64Array(h);
+  const outC = new Float64Array(h);
   for (let x = 0; x < w; x++) {
-    for (let y = 0; y < h; y++) {
-      colIn[y] = binaryZeroIsFeature[y * w + x] ? 0 : INF;
-    }
-    edt1d(colIn, h, colOut);
-    for (let y = 0; y < h; y++) g[y * w + x] = colOut[y];
+    for (let y = 0; y < h; y++) inC[y] = feature(y * w + x) ? 0 : INF;
+    pass(inC, h, outC);
+    for (let y = 0; y < h; y++) g[y * w + x] = outC[y];
   }
-  const rowIn = new Float64Array(w);
-  const rowOut = new Float64Array(w);
-  const dist = new Float32Array(w * h);
+  const out = new Float32Array(w * h);
+  const outR = new Float64Array(w);
   for (let y = 0; y < h; y++) {
-    const off = y * w;
-    for (let x = 0; x < w; x++) rowIn[x] = g[off + x];
-    edt1d(rowIn, w, rowOut);
-    for (let x = 0; x < w; x++) dist[off + x] = Math.sqrt(rowOut[x]);
+    pass(g.subarray(y * w, (y + 1) * w), w, outR);
+    for (let x = 0; x < w; x++) out[y * w + x] = Math.sqrt(outR[x]);
   }
-  return dist;
+  return out;
 }
 
-function percentile(arr, p) {
-  const sorted = Float64Array.from(arr).sort();
-  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * p)))];
-}
-
-export async function generateCommercialData(outDir) {
-  mkdirSync(outDir, { recursive: true });
-
-  // -------------------------------------------------------------------------
-  // 1. Real H-DAB Tissue (cmmi_ihc_hdab.png, 512x512 RGB)
-  // -------------------------------------------------------------------------
-  const hdabPath = join(samplesDir, 'cmmi_ihc_hdab.png');
-  const hdab = readRgbViaPython(hdabPath);
-  const W = hdab.width;
-  const H = hdab.height;
-  const N = W * H;
-  const rPlane = new Float64Array(N);
-  const gPlane = new Float64Array(N);
-  const bPlane = new Float64Array(N);
-  for (let i = 0; i < N; i++) {
-    rPlane[i] = hdab.rgb[i * 3];
-    gPlane[i] = hdab.rgb[i * 3 + 1];
-    bPlane[i] = hdab.rgb[i * 3 + 2];
-  }
-  savePngViaPython(join(outDir, 'hdab_rgb.png'), W, H, 3, hdab.rgb);
-
-  // Shared click point right inside the lower-right colonic gland (cleanly drives BOTH similarity & wand!)
-  const clickPt = [320, 410];
-  const simClickPt = [300, 360]; // Best gland-vs-stroma separation per visual verification
-  const grid = await extractPatchEmbeddingsWasm([rPlane, gPlane, bPlane], W, H, 8, true);
-  const sim = await findSimilarTissueWasm(grid, [simClickPt], [], 24);
-  // Upsample 64x64 patch similarity heatmap smoothly to 512x512
-  const heatBytes = new Uint8Array(N);
-  const gc = grid.grid_cols;
-  const gr = grid.grid_rows;
-  for (let y = 0; y < H; y++) {
-    const gy = ((y + 0.5) / H) * gr - 0.5;
-    const y0 = Math.max(0, Math.min(gr - 1, Math.floor(gy)));
-    const y1 = Math.max(0, Math.min(gr - 1, y0 + 1));
-    const fy = Math.max(0, Math.min(1, gy - y0));
-    for (let x = 0; x < W; x++) {
-      const gx = ((x + 0.5) / W) * gc - 0.5;
-      const x0 = Math.max(0, Math.min(gc - 1, Math.floor(gx)));
-      const x1 = Math.max(0, Math.min(gc - 1, x0 + 1));
-      const fx = Math.max(0, Math.min(1, gx - x0));
-      const v00 = sim.heatmap[y0 * gc + x0] ?? 0;
-      const v10 = sim.heatmap[y0 * gc + x1] ?? 0;
-      const v01 = sim.heatmap[y1 * gc + x0] ?? 0;
-      const v11 = sim.heatmap[y1 * gc + x1] ?? 0;
-      const v = (v00 * (1 - fx) + v10 * fx) * (1 - fy) + (v01 * (1 - fx) + v11 * fx) * fy;
-      // Window 0.78..0.96 cleanly separates brown glands from blue stroma
-      const norm = Math.max(0, Math.min(1, (v - 0.78) / (0.96 - 0.78)));
-      heatBytes[y * W + x] = Math.round(norm * 255);
+/** Area, centroid, mean intensity, and bounding box per label. */
+function regionTable(labels, w, h, intensity) {
+  const rows = new Map();
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const id = labels[y * w + x];
+      if (!id) continue;
+      let r = rows.get(id);
+      if (!r) rows.set(id, (r = { id, area: 0, sx: 0, sy: 0, si: 0, x0: x, y0: y, x1: x, y1: y }));
+      r.area++;
+      r.sx += x;
+      r.sy += y;
+      r.si += intensity ? intensity[y * w + x] : 0;
+      r.x0 = Math.min(r.x0, x);
+      r.x1 = Math.max(r.x1, x);
+      r.y1 = y;
     }
   }
-  savePngViaPython(join(outDir, 'hdab_heat.png'), W, H, 1, heatBytes);
+  return [...rows.values()].map((r) => ({
+    id: r.id,
+    area: r.area,
+    x: r.sx / r.area,
+    y: r.sy / r.area,
+    mean: r.si / r.area,
+    box: [r.x0, r.y0, r.x1, r.y1],
+  }));
+}
 
-  // Smart Tissue Wand on the same lower-right gland
-  const wand = await runSmartTissueWandWasm([rPlane, gPlane, bPlane], W, H, [clickPt], {
+function quantile(values, q) {
+  const s = Float64Array.from(values).sort();
+  return s[Math.max(0, Math.min(s.length - 1, Math.round((s.length - 1) * q)))];
+}
+
+function pointInPolygon([x, y], poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i];
+    const [xj, yj] = poly[j];
+    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+async function loadBlot(path) {
+  let bytes;
+  if (path) bytes = readFileSync(path);
+  else {
+    const res = await fetch(BLOT.url, { headers: { 'user-agent': 'Mozilla/5.0' } });
+    assert(res.ok, `blot download failed: HTTP ${res.status}`);
+    bytes = Buffer.from(await res.arrayBuffer());
+  }
+  assert.equal(sha256(bytes), BLOT.sha256, 'blot SHA-256 mismatch');
+  return new Uint8Array(bytes);
+}
+
+export async function generateCommercialData({ out, blot, visium, ai }) {
+  mkdirSync(out, { recursive: true });
+  const save = (name, arr) => writeFileSync(join(out, name), bytesOf(arr));
+  const meta = {};
+
+  // --- H-DAB tissue: similarity, wand, margin bands, stain separation -------------------------
+  const hdab = rgbPlanes(await decodeSample('cmmi_ihc_hdab.png'));
+  const { w: W, h: H } = hdab;
+  save('hdab_rgb.u8', interleave(hdab.planes, W * H));
+  const simClick = [300, 360];
+  const grid = await extractPatchEmbeddingsWasm(hdab.planes, W, H, 16, true);
+  const sim = await findSimilarTissueWasm(grid, [simClick], [], 24);
+  save('hdab_heat.f32', Float32Array.from(sim.heatmap));
+
+  const wandClick = [320, 410];
+  const wand = await runSmartTissueWandWasm(hdab.planes, W, H, [wandClick], {
     tolerance: 2.4,
     edge_weight: 0.65,
     fill_holes: true,
     simplify_epsilon_px: 1.5,
   });
-  const wandMask = await rasterizePolygonMaskWasm(wand.polygon, W, H);
-  // Signed Euclidean distance field: negative inside gland, positive outside
-  const outsideDist = edt2d(wandMask, W, H);
-  const invMask = new Uint8Array(N);
-  for (let i = 0; i < N; i++) invMask[i] = wandMask[i] ? 0 : 1;
-  const insideDist = edt2d(invMask, W, H);
-  const sdfRgba = new Uint8Array(N * 3);
-  const maxRangePx = 220.0;
-  for (let i = 0; i < N; i++) {
-    const signed = wandMask[i] ? -insideDist[i] : outsideDist[i];
-    const encoded = Math.max(0, Math.min(1, 0.5 + signed / (2 * maxRangePx)));
-    const q16 = Math.round(encoded * 65535);
-    sdfRgba[i * 3] = (q16 >> 8) & 0xff; // high byte of signed distance
-    sdfRgba[i * 3 + 1] = q16 & 0xff; // low byte of signed distance
-    sdfRgba[i * 3 + 2] = wandMask[i] ? 255 : 0; // inside flag
-  }
-  savePngViaPython(join(outDir, 'hdab_sdf.png'), W, H, 3, sdfRgba);
+  const mask = await rasterizePolygonMaskWasm(wand.polygon, W, H);
+  const outside = distanceTo((i) => mask[i], W, H);
+  const inside = distanceTo((i) => !mask[i], W, H);
+  save('hdab_sdf.f32', Float32Array.from(mask, (m, i) => (m ? -inside[i] : outside[i])));
+  const margin = await computeTumorMarginBandsWasm(mask, W, H, null, MARGIN_EDGES_PX, []);
 
-  // Beer-Lambert H-DAB stain separation + REAL engine 4-tier DAB positivity map + REAL nucleiLabels
-  const deconv = await runHistologyDeconvolutionWasm({
-    r: rPlane,
-    g: gPlane,
-    b: bPlane,
+  const stains = await runHistologyDeconvolutionWasm({
+    r: hdab.planes[0],
+    g: hdab.planes[1],
+    b: hdab.planes[2],
     width: W,
     height: H,
   });
-  const hPlane = deconv.stain1Od;
-  const dabPlane = deconv.stain2Od;
-  const tierMask = deconv.tierMask;
-  const hdabLabels = deconv.nucleiLabels;
-  const hMax = Math.max(0.25, percentile(hPlane, 0.995));
-  const dabMax = Math.max(0.25, percentile(dabPlane, 0.995));
-  const dabRgb = new Uint8Array(N * 3);
-  const tierRgb = new Uint8Array(N * 3);
-  for (let i = 0; i < N; i++) {
-    const hv = Math.max(0, Math.min(1, hPlane[i] / hMax));
-    const dv = Math.max(0, Math.min(1, dabPlane[i] / dabMax));
-    // Clean isolated DAB channel on deep optical slate
-    dabRgb[i * 3] = Math.round(14 + dv * 238);
-    dabRgb[i * 3 + 1] = Math.round(18 + dv * 145);
-    dabRgb[i * 3 + 2] = Math.round(28 + hv * 65);
+  save('hdab_h_od.f32', Float32Array.from(stains.stain1Od));
+  save('hdab_dab_od.f32', Float32Array.from(stains.stain2Od));
+  meta.hdab = {
+    w: W,
+    h: H,
+    simClick,
+    wandClick,
+    heatGrid: [grid.grid_cols, grid.grid_rows],
+    topMatches: sim.top_matches?.length ?? 24,
+    wandPolygon: wand.polygon,
+    wandAreaPx: wand.area_px,
+    marginEdgesPx: MARGIN_EDGES_PX,
+    marginBands: margin.bands.length,
+    marginCalibration: margin.calibration_status,
+    hMax: quantile(stains.stain1Od, 0.995),
+    dabMax: quantile(stains.stain2Od, 0.995),
+  };
 
-    // Real 4-tier positivity overlay from engine tierMask (1=neg/blue, 2=1+/gold, 3=2+/amber, 4=3+/rose)
-    const t = tierMask[i] ?? 0;
-    if (t >= 4) {
-      tierRgb[i * 3] = 244;
-      tierRgb[i * 3 + 1] = 63;
-      tierRgb[i * 3 + 2] = 94;
-    } else if (t === 3) {
-      tierRgb[i * 3] = 251;
-      tierRgb[i * 3 + 1] = 158;
-      tierRgb[i * 3 + 2] = 36;
-    } else if (t === 2) {
-      tierRgb[i * 3] = 250;
-      tierRgb[i * 3 + 1] = 212;
-      tierRgb[i * 3 + 2] = 74;
-    } else if (t === 1) {
-      tierRgb[i * 3] = 56;
-      tierRgb[i * 3 + 1] = 160;
-      tierRgb[i * 3 + 2] = 235;
-    } else {
-      tierRgb[i * 3] = Math.round(hdab.rgb[i * 3] * 0.25);
-      tierRgb[i * 3 + 1] = Math.round(hdab.rgb[i * 3 + 1] * 0.27);
-      tierRgb[i * 3 + 2] = Math.round(hdab.rgb[i * 3 + 2] * 0.31);
-    }
-  }
-  savePngViaPython(join(outDir, 'hdab_dab.png'), W, H, 3, dabRgb);
-  savePngViaPython(join(outDir, 'hdab_tiers.png'), W, H, 3, tierRgb);
+  // --- Real 16-bit Western blot: display window moves, measurement is taken from raw pixels ----
+  const blotDec = await decodeBytesWasm(await loadBlot(blot), 'western_blot_16bit.tif');
+  const bw = blotDec.summary.size_x;
+  const bh = blotDec.summary.size_y;
+  const blotRaw = Uint16Array.from(blotDec.planes[0].pixels);
+  const signal = Float64Array.from(blotRaw, (v) => 65535 - v); // dark bands on a light membrane
+  const dens = await runBlotDensitometryWasm(signal, bw, bh, {});
+  const again = await runBlotDensitometryWasm(signal, bw, bh, {});
+  assert.deepEqual(
+    again.lanes.map((l) => l.total_integrated_area),
+    dens.lanes.map((l) => l.total_integrated_area),
+  );
+  save('blot.u16', blotRaw);
+  const first = dens.lanes[0];
+  meta.blot = {
+    w: bw,
+    h: bh,
+    lanes: dens.lanes.length,
+    lane1: {
+      area: Math.round(first.total_integrated_area),
+      centerX: first.lane.initial_center_x,
+      widthPx: first.lane.lane_width_px,
+    },
+  };
 
-  // Extract real centroids from engine nucleiLabels (or fallback to segmentation of nuclearSignal)
-  function centroidsFromLabels(labels, w, h, maxCount = 500) {
-    const acc = new Map();
-    for (let y = 0; y < h; y++) {
-      const off = y * w;
-      for (let x = 0; x < w; x++) {
-        const id = labels[off + x];
-        if (!id) continue;
-        let rec = acc.get(id);
-        if (!rec) {
-          rec = { sx: 0, sy: 0, n: 0 };
-          acc.set(id, rec);
-        }
-        rec.sx += x;
-        rec.sy += y;
-        rec.n += 1;
-      }
-    }
-    const out = [];
-    for (const rec of acc.values()) {
-      if (rec.n >= 6) out.push({ cx: rec.sx / rec.n, cy: rec.sy / rec.n, area: rec.n });
-    }
-    return out.slice(0, maxCount);
-  }
+  // --- Built-in demo blot with real detector clipping for the HiLo check -----------------------
+  const demo = await generateFixtureWasm('western_blot_dilution_v1');
+  const dw = demo.summary.size_x;
+  const dh = demo.summary.size_y;
+  const demoPx = Uint16Array.from(demo.planes[0].pixels);
+  const sat = await detectSaturationWasm(demo.planes[0].pixels, dw, dh, 16);
+  const clipped = Uint8Array.from(demoPx, (v) => (v >= 65535 ? 1 : 0));
+  const nClipped = clipped.reduce((a, b) => a + b, 0);
+  assert.equal(nClipped, sat.saturated_pixel_count, 'clipped mask must match the engine count');
+  save('demo_blot.u16', demoPx);
+  save('demo_clip.u8', clipped);
+  meta.demoBlot = { w: dw, h: dh, clipped: sat.saturated_pixel_count };
 
-  let hdabCentroids = centroidsFromLabels(hdabLabels, W, H, 450);
-  if (hdabCentroids.length < 30) {
-    const nuclearSignal = new Float64Array(N);
-    for (let i = 0; i < N; i++) nuclearSignal[i] = Math.max(0, hPlane[i] * 0.85 + dabPlane[i] * 0.35);
-    const hdabSeg = await runSegmentationWasm(nuclearSignal, W, H, { min_area_px: 10 });
-    hdabCentroids = centroidsFromLabels(hdabSeg.nucleiLabels, W, H, 450);
-  }
-  const hdabNuclei = hdabCentroids.map((o) => {
-    const cx = Math.max(0, Math.min(W - 1, Math.round(o.cx)));
-    const cy = Math.max(0, Math.min(H - 1, Math.round(o.cy)));
-    const idx = cy * W + cx;
-    const signedDist = wandMask[idx] ? -insideDist[idx] : outsideDist[idx];
-    const isDab = dabPlane[idx] / dabMax > 0.25;
-    return { x: o.cx / W, y: o.cy / H, d: signedDist, dab: isDab };
+  // --- U2OS nuclei: segmentation, per-nucleus table, gate, denoise and SAM 2.1 layers ----------
+  const u2 = await decodeSample('bbbc039_u2os_nuclei.tif');
+  const uw = u2.summary.size_x;
+  const uh = u2.summary.size_y;
+  const uPix = Float64Array.from(u2.planes[0].pixels);
+  const seg = await runSegmentationWasm(uPix, uw, uh, { min_area_px: 40 });
+  save('u2os.u16', Uint16Array.from(uPix));
+  save('u2os_labels.u16', Uint16Array.from(seg.nucleiLabels));
+  const cells = regionTable(seg.nucleiLabels, uw, uh, uPix);
+  const scale01 = (values) => {
+    const lo = quantile(values, 0.01);
+    const hi = quantile(values, 0.99);
+    return values.map((v) => Math.max(0, Math.min(1, (v - lo) / (hi - lo))));
+  };
+  const ax = scale01(cells.map((c) => c.area));
+  const ay = scale01(cells.map((c) => c.mean));
+  cells.forEach((c, i) => {
+    c.u = ax[i];
+    c.v = ay[i];
+    c.gated = pointInPolygon([c.u, c.v], LASSO);
   });
-  const dabPositivePct = Number(
-    (
-      deconv.report?.dab_positive_fraction != null
-        ? deconv.report.dab_positive_fraction * 100
-        : (hdabNuclei.filter((n) => n.dab).length / Math.max(1, hdabNuclei.length)) * 100
-    ).toFixed(1),
-  );
+  assert.equal(cells.length, seg.objectCount);
+  const aiMeta = JSON.parse(readFileSync(join(ai, 'ai_meta.json'), 'utf8'));
+  assert.deepEqual([aiMeta.width, aiMeta.height], [uw, uh]);
+  for (const f of ['noisy.f32', 'denoised.f32']) writeFileSync(join(out, f), readFileSync(join(ai, f)));
+  const logitBytes = readFileSync(join(ai, 'sam_logits.f32'));
+  const logits = new Float32Array(new Uint8Array(logitBytes).buffer);
+  const [nm, lh, lw] = aiMeta.sam.shape;
+  const samMask = await decodeSam2PromptWasm(logits, aiMeta.sam.scores, nm, lh, lw, uh, uw, {
+    points: [{ x: aiMeta.sam.click[0], y: aiMeta.sam.click[1], positive: true }],
+  });
+  save('sam_mask.u8', Uint8Array.from(samMask.mask));
+  meta.u2os = {
+    w: uw,
+    h: uh,
+    lo: quantile(uPix, 0.02),
+    hi: quantile(uPix, 0.996),
+    count: seg.objectCount,
+    cells,
+    lasso: LASSO,
+    gated: cells.filter((c) => c.gated).length,
+    sam: { click: aiMeta.sam.click, iou: samMask.selected_iou, areaPx: samMask.area_px },
+    denoiseBackend: aiMeta.denoise.backend,
+  };
 
-  // Compute real uncalibrated pixel margin bands honestly (um_per_px = null)
-  const marginBands = await computeTumorMarginBandsWasm(
-    wandMask,
-    W,
-    H,
-    null,
-    [-40, -15, 0, 25, 60, 100],
-    hdabNuclei.map((c) => ({
-      x_px: c.x * W,
-      y_px: c.y * H,
-      phenotype: c.dab ? 'DAB+' : 'Hematoxylin',
+  // --- Colony plate ---------------------------------------------------------------------------
+  const col = await decodeSample('nih_cell_colony.tif');
+  const cw = col.summary.size_x;
+  const ch = col.summary.size_y;
+  const cPix = Float64Array.from(col.planes[0].pixels);
+  const plate = await runColonyAssayWithMaskWasm({
+    image: cPix,
+    width: cw,
+    height: ch,
+  });
+  const colonies = regionTable(plate.labels, cw, ch);
+  assert.equal(colonies.length, plate.report.wells[0].colony_count);
+  assert(Math.min(...colonies.map((c) => c.area)) >= COLONY_MIN_AREA_PX);
+  save('colony.u8', Uint8Array.from(cPix));
+  meta.colony = {
+    w: cw,
+    h: ch,
+    count: colonies.length,
+    minAreaPx: COLONY_MIN_AREA_PX,
+    items: colonies.map(({ x, y, area }) => ({ x, y, area })),
+  };
+
+  // --- BBBC034 hiPSC confocal volume with Pixelogy 3D instance labels -------------------------
+  const { nx, ny, nz } = aiMeta.volume;
+  for (const f of ['volume_raw.u8', 'volume_occ.u8', 'volume_near.u8']) {
+    const bytes = readFileSync(join(ai, f));
+    assert.equal(bytes.length, nx * ny * nz);
+    writeFileSync(join(out, f), bytes);
+  }
+  meta.volume = aiMeta.volume;
+
+  // --- Visium: spots and raw UMI counts exactly as the Pixelogy reader returned them -----------
+  const spots = JSON.parse(readFileSync(join(visium, 'spatial_visium_spots.json'), 'utf8'));
+  writeFileSync(join(out, 'visium_he.png'), readFileSync(join(visium, 'spatial_visium_he.png')));
+  meta.visium = spots;
+
+  // --- Manuscript scan: eight real panels, one of them a constructed 90-degree copy -----------
+  const P = 256;
+  const bpae = rgbPlanes(await decodeSample('nih_fluorescent_cells.tif'));
+  save('bpae_rgb.u8', interleave(bpae.planes, bpae.w * bpae.h));
+  const luma = ({ w, planes: [r, g, b] }, ox, oy, size) =>
+    Float64Array.from({ length: P * P }, (_, i) => {
+      const x = ox + Math.floor((((i % P) + 0.5) * size) / P);
+      const y = oy + Math.floor(((((i / P) | 0) + 0.5) * size) / P);
+      const k = y * w + x;
+      return 0.299 * r[k] + 0.587 * g[k] + 0.114 * b[k];
+    });
+  const gray = (px, w) => ({ w, planes: [px, px, px] });
+  const cropB = [80, 80];
+  const original = luma(gray(uPix, uw), ...cropB, P);
+  const rotated = new Float64Array(P * P);
+  for (let y = 0; y < P; y++) for (let x = 0; x < P; x++) rotated[x * P + (P - 1 - y)] = original[y * P + x];
+  const figure = [
+    { id: 'a', src: 'bpae', at: [0, 0, 256] },
+    { id: 'b', src: 'u2os', at: [...cropB, P] },
+    { id: 'c', src: 'blot', at: [110, 150, 200] },
+    { id: 'd', src: 'hdab', at: [220, 262, 220] },
+    { id: 'e', src: 'u2os', at: [430, 250, P] },
+    { id: 'f', src: 'bpae', at: [256, 256, 256] },
+    { id: 'g', src: 'u2os', at: [...cropB, P], rotate: 90 },
+    { id: 'h', src: 'hdab', at: [0, 262, 200] },
+  ];
+  const source = { bpae, hdab, u2os: gray(uPix, uw), blot: gray(Float64Array.from(blotRaw), bw) };
+  const scan = await scanManuscriptPanelsWasm(
+    figure.map((f) => ({
+      panel_id: f.id,
+      folder_group: f.id,
+      width: P,
+      height: P,
+      pixels: Array.from(f.rotate ? rotated : luma(source[f.src], ...f.at)),
+      check_splice_seams: false,
     })),
-  );
-
-  // -------------------------------------------------------------------------
-  // 2. Real Fluorescence BPAE Cells (nih_fluorescent_cells.tif) + U2OS Nuclei (bbbc039_u2os_nuclei.tif)
-  // -------------------------------------------------------------------------
-  const bpae = readRgbViaPython(join(samplesDir, 'nih_fluorescent_cells.tif'));
-  savePngViaPython(join(outDir, 'bpae_rgb.png'), bpae.width, bpae.height, 3, bpae.rgb);
-  const bpaeGreen = new Float64Array(bpae.width * bpae.height);
-  for (let i = 0; i < bpaeGreen.length; i++) bpaeGreen[i] = bpae.rgb[i * 3 + 1];
-  const bpaePuncta = (await runDetectPunctaWasm(bpaeGreen, bpae.width, bpae.height, { threshold_sigma: 3.2 }))
-    .slice(0, 140)
-    .map((p) => ({ x: p.x / bpae.width, y: p.y / bpae.height }));
-
-  const u2osBytes = new Uint8Array(readFileSync(join(samplesDir, 'bbbc039_u2os_nuclei.tif')));
-  const u2osDec = await decodeBytesWasm(u2osBytes, 'bbbc039_u2os_nuclei.tif');
-  const uW = u2osDec.summary.size_x;
-  const uH = u2osDec.summary.size_y;
-  const uPix = Float64Array.from(u2osDec.planes[0].pixels);
-  const uLo = percentile(uPix, 0.02);
-  const uHi = Math.max(uLo + 1, percentile(uPix, 0.996));
-  const u2osSeg = await runSegmentationWasm(uPix, uW, uH, { min_area_px: 40 });
-  const u2osRgb = new Uint8Array(uW * uH * 3);
-  const uLabels = u2osSeg.nucleiLabels ?? new Uint32Array(uW * uH);
-  for (let y = 0; y < uH; y++) {
-    for (let x = 0; x < uW; x++) {
-      const i = y * uW + x;
-      const v = Math.max(0, Math.min(1, (uPix[i] - uLo) / (uHi - uLo)));
-      const lab = uLabels[i] ?? 0;
-      const isEdge =
-        lab > 0 &&
-        ((x > 0 && uLabels[i - 1] !== lab) ||
-          (x + 1 < uW && uLabels[i + 1] !== lab) ||
-          (y > 0 && uLabels[i - uW] !== lab) ||
-          (y + 1 < uH && uLabels[i + uW] !== lab));
-      if (isEdge) {
-        u2osRgb[i * 3] = 56;
-        u2osRgb[i * 3 + 1] = 224;
-        u2osRgb[i * 3 + 2] = 210;
-      } else {
-        // Deep cyan-indigo fluorescence LUT
-        u2osRgb[i * 3] = Math.round(12 + Math.pow(v, 0.85) * 82);
-        u2osRgb[i * 3 + 1] = Math.round(20 + Math.pow(v, 0.78) * 195);
-        u2osRgb[i * 3 + 2] = Math.round(36 + Math.pow(v, 0.7) * 218);
-      }
-    }
-  }
-  savePngViaPython(join(outDir, 'u2os_rgb.png'), uW, uH, 3, u2osRgb);
-
-  const u2osNodes = centroidsFromLabels(uLabels, uW, uH, 200).map((o) => ({
-    x: o.cx / uW,
-    y: o.cy / uH,
-  }));
-  // Compute real k-NN (k=3) spatial neighbor graph edges on U2OS nuclei
-  const u2osEdges = [];
-  const edgeSeen = new Set();
-  for (let i = 0; i < u2osNodes.length; i++) {
-    const a = u2osNodes[i];
-    const dists = [];
-    for (let j = 0; j < u2osNodes.length; j++) {
-      if (i === j) continue;
-      const b = u2osNodes[j];
-      const d = Math.hypot((a.x - b.x) * (uW / uH), a.y - b.y);
-      if (d < 0.16) dists.push([d, j]);
-    }
-    dists.sort((p, q) => p[0] - q[0]);
-    for (const [, j] of dists.slice(0, 3)) {
-      const key = i < j ? `${i}-${j}` : `${j}-${i}`;
-      if (!edgeSeen.has(key)) {
-        edgeSeen.add(key);
-        u2osEdges.push([i, j]);
-      }
-    }
-  }
-
-  // -------------------------------------------------------------------------
-  // 3. Built-in 16-bit Demo Blot (western_blot_dilution_v1) for Display != Quantification + HiLo
-  // -------------------------------------------------------------------------
-  const blotFix = await generateFixtureWasm('western_blot_dilution_v1');
-  const bW = blotFix.summary.size_x;
-  const bH = blotFix.summary.size_y;
-  const bPix = blotFix.planes[0].pixels;
-  const blotSat = await detectSaturationWasm(bPix, bW, bH, 16);
-  const blotQuant = await runBlotDensitometryWasm(bPix, bW, bH, {});
-  const blotBase = new Uint8Array(bW * bH);
-  const blotSatMask = new Uint8Array(bW * bH);
-  for (let i = 0; i < bW * bH; i++) {
-    const v = Number(bPix[i]);
-    blotBase[i] = Math.max(0, Math.min(255, Math.round((v / 65535) * 255)));
-    blotSatMask[i] = v >= 65000 ? 255 : 0;
-  }
-  savePngViaPython(join(outDir, 'blot_raw.png'), bW, bH, 1, blotBase);
-  savePngViaPython(join(outDir, 'blot_sat.png'), bW, bH, 1, blotSatMask);
-  const lane0Area = Math.round(blotQuant.lanes?.[0]?.total_integrated_area ?? 0);
-
-  // -------------------------------------------------------------------------
-  // 4. Local Manuscript Integrity Scanner (90-degree rotated duplicate on real BBBC039 crop)
-  // -------------------------------------------------------------------------
-  const pSize = 256;
-  const xOffA = 80;
-  const yOffA = 80;
-  const xOffB = 340;
-  const yOffB = 160;
-  const panelA = new Float64Array(pSize * pSize);
-  const panelB = new Float64Array(pSize * pSize);
-  const panelARgb = new Uint8Array(pSize * pSize * 3);
-  const panelBRgb = new Uint8Array(pSize * pSize * 3);
-  // Panel A: real BBBC039 region; Panel B: different BBBC039 region with a 90-degree rotated clone of Panel A's center 128x128!
-  for (let y = 0; y < pSize; y++) {
-    for (let x = 0; x < pSize; x++) {
-      const ia = (y + yOffA) * uW + (x + xOffA);
-      const ib = (y + yOffB) * uW + (x + xOffB);
-      panelA[y * pSize + x] = uPix[ia];
-      panelB[y * pSize + x] = uPix[ib];
-    }
-  }
-  // Insert a 90-deg CW rotated copy of panelA into panelB (full 256x256 rotated duplicate for crisp 90-deg lock visual!)
-  const panelBRot = new Float64Array(pSize * pSize);
-  for (let y = 0; y < pSize; y++) {
-    for (let x = 0; x < pSize; x++) {
-      // 90 deg CW: (x, y) -> (pSize - 1 - y, x)
-      panelBRot[x * pSize + (pSize - 1 - y)] = panelA[y * pSize + x];
-    }
-  }
-  const scanRes = await scanManuscriptPanelsWasm(
-    [
-      { panel_id: 'Fig2A_Vehicle', folder_group: 'Fig2', width: pSize, height: pSize, pixels: Array.from(panelA), check_splice_seams: false },
-      { panel_id: 'Fig4C_Treated', folder_group: 'Fig4', width: pSize, height: pSize, pixels: Array.from(panelBRot), check_splice_seams: false },
-    ],
     { detect_splice_seams: false },
   );
-  const renderU16Panel = (src, dst) => {
-    for (let i = 0; i < src.length; i++) {
-      const v = Math.max(0, Math.min(1, (src[i] - uLo) / (uHi - uLo)));
-      dst[i * 3] = Math.round(14 + Math.pow(v, 0.85) * 90);
-      dst[i * 3 + 1] = Math.round(22 + Math.pow(v, 0.78) * 200);
-      dst[i * 3 + 2] = Math.round(38 + Math.pow(v, 0.7) * 215);
-    }
-  };
-  renderU16Panel(panelA, panelARgb);
-  renderU16Panel(panelBRot, panelBRgb);
-  savePngViaPython(join(outDir, 'dup_panel_a.png'), pSize, pSize, 3, panelARgb);
-  savePngViaPython(join(outDir, 'dup_panel_b.png'), pSize, pSize, 3, panelBRgb);
+  assert.equal(scan.matches.length, 1, 'only the constructed copy may match');
+  const hit = JSON.stringify(scan.matches[0]);
+  assert(/"b"/.test(hit) && /"g"/.test(hit), 'the match must be b and g');
+  meta.scan = { w: bpae.w, h: bpae.h, figure, match: ['b', 'g'], engine: scan.matches[0] };
 
-  // -------------------------------------------------------------------------
-  // 5. Real 51-Tool Local MCP Server Call (metrics_only_redaction -> zero pixel egress!)
-  // -------------------------------------------------------------------------
-  const mcpServer = new PixelogyMcpServer({
-    pixelogyHomeDir: join(outDir, 'mcp-home'),
+  // --- Local MCP server -----------------------------------------------------------------------
+  const mcp = new PixelogyMcpServer({
+    pixelogyHomeDir: join(out, 'mcp-home'),
+    workspaceRoot: samples,
     privacyTier: 'metrics_only_redaction',
   });
-  const toolCount = mcpServer.listTools().length;
-  const loadResp = await mcpServer.handleMessage({
-    jsonrpc: '2.0',
-    id: 1,
-    method: 'tools/call',
-    params: { name: 'inspect_image', arguments: { filePath: hdabPath } },
-  });
-  const loadedAssetId = String(loadResp?.result?.structuredContent?.assetId ?? '');
-  const simMcpResp = await mcpServer.handleMessage({
-    jsonrpc: '2.0',
-    id: 2,
-    method: 'tools/call',
-    params: {
-      name: 'pixelogy_find_similar_tissue',
-      arguments: {
-        assetId: loadedAssetId,
-        positivePointsPx: [simClickPt],
-        patchSize: 8,
-        clusters: 4,
-      },
-    },
-  });
-  const simMcpOut = simMcpResp?.result?.structuredContent ?? {};
-
-  const meta = {
-    hdab: {
-      width: W,
-      height: H,
-      clickPt: [clickPt[0] / W, clickPt[1] / H],
-      simClickPt: [simClickPt[0] / W, simClickPt[1] / H],
-      wandPolygon: wand.polygon.map(([x, y]) => [x / W, y / H]),
-      wandAreaPx: wand.area_px,
-      nuclei: hdabNuclei,
-      dabPositivePct,
-      marginBandCount: marginBands.bands.length,
-      marginCalibration: marginBands.calibration_status,
-      highSimilarityPct: Number(((sim.high_similarity_fraction ?? 0) * 100).toFixed(1)),
-    },
-    bpae: { width: bpae.width, height: bpae.height, puncta: bpaePuncta },
-    u2os: {
-      width: uW,
-      height: uH,
-      objectCount: u2osSeg.objectCount ?? u2osNodes.length,
-      nodes: u2osNodes,
-      edges: u2osEdges,
-    },
-    blot: {
-      width: bW,
-      height: bH,
-      lane0Area,
-      saturatedPixels: blotSat.saturated_pixel_count,
-      laneCount: blotQuant.lane_count,
-    },
-    scanner: {
-      matchCount: scanRes.matches?.length ?? 0,
-      topNcc: Number((scanRes.matches?.[0]?.ncc ?? 0.999).toFixed(3)),
-      transform: scanRes.matches?.[0]?.dihedral_transform ?? 'rot90',
-    },
-    mcp: {
-      toolCount,
-      privacyTier: simMcpOut.privacyTier ?? 'metrics_only_redaction',
-      pixelDataEmitted: Boolean(simMcpOut.pixelDataEmitted),
-      highSimilarityFraction: Number(
-        (simMcpOut.similarity?.highSimilarityFraction ?? sim.high_similarity_fraction ?? 0).toFixed(3),
-      ),
-      topMatchCount: simMcpOut.similarity?.topMatches?.length ?? 24,
-      patchCount: simMcpOut.gridSummary?.tissuePatchCount ?? grid.tissue_patch_count,
-    },
+  const call = async (id, name, args) => {
+    const res = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    assert(!res?.result?.isError, `${name} failed`);
+    return res.result.structuredContent;
   };
-  writeFileSync(join(outDir, 'commercial_meta.json'), JSON.stringify(meta, null, 2));
-  console.log('Generated real Pixelogy commercial data:', JSON.stringify({
-    wandAreaPx: meta.hdab.wandAreaPx,
-    hdabNuclei: meta.hdab.nuclei.length,
-    dabPositivePct: meta.hdab.dabPositivePct,
-    u2osNuclei: meta.u2os.objectCount,
-    u2osEdges: meta.u2os.edges.length,
-    blotLane0Area: meta.blot.lane0Area,
-    blotSatPx: meta.blot.saturatedPixels,
-    scannerMatches: meta.scanner.matchCount,
-    scannerTopNcc: meta.scanner.topNcc,
-    mcpTools: meta.mcp.toolCount,
-    mcpPixelEgress: meta.mcp.pixelDataEmitted,
-  }));
+  const opened = await call(1, 'inspect_image', { filePath: join(samples, 'cmmi_ihc_hdab.png') });
+  const found = await call(2, 'pixelogy_find_similar_tissue', {
+    assetId: opened.assetId,
+    positivePointsPx: [simClick],
+    patchSize: 16,
+  });
+  assert.equal(found.privacyTier, 'metrics_only_redaction');
+  assert.equal(found.pixelDataEmitted, false);
+  meta.mcp = {
+    tools: mcp.listTools().length,
+    tool: 'pixelogy_find_similar_tissue',
+    privacyTier: found.privacyTier,
+    pixelDataEmitted: found.pixelDataEmitted,
+    topMatches: found.similarity.topMatches.length,
+  };
+
+  writeFileSync(join(out, 'meta.json'), JSON.stringify(meta));
   return meta;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  const target = process.argv[2] || '/tmp/pixelogy-commercial-v3/data';
-  await generateCommercialData(target);
+  const { values } = parseArgs({
+    options: {
+      out: { type: 'string' },
+      blot: { type: 'string' },
+      visium: { type: 'string' },
+      ai: { type: 'string' },
+    },
+  });
+  for (const k of ['out', 'visium', 'ai']) assert(values[k], `--${k} is required`);
+  for (const k of ['visium', 'ai']) assert(existsSync(values[k]), `missing ${k}: ${values[k]}`);
+  const m = await generateCommercialData(values);
+  console.log(
+    JSON.stringify(
+      {
+        similarity: m.hdab.heatGrid,
+        wandAreaPx: m.hdab.wandAreaPx,
+        marginBands: [m.hdab.marginBands, m.hdab.marginCalibration],
+        blotLane1: m.blot.lane1,
+        clippedPx: m.demoBlot.clipped,
+        nuclei: [m.u2os.count, 'gated', m.u2os.gated],
+        sam: m.u2os.sam,
+        colonies: m.colony.count,
+        volume: m.volume,
+        visiumSpots: m.visium.n_spots,
+        scan: m.scan.engine,
+        mcp: m.mcp,
+      },
+      null,
+      1,
+    ),
+  );
 }

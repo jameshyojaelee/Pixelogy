@@ -1311,8 +1311,8 @@
     "pixelogy_0_3_0": {
       "label": "Pixelogy 0.3.0",
       "license": "MIT",
-      "installer_size_macos_mib": 27.3,
-      "installer_size_label": "27.3 MiB macOS app (no bundled JVM or Python runtime)",
+      "installer_size_macos_mib": 31.9,
+      "installer_size_label": "31.9 MiB macOS app (no bundled JVM or Python runtime)",
       "recognized_bio_formats": 36,
       "native_codecs_without_java": 35,
       "tier1_native_codecs": 27,
@@ -1432,18 +1432,17 @@
       "scratch_classical_iou": 0.4881
     },
     "06_spatial_visium_overlay": {
-      "n_spots": 483,
+      "dataset": "10x Genomics V1_Adult_Mouse_Brain (Space Ranger 1.1.0)",
+      "reader": "pixelogy-hpc v2 spatial-omics query-gene",
+      "n_spots": 2702,
       "genes": [
-        "EPCAM",
-        "ERBB2",
-        "MKI67",
-        "CD3D",
-        "PTPRC",
-        "COL1A1"
+        "Hpca",
+        "Prkcd",
+        "Mbp"
       ],
       "image_shape_hw": [
-        512,
-        512
+        2000,
+        1921
       ]
     }
   }
