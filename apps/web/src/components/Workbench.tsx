@@ -29,11 +29,14 @@ import {
   Download,
   Eye,
   EyeOff,
+  Film,
   FolderOpen,
+  GitBranch,
   Grid3X3,
   Hand,
   Image as ImageIcon,
   Layers3,
+  ListChecks,
   Minus,
   MousePointer2,
   PanelRight,
@@ -43,6 +46,7 @@ import {
   Save,
   ScanLine,
   ShieldCheck,
+  Sparkles,
   MessageSquare,
   Square,
   Table,
@@ -50,6 +54,7 @@ import {
   Undo2,
   Upload,
   Wand2,
+  Workflow,
   X,
 } from 'lucide-react'
 import { PIXELOGY_VERSION } from '@pixelogy/core'
@@ -68,8 +73,23 @@ import { LinkedPlotPanel } from './LinkedPlotPanel'
 import { PlateHeatmapPanel } from './PlateHeatmapPanel'
 import { FigureStripComposer } from './FigureStripComposer'
 import { ModelZooModal } from './ModelZooModal'
-import { MaskProofreadToolbar, type ProofreadTool } from './MaskProofreadToolbar'
+import {
+  buildTriageCellsFromMask,
+  MaskProofreadToolbar,
+  runLocalFewShotAdaptation,
+  type ProofreadTool,
+} from './MaskProofreadToolbar'
 import { SpatialOmicsPanel } from './SpatialOmicsPanel'
+import {
+  CalibrationAndRigorPanel,
+  LineageWorkbench,
+  MovieComposer,
+  PipelineBuilder,
+  PlateDrilldownPanel,
+  ProofreadTriageQueue,
+  TaskLauncher,
+  type GrandPlanTaskCard,
+} from './grandplan'
 import { LUT_NAMES as LUT_PRESETS } from '@pixelogy/gpu'
 import {
   runEstimateStainVectorsWasm,
@@ -1758,19 +1778,58 @@ function RoiManager({ v, q }: { v: Session; q: Results }) {
   )
 }
 
+export type QuantTabId =
+  | 'rois'
+  | 'cells'
+  | 'biaxial'
+  | 'plate'
+  | 'figure'
+  | 'triage'
+  | 'pipeline'
+  | 'lineage'
+  | 'movie'
+  | 'drilldown'
+  | 'rigor'
+
+export const GRANDPLAN_WORKBENCH_TABS = [
+  'triage',
+  'pipeline',
+  'lineage',
+  'movie',
+  'drilldown',
+  'rigor',
+] as const
+
 function Quant({
   v,
   q,
   height,
   onResize,
+  activeLabels,
+  requestedTab,
+  onTabChange,
 }: {
   v: Session
   q: Results
   height: number
   onResize: (h: number) => void
+  activeLabels?: Uint32Array
+  requestedTab?: QuantTabId
+  onTabChange?: (tab: QuantTabId) => void
 }) {
   const { s, d, ch, selected, u } = v
-  const [tableTab, setTableTab] = useState<'rois' | 'cells' | 'biaxial' | 'plate' | 'figure'>('rois')
+  const [tableTab, setTableTabState] = useState<QuantTabId>(requestedTab ?? 'rois')
+  const setTableTab = (next: QuantTabId) => {
+    setTableTabState(next)
+    onTabChange?.(next)
+  }
+  useEffect(() => {
+    if (requestedTab) setTableTabState(requestedTab)
+  }, [requestedTab])
+  const triageCells = useMemo(
+    () => buildTriageCellsFromMask(activeLabels ?? null, d.width, d.height, 30),
+    [activeLabels, d.width, d.height],
+  )
   const line = s.rois[selected]?.kind === 'Line' ? s.rois[selected] : s.rois.find((r) => r.kind === 'Line')
   const values = profile(d.planes[s.z][ch], d.width, line)
   const measures = useMemo(() => mergedMeasures(v, q), [v, q])
@@ -1923,7 +1982,7 @@ function Quant({
           Raw · {d.names[ch]} · Z {s.z + 1}
           {(d.timepoints?.length ?? 1) > 1 ? ` · T ${s.t + 1}` : ''}
         </small>
-        <div className="flex gap-1">
+        <div className="quant-tab-strip">
           <button className={tableTab === 'rois' ? 'active' : ''} onClick={() => setTableTab('rois')}>
             ROIs
           </button>
@@ -1958,6 +2017,72 @@ function Quant({
             }}
           >
             <Layers3 size={12} /> Strip
+          </button>
+          <button
+            type="button"
+            data-testid="quant-tab-triage"
+            className={tableTab === 'triage' ? 'active' : ''}
+            onClick={() => {
+              setTableTab('triage')
+              if (!u.quant) u.setQuant(true)
+            }}
+          >
+            <ListChecks size={12} /> Triage
+          </button>
+          <button
+            type="button"
+            data-testid="quant-tab-pipeline"
+            className={tableTab === 'pipeline' ? 'active' : ''}
+            onClick={() => {
+              setTableTab('pipeline')
+              if (!u.quant) u.setQuant(true)
+            }}
+          >
+            <Workflow size={12} /> Pipeline
+          </button>
+          <button
+            type="button"
+            data-testid="quant-tab-lineage"
+            className={tableTab === 'lineage' ? 'active' : ''}
+            onClick={() => {
+              setTableTab('lineage')
+              if (!u.quant) u.setQuant(true)
+            }}
+          >
+            <GitBranch size={12} /> Lineage 4D
+          </button>
+          <button
+            type="button"
+            data-testid="quant-tab-movie"
+            className={tableTab === 'movie' ? 'active' : ''}
+            onClick={() => {
+              setTableTab('movie')
+              if (!u.quant) u.setQuant(true)
+            }}
+          >
+            <Film size={12} /> 4D Movie
+          </button>
+          <button
+            type="button"
+            data-testid="quant-tab-drilldown"
+            className={tableTab === 'drilldown' ? 'active' : ''}
+            onClick={() => {
+              setTableTab('drilldown')
+              if (!u.quant) u.setQuant(true)
+            }}
+          >
+            <Grid3X3 size={12} /> Drilldown
+          </button>
+          <button
+            type="button"
+            data-testid="quant-tab-rigor"
+            className={tableTab === 'rigor' ? 'active' : ''}
+            onClick={() => {
+              setTableTab('rigor')
+              if (!u.quant) u.setQuant(true)
+            }}
+          >
+            <ShieldCheck size={12} /> Rigor &amp; PSF
           </button>
         </div>
         <button
@@ -1997,8 +2122,111 @@ function Quant({
             />
           </div>
         ) : tableTab === 'figure' ? (
-          <div className="scroll" style={{ padding: '8px 12px', flex: 1 }}>
+          <div className="scroll" style={{ padding: '8px 12px', height: 'calc(100% - 34px)', overflow: 'auto' }}>
             <FigureStripComposer v={v} />
+          </div>
+        ) : tableTab === 'triage' ? (
+          <div className="scroll" style={{ padding: '8px 12px', height: 'calc(100% - 34px)', overflow: 'auto' }}>
+            <ProofreadTriageQueue
+              cells={triageCells}
+              maxQueueSize={30}
+              keyboardEnabled={u.quant && tableTab === 'triage'}
+              onSelectCell={(cell) => {
+                const pad = Math.max(24, Math.sqrt(Math.max(36, cell.areaPx)) * 2.4)
+                v.camera.current({
+                  kind: 'Rectangle',
+                  x: clamp(cell.centroidX - pad, 0, Math.max(0, d.width - 16)),
+                  y: clamp(cell.centroidY - pad, 0, Math.max(0, d.height - 16)),
+                  w: Math.min(d.width, pad * 2),
+                  h: Math.min(d.height, pad * 2),
+                })
+                v.inspect(cell.cellId)
+              }}
+              onDecision={(cell, decision) => u.notify(`Triage ${cell.label}: ${decision}`)}
+              onAdaptModel={(decisions, reviewedCells) => {
+                const res = runLocalFewShotAdaptation(decisions, reviewedCells)
+                u.notify(
+                  res.deltaDice !== null
+                    ? `Few-shot adapted in ${res.elapsedMs} ms (mask shift ${res.deltaDice.toFixed(3)})`
+                    : `Recorded ${res.updatedCellsCount} triage review(s) in ${res.elapsedMs} ms (open Proofread toolbar to run WASM adaptation)`,
+                )
+                return res
+              }}
+            />
+          </div>
+        ) : tableTab === 'pipeline' ? (
+          <div className="scroll" style={{ padding: '8px 12px', height: 'calc(100% - 34px)', overflow: 'auto' }}>
+            <PipelineBuilder
+              pipelineName={d.name.replace(/\.[^.]+$/, '') || 'pixelogy_pipeline'}
+              onExport={(_format, filename, content) => {
+                download(filename, new Blob([content], { type: 'text/plain;charset=utf-8' }))
+                u.notify(`Exported ${filename}`)
+              }}
+              onNotify={u.notify}
+            />
+          </div>
+        ) : tableTab === 'lineage' ? (
+          <div className="scroll" style={{ padding: '8px 12px', height: 'calc(100% - 34px)', overflow: 'auto' }}>
+            <LineageWorkbench
+              channelNames={d.names}
+              activeFrame={s.t}
+              onFrameChange={(frame) => {
+                const maxT = Math.max(0, (d.timepoints?.length ?? 1) - 1)
+                v.change({ t: clamp(frame, 0, maxT) })
+              }}
+              onSelectTrack={(trackId, frame) => {
+                u.notify(`Lineage track ${trackId} · frame ${frame}`)
+              }}
+            />
+          </div>
+        ) : tableTab === 'movie' ? (
+          <div className="scroll" style={{ padding: '8px 12px', height: 'calc(100% - 34px)', overflow: 'auto' }}>
+            <MovieComposer
+              channelNames={d.names}
+              maxTimepoint={Math.max(1, (d.timepoints?.length ?? 1) - 1)}
+              onExportSpec={(spec) => {
+                download(
+                  `${spec.filename}.spec.json`,
+                  new Blob([JSON.stringify(spec, null, 2)], { type: 'application/json' }),
+                )
+                u.notify(`Exported 4D movie spec ${spec.filename}`)
+              }}
+            />
+          </div>
+        ) : tableTab === 'drilldown' ? (
+          <div className="scroll" style={{ padding: '8px 12px', height: 'calc(100% - 34px)', overflow: 'auto' }}>
+            <PlateDrilldownPanel
+              onSelectCell={(wellId, fovId, cell) =>
+                u.notify(`Plate drilldown: ${wellId} · ${fovId} · Cell #${cell.cellId}`)
+              }
+              onHandoffSigCurve={(payload) => {
+                download(
+                  `sigcurve_${payload.compound.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.json`,
+                  new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }),
+                )
+                u.notify(`Prepared SigCurve EC50 payload for ${payload.compound}`)
+              }}
+            />
+          </div>
+        ) : tableTab === 'rigor' ? (
+          <div className="scroll" style={{ padding: '8px 12px', height: 'calc(100% - 34px)', overflow: 'auto' }}>
+            <CalibrationAndRigorPanel
+              onBlindingChange={(st) => u.notify(`Study blinding status: ${st.status}`)}
+              onSelectRepresentativeFov={(fovId, risk) =>
+                u.notify(
+                  risk
+                    ? `Cherry-pick warning on ${fovId} — compare against median FOV`
+                    : `Selected representative FOV ${fovId}`,
+                )
+              }
+              onExportReviewerSandbox={(payload) => {
+                download(
+                  'pixelogy_reviewer_sandbox.json',
+                  new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }),
+                )
+                u.notify('Exported Reviewer Sandbox bundle')
+              }}
+            />
           </div>
         ) : (
         <div className="quant-body">
@@ -2641,22 +2869,49 @@ export function Workbench({
   mobileInspectorOpen,
   onCloseMobileInspector,
   extensions,
+  initialQuantTab,
+  initialTaskLauncherOpen = false,
 }: {
   v: Session
   mobileInspectorOpen?: boolean
   onCloseMobileInspector?: () => void
   extensions?: WorkbenchExtensions
+  initialQuantTab?: QuantTabId
+  initialTaskLauncherOpen?: boolean
 }) {
   const { d, u, s, change, ch } = v
   const mobileHost = isOsiMobileHost()
-  const [quantHeight, setQuantHeight] = useState(() => (innerHeight < 790 ? 180 : 220))
+  const [quantHeight, setQuantHeight] = useState(() =>
+    typeof window !== 'undefined' && window.innerHeight < 790 ? 180 : 220,
+  )
   const [inspectorWidth, setInspectorWidth] = useState<number | null>(null)
   const [inspectorCollapsed, setInspectorCollapsed] = useState(false)
   const [handoffBusy, setHandoffBusy] = useState<'sigcurve' | 'figsmith' | null>(null)
   const [studyDialogOpen, setStudyDialogOpen] = useState(false)
   const [modelCatalogOpen, setModelCatalogOpen] = useState(false)
+  const [taskLauncherOpen, setTaskLauncherOpen] = useState(initialTaskLauncherOpen)
+  const [quantTab, setQuantTab] = useState<QuantTabId | undefined>(initialQuantTab)
   const [proofreadVisible, setProofreadVisible] = useState<boolean | null>(null)
   const [proofreadInitialTool, setProofreadInitialTool] = useState<ProofreadTool>('none')
+
+  function handleSelectGrandPlanTask(task: GrandPlanTaskCard) {
+    setTaskLauncherOpen(false)
+    u.mode(task.studioMode)
+    if (task.id === 'live_cell_4d') {
+      setQuantTab('lineage')
+      u.setQuant(true)
+    } else if (task.id === 'plates_screens') {
+      setQuantTab('drilldown')
+      u.setQuant(true)
+    } else if (task.id === 'forensics_verify') {
+      setQuantTab('rigor')
+      u.setQuant(true)
+    } else if (task.id === 'cells_3d') {
+      setQuantTab('triage')
+      u.setQuant(true)
+    }
+    u.notify(`Switched workflow: ${task.title}`)
+  }
 
   useEffect(() => {
     const onOpenZoo = (ev: Event) => {
@@ -2976,6 +3231,17 @@ export function Workbench({
         )}
         <button
           type="button"
+          data-testid="ribbon-task-launcher"
+          className={taskLauncherOpen ? 'active' : ''}
+          aria-expanded={taskLauncherOpen}
+          title="Open Workflow Task Launcher (progressive disclosure)"
+          onClick={() => setTaskLauncherOpen((open) => !open)}
+        >
+          <Sparkles size={14} />
+          Workflows
+        </button>
+        <button
+          type="button"
           data-testid="ribbon-study-workspace"
           title="Save or open .pixelogy-study workspace"
           onClick={() => setStudyDialogOpen(true)}
@@ -3071,7 +3337,15 @@ export function Workbench({
             )}
           </div>
         )}
-        <Quant v={v} q={q} height={quantHeight} onResize={setQuantHeight} />
+        <Quant
+          v={v}
+          q={q}
+          height={quantHeight}
+          onResize={setQuantHeight}
+          activeLabels={activeLabels}
+          requestedTab={quantTab}
+          onTabChange={setQuantTab}
+        />
       </div>
       {mobileHost && mobileInspectorOpen && onCloseMobileInspector && (
         <div
@@ -3126,6 +3400,48 @@ export function Workbench({
         open={studyDialogOpen}
         onClose={() => setStudyDialogOpen(false)}
       />
+      {taskLauncherOpen && (
+        <div
+          className="curtain"
+          data-testid="workbench-task-launcher-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Workflow Task Launcher"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setTaskLauncherOpen(false)
+          }}
+        >
+          <div className="sheet wide" style={{ maxWidth: 860 }}>
+            <div className="sheet-title">
+              <Sparkles size={15} />
+              <h2>Workflow Task Launcher</h2>
+              <IconButton
+                label="Close task launcher"
+                icon={X}
+                click={() => setTaskLauncherOpen(false)}
+              />
+            </div>
+            <div className="sheet-body scroll">
+              <TaskLauncher
+                onSelectTask={handleSelectGrandPlanTask}
+                onOpenStudy={(study) => {
+                  setTaskLauncherOpen(false)
+                  setStudyDialogOpen(true)
+                  u.notify(`Ready to open ${study.fileName}`)
+                }}
+                onBrowseStudyFile={() => {
+                  setTaskLauncherOpen(false)
+                  setStudyDialogOpen(true)
+                }}
+                onSelectStudioMode={(mode) => {
+                  setTaskLauncherOpen(false)
+                  u.mode(mode)
+                }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
       {/* Extension slot: optional model catalog modal */}
       {resolvedRenderModelCatalogModal({
         open: modelCatalogOpen,

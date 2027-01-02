@@ -3621,18 +3621,18 @@ mod native_runtime {
         })
     }
 
-    struct InstanSegHeadSlices<'a> {
-        seed: &'a [f32],
-        offset_y: &'a [f32],
-        offset_x: &'a [f32],
-        sigma: &'a [f32],
+    pub(super) struct InstanSegHeadSlices<'a> {
+        pub(super) seed: &'a [f32],
+        pub(super) offset_y: &'a [f32],
+        pub(super) offset_x: &'a [f32],
+        pub(super) sigma: &'a [f32],
     }
 
-    struct ExtractedInstanSegTensors<'a> {
-        nuclei: InstanSegHeadSlices<'a>,
-        cell_head: Option<InstanSegHeadSlices<'a>>,
-        height: usize,
-        width: usize,
+    pub(super) struct ExtractedInstanSegTensors<'a> {
+        pub(super) nuclei: InstanSegHeadSlices<'a>,
+        pub(super) cell_head: Option<InstanSegHeadSlices<'a>>,
+        pub(super) height: usize,
+        pub(super) width: usize,
     }
 
     fn extract_2d_plane_slice(out: &OnnxTensorOutput) -> EngineResult<(&[f32], usize, usize)> {
@@ -3644,7 +3644,7 @@ mod native_runtime {
         }
     }
 
-    fn extract_instanseg_tensors(
+    pub(super) fn extract_instanseg_tensors(
         outputs: &[OnnxTensorOutput],
     ) -> EngineResult<ExtractedInstanSegTensors<'_>> {
         if outputs.is_empty() {
@@ -3660,6 +3660,15 @@ mod native_runtime {
                     let hw = h.checked_mul(*w).ok_or_else(|| {
                         EngineError::InvalidInput("InstanSeg output size overflow".to_string())
                     })?;
+                    let expected = hw.checked_mul(4).ok_or_else(|| {
+                        EngineError::InvalidInput("InstanSeg output size overflow".to_string())
+                    })?;
+                    if out.data.len() < expected {
+                        return Err(EngineError::DimensionMismatch {
+                            expected: format!("1x4x{h}x{w} ({expected})"),
+                            actual: out.data.len().to_string(),
+                        });
+                    }
                     return Ok(ExtractedInstanSegTensors {
                         nuclei: InstanSegHeadSlices {
                             seed: &out.data[0..hw],
@@ -3676,6 +3685,15 @@ mod native_runtime {
                     let hw = h.checked_mul(*w).ok_or_else(|| {
                         EngineError::InvalidInput("InstanSeg output size overflow".to_string())
                     })?;
+                    let expected = hw.checked_mul(8).ok_or_else(|| {
+                        EngineError::InvalidInput("InstanSeg output size overflow".to_string())
+                    })?;
+                    if out.data.len() < expected {
+                        return Err(EngineError::DimensionMismatch {
+                            expected: format!("1x8x{h}x{w} ({expected})"),
+                            actual: out.data.len().to_string(),
+                        });
+                    }
                     return Ok(ExtractedInstanSegTensors {
                         nuclei: InstanSegHeadSlices {
                             seed: &out.data[0..hw],
@@ -3696,6 +3714,56 @@ mod native_runtime {
                 other => {
                     return Err(EngineError::InvalidInput(format!(
                         "Single-output InstanSeg 2D tensor must have shape [1, 4, H, W] or [1, 8, H, W], got {other:?}"
+                    )));
+                }
+            }
+        }
+
+        if outputs.len() == 2 {
+            match (outputs[0].shape.as_slice(), outputs[1].shape.as_slice()) {
+                ([1, 4, h, w], [1, 4, h2, w2]) => {
+                    if (h2, w2) != (h, w) {
+                        return Err(EngineError::DimensionMismatch {
+                            expected: format!("{h}x{w}"),
+                            actual: format!("{h2}x{w2}"),
+                        });
+                    }
+                    let hw = h.checked_mul(*w).ok_or_else(|| {
+                        EngineError::InvalidInput("InstanSeg output size overflow".to_string())
+                    })?;
+                    let expected = hw.checked_mul(4).ok_or_else(|| {
+                        EngineError::InvalidInput("InstanSeg output size overflow".to_string())
+                    })?;
+                    if outputs[0].data.len() < expected || outputs[1].data.len() < expected {
+                        return Err(EngineError::DimensionMismatch {
+                            expected: format!("2 x 1x4x{h}x{w} ({expected})"),
+                            actual: format!(
+                                "{} and {}",
+                                outputs[0].data.len(),
+                                outputs[1].data.len()
+                            ),
+                        });
+                    }
+                    return Ok(ExtractedInstanSegTensors {
+                        nuclei: InstanSegHeadSlices {
+                            seed: &outputs[0].data[0..hw],
+                            offset_y: &outputs[0].data[hw..2 * hw],
+                            offset_x: &outputs[0].data[2 * hw..3 * hw],
+                            sigma: &outputs[0].data[3 * hw..4 * hw],
+                        },
+                        cell_head: Some(InstanSegHeadSlices {
+                            seed: &outputs[1].data[0..hw],
+                            offset_y: &outputs[1].data[hw..2 * hw],
+                            offset_x: &outputs[1].data[2 * hw..3 * hw],
+                            sigma: &outputs[1].data[3 * hw..4 * hw],
+                        }),
+                        height: *h,
+                        width: *w,
+                    });
+                }
+                (s0, s1) => {
+                    return Err(EngineError::InvalidInput(format!(
+                        "Two-output InstanSeg 2D tensors must both have shape [1, 4, H, W], got {s0:?} and {s1:?}"
                     )));
                 }
             }
@@ -3725,8 +3793,51 @@ mod native_runtime {
             });
         }
 
+        if outputs.len() == 8 {
+            let (n_seed, h, w) = extract_2d_plane_slice(&outputs[0])?;
+            let (n_oy, h1, w1) = extract_2d_plane_slice(&outputs[1])?;
+            let (n_ox, h2, w2) = extract_2d_plane_slice(&outputs[2])?;
+            let (n_sig, h3, w3) = extract_2d_plane_slice(&outputs[3])?;
+            let (c_seed, h4, w4) = extract_2d_plane_slice(&outputs[4])?;
+            let (c_oy, h5, w5) = extract_2d_plane_slice(&outputs[5])?;
+            let (c_ox, h6, w6) = extract_2d_plane_slice(&outputs[6])?;
+            let (c_sig, h7, w7) = extract_2d_plane_slice(&outputs[7])?;
+            for (hi, wi) in [
+                (h1, w1),
+                (h2, w2),
+                (h3, w3),
+                (h4, w4),
+                (h5, w5),
+                (h6, w6),
+                (h7, w7),
+            ] {
+                if (hi, wi) != (h, w) {
+                    return Err(EngineError::DimensionMismatch {
+                        expected: format!("{h}x{w}"),
+                        actual: format!("{hi}x{wi}"),
+                    });
+                }
+            }
+            return Ok(ExtractedInstanSegTensors {
+                nuclei: InstanSegHeadSlices {
+                    seed: n_seed,
+                    offset_y: n_oy,
+                    offset_x: n_ox,
+                    sigma: n_sig,
+                },
+                cell_head: Some(InstanSegHeadSlices {
+                    seed: c_seed,
+                    offset_y: c_oy,
+                    offset_x: c_ox,
+                    sigma: c_sig,
+                }),
+                height: h,
+                width: w,
+            });
+        }
+
         Err(EngineError::InvalidInput(format!(
-            "Unsupported InstanSeg 2D output tensor count {} (expected 1 [1,4|8,H,W] or 4 separate maps)",
+            "Unsupported InstanSeg 2D output tensor count {} (expected 1 [1,4|8,H,W], 2 [1,4,H,W], 4 separate maps, or 8 separate maps)",
             outputs.len()
         )))
     }
@@ -3745,6 +3856,7 @@ mod native_runtime {
             maybe_normalize_nchw_input(input_nchw, shape, 0.1, 99.9, MAX_ONNX_BATCH_CHANNELS)?;
         let exec = run_onnx_f32_nchw_auto_pad16(model_bytes, manifest, &prepared, shape)?;
         let ext = extract_instanseg_tensors(&exec.outputs)?;
+        let effective_params = params.resolve_for_manifest(manifest);
         let segmentation = if let Some(cell) = ext.cell_head {
             decode_instanseg_2d_dual_head(
                 ext.nuclei.seed,
@@ -3757,7 +3869,7 @@ mod native_runtime {
                 cell.sigma,
                 ext.height,
                 ext.width,
-                params,
+                &effective_params,
             )?
         } else {
             decode_instanseg_2d(
@@ -3767,7 +3879,7 @@ mod native_runtime {
                 ext.nuclei.sigma,
                 ext.height,
                 ext.width,
-                params,
+                &effective_params,
             )?
         };
         Ok(InstanSeg2DOnnxOutput {
@@ -4344,6 +4456,55 @@ pub fn normalize_nchw_percentile(
     Ok(out)
 }
 
+/// Decoding coordinate/channel convention for `decode_instanseg_2d`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanSegDecodeMode {
+    /// Automatically resolve convention from model manifest when invoked via
+    /// `run_instanseg_2d_onnx` (upstream Track B `instanseg-2d-*` models from
+    /// `github.com/instanseg/instanseg` -> `UpstreamInstanSeg`; first-party `pixelogy-*`
+    /// and generic models -> `NativePixelogy`). When passed directly to `decode_instanseg_2d`
+    /// without a manifest, behaves 0-bit identically to `NativePixelogy`.
+    #[default]
+    Auto,
+    /// First-party Pixelogy convention: `[seed, offset_y, offset_x, sigma]` in direct pixel
+    /// units (`coord_scale = 1.0`, `sigma_scale = 1.0`, no seed foreground gate).
+    #[serde(alias = "native", alias = "pixelogy", alias = "pixelogy_native")]
+    NativePixelogy,
+    /// Upstream InstanSeg Track B ONNX convention (`github.com/instanseg/instanseg`):
+    /// exported channel order `[seed, offset_x, offset_y, sigma]`, linear coordinate grid step
+    /// `coord_scale = 0.25` (`64/256` units per pixel, equivalent to 4x pixel offset scaling),
+    /// bandwidth scale `sigma_scale = 2.0`, and foreground seed gating (`0.02`).
+    #[serde(
+        rename = "upstream_instanseg",
+        alias = "upstream_instan_seg",
+        alias = "upstream",
+        alias = "instanseg_upstream",
+        alias = "upstream_instanseg_2d",
+        alias = "track_b"
+    )]
+    UpstreamInstanSeg,
+}
+
+/// Channel layout of a 4-channel InstanSeg 2D head `[C0, C1, C2, C3]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanSegChannelOrder {
+    /// First-party Pixelogy layout: `[seed, offset_y, offset_x, sigma]`.
+    #[default]
+    #[serde(rename = "seed_offset_y_offset_x_sigma", alias = "syxs")]
+    SeedOffsetYOffsetXSigma,
+    /// Upstream InstanSeg Track B exported layout: `[seed, offset_x, offset_y, sigma]`.
+    #[serde(rename = "seed_offset_x_offset_y_sigma", alias = "sxys")]
+    SeedOffsetXOffsetYSigma,
+    /// Raw upstream layout before export reordering: `[offset_x, offset_y, sigma, seed]`.
+    #[serde(rename = "offset_x_offset_y_sigma_seed", alias = "xyss")]
+    OffsetXOffsetYSigmaSeed,
+    /// Alternative raw layout: `[offset_y, offset_x, sigma, seed]`.
+    #[serde(rename = "offset_y_offset_x_sigma_seed", alias = "yxss")]
+    OffsetYOffsetXSigmaSeed,
+}
+
 /// Configuration parameters for `decode_instanseg_2d`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InstanSeg2DParams {
@@ -4362,6 +4523,28 @@ pub struct InstanSeg2DParams {
     /// Set to true if the network predicts `log(sigma)` rather than direct positive `sigma`.
     #[serde(default)]
     pub sigma_is_log: bool,
+    /// Decoding preset mode (`auto`, `native_pixelogy`, or `upstream_instanseg`).
+    #[serde(default)]
+    pub decode_mode: InstanSegDecodeMode,
+    /// Spatial coordinate grid step per pixel (`1.0` for direct pixel-unit offsets;
+    /// `0.25` = `64/256` for upstream InstanSeg linear coordinate maps).
+    /// When `None`, defaults to `0.25` under `UpstreamInstanSeg` and `1.0` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coord_scale: Option<f32>,
+    /// Multiplicative bandwidth factor applied to predicted `sigma` in embedding units.
+    /// When `None`, defaults to `2.0` under `UpstreamInstanSeg` and `1.0` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigma_scale: Option<f32>,
+    /// Channel ordering of the 4 channels passed to `decode_instanseg_2d`.
+    /// When `None`, defaults to `SeedOffsetXOffsetYSigma` under `UpstreamInstanSeg` and
+    /// `SeedOffsetYOffsetXSigma` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_order: Option<InstanSegChannelOrder>,
+    /// Optional minimum seed/foreground score required for a pixel to join a cluster
+    /// (`0.0` disables foreground gating). When `None`, defaults to `0.02` under
+    /// `UpstreamInstanSeg` and `0.0` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_seed_threshold: Option<f32>,
 }
 
 fn default_instanseg_seed_threshold() -> f32 {
@@ -4377,6 +4560,10 @@ fn default_instanseg_min_sigma() -> f32 {
     0.5
 }
 
+const UPSTREAM_INSTANSEG_COORD_SCALE: f32 = 0.25;
+const UPSTREAM_INSTANSEG_SIGMA_SCALE: f32 = 2.0;
+const UPSTREAM_INSTANSEG_FG_SEED_THRESHOLD: f32 = 0.02;
+
 impl Default for InstanSeg2DParams {
     fn default() -> Self {
         Self {
@@ -4387,7 +4574,88 @@ impl Default for InstanSeg2DParams {
             min_sigma: default_instanseg_min_sigma(),
             max_instances: default_max_instances(),
             sigma_is_log: false,
+            decode_mode: InstanSegDecodeMode::Auto,
+            coord_scale: None,
+            sigma_scale: None,
+            channel_order: None,
+            foreground_seed_threshold: None,
         }
+    }
+}
+
+impl InstanSeg2DParams {
+    /// Preset for first-party MIT Pixelogy 2D InstanSeg models (`pixelogy-nuclei-2d-*`,
+    /// `pixelogy-cells-2d-dual`). Produces 0-bit identical masks to legacy `Default::default()`.
+    pub fn native_pixelogy() -> Self {
+        Self {
+            decode_mode: InstanSegDecodeMode::NativePixelogy,
+            ..Self::default()
+        }
+    }
+
+    /// Preset for upstream Apache-2.0 Track B InstanSeg ONNX packs
+    /// (`instanseg-2d-single-channel-nuclei-onnx`, `instanseg-2d-brightfield-nuclei-onnx`,
+    /// `instanseg-2d-multiplex-if-cells-onnx`).
+    pub fn upstream_instanseg() -> Self {
+        Self {
+            decode_mode: InstanSegDecodeMode::UpstreamInstanSeg,
+            ..Self::default()
+        }
+    }
+
+    /// Resolve `InstanSegDecodeMode::Auto` against a verified ONNX model manifest.
+    /// Explicit `NativePixelogy` or `UpstreamInstanSeg` modes are preserved untouched.
+    pub fn resolve_for_manifest(&self, manifest: &OnnxModelManifest) -> Self {
+        let mut resolved = self.clone();
+        if resolved.decode_mode == InstanSegDecodeMode::Auto {
+            let id_low = manifest.id.to_ascii_lowercase();
+            let src_low = manifest.source_url.to_ascii_lowercase();
+            let is_upstream_track_b = src_low.contains("github.com/instanseg/instanseg")
+                && id_low.starts_with("instanseg-2d-");
+            resolved.decode_mode = if is_upstream_track_b {
+                InstanSegDecodeMode::UpstreamInstanSeg
+            } else {
+                InstanSegDecodeMode::NativePixelogy
+            };
+        }
+        resolved
+    }
+
+    /// Effective 4-channel layout after applying `decode_mode` defaults and explicit overrides.
+    pub fn effective_channel_order(&self) -> InstanSegChannelOrder {
+        self.channel_order.unwrap_or(match self.decode_mode {
+            InstanSegDecodeMode::UpstreamInstanSeg => {
+                InstanSegChannelOrder::SeedOffsetXOffsetYSigma
+            }
+            InstanSegDecodeMode::Auto | InstanSegDecodeMode::NativePixelogy => {
+                InstanSegChannelOrder::SeedOffsetYOffsetXSigma
+            }
+        })
+    }
+
+    /// Effective coordinate grid step per pixel (`0.25` for upstream InstanSeg, `1.0` for Pixelogy).
+    pub fn effective_coord_scale(&self) -> f32 {
+        self.coord_scale.unwrap_or(match self.decode_mode {
+            InstanSegDecodeMode::UpstreamInstanSeg => UPSTREAM_INSTANSEG_COORD_SCALE,
+            InstanSegDecodeMode::Auto | InstanSegDecodeMode::NativePixelogy => 1.0,
+        })
+    }
+
+    /// Effective embedding bandwidth multiplier (`2.0` for upstream InstanSeg, `1.0` for Pixelogy).
+    pub fn effective_sigma_scale(&self) -> f32 {
+        self.sigma_scale.unwrap_or(match self.decode_mode {
+            InstanSegDecodeMode::UpstreamInstanSeg => UPSTREAM_INSTANSEG_SIGMA_SCALE,
+            InstanSegDecodeMode::Auto | InstanSegDecodeMode::NativePixelogy => 1.0,
+        })
+    }
+
+    /// Effective minimum foreground seed score (`0.02` for upstream InstanSeg, `0.0` disabled for Pixelogy).
+    pub fn effective_foreground_seed_threshold(&self) -> f32 {
+        self.foreground_seed_threshold
+            .unwrap_or(match self.decode_mode {
+                InstanSegDecodeMode::UpstreamInstanSeg => UPSTREAM_INSTANSEG_FG_SEED_THRESHOLD,
+                InstanSegDecodeMode::Auto | InstanSegDecodeMode::NativePixelogy => 0.0,
+            })
     }
 }
 
@@ -4418,6 +4686,10 @@ pub struct InstanSeg2DResult {
     pub cell_labels: Option<Vec<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_object_count: Option<u32>,
+    /// Optional per-instance metadata for the whole-cell head in 2-head InstanSeg models,
+    /// with IDs aligned to `cell_labels` (`1..=P` paired with `instances`, `P+1..=M` unpaired).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_instances: Option<Vec<InstanSeg2DInstance>>,
 }
 
 /// Verified InstanSeg 2D end-to-end ONNX segmentation output.
@@ -4470,15 +4742,17 @@ fn find_3x3_local_maxima(
 }
 
 /// Pure-Rust InstanSeg 2D post-processor:
-/// finds 3x3 local maxima in `seed_map` above `seed_threshold`, clusters pixels whose
-/// offset-shifted coordinates `(y + dy, x + dx)` achieve Gaussian affinity
+/// remaps `(ch0, ch1, ch2, ch3)` according to `params.effective_channel_order()`,
+/// finds 3x3 local maxima in `seed_map` above `seed_threshold`, scales offsets and bandwidths
+/// by `coord_scale` / `sigma_scale` (preserving 0-bit parity at `coord_scale = 1.0, sigma_scale = 1.0`),
+/// clusters pixels whose shifted coordinates achieve Gaussian affinity
 /// `exp(-dist^2 / (2 * sigma^2)) >= cluster_threshold` within a bounded O(N) radius,
 /// enforces 4-connected instance masks, and compacts instance IDs to `1..=object_count`.
 pub fn decode_instanseg_2d(
-    seed_map: &[f32],
-    offset_y: &[f32],
-    offset_x: &[f32],
-    sigma_map: &[f32],
+    ch0: &[f32],
+    ch1: &[f32],
+    ch2: &[f32],
+    ch3: &[f32],
     height: usize,
     width: usize,
     params: &InstanSeg2DParams,
@@ -4496,6 +4770,12 @@ pub fn decode_instanseg_2d(
             "InstanSeg 2D pixel count {height}x{width} ({hw}) exceeds maximum {MAX_ONNX_TARGET_PIXELS}"
         )));
     }
+    let (seed_map, offset_y, offset_x, sigma_map) = match params.effective_channel_order() {
+        InstanSegChannelOrder::SeedOffsetYOffsetXSigma => (ch0, ch1, ch2, ch3),
+        InstanSegChannelOrder::SeedOffsetXOffsetYSigma => (ch0, ch2, ch1, ch3),
+        InstanSegChannelOrder::OffsetXOffsetYSigmaSeed => (ch3, ch1, ch0, ch2),
+        InstanSegChannelOrder::OffsetYOffsetXSigmaSeed => (ch3, ch0, ch1, ch2),
+    };
     for (name, slice) in [
         ("seed_map", seed_map),
         ("offset_y", offset_y),
@@ -4530,6 +4810,38 @@ pub fn decode_instanseg_2d(
             params.min_sigma
         )));
     }
+    let coord_scale = params.effective_coord_scale();
+    if !coord_scale.is_finite() || coord_scale <= 0.0 {
+        return Err(EngineError::InvalidInput(format!(
+            "coord_scale must be finite and > 0, got {coord_scale}"
+        )));
+    }
+    let sigma_scale = params.effective_sigma_scale();
+    if !sigma_scale.is_finite() || sigma_scale <= 0.0 {
+        return Err(EngineError::InvalidInput(format!(
+            "sigma_scale must be finite and > 0, got {sigma_scale}"
+        )));
+    }
+    let fg_seed_thresh = params.effective_foreground_seed_threshold();
+    if !fg_seed_thresh.is_finite() || !(0.0..=1.0).contains(&fg_seed_thresh) {
+        return Err(EngineError::InvalidInput(format!(
+            "foreground_seed_threshold must be finite in [0, 1], got {fg_seed_thresh}"
+        )));
+    }
+
+    let unit_coord_scale = coord_scale == 1.0;
+    let inv_coord_scale = if unit_coord_scale {
+        1.0
+    } else {
+        1.0 / f64::from(coord_scale)
+    };
+    let sigma_scale_f64 = f64::from(sigma_scale);
+    let unit_sigma_factor = unit_coord_scale && sigma_scale == 1.0;
+    let sigma_to_px_factor = if unit_sigma_factor {
+        1.0
+    } else {
+        sigma_scale_f64 * inv_coord_scale
+    };
 
     let mut raw_seeds = find_3x3_local_maxima(seed_map, height, width, params.seed_threshold);
     raw_seeds.sort_by(|a, b| {
@@ -4568,10 +4880,15 @@ pub fn decode_instanseg_2d(
         let seed_flat = sy * width + sx;
         let raw_s = sigma_map[seed_flat];
         let sigma = if raw_s.is_finite() {
-            let val = if params.sigma_is_log {
+            let base = if params.sigma_is_log {
                 libm::exp(f64::from(raw_s).clamp(-10.0, 6.0))
             } else {
                 f64::from(raw_s)
+            };
+            let val = if unit_sigma_factor {
+                base
+            } else {
+                base * sigma_to_px_factor
             };
             val.clamp(min_sigma, max_sigma)
         } else {
@@ -4580,12 +4897,20 @@ pub fn decode_instanseg_2d(
         let seed_oy = offset_y[seed_flat];
         let seed_ox = offset_x[seed_flat];
         let clean_oy = if seed_oy.is_finite() {
-            f64::from(seed_oy)
+            if unit_coord_scale {
+                f64::from(seed_oy)
+            } else {
+                f64::from(seed_oy) * inv_coord_scale
+            }
         } else {
             0.0
         };
         let clean_ox = if seed_ox.is_finite() {
-            f64::from(seed_ox)
+            if unit_coord_scale {
+                f64::from(seed_ox)
+            } else {
+                f64::from(seed_ox) * inv_coord_scale
+            }
         } else {
             0.0
         };
@@ -4628,6 +4953,7 @@ pub fn decode_instanseg_2d(
 
     let mut best_seed = vec![0usize; hw];
     let mut best_affinity = vec![0.0f64; hw];
+    let use_fg_gate = fg_seed_thresh > 0.0;
 
     for (s_idx, kept) in seeds.iter().enumerate() {
         let sid = s_idx + 1;
@@ -4643,13 +4969,29 @@ pub fn decode_instanseg_2d(
             let py_f = py as f64;
             for px in x_min..=x_max {
                 let idx = row + px;
+                if use_fg_gate {
+                    let sv = seed_map[idx];
+                    if !sv.is_finite() || sv < fg_seed_thresh {
+                        continue;
+                    }
+                }
                 let dy = offset_y[idx];
                 let dx = offset_x[idx];
                 if !dy.is_finite() || !dx.is_finite() {
                     continue;
                 }
-                let ey = py_f + f64::from(dy);
-                let ex = (px as f64) + f64::from(dx);
+                let dy_px = if unit_coord_scale {
+                    f64::from(dy)
+                } else {
+                    f64::from(dy) * inv_coord_scale
+                };
+                let dx_px = if unit_coord_scale {
+                    f64::from(dx)
+                } else {
+                    f64::from(dx) * inv_coord_scale
+                };
+                let ey = py_f + dy_px;
+                let ex = (px as f64) + dx_px;
                 let d2 = (ey - kept.ey) * (ey - kept.ey) + (ex - kept.ex) * (ex - kept.ex);
                 let affinity = libm::exp(-d2 * inv_2sigma2);
                 if affinity >= cluster_thresh && affinity > best_affinity[idx] {
@@ -4763,44 +5105,34 @@ pub fn decode_instanseg_2d(
         object_count,
         cell_labels: None,
         cell_object_count: None,
+        cell_instances: None,
     })
 }
 
 /// Decode a 2-head (nuclei + whole-cell) InstanSeg 2D output deterministically.
 /// Guarantees BOTH paired IDs (`1..=P` refer to the same biological cell across `labels` and
-/// `cell_labels`) AND strictly contiguous IDs (`1..=object_count` in `labels`,
-/// `1..=cell_object_count` in `cell_labels`) even when some nuclei or cells are unpaired.
+/// `cell_labels`, as well as `instances` and `cell_instances`) AND strictly contiguous IDs
+/// (`1..=object_count` in `labels`, `1..=cell_object_count` in `cell_labels`) even when some
+/// nuclei or cells are unpaired. Both heads respect `params.decode_mode`, `channel_order`,
+/// `coord_scale`, `sigma_scale`, and `foreground_seed_threshold`.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_instanseg_2d_dual_head(
-    nuc_seed: &[f32],
-    nuc_offset_y: &[f32],
-    nuc_offset_x: &[f32],
-    nuc_sigma: &[f32],
-    cell_seed: &[f32],
-    cell_offset_y: &[f32],
-    cell_offset_x: &[f32],
-    cell_sigma: &[f32],
+    nuc_ch0: &[f32],
+    nuc_ch1: &[f32],
+    nuc_ch2: &[f32],
+    nuc_ch3: &[f32],
+    cell_ch0: &[f32],
+    cell_ch1: &[f32],
+    cell_ch2: &[f32],
+    cell_ch3: &[f32],
     height: usize,
     width: usize,
     params: &InstanSeg2DParams,
 ) -> EngineResult<InstanSeg2DResult> {
-    let mut nuclei = decode_instanseg_2d(
-        nuc_seed,
-        nuc_offset_y,
-        nuc_offset_x,
-        nuc_sigma,
-        height,
-        width,
-        params,
-    )?;
-    let cells = decode_instanseg_2d(
-        cell_seed,
-        cell_offset_y,
-        cell_offset_x,
-        cell_sigma,
-        height,
-        width,
-        params,
+    let mut nuclei =
+        decode_instanseg_2d(nuc_ch0, nuc_ch1, nuc_ch2, nuc_ch3, height, width, params)?;
+    let mut cells = decode_instanseg_2d(
+        cell_ch0, cell_ch1, cell_ch2, cell_ch3, height, width, params,
     )?;
 
     // Pair decoded whole-cell instances to nuclei by maximum spatial overlap.
@@ -4894,8 +5226,17 @@ pub fn decode_instanseg_2d_dual_head(
         })
         .collect();
 
+    for inst in &mut cells.instances {
+        let ci = inst.id as usize;
+        if ci < cell_remap.len() {
+            inst.id = cell_remap[ci];
+        }
+    }
+    cells.instances.sort_by_key(|inst| inst.id);
+
     nuclei.cell_object_count = Some(cells.object_count);
     nuclei.cell_labels = Some(paired_cell_labels);
+    nuclei.cell_instances = Some(cells.instances);
     Ok(nuclei)
 }
 
@@ -9741,4 +10082,357 @@ pub fn parse_bioimageio_rdf_yaml(
         manifest,
         validation: report,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_manifest(id: &str, source_url: &str) -> OnnxModelManifest {
+        OnnxModelManifest {
+            id: id.to_string(),
+            name: id.to_string(),
+            version: "1.0.0".to_string(),
+            license: "Apache License 2.0".to_string(),
+            spdx_id: "Apache-2.0".to_string(),
+            commercial_safe: true,
+            expected_sha256: None,
+            size_mb: 10.0,
+            tasks: vec!["nuclei_segmentation_fluo".to_string()],
+            training_datasets: vec!["Broad_BBBC039_CC0".to_string()],
+            citation: "Test".to_string(),
+            source_url: source_url.to_string(),
+            notes: None,
+        }
+    }
+
+    /// Synthesize a 4-channel head in upstream InstanSeg exported layout:
+    /// `[seed, offset_x * coord_scale, offset_y * coord_scale, sigma_emb]`
+    /// with realistic upstream background (`seed ~= 0.001`, small offsets).
+    fn synth_upstream_instanseg_head(
+        h: usize,
+        w: usize,
+        centers: &[(f64, f64, f64)],
+        coord_scale: f64,
+        sigma_emb: f32,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        let hw = h * w;
+        let mut ch0_seed = vec![0.001f32; hw];
+        let mut ch1_ox = vec![0.0f32; hw];
+        let mut ch2_oy = vec![0.0f32; hw];
+        let mut ch3_sigma = vec![sigma_emb; hw];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                let mut best: Option<(f64, f64, f64, f64)> = None;
+                for &(cy, cx, r) in centers {
+                    let d = ((y as f64 - cy).powi(2) + (x as f64 - cx).powi(2)).sqrt();
+                    if d <= r && best.is_none_or(|b| d < b.0) {
+                        best = Some((d, cy, cx, r));
+                    }
+                }
+                if let Some((d, cy, cx, r)) = best {
+                    ch0_seed[idx] = (0.92 - 0.80 * (d / (r + 0.5))).clamp(0.05, 0.95) as f32;
+                    // Upstream order: ch1 = dx * coord_scale, ch2 = dy * coord_scale
+                    ch1_ox[idx] = ((cx - x as f64) * coord_scale) as f32;
+                    ch2_oy[idx] = ((cy - y as f64) * coord_scale) as f32;
+                    ch3_sigma[idx] = sigma_emb;
+                } else {
+                    // Upstream InstanSeg background has bounded offsets rather than 100px repulsion
+                    ch1_ox[idx] = -0.3;
+                    ch2_oy[idx] = -1.5;
+                }
+            }
+        }
+        (ch0_seed, ch1_ox, ch2_oy, ch3_sigma)
+    }
+
+    #[test]
+    fn instanseg_params_serde_backwards_compatible_and_overrides() {
+        // Legacy empty JSON deserializes cleanly to Auto -> NativePixelogy defaults
+        let legacy: InstanSeg2DParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy, InstanSeg2DParams::default());
+        assert_eq!(legacy.decode_mode, InstanSegDecodeMode::Auto);
+        assert_eq!(
+            legacy.effective_channel_order(),
+            InstanSegChannelOrder::SeedOffsetYOffsetXSigma
+        );
+        assert_eq!(legacy.effective_coord_scale(), 1.0);
+        assert_eq!(legacy.effective_sigma_scale(), 1.0);
+        assert_eq!(legacy.effective_foreground_seed_threshold(), 0.0);
+
+        // Upstream preset via mode string
+        let upstream: InstanSeg2DParams =
+            serde_json::from_str(r#"{"decode_mode":"upstream_instanseg"}"#).unwrap();
+        assert_eq!(upstream.decode_mode, InstanSegDecodeMode::UpstreamInstanSeg);
+        assert_eq!(
+            upstream.effective_channel_order(),
+            InstanSegChannelOrder::SeedOffsetXOffsetYSigma
+        );
+        assert!((upstream.effective_coord_scale() - 0.25).abs() < 1e-6);
+        assert!((upstream.effective_sigma_scale() - 2.0).abs() < 1e-6);
+        assert!((upstream.effective_foreground_seed_threshold() - 0.02).abs() < 1e-6);
+
+        // Explicit field overrides win over mode defaults
+        let custom: InstanSeg2DParams = serde_json::from_str(
+            r#"{"decode_mode":"upstream","coord_scale":0.5,"sigma_scale":1.5,"channel_order":"xyss","foreground_seed_threshold":0.05}"#,
+        )
+        .unwrap();
+        assert_eq!(custom.decode_mode, InstanSegDecodeMode::UpstreamInstanSeg);
+        assert_eq!(
+            custom.effective_channel_order(),
+            InstanSegChannelOrder::OffsetXOffsetYSigmaSeed
+        );
+        assert!((custom.effective_coord_scale() - 0.5).abs() < 1e-6);
+        assert!((custom.effective_sigma_scale() - 1.5).abs() < 1e-6);
+        assert!((custom.effective_foreground_seed_threshold() - 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn instanseg_manifest_resolution_preserves_first_party_and_detects_upstream() {
+        let fluo_up = test_manifest(
+            "instanseg-2d-single-channel-nuclei-onnx",
+            "https://github.com/instanseg/instanseg",
+        );
+        let bf_up = test_manifest(
+            "instanseg-2d-brightfield-nuclei-onnx",
+            "https://github.com/instanseg/instanseg",
+        );
+        let pix_fluo = test_manifest(
+            "pixelogy-nuclei-2d-fluo",
+            "https://huggingface.co/jameshyojaelee/pixelogy-models",
+        );
+        let pix_dual = test_manifest(
+            "pixelogy-cells-2d-dual",
+            "https://huggingface.co/jameshyojaelee/pixelogy-models",
+        );
+        let synth_dual = test_manifest("instanseg-2d-dual", "https://example.org/models");
+
+        let auto = InstanSeg2DParams::default();
+        assert_eq!(
+            auto.resolve_for_manifest(&fluo_up).decode_mode,
+            InstanSegDecodeMode::UpstreamInstanSeg
+        );
+        assert_eq!(
+            auto.resolve_for_manifest(&bf_up).decode_mode,
+            InstanSegDecodeMode::UpstreamInstanSeg
+        );
+        assert_eq!(
+            auto.resolve_for_manifest(&pix_fluo).decode_mode,
+            InstanSegDecodeMode::NativePixelogy
+        );
+        assert_eq!(
+            auto.resolve_for_manifest(&pix_dual).decode_mode,
+            InstanSegDecodeMode::NativePixelogy
+        );
+        assert_eq!(
+            auto.resolve_for_manifest(&synth_dual).decode_mode,
+            InstanSegDecodeMode::NativePixelogy
+        );
+
+        // Explicit NativePixelogy is never overridden even for upstream manifest
+        let explicit_native = InstanSeg2DParams::native_pixelogy();
+        assert_eq!(
+            explicit_native.resolve_for_manifest(&fluo_up).decode_mode,
+            InstanSegDecodeMode::NativePixelogy
+        );
+    }
+
+    #[test]
+    fn instanseg_upstream_mode_recovers_full_masks_where_legacy_native_collapses() {
+        let (h, w) = (64usize, 64usize);
+        let centers = [(20.0, 20.0, 10.0), (44.0, 42.0, 9.0)];
+        let (c0, c1, c2, c3) = synth_upstream_instanseg_head(h, w, &centers, 0.25, 0.9);
+
+        // Expected ground-truth disk pixel count
+        let mut gt_fg = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                if centers.iter().any(|&(cy, cx, r)| {
+                    ((y as f64 - cy).powi(2) + (x as f64 - cx).powi(2)).sqrt() <= r
+                }) {
+                    gt_fg += 1;
+                }
+            }
+        }
+
+        // Legacy native mode collapses because X/Y offsets are swapped and 4x under-scaled
+        let legacy_res = decode_instanseg_2d(
+            &c0,
+            &c1,
+            &c2,
+            &c3,
+            h,
+            w,
+            &InstanSeg2DParams::native_pixelogy(),
+        )
+        .unwrap();
+        let legacy_fg = legacy_res.labels.iter().filter(|&&v| v > 0).count();
+        assert!(
+            legacy_fg * 5 < gt_fg,
+            "expected legacy native mode to severely under-segment upstream tensor (got {legacy_fg} vs gt {gt_fg})"
+        );
+
+        // UpstreamInstanSeg mode recovers both full disks accurately with zero background bleed
+        let up_res = decode_instanseg_2d(
+            &c0,
+            &c1,
+            &c2,
+            &c3,
+            h,
+            w,
+            &InstanSeg2DParams::upstream_instanseg(),
+        )
+        .unwrap();
+        assert_eq!(up_res.object_count, 2);
+        let up_fg = up_res.labels.iter().filter(|&&v| v > 0).count();
+        let iou = (up_fg.min(gt_fg) as f64) / (up_fg.max(gt_fg) as f64);
+        assert!(
+            iou > 0.95,
+            "upstream mode should recover full disks (up_fg={up_fg}, gt_fg={gt_fg}, iou={iou:.3})"
+        );
+
+        // Verify raw [offset_x, offset_y, sigma, seed] channel order produces 0-bit identical result
+        let raw_params = InstanSeg2DParams {
+            decode_mode: InstanSegDecodeMode::UpstreamInstanSeg,
+            channel_order: Some(InstanSegChannelOrder::OffsetXOffsetYSigmaSeed),
+            ..InstanSeg2DParams::default()
+        };
+        let raw_res = decode_instanseg_2d(&c1, &c2, &c3, &c0, h, w, &raw_params).unwrap();
+        assert_eq!(raw_res.labels, up_res.labels);
+        assert_eq!(raw_res.object_count, up_res.object_count);
+    }
+
+    #[test]
+    fn instanseg_native_pixelogy_is_zero_bit_identical_to_default() {
+        let (h, w) = (32usize, 32usize);
+        let hw = h * w;
+        let mut seed = vec![0.0f32; hw];
+        let mut oy = vec![100.0f32; hw];
+        let mut ox = vec![100.0f32; hw];
+        let sigma = vec![2.25f32; hw];
+        for y in 10..=20 {
+            for x in 10..=20 {
+                let d = (((y as f64) - 15.0).powi(2) + ((x as f64) - 15.0).powi(2)).sqrt();
+                if d <= 5.0 {
+                    let idx = y * w + x;
+                    seed[idx] = (0.95 - 0.1 * d) as f32;
+                    oy[idx] = 15.0 - (y as f32);
+                    ox[idx] = 15.0 - (x as f32);
+                }
+            }
+        }
+        let r_def =
+            decode_instanseg_2d(&seed, &oy, &ox, &sigma, h, w, &InstanSeg2DParams::default())
+                .unwrap();
+        let r_nat = decode_instanseg_2d(
+            &seed,
+            &oy,
+            &ox,
+            &sigma,
+            h,
+            w,
+            &InstanSeg2DParams::native_pixelogy(),
+        )
+        .unwrap();
+        assert_eq!(r_def, r_nat);
+        assert_eq!(r_def.object_count, 1);
+    }
+
+    #[test]
+    fn instanseg_dual_head_upstream_pairing_and_cell_instances() {
+        let (h, w) = (64usize, 64usize);
+        let (ns, nox, noy, nsig) =
+            synth_upstream_instanseg_head(h, w, &[(18.0, 18.0, 5.0), (46.0, 44.0, 5.0)], 0.25, 0.9);
+        // Whole cells: two paired with the two nuclei + one unpaired whole cell at (18, 46)
+        let (cs, cox, coy, csig) = synth_upstream_instanseg_head(
+            h,
+            w,
+            &[(18.0, 18.0, 9.0), (46.0, 44.0, 9.0), (18.0, 46.0, 8.0)],
+            0.25,
+            1.1,
+        );
+
+        let dual = decode_instanseg_2d_dual_head(
+            &ns,
+            &nox,
+            &noy,
+            &nsig,
+            &cs,
+            &cox,
+            &coy,
+            &csig,
+            h,
+            w,
+            &InstanSeg2DParams::upstream_instanseg(),
+        )
+        .unwrap();
+        assert_eq!(dual.object_count, 2);
+        assert_eq!(dual.cell_object_count, Some(3));
+        let cell_labels = dual.cell_labels.as_ref().unwrap();
+        let cell_instances = dual.cell_instances.as_ref().unwrap();
+        assert_eq!(cell_instances.len(), 3);
+        assert_eq!(
+            cell_instances.iter().map(|i| i.id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        // Paired nuclei and whole cells share identical IDs 1 and 2
+        assert_eq!(dual.labels[18 * w + 18], cell_labels[18 * w + 18]);
+        assert_eq!(dual.labels[46 * w + 44], cell_labels[46 * w + 44]);
+        assert!(dual.labels[18 * w + 18] > 0 && dual.labels[46 * w + 44] > 0);
+        // Unpaired whole cell gets contiguous ID 3
+        assert_eq!(dual.labels[18 * w + 46], 0);
+        assert_eq!(cell_labels[18 * w + 46], 3);
+        // Whole-cell area > paired nucleus area
+        assert!(cell_instances[0].area_px > dual.instances[0].area_px);
+        assert!(cell_instances[1].area_px > dual.instances[1].area_px);
+    }
+
+    #[test]
+    fn instanseg_invalid_scale_and_fg_threshold_rejected() {
+        let z = vec![0.0f32; 16];
+        for bad in [
+            InstanSeg2DParams {
+                coord_scale: Some(0.0),
+                ..InstanSeg2DParams::default()
+            },
+            InstanSeg2DParams {
+                coord_scale: Some(-0.25),
+                ..InstanSeg2DParams::default()
+            },
+            InstanSeg2DParams {
+                sigma_scale: Some(f32::NAN),
+                ..InstanSeg2DParams::default()
+            },
+            InstanSeg2DParams {
+                foreground_seed_threshold: Some(1.5),
+                ..InstanSeg2DParams::default()
+            },
+        ] {
+            assert!(decode_instanseg_2d(&z, &z, &z, &z, 4, 4, &bad).is_err());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn instanseg_extract_two_four_channel_dual_head_tensors() {
+        let (h, w) = (4usize, 4usize);
+        let hw = h * w;
+        let t_nuc = OnnxTensorOutput {
+            name: "nuclei".to_string(),
+            shape: vec![1, 4, h, w],
+            data: vec![0.0f32; 4 * hw],
+        };
+        let t_cell = OnnxTensorOutput {
+            name: "cells".to_string(),
+            shape: vec![1, 4, h, w],
+            data: vec![1.0f32; 4 * hw],
+        };
+        let outputs = [t_nuc, t_cell];
+        let ext = native_runtime::extract_instanseg_tensors(&outputs).unwrap();
+        assert_eq!((ext.height, ext.width), (h, w));
+        assert!(ext.cell_head.is_some());
+        assert_eq!(ext.nuclei.seed[0], 0.0);
+        assert_eq!(ext.cell_head.unwrap().seed[0], 1.0);
+    }
 }

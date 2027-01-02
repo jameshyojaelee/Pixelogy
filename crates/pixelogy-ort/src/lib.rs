@@ -57,6 +57,9 @@ pub enum OrtError {
         actual: String,
     },
 
+    #[error("AIRGAPPED_MODE_BLOCKED: {0}")]
+    AirgappedBlocked(String),
+
     #[error("ORT_INIT_FAILED: {0}")]
     InitializationFailed(String),
 
@@ -78,6 +81,7 @@ impl OrtError {
             OrtError::SidecarMissing { .. } => "ORT_SIDECAR_MISSING",
             OrtError::SecurityViolation(_) => "ORT_SECURITY_VIOLATION",
             OrtError::IntegrityMismatch { .. } => "ORT_INTEGRITY_MISMATCH",
+            OrtError::AirgappedBlocked(_) => "AIRGAPPED_MODE_BLOCKED",
             OrtError::InitializationFailed(_) => "ORT_INIT_FAILED",
             OrtError::SessionError(_) => "ORT_SESSION_ERROR",
             OrtError::InferenceError(_) => "ORT_INFERENCE_ERROR",
@@ -99,7 +103,9 @@ impl From<OrtError> for EngineError {
             OrtError::SecurityViolation(msg) => {
                 EngineError::ForbiddenOperation(format!("ORT_SECURITY_VIOLATION: {msg}"))
             }
-            OrtError::IntegrityMismatch { .. } => EngineError::ForbiddenOperation(err.to_string()),
+            OrtError::IntegrityMismatch { .. } | OrtError::AirgappedBlocked(_) => {
+                EngineError::ForbiddenOperation(err.to_string())
+            }
             OrtError::RuntimeNotInstalled { .. } | OrtError::SidecarMissing { .. } => {
                 EngineError::InvalidInput(err.to_string())
             }
@@ -173,6 +179,396 @@ impl NamedInputTensor {
         }
         Ok(())
     }
+}
+
+/// Execution provider preference for verified dynamic ONNX Runtime sessions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrtExecutionProviderPreference {
+    #[default]
+    Auto,
+    Cpu,
+    CoreMl,
+    DirectMl,
+    Cuda {
+        device_id: i32,
+    },
+    TensorRt {
+        device_id: i32,
+    },
+}
+
+impl OrtExecutionProviderPreference {
+    /// Parse a CLI/config provider name (`auto`, `cpu`, `coreml`, `directml`, `cuda`, `tensorrt`)
+    /// with an optional GPU `device_id` for CUDA/TensorRT.
+    pub fn from_cli_str(raw: &str, device_id: i32) -> Result<Self, OrtError> {
+        let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+        match norm.as_str() {
+            "auto" => Ok(Self::Auto),
+            "cpu" | "cpuexecutionprovider" => Ok(Self::Cpu),
+            "coreml" | "core_ml" | "coremlexecutionprovider" => Ok(Self::CoreMl),
+            "directml" | "direct_ml" | "dml" | "dmlexecutionprovider" => Ok(Self::DirectMl),
+            "cuda" | "cudaexecutionprovider" => Ok(Self::Cuda { device_id }),
+            "tensorrt" | "tensor_rt" | "trt" | "tensorrtexecutionprovider" => {
+                Ok(Self::TensorRt { device_id })
+            }
+            other => Err(OrtError::InitializationFailed(format!(
+                "Unsupported execution provider '{other}'. Expected one of: auto, cpu, coreml, directml, cuda, tensorrt"
+            ))),
+        }
+    }
+
+    /// Canonical ONNX Runtime execution provider identifier.
+    pub fn canonical_ep_name(&self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Cpu => "CPUExecutionProvider",
+            Self::CoreMl => "CoreMLExecutionProvider",
+            Self::DirectMl => "DmlExecutionProvider",
+            Self::Cuda { .. } => "CUDAExecutionProvider",
+            Self::TensorRt { .. } => "TensorrtExecutionProvider",
+        }
+    }
+
+    /// Short CLI-friendly provider slug.
+    pub fn as_cli_name(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cpu => "cpu",
+            Self::CoreMl => "coreml",
+            Self::DirectMl => "directml",
+            Self::Cuda { .. } => "cuda",
+            Self::TensorRt { .. } => "tensorrt",
+        }
+    }
+
+    /// Returns `true` when this preference explicitly targets a GPU / accelerator EP.
+    pub fn is_explicit_gpu(&self) -> bool {
+        matches!(
+            self,
+            Self::CoreMl | Self::DirectMl | Self::Cuda { .. } | Self::TensorRt { .. }
+        )
+    }
+
+    /// Optional GPU device ordinal for CUDA / TensorRT preferences.
+    pub fn device_id(&self) -> Option<i32> {
+        match self {
+            Self::Cuda { device_id } | Self::TensorRt { device_id } => Some(*device_id),
+            _ => None,
+        }
+    }
+
+    /// Deterministic cache-key fragment so sessions compiled under different EP preferences
+    /// are isolated inside `OrtSessionPool`.
+    fn cache_key_suffix(&self) -> String {
+        match self {
+            Self::Auto => "auto".to_string(),
+            Self::Cpu => "cpu".to_string(),
+            Self::CoreMl => "coreml".to_string(),
+            Self::DirectMl => "directml".to_string(),
+            Self::Cuda { device_id } => format!("cuda:{device_id}"),
+            Self::TensorRt { device_id } => format!("tensorrt:{device_id}"),
+        }
+    }
+}
+
+/// Returns `true` when the named ONNX Runtime execution provider supports hardware FP16 execution.
+pub fn is_fp16_capable_provider(provider_name: &str) -> bool {
+    let norm = provider_name.trim().to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "coremlexecutionprovider"
+            | "coreml"
+            | "dmlexecutionprovider"
+            | "directml"
+            | "dml"
+            | "cudaexecutionprovider"
+            | "cuda"
+            | "tensorrtexecutionprovider"
+            | "tensorrt"
+            | "trt"
+    )
+}
+
+/// Structured runtime diagnostic & activation report for `pixelogy-ort`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrtRuntimeReport {
+    pub active_provider: String,
+    pub available_providers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dylib_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dylib_sha256: Option<String>,
+    pub fp16_capable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+}
+
+/// Precision variant for verified ONNX model weights.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelPrecisionVariant {
+    #[default]
+    Fp32,
+    Fp16,
+    Int8,
+}
+
+impl ModelPrecisionVariant {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::Fp16 => "fp16",
+            Self::Int8 => "int8",
+        }
+    }
+}
+
+/// Verified model precision selection result produced by `select_best_variant_for_provider`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectedModelVariant {
+    pub variant: ModelPrecisionVariant,
+    pub model_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_sha256: Option<String>,
+    pub reason: String,
+}
+
+/// Pinned official ONNX Runtime release specification for deterministic, verified staging.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedOrtReleaseSpec {
+    pub id: String,
+    pub version: String,
+    pub target_os: String,
+    pub target_arch: String,
+    pub provider_profile: String,
+    pub supported_providers: Vec<String>,
+    pub fp16_capable: bool,
+    pub archive_url: String,
+    pub archive_sha256: String,
+    pub archive_bytes: u64,
+    pub dylib_filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_member_path: Option<String>,
+    pub license: String,
+}
+
+impl PinnedOrtReleaseSpec {
+    /// Verify downloaded archive bytes against this release spec's pinned SHA-256 digest
+    /// using constant-time digest comparison.
+    pub fn verify_archive_bytes_constant_time(
+        &self,
+        archive_bytes: &[u8],
+    ) -> Result<String, OrtError> {
+        let expected = parse_sha256_sidecar_text(&self.archive_sha256, Path::new(&self.id))?;
+        let actual = bytes_to_hex_lower(Sha256::digest(archive_bytes).as_slice());
+        if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+            return Err(OrtError::IntegrityMismatch {
+                dylib_path: self.archive_url.clone(),
+                expected,
+                actual,
+            });
+        }
+        Ok(actual)
+    }
+
+    /// Verify a candidate 64-character hex digest against this spec's pinned archive SHA-256
+    /// using constant-time comparison.
+    pub fn verify_archive_digest_constant_time(
+        &self,
+        candidate_sha256: &str,
+    ) -> Result<(), OrtError> {
+        let expected = parse_sha256_sidecar_text(&self.archive_sha256, Path::new(&self.id))?;
+        let actual = parse_sha256_sidecar_text(candidate_sha256, Path::new("candidate.sha256"))?;
+        if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+            return Err(OrtError::IntegrityMismatch {
+                dylib_path: self.archive_url.clone(),
+                expected,
+                actual,
+            });
+        }
+        Ok(())
+    }
+
+    /// Verify an extracted runtime dylib and its `.sha256` sidecar on disk using `O_NOFOLLOW`,
+    /// owner-only permission checks, and constant-time SHA-256 comparison.
+    pub fn verify_installed_sidecar_in_dir(
+        &self,
+        runtimes_dir: &Path,
+    ) -> Result<VerifiedOrtRuntime, OrtError> {
+        let verified = verify_ort_runtime_in_dir(runtimes_dir)?;
+        let actual_name = verified
+            .dylib_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if actual_name != self.dylib_filename {
+            return Err(OrtError::SecurityViolation(format!(
+                "Verified dylib filename '{actual_name}' does not match pinned spec '{}' expected filename '{}'",
+                self.id, self.dylib_filename
+            )));
+        }
+        Ok(verified)
+    }
+}
+
+/// Pinned official Microsoft ONNX Runtime v1.20.1 release manifest registry covering
+/// macOS arm64 (CoreML + CPU), Linux x86_64 (CPU & CUDA/TensorRT), and Windows x86_64 (DirectML).
+pub fn pinned_ort_release_registry() -> Vec<PinnedOrtReleaseSpec> {
+    vec![
+        PinnedOrtReleaseSpec {
+            id: "ort-1.20.1-macos-arm64-coreml".to_string(),
+            version: "1.20.1".to_string(),
+            target_os: "macos".to_string(),
+            target_arch: "aarch64".to_string(),
+            provider_profile: "coreml".to_string(),
+            supported_providers: vec![
+                "CoreMLExecutionProvider".to_string(),
+                "CPUExecutionProvider".to_string(),
+            ],
+            fp16_capable: true,
+            archive_url: "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-osx-arm64-1.20.1.tgz".to_string(),
+            archive_sha256: "b678fc3c2354c771fea4fba420edeccfba205140088334df801e7fc40e83a57a".to_string(),
+            archive_bytes: 7_878_242,
+            dylib_filename: "libonnxruntime.dylib".to_string(),
+            archive_member_path: None,
+            license: "MIT".to_string(),
+        },
+        PinnedOrtReleaseSpec {
+            id: "ort-1.20.1-linux-x86_64-cpu".to_string(),
+            version: "1.20.1".to_string(),
+            target_os: "linux".to_string(),
+            target_arch: "x86_64".to_string(),
+            provider_profile: "cpu".to_string(),
+            supported_providers: vec!["CPUExecutionProvider".to_string()],
+            fp16_capable: false,
+            archive_url: "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-linux-x64-1.20.1.tgz".to_string(),
+            archive_sha256: "67db4dc1561f1e3fd42e619575c82c601ef89849afc7ea85a003abbac1a1a105".to_string(),
+            archive_bytes: 6_191_581,
+            dylib_filename: "libonnxruntime.so".to_string(),
+            archive_member_path: None,
+            license: "MIT".to_string(),
+        },
+        PinnedOrtReleaseSpec {
+            id: "ort-1.20.1-linux-x86_64-cuda".to_string(),
+            version: "1.20.1".to_string(),
+            target_os: "linux".to_string(),
+            target_arch: "x86_64".to_string(),
+            provider_profile: "cuda".to_string(),
+            supported_providers: vec![
+                "CUDAExecutionProvider".to_string(),
+                "TensorrtExecutionProvider".to_string(),
+                "CPUExecutionProvider".to_string(),
+            ],
+            fp16_capable: true,
+            archive_url: "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-linux-x64-gpu-1.20.1.tgz".to_string(),
+            archive_sha256: "6bfb87c6ebe55367a94509b8ef062239e188dccf8d5caac8d6909b2344893bf0".to_string(),
+            archive_bytes: 258_487_100,
+            dylib_filename: "libonnxruntime.so".to_string(),
+            archive_member_path: None,
+            license: "MIT".to_string(),
+        },
+        PinnedOrtReleaseSpec {
+            id: "ort-1.20.1-windows-x86_64-directml".to_string(),
+            version: "1.20.1".to_string(),
+            target_os: "windows".to_string(),
+            target_arch: "x86_64".to_string(),
+            provider_profile: "directml".to_string(),
+            supported_providers: vec![
+                "DmlExecutionProvider".to_string(),
+                "CPUExecutionProvider".to_string(),
+            ],
+            fp16_capable: true,
+            archive_url: "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.20.1/microsoft.ml.onnxruntime.directml.1.20.1.nupkg".to_string(),
+            archive_sha256: "6763468507b7cfc777b1334b3e174c11a540ddacb7bd4354bc2e0ec89e56eec2".to_string(),
+            archive_bytes: 15_844_459,
+            dylib_filename: "onnxruntime.dll".to_string(),
+            archive_member_path: Some("runtimes/win-x64/native/onnxruntime.dll".to_string()),
+            license: "MIT".to_string(),
+        },
+    ]
+}
+
+/// Resolve a pinned ONNX Runtime release manifest for an explicit `(target_os, target_arch, provider)`.
+/// Refuses resolution immediately with `OrtError::AirgappedBlocked` when `airgapped == true`.
+pub fn resolve_pinned_ort_release_for_target(
+    target_os: &str,
+    target_arch: &str,
+    provider: OrtExecutionProviderPreference,
+    airgapped: bool,
+) -> Result<PinnedOrtReleaseSpec, OrtError> {
+    if airgapped {
+        return Err(OrtError::AirgappedBlocked(
+            "Refusing remote ONNX Runtime release resolution in --airgapped mode. Stage a verified local libonnxruntime binary and .sha256 sidecar instead.".to_string(),
+        ));
+    }
+
+    let os = target_os.trim().to_ascii_lowercase();
+    let arch = match target_arch.trim().to_ascii_lowercase().as_str() {
+        "arm64" => "aarch64".to_string(),
+        "x64" | "amd64" => "x86_64".to_string(),
+        other => other.to_string(),
+    };
+
+    let desired_profile = match (os.as_str(), arch.as_str(), provider) {
+        (
+            "macos",
+            "aarch64",
+            OrtExecutionProviderPreference::Auto
+            | OrtExecutionProviderPreference::CoreMl
+            | OrtExecutionProviderPreference::Cpu,
+        ) => "coreml",
+        ("linux", "x86_64", OrtExecutionProviderPreference::Cpu) => "cpu",
+        (
+            "linux",
+            "x86_64",
+            OrtExecutionProviderPreference::Auto
+            | OrtExecutionProviderPreference::Cuda { .. }
+            | OrtExecutionProviderPreference::TensorRt { .. },
+        ) => "cuda",
+        (
+            "windows",
+            "x86_64",
+            OrtExecutionProviderPreference::Auto
+            | OrtExecutionProviderPreference::DirectMl
+            | OrtExecutionProviderPreference::Cpu,
+        ) => "directml",
+        _ => {
+            return Err(OrtError::InitializationFailed(format!(
+                "No pinned ONNX Runtime release spec registered for target '{os}/{arch}' and provider '{}'",
+                provider.as_cli_name()
+            )));
+        }
+    };
+
+    pinned_ort_release_registry()
+        .into_iter()
+        .find(|spec| {
+            spec.target_os == os
+                && spec.target_arch == arch
+                && spec.provider_profile == desired_profile
+        })
+        .ok_or_else(|| {
+            OrtError::InitializationFailed(format!(
+                "Pinned ONNX Runtime release spec missing for '{os}/{arch}' profile '{desired_profile}'"
+            ))
+        })
+}
+
+/// Resolve a pinned ONNX Runtime release manifest for the current host OS and architecture.
+/// Refuses immediately when `airgapped == true`.
+pub fn resolve_pinned_ort_release_for_host(
+    provider: OrtExecutionProviderPreference,
+    airgapped: bool,
+) -> Result<PinnedOrtReleaseSpec, OrtError> {
+    resolve_pinned_ort_release_for_target(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        provider,
+        airgapped,
+    )
 }
 
 /// Verified on-disk metadata for `libonnxruntime.{dylib,so,dll}` after security & SHA-256 checks.
@@ -264,13 +660,209 @@ pub fn compiled_execution_providers() -> Vec<String> {
     {
         eps.push("DmlExecutionProvider".to_string());
         eps.push("CUDAExecutionProvider".to_string());
+        eps.push("TensorrtExecutionProvider".to_string());
     }
     #[cfg(target_os = "linux")]
     {
         eps.push("CUDAExecutionProvider".to_string());
+        eps.push("TensorrtExecutionProvider".to_string());
     }
     eps.push("CPUExecutionProvider".to_string());
     eps
+}
+
+/// Plan the expected active execution provider and any fallback reason given a requested
+/// `OrtExecutionProviderPreference` and the set of available EPs.
+pub fn plan_execution_provider_fallback(
+    preference: OrtExecutionProviderPreference,
+    available_providers: &[String],
+    dylib_path: Option<String>,
+    dylib_sha256: Option<String>,
+    runtime_error: Option<String>,
+) -> OrtRuntimeReport {
+    let has_ep = |name: &str| available_providers.iter().any(|p| p == name);
+
+    if let Some(err_msg) = runtime_error {
+        return OrtRuntimeReport {
+            active_provider: "CPUExecutionProvider".to_string(),
+            available_providers: available_providers.to_vec(),
+            dylib_path,
+            dylib_sha256,
+            fp16_capable: false,
+            fallback_reason: Some(err_msg),
+        };
+    }
+
+    match preference {
+        OrtExecutionProviderPreference::Cpu => OrtRuntimeReport {
+            active_provider: "CPUExecutionProvider".to_string(),
+            available_providers: available_providers.to_vec(),
+            dylib_path,
+            dylib_sha256,
+            fp16_capable: false,
+            fallback_reason: None,
+        },
+        OrtExecutionProviderPreference::CoreMl => {
+            if has_ep("CoreMLExecutionProvider") {
+                OrtRuntimeReport {
+                    active_provider: "CoreMLExecutionProvider".to_string(),
+                    available_providers: available_providers.to_vec(),
+                    dylib_path,
+                    dylib_sha256,
+                    fp16_capable: true,
+                    fallback_reason: None,
+                }
+            } else {
+                OrtRuntimeReport {
+                    active_provider: "CPUExecutionProvider".to_string(),
+                    available_providers: available_providers.to_vec(),
+                    dylib_path,
+                    dylib_sha256,
+                    fp16_capable: false,
+                    fallback_reason: Some(format!(
+                        "Requested CoreMLExecutionProvider is unavailable (available: {:?}); fell back to CPUExecutionProvider",
+                        available_providers
+                    )),
+                }
+            }
+        }
+        OrtExecutionProviderPreference::DirectMl => {
+            if has_ep("DmlExecutionProvider") {
+                OrtRuntimeReport {
+                    active_provider: "DmlExecutionProvider".to_string(),
+                    available_providers: available_providers.to_vec(),
+                    dylib_path,
+                    dylib_sha256,
+                    fp16_capable: true,
+                    fallback_reason: None,
+                }
+            } else {
+                OrtRuntimeReport {
+                    active_provider: "CPUExecutionProvider".to_string(),
+                    available_providers: available_providers.to_vec(),
+                    dylib_path,
+                    dylib_sha256,
+                    fp16_capable: false,
+                    fallback_reason: Some(format!(
+                        "Requested DmlExecutionProvider is unavailable (available: {:?}); fell back to CPUExecutionProvider",
+                        available_providers
+                    )),
+                }
+            }
+        }
+        OrtExecutionProviderPreference::Cuda { device_id } => {
+            if device_id < 0 {
+                OrtRuntimeReport {
+                    active_provider: "CPUExecutionProvider".to_string(),
+                    available_providers: available_providers.to_vec(),
+                    dylib_path,
+                    dylib_sha256,
+                    fp16_capable: false,
+                    fallback_reason: Some(format!(
+                        "Invalid CUDA device_id={device_id} (must be >= 0); fell back to CPUExecutionProvider"
+                    )),
+                }
+            } else if has_ep("CUDAExecutionProvider") {
+                OrtRuntimeReport {
+                    active_provider: "CUDAExecutionProvider".to_string(),
+                    available_providers: available_providers.to_vec(),
+                    dylib_path,
+                    dylib_sha256,
+                    fp16_capable: true,
+                    fallback_reason: None,
+                }
+            } else {
+                OrtRuntimeReport {
+                    active_provider: "CPUExecutionProvider".to_string(),
+                    available_providers: available_providers.to_vec(),
+                    dylib_path,
+                    dylib_sha256,
+                    fp16_capable: false,
+                    fallback_reason: Some(format!(
+                        "Requested CUDAExecutionProvider (device_id={device_id}) is unavailable (available: {:?}); fell back to CPUExecutionProvider",
+                        available_providers
+                    )),
+                }
+            }
+        }
+        OrtExecutionProviderPreference::TensorRt { device_id } => {
+            if device_id < 0 {
+                OrtRuntimeReport {
+                    active_provider: "CPUExecutionProvider".to_string(),
+                    available_providers: available_providers.to_vec(),
+                    dylib_path,
+                    dylib_sha256,
+                    fp16_capable: false,
+                    fallback_reason: Some(format!(
+                        "Invalid TensorRT device_id={device_id} (must be >= 0); fell back to CPUExecutionProvider"
+                    )),
+                }
+            } else if has_ep("TensorrtExecutionProvider") {
+                OrtRuntimeReport {
+                    active_provider: "TensorrtExecutionProvider".to_string(),
+                    available_providers: available_providers.to_vec(),
+                    dylib_path,
+                    dylib_sha256,
+                    fp16_capable: true,
+                    fallback_reason: None,
+                }
+            } else if has_ep("CUDAExecutionProvider") {
+                OrtRuntimeReport {
+                    active_provider: "CUDAExecutionProvider".to_string(),
+                    available_providers: available_providers.to_vec(),
+                    dylib_path,
+                    dylib_sha256,
+                    fp16_capable: true,
+                    fallback_reason: Some(format!(
+                        "Requested TensorrtExecutionProvider (device_id={device_id}) is unavailable; fell back to CUDAExecutionProvider"
+                    )),
+                }
+            } else {
+                OrtRuntimeReport {
+                    active_provider: "CPUExecutionProvider".to_string(),
+                    available_providers: available_providers.to_vec(),
+                    dylib_path,
+                    dylib_sha256,
+                    fp16_capable: false,
+                    fallback_reason: Some(format!(
+                        "Requested TensorrtExecutionProvider (device_id={device_id}) is unavailable (available: {:?}); fell back to CPUExecutionProvider",
+                        available_providers
+                    )),
+                }
+            }
+        }
+        OrtExecutionProviderPreference::Auto => {
+            let gpu_priority = [
+                "CoreMLExecutionProvider",
+                "DmlExecutionProvider",
+                "CUDAExecutionProvider",
+                "TensorrtExecutionProvider",
+            ];
+            for ep_name in gpu_priority {
+                if has_ep(ep_name) {
+                    return OrtRuntimeReport {
+                        active_provider: ep_name.to_string(),
+                        available_providers: available_providers.to_vec(),
+                        dylib_path,
+                        dylib_sha256,
+                        fp16_capable: true,
+                        fallback_reason: None,
+                    };
+                }
+            }
+            OrtRuntimeReport {
+                active_provider: "CPUExecutionProvider".to_string(),
+                available_providers: available_providers.to_vec(),
+                dylib_path,
+                dylib_sha256,
+                fp16_capable: false,
+                fallback_reason: Some(
+                    "No GPU execution provider available in runtime; fell back to CPUExecutionProvider"
+                        .to_string(),
+                ),
+            }
+        }
+    }
 }
 
 fn bytes_to_hex_lower(bytes: &[u8]) -> String {
@@ -654,6 +1246,348 @@ pub fn verify_ort_runtime_in_dir(runtimes_dir: &Path) -> Result<VerifiedOrtRunti
     })
 }
 
+/// Verify an arbitrary file against its `.sha256` sidecar enforcing `O_NOFOLLOW` symlink refusal,
+/// owner-only write permissions, placeholder-digest refusal, streaming constant-time SHA-256
+/// comparison, and post-hash inode stability.
+fn verify_file_with_sidecar_checked(
+    file_path: &Path,
+    sidecar_path: &Path,
+    max_file_bytes: u64,
+    file_label: &str,
+) -> Result<(String, u64), OrtError> {
+    let parent_dir = file_path.parent().ok_or_else(|| {
+        OrtError::SecurityViolation(format!(
+            "{file_label} '{}' has no parent directory",
+            file_path.display()
+        ))
+    })?;
+    let dir_lmeta = std::fs::symlink_metadata(parent_dir).map_err(|e| {
+        OrtError::SecurityViolation(format!(
+            "Failed to inspect parent directory '{}' for {file_label}: {e}",
+            parent_dir.display()
+        ))
+    })?;
+    if dir_lmeta.file_type().is_symlink() || !dir_lmeta.file_type().is_dir() {
+        return Err(OrtError::SecurityViolation(format!(
+            "Refusing symlinked or non-directory parent '{}' for {file_label}",
+            parent_dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    let expected_uid = {
+        let proc_uid = current_process_uid_safe();
+        let dir_uid =
+            verify_unix_owner_and_mode(&dir_lmeta, parent_dir, proc_uid, "artifact directory")?;
+        Some(dir_uid)
+    };
+
+    if let Err(e) = std::fs::symlink_metadata(sidecar_path) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Err(OrtError::SidecarMissing {
+                dylib_path: file_path.display().to_string(),
+                sidecar_path: sidecar_path.display().to_string(),
+            });
+        }
+        return Err(OrtError::SecurityViolation(format!(
+            "Failed to inspect SHA-256 sidecar '{}': {e}",
+            sidecar_path.display()
+        )));
+    }
+
+    let mut sidecar_file = open_file_nofollow_checked(sidecar_path, "SHA-256 sidecar")?;
+    let sidecar_meta = sidecar_file.metadata().map_err(|e| {
+        OrtError::SecurityViolation(format!(
+            "Failed to stat opened SHA-256 sidecar '{}': {e}",
+            sidecar_path.display()
+        ))
+    })?;
+    if !sidecar_meta.is_file() {
+        return Err(OrtError::SecurityViolation(format!(
+            "SHA-256 sidecar '{}' is not a regular file",
+            sidecar_path.display()
+        )));
+    }
+    if sidecar_meta.len() > MAX_SIDECAR_BYTES as u64 {
+        return Err(OrtError::SecurityViolation(format!(
+            "SHA-256 sidecar '{}' exceeds {} bytes",
+            sidecar_path.display(),
+            MAX_SIDECAR_BYTES
+        )));
+    }
+    #[cfg(unix)]
+    {
+        verify_unix_owner_and_mode(&sidecar_meta, sidecar_path, expected_uid, "SHA-256 sidecar")?;
+    }
+
+    let mut sidecar_buf = Vec::with_capacity(sidecar_meta.len() as usize);
+    sidecar_file
+        .by_ref()
+        .take((MAX_SIDECAR_BYTES + 1) as u64)
+        .read_to_end(&mut sidecar_buf)
+        .map_err(|e| {
+            OrtError::SecurityViolation(format!(
+                "Failed to read SHA-256 sidecar '{}': {e}",
+                sidecar_path.display()
+            ))
+        })?;
+    if sidecar_buf.len() > MAX_SIDECAR_BYTES {
+        return Err(OrtError::SecurityViolation(format!(
+            "SHA-256 sidecar '{}' exceeds {} bytes",
+            sidecar_path.display(),
+            MAX_SIDECAR_BYTES
+        )));
+    }
+    let sidecar_str = std::str::from_utf8(&sidecar_buf).map_err(|_| {
+        OrtError::SecurityViolation(format!(
+            "SHA-256 sidecar '{}' is not valid UTF-8",
+            sidecar_path.display()
+        ))
+    })?;
+    let expected_sha256 = parse_sha256_sidecar_text(sidecar_str, sidecar_path)?;
+
+    let mut target_file = open_file_nofollow_checked(file_path, file_label)?;
+    let target_meta = target_file.metadata().map_err(|e| {
+        OrtError::SecurityViolation(format!(
+            "Failed to stat opened {file_label} '{}': {e}",
+            file_path.display()
+        ))
+    })?;
+    if !target_meta.is_file() {
+        return Err(OrtError::SecurityViolation(format!(
+            "{file_label} '{}' is not a regular file",
+            file_path.display()
+        )));
+    }
+    let byte_len = target_meta.len();
+    if byte_len == 0 || byte_len > max_file_bytes {
+        return Err(OrtError::SecurityViolation(format!(
+            "{file_label} '{}' has invalid byte length {byte_len}",
+            file_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        verify_unix_owner_and_mode(&target_meta, file_path, expected_uid, file_label)?;
+    }
+
+    let mut hasher = Sha256::new();
+    let mut chunk = [0u8; 65_536];
+    let mut total_read: u64 = 0;
+    loop {
+        let n = target_file.read(&mut chunk).map_err(|e| {
+            OrtError::SecurityViolation(format!(
+                "Failed to read {file_label} '{}' for SHA-256 verification: {e}",
+                file_path.display()
+            ))
+        })?;
+        if n == 0 {
+            break;
+        }
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > max_file_bytes {
+            return Err(OrtError::SecurityViolation(format!(
+                "{file_label} '{}' exceeded maximum size during hashing",
+                file_path.display()
+            )));
+        }
+        hasher.update(&chunk[..n]);
+    }
+
+    let actual_sha256 = bytes_to_hex_lower(hasher.finalize().as_slice());
+    if !constant_time_eq(actual_sha256.as_bytes(), expected_sha256.as_bytes()) {
+        return Err(OrtError::IntegrityMismatch {
+            dylib_path: file_path.display().to_string(),
+            expected: expected_sha256,
+            actual: actual_sha256,
+        });
+    }
+
+    let post_lmeta = std::fs::symlink_metadata(file_path).map_err(|e| {
+        OrtError::SecurityViolation(format!(
+            "Failed post-hash check on '{}': {e}",
+            file_path.display()
+        ))
+    })?;
+    if post_lmeta.file_type().is_symlink() || post_lmeta.len() != total_read {
+        return Err(OrtError::SecurityViolation(format!(
+            "{file_label} '{}' changed on disk during SHA-256 verification",
+            file_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if post_lmeta.dev() != target_meta.dev() || post_lmeta.ino() != target_meta.ino() {
+            return Err(OrtError::SecurityViolation(format!(
+                "{file_label} '{}' inode changed during SHA-256 verification",
+                file_path.display()
+            )));
+        }
+    }
+
+    Ok((actual_sha256, total_read))
+}
+
+fn candidate_precision_variant_paths(base_model_path: &Path, suffix: &str) -> Vec<PathBuf> {
+    let parent = base_model_path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = base_model_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model.onnx");
+    let stem = fname.strip_suffix(".onnx").unwrap_or(fname);
+    vec![
+        parent.join(format!("{stem}.{suffix}.onnx")),
+        parent.join(format!("{stem}_{suffix}.onnx")),
+    ]
+}
+
+fn try_verify_precision_variant(
+    base_model_path: &Path,
+    variant: ModelPrecisionVariant,
+) -> Result<(PathBuf, PathBuf, String), String> {
+    let suffix = variant.as_str();
+    let candidates = candidate_precision_variant_paths(base_model_path, suffix);
+    let mut last_failure: Option<String> = None;
+
+    for cand in candidates {
+        match std::fs::symlink_metadata(&cand) {
+            Ok(_) => {
+                let sidecar = PathBuf::from(format!("{}.sha256", cand.display()));
+                match verify_file_with_sidecar_checked(
+                    &cand,
+                    &sidecar,
+                    MAX_DYLIB_BYTES,
+                    "ONNX precision variant",
+                ) {
+                    Ok((sha, _bytes)) => return Ok((cand, sidecar, sha)),
+                    Err(err) => {
+                        last_failure = Some(format!("{} rejected: {err}", cand.display()));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                last_failure = Some(format!("{} inspect error: {e}", cand.display()));
+            }
+        }
+    }
+
+    Err(last_failure.unwrap_or_else(|| {
+        format!(
+            "no verified {suffix} variant sidecar found beside '{}'",
+            base_model_path.display()
+        )
+    }))
+}
+
+/// Select the best verified ONNX model precision variant (`Fp16`, `Int8`, or `Fp32`) for a given
+/// execution provider preference:
+/// - Picks `Fp16` on GPU EPs when a verified `.fp16.onnx` + `.sha256` sidecar exists (`O_NOFOLLOW`,
+///   owner-only permissions, constant-time SHA-256).
+/// - Picks `Int8` on CPU when `opt_in_int8 == true` and a verified `.int8.onnx` + `.sha256` sidecar exists.
+/// - Otherwise safely returns `Fp32` pointing at `base_model_path`.
+pub fn select_best_variant_for_provider(
+    base_model_path: &Path,
+    provider: OrtExecutionProviderPreference,
+    opt_in_int8: bool,
+) -> SelectedModelVariant {
+    let gpu_capable = match provider {
+        OrtExecutionProviderPreference::CoreMl
+        | OrtExecutionProviderPreference::DirectMl
+        | OrtExecutionProviderPreference::Cuda { .. }
+        | OrtExecutionProviderPreference::TensorRt { .. } => true,
+        OrtExecutionProviderPreference::Cpu => false,
+        OrtExecutionProviderPreference::Auto => compiled_execution_providers()
+            .iter()
+            .any(|p| is_fp16_capable_provider(p)),
+    };
+
+    if gpu_capable {
+        match try_verify_precision_variant(base_model_path, ModelPrecisionVariant::Fp16) {
+            Ok((model_path, sidecar_path, sha)) => {
+                return SelectedModelVariant {
+                    variant: ModelPrecisionVariant::Fp16,
+                    model_path,
+                    sidecar_path: Some(sidecar_path),
+                    verified_sha256: Some(sha),
+                    reason: format!(
+                        "Selected verified FP16 variant for GPU provider '{}'",
+                        provider.canonical_ep_name()
+                    ),
+                };
+            }
+            Err(fp16_err) => {
+                if provider == OrtExecutionProviderPreference::Auto && opt_in_int8 {
+                    if let Ok((model_path, sidecar_path, sha)) =
+                        try_verify_precision_variant(base_model_path, ModelPrecisionVariant::Int8)
+                    {
+                        return SelectedModelVariant {
+                            variant: ModelPrecisionVariant::Int8,
+                            model_path,
+                            sidecar_path: Some(sidecar_path),
+                            verified_sha256: Some(sha),
+                            reason: format!(
+                                "FP16 unavailable ({fp16_err}); selected opted-in verified INT8 variant"
+                            ),
+                        };
+                    }
+                }
+                return SelectedModelVariant {
+                    variant: ModelPrecisionVariant::Fp32,
+                    model_path: base_model_path.to_path_buf(),
+                    sidecar_path: None,
+                    verified_sha256: None,
+                    reason: format!("FP16 unavailable ({fp16_err}); falling back to FP32"),
+                };
+            }
+        }
+    }
+
+    if opt_in_int8 {
+        match try_verify_precision_variant(base_model_path, ModelPrecisionVariant::Int8) {
+            Ok((model_path, sidecar_path, sha)) => SelectedModelVariant {
+                variant: ModelPrecisionVariant::Int8,
+                model_path,
+                sidecar_path: Some(sidecar_path),
+                verified_sha256: Some(sha),
+                reason: "Selected opted-in verified INT8 variant for CPU provider".to_string(),
+            },
+            Err(int8_err) => SelectedModelVariant {
+                variant: ModelPrecisionVariant::Fp32,
+                model_path: base_model_path.to_path_buf(),
+                sidecar_path: None,
+                verified_sha256: None,
+                reason: format!("INT8 unavailable ({int8_err}); falling back to FP32"),
+            },
+        }
+    } else {
+        SelectedModelVariant {
+            variant: ModelPrecisionVariant::Fp32,
+            model_path: base_model_path.to_path_buf(),
+            sidecar_path: None,
+            verified_sha256: None,
+            reason: "CPU provider without INT8 opt-in; using FP32".to_string(),
+        }
+    }
+}
+
+/// Select the best verified precision variant using a live `OrtRuntimeReport` (honoring any
+/// runtime fallback to CPU where `report.fp16_capable == false`).
+pub fn select_best_variant_for_report(
+    base_model_path: &Path,
+    report: &OrtRuntimeReport,
+    opt_in_int8: bool,
+) -> SelectedModelVariant {
+    let effective_pref = if report.fp16_capable && is_fp16_capable_provider(&report.active_provider)
+    {
+        OrtExecutionProviderPreference::from_cli_str(&report.active_provider, 0)
+            .unwrap_or(OrtExecutionProviderPreference::Cpu)
+    } else {
+        OrtExecutionProviderPreference::Cpu
+    };
+    select_best_variant_for_provider(base_model_path, effective_pref, opt_in_int8)
+}
+
 /// Probe the optional ONNX Runtime installation without loading the dylib into memory.
 pub fn probe_ort_runtime(runtimes_dir: Option<&Path>) -> OrtRuntimeStatus {
     let dir = runtimes_dir
@@ -687,7 +1621,7 @@ pub fn probe_ort_runtime(runtimes_dir: Option<&Path>) -> OrtRuntimeStatus {
 mod native_ort {
     use super::*;
     use ort::environment::Environment;
-    use ort::ep;
+    use ort::ep::{self, ExecutionProvider};
     use ort::session::{Session, SessionInputValue, SessionInputs};
     use ort::value::{DynValue, Tensor, TensorElementType, ValueType};
     use std::borrow::Cow;
@@ -704,28 +1638,32 @@ mod native_ort {
         GLOBAL_ORT_ENV.get_or_init(|| Mutex::new(None))
     }
 
-    fn build_platform_eps() -> Vec<ep::ExecutionProviderDispatch> {
-        #[allow(unused_mut)]
-        let mut eps: Vec<ep::ExecutionProviderDispatch> = Vec::new();
-        #[cfg(target_os = "macos")]
-        {
-            eps.push(ep::CoreML::default().build());
+    /// Query execution providers reported as available by the dynamically loaded `libonnxruntime`.
+    /// Never panics even if an EP availability probe fails.
+    pub(super) fn query_live_available_providers() -> Vec<String> {
+        let mut available = Vec::new();
+        if ep::CoreML::is_available().unwrap_or(false) {
+            available.push("CoreMLExecutionProvider".to_string());
         }
-        #[cfg(target_os = "windows")]
-        {
-            eps.push(ep::DirectML::default().build());
-            eps.push(ep::CUDA::default().build());
+        if ep::DirectML::is_available().unwrap_or(false) {
+            available.push("DmlExecutionProvider".to_string());
         }
-        #[cfg(target_os = "linux")]
-        {
-            eps.push(ep::CUDA::default().build());
+        if ep::CUDA::is_available().unwrap_or(false) {
+            available.push("CUDAExecutionProvider".to_string());
         }
-        eps.push(ep::CPU::default().build());
-        eps
+        if ep::TensorRT::is_available().unwrap_or(false) {
+            available.push("TensorrtExecutionProvider".to_string());
+        }
+        if ep::CPU::is_available().unwrap_or(true) || available.is_empty() {
+            available.push("CPUExecutionProvider".to_string());
+        }
+        available
     }
 
     /// Initialize (or reuse) the process-global verified ONNX Runtime `Environment`.
     /// MUST ONLY be called with a `VerifiedOrtRuntime` returned by `verify_ort_runtime_in_dir`.
+    /// Does not pin failing GPU EPs globally so every session can perform isolated EP activation
+    /// with deterministic CPU fallback.
     pub(super) fn ensure_initialized_env(
         verified: &VerifiedOrtRuntime,
     ) -> Result<Environment, OrtError> {
@@ -750,7 +1688,6 @@ mod native_ort {
                 ))
             })?
             .with_name("pixelogy-ort")
-            .with_execution_providers(build_platform_eps())
             .build()
             .map_err(|e| {
                 OrtError::InitializationFailed(format!(
@@ -765,20 +1702,234 @@ mod native_ort {
         Ok(env)
     }
 
-    pub(super) fn compile_session(
+    fn try_commit_with_single_ep(
         env: &Environment,
         model_bytes: &[u8],
-    ) -> Result<Session, OrtError> {
+        ep_dispatch: ep::ExecutionProviderDispatch,
+    ) -> Result<Session, String> {
         let mut builder = Session::builder(env)
-            .map_err(|e| OrtError::SessionError(format!("Failed to create session builder: {e}")))?
-            .with_execution_providers(build_platform_eps())
-            .map_err(|e| {
-                OrtError::SessionError(format!("Failed to configure execution providers: {e}"))
-            })?;
+            .map_err(|e| format!("session builder init failed: {e}"))?
+            .with_no_environment_execution_providers()
+            .map_err(|e| format!("disable env EPs failed: {e}"))?
+            .with_execution_providers([ep_dispatch])
+            .map_err(|e| format!("EP registration failed: {e}"))?;
 
         builder
             .commit_from_memory(model_bytes)
-            .map_err(|e| OrtError::SessionError(format!("Failed to load ONNX model bytes: {e}")))
+            .map_err(|e| format!("session commit failed: {e}"))
+    }
+
+    fn candidate_gpu_dispatches(
+        preference: OrtExecutionProviderPreference,
+        available_providers: &[String],
+    ) -> (
+        Vec<(&'static str, ep::ExecutionProviderDispatch)>,
+        Vec<String>,
+    ) {
+        let has_ep = |name: &str| available_providers.iter().any(|p| p == name);
+        let mut attempts: Vec<(&'static str, ep::ExecutionProviderDispatch)> = Vec::new();
+        let mut pre_reasons: Vec<String> = Vec::new();
+
+        match preference {
+            OrtExecutionProviderPreference::Cpu => {}
+            OrtExecutionProviderPreference::CoreMl => {
+                if has_ep("CoreMLExecutionProvider") {
+                    attempts.push((
+                        "CoreMLExecutionProvider",
+                        ep::CoreML::default().build().error_on_failure(),
+                    ));
+                } else {
+                    pre_reasons.push(format!(
+                        "CoreMLExecutionProvider is not available in loaded runtime (available: {:?})",
+                        available_providers
+                    ));
+                }
+            }
+            OrtExecutionProviderPreference::DirectMl => {
+                if has_ep("DmlExecutionProvider") {
+                    attempts.push((
+                        "DmlExecutionProvider",
+                        ep::DirectML::default().build().error_on_failure(),
+                    ));
+                } else {
+                    pre_reasons.push(format!(
+                        "DmlExecutionProvider is not available in loaded runtime (available: {:?})",
+                        available_providers
+                    ));
+                }
+            }
+            OrtExecutionProviderPreference::Cuda { device_id } => {
+                if device_id < 0 {
+                    pre_reasons.push(format!("Invalid CUDA device_id={device_id} (must be >= 0)"));
+                } else if has_ep("CUDAExecutionProvider") {
+                    attempts.push((
+                        "CUDAExecutionProvider",
+                        ep::CUDA::default()
+                            .with_device_id(device_id)
+                            .build()
+                            .error_on_failure(),
+                    ));
+                } else {
+                    pre_reasons.push(format!(
+                        "CUDAExecutionProvider (device_id={device_id}) is not available in loaded runtime (available: {:?})",
+                        available_providers
+                    ));
+                }
+            }
+            OrtExecutionProviderPreference::TensorRt { device_id } => {
+                if device_id < 0 {
+                    pre_reasons.push(format!(
+                        "Invalid TensorRT device_id={device_id} (must be >= 0)"
+                    ));
+                } else {
+                    if has_ep("TensorrtExecutionProvider") {
+                        attempts.push((
+                            "TensorrtExecutionProvider",
+                            ep::TensorRT::default()
+                                .with_device_id(device_id)
+                                .with_fp16(true)
+                                .build()
+                                .error_on_failure(),
+                        ));
+                    } else {
+                        pre_reasons.push(format!(
+                            "TensorrtExecutionProvider (device_id={device_id}) is not available in loaded runtime"
+                        ));
+                    }
+                    if has_ep("CUDAExecutionProvider") {
+                        attempts.push((
+                            "CUDAExecutionProvider",
+                            ep::CUDA::default()
+                                .with_device_id(device_id)
+                                .build()
+                                .error_on_failure(),
+                        ));
+                    }
+                }
+            }
+            OrtExecutionProviderPreference::Auto => {
+                #[cfg(target_os = "macos")]
+                if has_ep("CoreMLExecutionProvider") {
+                    attempts.push((
+                        "CoreMLExecutionProvider",
+                        ep::CoreML::default().build().error_on_failure(),
+                    ));
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    if has_ep("DmlExecutionProvider") {
+                        attempts.push((
+                            "DmlExecutionProvider",
+                            ep::DirectML::default().build().error_on_failure(),
+                        ));
+                    }
+                    if has_ep("CUDAExecutionProvider") {
+                        attempts.push((
+                            "CUDAExecutionProvider",
+                            ep::CUDA::default()
+                                .with_device_id(0)
+                                .build()
+                                .error_on_failure(),
+                        ));
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    if has_ep("CUDAExecutionProvider") {
+                        attempts.push((
+                            "CUDAExecutionProvider",
+                            ep::CUDA::default()
+                                .with_device_id(0)
+                                .build()
+                                .error_on_failure(),
+                        ));
+                    }
+                    if has_ep("TensorrtExecutionProvider") {
+                        attempts.push((
+                            "TensorrtExecutionProvider",
+                            ep::TensorRT::default()
+                                .with_device_id(0)
+                                .with_fp16(true)
+                                .build()
+                                .error_on_failure(),
+                        ));
+                    }
+                }
+                if attempts.is_empty() {
+                    pre_reasons.push(format!(
+                        "No platform GPU execution provider available in loaded runtime (available: {:?})",
+                        available_providers
+                    ));
+                }
+            }
+        }
+
+        (attempts, pre_reasons)
+    }
+
+    pub(super) fn compile_session_with_preference(
+        env: &Environment,
+        model_bytes: &[u8],
+        preference: OrtExecutionProviderPreference,
+        verified: &VerifiedOrtRuntime,
+    ) -> Result<(Session, OrtRuntimeReport), OrtError> {
+        let available_providers = query_live_available_providers();
+        let dylib_path = Some(verified.dylib_path.display().to_string());
+        let dylib_sha256 = Some(verified.sha256.clone());
+
+        let (gpu_attempts, mut reasons) =
+            candidate_gpu_dispatches(preference, &available_providers);
+
+        for (ep_name, ep_dispatch) in gpu_attempts {
+            match try_commit_with_single_ep(env, model_bytes, ep_dispatch) {
+                Ok(session) => {
+                    let fallback_reason = if reasons.is_empty() {
+                        None
+                    } else {
+                        Some(format!("{}; activated {ep_name}", reasons.join("; ")))
+                    };
+                    let report = OrtRuntimeReport {
+                        active_provider: ep_name.to_string(),
+                        available_providers,
+                        dylib_path,
+                        dylib_sha256,
+                        fp16_capable: is_fp16_capable_provider(ep_name),
+                        fallback_reason,
+                    };
+                    return Ok((session, report));
+                }
+                Err(err_msg) => {
+                    reasons.push(format!("{ep_name} initialization failed ({err_msg})"));
+                }
+            }
+        }
+
+        // Clean automatic fallback to CPU EP (never crashing if GPU EP init failed).
+        let cpu_session = try_commit_with_single_ep(env, model_bytes, ep::CPU::default().build())
+            .map_err(|e| {
+            OrtError::SessionError(format!("Failed to load ONNX model on CPU EP: {e}"))
+        })?;
+
+        let fallback_reason = if preference == OrtExecutionProviderPreference::Cpu {
+            None
+        } else if reasons.is_empty() {
+            Some("Fell back to CPUExecutionProvider".to_string())
+        } else {
+            Some(format!(
+                "{}; fell back to CPUExecutionProvider",
+                reasons.join("; ")
+            ))
+        };
+
+        let report = OrtRuntimeReport {
+            active_provider: "CPUExecutionProvider".to_string(),
+            available_providers,
+            dylib_path,
+            dylib_sha256,
+            fp16_capable: false,
+            fallback_reason,
+        };
+        Ok((cpu_session, report))
     }
 
     fn extract_output_as_f32(name: &str, val: &DynValue) -> Result<OnnxTensorOutput, OrtError> {
@@ -923,6 +2074,8 @@ mod native_ort {
 struct SessionEntry {
     #[allow(dead_code)]
     session: native_ort::CachedSession,
+    #[allow(dead_code)]
+    report: OrtRuntimeReport,
     last_used_tick: u64,
 }
 
@@ -933,11 +2086,13 @@ struct EmbeddingEntry {
 
 struct PoolState {
     tick: u64,
+    provider_preference: OrtExecutionProviderPreference,
+    last_runtime_report: Option<OrtRuntimeReport>,
     sessions: BTreeMap<String, SessionEntry>,
     embeddings: BTreeMap<CachedEmbeddingKey, EmbeddingEntry>,
 }
 
-/// Thread-safe LRU pool for compiled ONNX Runtime sessions (keyed by `model_sha256`)
+/// Thread-safe LRU pool for compiled ONNX Runtime sessions (keyed by `(model_sha256, provider)`)
 /// and cached SAM2 image-encoder embeddings (keyed by `(model_sha256, plane_blake3)`).
 pub struct OrtSessionPool {
     runtimes_dir: PathBuf,
@@ -964,15 +2119,88 @@ impl OrtSessionPool {
         max_sessions: usize,
         max_embeddings: usize,
     ) -> Self {
+        Self::with_runtimes_dir_and_provider(
+            runtimes_dir,
+            OrtExecutionProviderPreference::Auto,
+            max_sessions,
+            max_embeddings,
+        )
+    }
+
+    /// Create a session pool pointing at an explicit runtimes directory and execution provider preference.
+    pub fn with_runtimes_dir_and_provider(
+        runtimes_dir: PathBuf,
+        provider_preference: OrtExecutionProviderPreference,
+        max_sessions: usize,
+        max_embeddings: usize,
+    ) -> Self {
         Self {
             runtimes_dir,
             max_sessions: max_sessions.max(1),
             max_embeddings: max_embeddings.max(1),
             state: Mutex::new(PoolState {
                 tick: 0,
+                provider_preference,
+                last_runtime_report: None,
                 sessions: BTreeMap::new(),
                 embeddings: BTreeMap::new(),
             }),
+        }
+    }
+
+    /// Builder-style helper to set execution provider preference on a pool.
+    pub fn with_provider_preference(self, preference: OrtExecutionProviderPreference) -> Self {
+        self.set_provider_preference(preference);
+        self
+    }
+
+    /// Currently configured execution provider preference.
+    pub fn provider_preference(&self) -> OrtExecutionProviderPreference {
+        self.state
+            .lock()
+            .map(|st| st.provider_preference)
+            .unwrap_or_default()
+    }
+
+    /// Update the execution provider preference for subsequent session compilations.
+    pub fn set_provider_preference(&self, preference: OrtExecutionProviderPreference) {
+        if let Ok(mut st) = self.state.lock() {
+            st.provider_preference = preference;
+        }
+    }
+
+    /// Return the most recent `OrtRuntimeReport` recorded during live session compilation, if any.
+    pub fn last_runtime_report(&self) -> Option<OrtRuntimeReport> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| st.last_runtime_report.clone())
+    }
+
+    /// Return a structured `OrtRuntimeReport` for this pool, preferring live session diagnostics
+    /// when a session has been compiled and otherwise probing the verified on-disk runtime without
+    /// loading the dylib into memory.
+    pub fn runtime_report(&self) -> OrtRuntimeReport {
+        if let Some(live) = self.last_runtime_report() {
+            return live;
+        }
+        let pref = self.provider_preference();
+        let compiled_eps = compiled_execution_providers();
+        match verify_ort_runtime_in_dir(&self.runtimes_dir) {
+            Ok(verified) => plan_execution_provider_fallback(
+                pref,
+                &compiled_eps,
+                Some(verified.dylib_path.display().to_string()),
+                Some(verified.sha256),
+                None,
+            ),
+            Err(err) => plan_execution_provider_fallback(
+                pref,
+                &compiled_eps,
+                None,
+                None,
+                Some(err.to_string()),
+            ),
         }
     }
 
@@ -1122,8 +2350,10 @@ impl OrtSessionPool {
             })?;
             st.tick = st.tick.saturating_add(1);
             let tick = st.tick;
+            let pref = st.provider_preference;
+            let session_key = format!("{}::{}", verified_model.sha256, pref.cache_key_suffix());
 
-            if !st.sessions.contains_key(&verified_model.sha256) {
+            if !st.sessions.contains_key(&session_key) {
                 if st.sessions.len() >= self.max_sessions {
                     if let Some(evict_key) = st
                         .sessions
@@ -1134,21 +2364,31 @@ impl OrtSessionPool {
                         st.sessions.remove(&evict_key);
                     }
                 }
-                let session = native_ort::compile_session(&env, model_bytes)?;
+                let (session, report) = native_ort::compile_session_with_preference(
+                    &env,
+                    model_bytes,
+                    pref,
+                    &verified_rt,
+                )?;
+                st.last_runtime_report = Some(report.clone());
                 st.sessions.insert(
-                    verified_model.sha256.clone(),
+                    session_key.clone(),
                     SessionEntry {
                         session,
+                        report,
                         last_used_tick: tick,
                     },
                 );
             }
 
-            let entry = st.sessions.get_mut(&verified_model.sha256).ok_or_else(|| {
+            let entry = st.sessions.get_mut(&session_key).ok_or_else(|| {
                 OrtError::SessionError("Compiled ORT session disappeared from LRU pool".to_string())
             })?;
             entry.last_used_tick = tick;
-            native_ort::execute_session(&mut entry.session, inputs)
+            let entry_report = entry.report.clone();
+            let outputs = native_ort::execute_session(&mut entry.session, inputs)?;
+            st.last_runtime_report = Some(entry_report);
+            Ok(outputs)
         }
     }
 
@@ -1372,5 +2612,326 @@ mod tests {
         assert!(NamedInputTensor::new("x", vec![1, 1, 2, 2], vec![0.0; 3]).is_err());
         let ok = NamedInputTensor::new("x", vec![1, 1, 2, 2, 2], vec![1.0; 8]).expect("5D valid");
         assert_eq!(ok.shape, vec![1, 1, 2, 2, 2]);
+    }
+
+    #[test]
+    fn provider_preference_parsing_and_fallback_planning_cover_all_eps() {
+        assert_eq!(
+            OrtExecutionProviderPreference::from_cli_str("auto", 0).unwrap(),
+            OrtExecutionProviderPreference::Auto
+        );
+        assert_eq!(
+            OrtExecutionProviderPreference::from_cli_str("cpu", 0).unwrap(),
+            OrtExecutionProviderPreference::Cpu
+        );
+        assert_eq!(
+            OrtExecutionProviderPreference::from_cli_str("coreml", 0).unwrap(),
+            OrtExecutionProviderPreference::CoreMl
+        );
+        assert_eq!(
+            OrtExecutionProviderPreference::from_cli_str("directml", 0).unwrap(),
+            OrtExecutionProviderPreference::DirectMl
+        );
+        assert_eq!(
+            OrtExecutionProviderPreference::from_cli_str("cuda", 2).unwrap(),
+            OrtExecutionProviderPreference::Cuda { device_id: 2 }
+        );
+        assert_eq!(
+            OrtExecutionProviderPreference::from_cli_str("tensorrt", 1).unwrap(),
+            OrtExecutionProviderPreference::TensorRt { device_id: 1 }
+        );
+        assert!(OrtExecutionProviderPreference::from_cli_str("unknown-ep", 0).is_err());
+
+        // CPU-only runtime falls back cleanly from CUDA/CoreML/DirectML/TensorRT with exact reason.
+        let cpu_only = vec!["CPUExecutionProvider".to_string()];
+        let cuda_fb = plan_execution_provider_fallback(
+            OrtExecutionProviderPreference::Cuda { device_id: 0 },
+            &cpu_only,
+            Some("/tmp/libonnxruntime.so".to_string()),
+            Some("a".repeat(64)),
+            None,
+        );
+        assert_eq!(cuda_fb.active_provider, "CPUExecutionProvider");
+        assert!(!cuda_fb.fp16_capable);
+        assert!(cuda_fb
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("CUDAExecutionProvider"));
+
+        // Negative device_id never crashes and records clean fallback to CPU.
+        let cuda_and_cpu = vec![
+            "CUDAExecutionProvider".to_string(),
+            "CPUExecutionProvider".to_string(),
+        ];
+        let bad_dev = plan_execution_provider_fallback(
+            OrtExecutionProviderPreference::Cuda { device_id: -1 },
+            &cuda_and_cpu,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(bad_dev.active_provider, "CPUExecutionProvider");
+        assert!(!bad_dev.fp16_capable);
+        assert!(bad_dev
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("device_id=-1"));
+
+        // TensorRT falls back cleanly to CUDA when TRT is unavailable but CUDA is available.
+        let trt_fb = plan_execution_provider_fallback(
+            OrtExecutionProviderPreference::TensorRt { device_id: 0 },
+            &cuda_and_cpu,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(trt_fb.active_provider, "CUDAExecutionProvider");
+        assert!(trt_fb.fp16_capable);
+        assert!(trt_fb
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("TensorrtExecutionProvider"));
+
+        // Auto picks GPU EP when available.
+        let auto_gpu = plan_execution_provider_fallback(
+            OrtExecutionProviderPreference::Auto,
+            &cuda_and_cpu,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(auto_gpu.active_provider, "CUDAExecutionProvider");
+        assert!(auto_gpu.fp16_capable);
+        assert!(auto_gpu.fallback_reason.is_none());
+    }
+
+    #[test]
+    fn select_best_variant_for_provider_enforces_verified_sidecars_and_cpu_int8_opt_in() {
+        let dir = make_temp_dir("precision_variant");
+        let base_model = dir.join("pixelogy-denoise-2d.onnx");
+        let fp16_model = dir.join("pixelogy-denoise-2d.fp16.onnx");
+        let fp16_sidecar = dir.join("pixelogy-denoise-2d.fp16.onnx.sha256");
+        let int8_model = dir.join("pixelogy-denoise-2d.int8.onnx");
+        let int8_sidecar = dir.join("pixelogy-denoise-2d.int8.onnx.sha256");
+
+        let base_bytes = b"base-fp32-onnx-bytes";
+        let fp16_bytes = b"verified-fp16-onnx-bytes";
+        let int8_bytes = b"verified-int8-onnx-bytes";
+        let fp16_sha = bytes_to_hex_lower(Sha256::digest(fp16_bytes).as_slice());
+        let int8_sha = bytes_to_hex_lower(Sha256::digest(int8_bytes).as_slice());
+
+        write_owner_only(&base_model, base_bytes);
+
+        // 1. Without sidecar files, GPU and CPU both choose FP32.
+        let sel_no_fp16 = select_best_variant_for_provider(
+            &base_model,
+            OrtExecutionProviderPreference::Cuda { device_id: 0 },
+            false,
+        );
+        assert_eq!(sel_no_fp16.variant, ModelPrecisionVariant::Fp32);
+        assert_eq!(sel_no_fp16.model_path, base_model);
+
+        // 2. With verified FP16 sidecar, GPU EPs select FP16; CPU still selects FP32.
+        write_owner_only(&fp16_model, fp16_bytes);
+        write_owner_only(
+            &fp16_sidecar,
+            format!("{fp16_sha}  pixelogy-denoise-2d.fp16.onnx\n").as_bytes(),
+        );
+        let sel_gpu = select_best_variant_for_provider(
+            &base_model,
+            OrtExecutionProviderPreference::CoreMl,
+            false,
+        );
+        assert_eq!(sel_gpu.variant, ModelPrecisionVariant::Fp16);
+        assert_eq!(sel_gpu.model_path, fp16_model);
+        assert_eq!(sel_gpu.verified_sha256.as_deref(), Some(fp16_sha.as_str()));
+
+        let sel_cpu_default = select_best_variant_for_provider(
+            &base_model,
+            OrtExecutionProviderPreference::Cpu,
+            false,
+        );
+        assert_eq!(sel_cpu_default.variant, ModelPrecisionVariant::Fp32);
+
+        // 3. With verified INT8 sidecar, CPU selects INT8 ONLY when opted in.
+        write_owner_only(&int8_model, int8_bytes);
+        write_owner_only(&int8_sidecar, int8_sha.as_bytes());
+        let sel_cpu_no_opt = select_best_variant_for_provider(
+            &base_model,
+            OrtExecutionProviderPreference::Cpu,
+            false,
+        );
+        assert_eq!(sel_cpu_no_opt.variant, ModelPrecisionVariant::Fp32);
+
+        let sel_cpu_int8 = select_best_variant_for_provider(
+            &base_model,
+            OrtExecutionProviderPreference::Cpu,
+            true,
+        );
+        assert_eq!(sel_cpu_int8.variant, ModelPrecisionVariant::Int8);
+        assert_eq!(sel_cpu_int8.model_path, int8_model);
+        assert_eq!(
+            sel_cpu_int8.verified_sha256.as_deref(),
+            Some(int8_sha.as_str())
+        );
+
+        // 4. Tampered FP16 weights are refused and safely fall back to FP32.
+        write_owner_only(&fp16_model, b"tampered-fp16-onnx-bytes!!");
+        let sel_gpu_tampered = select_best_variant_for_provider(
+            &base_model,
+            OrtExecutionProviderPreference::DirectMl,
+            false,
+        );
+        assert_eq!(sel_gpu_tampered.variant, ModelPrecisionVariant::Fp32);
+        assert!(sel_gpu_tampered.reason.contains("ORT_INTEGRITY_MISMATCH"));
+
+        // 5. Runtime report fallback to CPU overrides FP16 selection.
+        write_owner_only(&fp16_model, fp16_bytes);
+        let cpu_fallback_report = OrtRuntimeReport {
+            active_provider: "CPUExecutionProvider".to_string(),
+            available_providers: vec!["CPUExecutionProvider".to_string()],
+            dylib_path: None,
+            dylib_sha256: None,
+            fp16_capable: false,
+            fallback_reason: Some("CUDA init failed".to_string()),
+        };
+        let sel_from_report =
+            select_best_variant_for_report(&base_model, &cpu_fallback_report, false);
+        assert_eq!(sel_from_report.variant, ModelPrecisionVariant::Fp32);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_ort_release_registry_enforces_airgapped_and_constant_time_sha256() {
+        let reg = pinned_ort_release_registry();
+        assert_eq!(reg.len(), 4);
+        for spec in &reg {
+            assert!(spec.archive_url.starts_with("https://"));
+            assert!(is_valid_sha256_hex(&spec.archive_sha256));
+            assert!(spec.archive_bytes > 0);
+        }
+
+        // Target resolution covers macOS arm64, Linux x86_64 (CPU & CUDA), and Windows x86_64 (DirectML).
+        let mac = resolve_pinned_ort_release_for_target(
+            "macos",
+            "aarch64",
+            OrtExecutionProviderPreference::CoreMl,
+            false,
+        )
+        .expect("macos arm64 spec");
+        assert_eq!(mac.id, "ort-1.20.1-macos-arm64-coreml");
+        assert!(mac.fp16_capable);
+
+        let lin_cpu = resolve_pinned_ort_release_for_target(
+            "linux",
+            "x86_64",
+            OrtExecutionProviderPreference::Cpu,
+            false,
+        )
+        .expect("linux cpu spec");
+        assert_eq!(lin_cpu.id, "ort-1.20.1-linux-x86_64-cpu");
+        assert!(!lin_cpu.fp16_capable);
+
+        let lin_cuda = resolve_pinned_ort_release_for_target(
+            "linux",
+            "x86_64",
+            OrtExecutionProviderPreference::Cuda { device_id: 0 },
+            false,
+        )
+        .expect("linux cuda spec");
+        assert_eq!(lin_cuda.id, "ort-1.20.1-linux-x86_64-cuda");
+        assert!(lin_cuda.fp16_capable);
+
+        let win_dml = resolve_pinned_ort_release_for_target(
+            "windows",
+            "x86_64",
+            OrtExecutionProviderPreference::DirectMl,
+            false,
+        )
+        .expect("windows directml spec");
+        assert_eq!(win_dml.id, "ort-1.20.1-windows-x86_64-directml");
+        assert_eq!(
+            win_dml.archive_member_path.as_deref(),
+            Some("runtimes/win-x64/native/onnxruntime.dll")
+        );
+
+        // Air-gapped mode blocks release resolution unconditionally.
+        let airgap_err = resolve_pinned_ort_release_for_target(
+            "linux",
+            "x86_64",
+            OrtExecutionProviderPreference::Auto,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(airgap_err.code(), "AIRGAPPED_MODE_BLOCKED");
+
+        // Constant-time digest verification catches mismatch and passes exact digest.
+        assert!(lin_cuda
+            .verify_archive_digest_constant_time(&lin_cuda.archive_sha256)
+            .is_ok());
+        let bad_digest = "a".repeat(64);
+        assert_eq!(
+            lin_cuda
+                .verify_archive_digest_constant_time(&bad_digest)
+                .unwrap_err()
+                .code(),
+            "ORT_INTEGRITY_MISMATCH"
+        );
+        assert_eq!(
+            lin_cuda
+                .verify_archive_bytes_constant_time(b"not-the-real-archive")
+                .unwrap_err()
+                .code(),
+            "ORT_INTEGRITY_MISMATCH"
+        );
+    }
+
+    #[test]
+    fn session_pool_runtime_report_and_provider_preference_work_without_installed_dylib() {
+        let dir = make_temp_dir("pool_report");
+        let pool = OrtSessionPool::with_runtimes_dir_and_provider(
+            dir.clone(),
+            OrtExecutionProviderPreference::Cuda { device_id: 0 },
+            2,
+            2,
+        );
+        assert_eq!(
+            pool.provider_preference(),
+            OrtExecutionProviderPreference::Cuda { device_id: 0 }
+        );
+        let report = pool.runtime_report();
+        assert_eq!(report.active_provider, "CPUExecutionProvider");
+        assert!(!report.fp16_capable);
+        assert!(report
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("ORT_RUNTIME_NOT_INSTALLED"));
+
+        // Verify valid local dylib updates runtime_report() with sha256 + dylib_path.
+        let dylib_name = platform_ort_dylib_candidates()[0];
+        let payload = b"synthetic-verified-dylib-for-runtime-report";
+        let digest = bytes_to_hex_lower(Sha256::digest(payload).as_slice());
+        write_owner_only(&dir.join(dylib_name), payload);
+        write_owner_only(&dir.join(format!("{dylib_name}.sha256")), digest.as_bytes());
+
+        let report_verified = pool.runtime_report();
+        assert_eq!(
+            report_verified.dylib_sha256.as_deref(),
+            Some(digest.as_str())
+        );
+        assert!(report_verified.dylib_path.is_some());
+
+        pool.set_provider_preference(OrtExecutionProviderPreference::Cpu);
+        let cpu_report = pool.runtime_report();
+        assert_eq!(cpu_report.active_provider, "CPUExecutionProvider");
+        assert!(!cpu_report.fp16_capable);
+        assert!(cpu_report.fallback_reason.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

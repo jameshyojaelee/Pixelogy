@@ -1,6 +1,7 @@
 import { Worker as NodeWorker } from 'node:worker_threads';
 import { performance } from 'node:perf_hooks';
 import {
+  LOCAL_COPY_MUTATED_WARNING,
   PixelogyPluginManifestSchema,
   PluginOutputSchema,
   PluginResultSchema,
@@ -839,7 +840,10 @@ function run() {
             return;
           }
           if (t === 'number') {
-            emit(safeIsFinite(val) ? safeString(val) : 'null');
+            if (!safeIsFinite(val)) {
+              throw new safeRangeError('Plugin output contains non-finite number (NaN or Infinity)');
+            }
+            emit(safeString(val));
             return;
           }
           if (t === 'string') {
@@ -1637,9 +1641,7 @@ function finalizePluginResult(args: {
 
   const warnings = [...parsedOutput.data.warnings];
   if (args.localCopyMutated) {
-    warnings.push(
-      'Plugin modified its isolated local copy of raw plane data; host raw pixel buffer remained unmodified.',
-    );
+    warnings.push(LOCAL_COPY_MUTATED_WARNING);
   }
 
   const assembled = {
@@ -2447,7 +2449,10 @@ export function buildBrowserWorkerScript(
         return;
       }
       if (t === 'number') {
-        emit(safeIsFinite(val) ? safeString(val) : 'null');
+        if (!safeIsFinite(val)) {
+          throw new safeRangeError('Plugin output contains non-finite number (NaN or Infinity)');
+        }
+        emit(safeString(val));
         return;
       }
       if (t === 'string') {

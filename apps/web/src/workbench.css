@@ -25,13 +25,17 @@
 .ribbon {
   grid-column: 1/-1;
   padding: 0 10px;
-  gap: 3px;
+  gap: 4px;
   background: var(--panel);
   border-bottom: 1px solid var(--line);
-  overflow: auto;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
 }
 .ribbon button {
   padding-block: 4px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .mode-switch {
   display: flex;
@@ -203,11 +207,33 @@ aside {
 .bar {
   height: 34px;
   border-bottom: 1px solid var(--line);
-  gap: 9px;
+  gap: 8px;
   padding: 0 9px;
+  min-width: 0;
+  overflow: hidden;
 }
 .bar button {
   font-size: 12px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.bar > small {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.quant-tab-strip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  padding-inline: 2px;
+}
+.quant-tab-strip::-webkit-scrollbar {
+  display: none;
 }
 .quant-body {
   display: grid;

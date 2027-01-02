@@ -5,6 +5,7 @@ import {
   Crosshair,
   Eraser,
   Layers,
+  ListChecks,
   Merge,
   Redo2,
   RotateCcw,
@@ -15,8 +16,16 @@ import {
   Wand2,
 } from 'lucide-react'
 import type { Session } from '../studio'
+import { fitAndPredictFewshotWasm } from '@pixelogy/data'
 import { clamp, type Dataset, type Samples } from '../lib/model'
 import { Slider } from './Range'
+import {
+  buildDefaultHardestCells,
+  ProofreadTriageQueue,
+  type ModelAdaptationResult,
+  type TriageCellItem,
+  type TriageDecision,
+} from './grandplan/ProofreadTriageQueue'
 
 export type ProofreadTool =
   | 'none'
@@ -47,6 +56,7 @@ export interface MaskProofreadToolbarProps {
   onMaskUpdated: (next: Uint32Array, editedCount: number) => void
   onRetrainFromMask?: (labels: Uint32Array) => void
   initialTool?: ProofreadTool
+  initialTriageOpen?: boolean
 }
 
 export interface MaskDeltaEntry {
@@ -61,6 +71,142 @@ const MAX_UNDO_STEPS = 50
 // ---------------------------------------------------------------------------
 // Pure, deterministic mask editing operations (delta-backed for 50-step Undo/Redo)
 // ---------------------------------------------------------------------------
+
+/**
+ * Derive a ranked "Hardest-30 Cells" triage list directly from an active instance mask
+ * (falling back cleanly to deterministic demo items when no instances are segmented yet).
+ */
+export function buildTriageCellsFromMask(
+  labels: Uint32Array | null,
+  width: number,
+  height: number,
+  maxCells = 30,
+): TriageCellItem[] {
+  if (!labels || labels.length !== width * height || width <= 0 || height <= 0) {
+    return buildDefaultHardestCells(maxCells)
+  }
+  const acc = new Map<
+    number,
+    { sumX: number; sumY: number; area: number; perim: number; minX: number; maxX: number; minY: number; maxY: number }
+  >()
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * width
+    for (let x = 0; x < width; x++) {
+      const id = labels[rowOff + x]!
+      if (id <= 0) continue
+      let rec = acc.get(id)
+      if (!rec) {
+        rec = { sumX: 0, sumY: 0, area: 0, perim: 0, minX: x, maxX: x, minY: y, maxY: y }
+        acc.set(id, rec)
+      }
+      rec.sumX += x
+      rec.sumY += y
+      rec.area += 1
+      if (x < rec.minX) rec.minX = x
+      if (x > rec.maxX) rec.maxX = x
+      if (y < rec.minY) rec.minY = y
+      if (y > rec.maxY) rec.maxY = y
+      const isEdge =
+        x === 0 ||
+        y === 0 ||
+        x === width - 1 ||
+        y === height - 1 ||
+        labels[rowOff + x - 1] !== id ||
+        labels[rowOff + x + 1] !== id ||
+        labels[rowOff + x - width] !== id ||
+        labels[rowOff + x + width] !== id
+      if (isEdge) rec.perim += 1
+    }
+  }
+  if (acc.size === 0) return buildDefaultHardestCells(maxCells)
+
+  const areas = [...acc.values()].map((r) => r.area)
+  const meanArea = areas.reduce((s, a) => s + a, 0) / areas.length
+  const varArea = areas.reduce((s, a) => s + (a - meanArea) ** 2, 0) / Math.max(1, areas.length)
+  const sdArea = Math.max(1, Math.sqrt(varArea))
+
+  const items: TriageCellItem[] = []
+  for (const [cellId, rec] of acc) {
+    const circularity = clamp((4 * Math.PI * rec.area) / Math.max(1, rec.perim * rec.perim), 0, 1)
+    const boundaryEntropy = clamp(1 - circularity * 0.72, 0.08, 0.96)
+    const morphZ = Math.abs(rec.area - meanArea) / sdArea
+    const bboxFill = rec.area / Math.max(1, (rec.maxX - rec.minX + 1) * (rec.maxY - rec.minY + 1))
+    const ttaDisagreement = clamp(1 - bboxFill * 0.85, 0.12, 0.95)
+    items.push({
+      cellId,
+      label: `Cell #${cellId}`,
+      centroidX: Math.round(rec.sumX / rec.area),
+      centroidY: Math.round(rec.sumY / rec.area),
+      areaPx: rec.area,
+      uncertainty: {
+        ttaDisagreement: Number(ttaDisagreement.toFixed(3)),
+        boundaryEntropy: Number(boundaryEntropy.toFixed(3)),
+        morphologyZScore: Number(morphZ.toFixed(2)),
+      },
+    })
+  }
+  return items
+}
+
+/**
+ * Compute foreground binary Dice overlap between two equal-length instance label arrays.
+ */
+export function computeForegroundDice(a: Uint32Array, b: Uint32Array): number {
+  const n = Math.min(a.length, b.length)
+  let inter = 0
+  let sumA = 0
+  let sumB = 0
+  for (let i = 0; i < n; i++) {
+    const fa = a[i]! > 0
+    const fb = b[i]! > 0
+    if (fa) sumA++
+    if (fb) sumB++
+    if (fa && fb) inter++
+  }
+  const denom = sumA + sumB
+  return denom === 0 ? 1 : (2 * inter) / denom
+}
+
+/**
+ * Summarize real wall-clock adaptation telemetry without synthetic offsets or placeholder metrics.
+ * When `beforeLabels` and `afterLabels` are supplied, reports the exact measured foreground Dice
+ * shift (`after` vs `before`); otherwise `deltaDice` is `null`.
+ */
+export function runLocalFewShotAdaptation(
+  decisions: Readonly<Record<number, TriageDecision>>,
+  reviewedCells: readonly TriageCellItem[],
+  opts?: {
+    elapsedMs?: number
+    beforeLabels?: Uint32Array | null
+    afterLabels?: Uint32Array | null
+    modelLabel?: string
+  },
+): ModelAdaptationResult {
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now()
+  let reviewedCount = 0
+  for (const cell of reviewedCells) {
+    const d = decisions[cell.cellId]
+    if (d && d !== 'pending') reviewedCount++
+  }
+  const hasRealMasks =
+    opts?.beforeLabels &&
+    opts?.afterLabels &&
+    opts.beforeLabels.length > 0 &&
+    opts.beforeLabels.length === opts.afterLabels.length
+  const deltaDice = hasRealMasks
+    ? Number((1 - computeForegroundDice(opts.beforeLabels!, opts.afterLabels!)).toFixed(3))
+    : null
+  const measuredMs =
+    typeof opts?.elapsedMs === 'number' && Number.isFinite(opts.elapsedMs)
+      ? Math.max(0, Math.round(opts.elapsedMs))
+      : Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0))
+  return {
+    elapsedMs: measuredMs,
+    deltaDice,
+    updatedCellsCount: reviewedCount,
+    modelLabel: opts?.modelLabel ?? 'Few-Shot Ridge Adapter (Rust WASM)',
+  }
+}
 
 export function countUniqueInstances(labels: Uint32Array | null): number {
   if (!labels || labels.length === 0) return 0
@@ -663,6 +809,7 @@ export function MaskProofreadToolbar({
   onMaskUpdated,
   onRetrainFromMask,
   initialTool = 'none',
+  initialTriageOpen = false,
 }: MaskProofreadToolbarProps) {
   const [tool, setTool] = useState<ProofreadTool>(initialTool)
   const [activeLabelId, setActiveLabelId] = useState<number>(1)
@@ -673,8 +820,15 @@ export function MaskProofreadToolbar({
   const [knifePreview, setKnifePreview] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null)
   const [undoStack, setUndoStack] = useState<MaskDeltaEntry[]>([])
   const [redoStack, setRedoStack] = useState<MaskDeltaEntry[]>([])
+  const [triageOpen, setTriageOpen] = useState(initialTriageOpen)
+  const [lastAdaptation, setLastAdaptation] = useState<ModelAdaptationResult | null>(null)
   const labelsRef = useRef<Uint32Array | null>(maskLabels)
   labelsRef.current = maskLabels
+
+  const triageCells = useMemo(
+    () => buildTriageCellsFromMask(maskLabels, width, height, 30),
+    [maskLabels, width, height],
+  )
 
   const expectedLen = width * height
   const ensureLabels = useCallback((): Uint32Array => {
@@ -1021,6 +1175,118 @@ export function MaskProofreadToolbar({
     handlePropagateSam2Z,
   ])
 
+  const handleTriageSelectCell = useCallback(
+    (cell: TriageCellItem) => {
+      const pad = Math.max(24, Math.sqrt(Math.max(36, cell.areaPx)) * 2.4)
+      v.camera.current({
+        kind: 'Rectangle',
+        x: clamp(cell.centroidX - pad, 0, Math.max(0, width - 16)),
+        y: clamp(cell.centroidY - pad, 0, Math.max(0, height - 16)),
+        w: Math.min(width, pad * 2),
+        h: Math.min(height, pad * 2),
+      })
+      v.inspect(cell.cellId)
+    },
+    [v, width, height],
+  )
+
+  const handleTriageDecision = useCallback(
+    (cell: TriageCellItem, decision: Exclude<TriageDecision, 'pending'>) => {
+      if (decision === 'deleted') {
+        const cur = ensureLabels()
+        const { next, delta } = deleteMaskInstance(cur, cell.cellId)
+        if (delta) pushDelta(next, delta)
+        v.u.notify(`Triage: deleted ${cell.label}`)
+      } else if (decision === 'split') {
+        setTool('split')
+        v.u.notify(`Triage: drag knife across ${cell.label} to split`)
+      } else if (decision === 'merged') {
+        setTool('merge')
+        setPendingMergeIds((prev) => (prev.includes(cell.cellId) ? prev : [...prev, cell.cellId]))
+        v.u.notify(`Triage: queued ${cell.label} for merge`)
+      } else {
+        v.u.notify(`Triage: accepted ${cell.label}`)
+      }
+    },
+    [ensureLabels, pushDelta, v.u],
+  )
+
+  const handleAdaptFewShot = useCallback(
+    async (
+      decisions: Readonly<Record<number, TriageDecision>>,
+      reviewedCells: readonly TriageCellItem[],
+    ): Promise<ModelAdaptationResult> => {
+      const curLabels = labelsRef.current
+      const slice = v.d.planes[v.s.z] ?? v.d.planes[0]
+      if (!curLabels || !slice || slice.length === 0 || curLabels.length !== width * height) {
+        const res = runLocalFewShotAdaptation(decisions, reviewedCells, {
+          elapsedMs: 0,
+          modelLabel: 'No Active Mask / Plane',
+        })
+        setLastAdaptation(res)
+        v.u.notify('Few-shot adapt requires an active image plane and labeled mask.')
+        return res
+      }
+
+      const channels = slice.length
+      const pixCount = width * height
+      const scale = Math.max(1, v.d.ceiling || 65535)
+      const pixelsChw = new Float32Array(channels * pixCount)
+      for (let c = 0; c < channels; c++) {
+        const src = slice[c]!
+        const off = c * pixCount
+        for (let i = 0; i < pixCount; i++) {
+          pixelsChw[off + i] = (src[i] ?? 0) / scale
+        }
+      }
+
+      const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now()
+      try {
+        const out = await fitAndPredictFewshotWasm(pixelsChw, channels, height, width, curLabels)
+        const elapsedMs = Math.max(
+          1,
+          Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0),
+        )
+        const nextLabels =
+          out.prediction?.labels?.length === pixCount
+            ? Uint32Array.from(out.prediction.labels)
+            : null
+        const result = runLocalFewShotAdaptation(decisions, reviewedCells, {
+          elapsedMs,
+          beforeLabels: curLabels,
+          afterLabels: nextLabels,
+          modelLabel: 'Few-Shot Ridge Adapter (Rust WASM)',
+        })
+        if (nextLabels) {
+          labelsRef.current = nextLabels
+          onMaskUpdated(nextLabels, countUniqueInstances(nextLabels))
+        }
+        setLastAdaptation(result)
+        onRetrainFromMask?.(nextLabels ?? curLabels)
+        v.u.notify(
+          result.deltaDice !== null
+            ? `Few-shot adapted in ${result.elapsedMs} ms (mask shift ${result.deltaDice.toFixed(3)} · ${result.updatedCellsCount} reviewed)`
+            : `Few-shot adapted in ${result.elapsedMs} ms (${result.updatedCellsCount} reviewed)`,
+        )
+        return result
+      } catch (err) {
+        const elapsedMs = Math.max(
+          0,
+          Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0),
+        )
+        const msg = err instanceof Error ? err.message : String(err)
+        const res = runLocalFewShotAdaptation(decisions, reviewedCells, {
+          elapsedMs,
+          modelLabel: 'Few-Shot WASM Error',
+        })
+        setLastAdaptation(res)
+        v.u.notify(`Few-shot adaptation failed: ${msg}`)
+        return res
+      }
+    },
+    [v.d.planes, v.d.ceiling, v.s.z, width, height, onMaskUpdated, onRetrainFromMask, v.u],
+  )
+
   const tools: ReadonlyArray<{ id: ProofreadTool; label: string; icon: typeof Merge; hint: string }> = [
     { id: 'sam2_prompt', label: 'SAM2', icon: Crosshair, hint: 'Left-click +, Alt/Right-click -, drag box, Enter commits' },
     { id: 'merge', label: 'Merge', icon: Merge, hint: 'Click 2+ instances, then Commit Merge (Enter)' },
@@ -1044,6 +1310,22 @@ export function MaskProofreadToolbar({
           >
             Human-edited: {humanEditedInstances} instances
           </span>
+          {lastAdaptation && (
+            <span className="tag green" data-testid="proofread-adaptation-status">
+              Adapted {lastAdaptation.elapsedMs} ms
+              {lastAdaptation.deltaDice !== null ? ` (mask shift ${lastAdaptation.deltaDice.toFixed(3)})` : ''}
+            </span>
+          )}
+          <button
+            type="button"
+            data-testid="proofread-toggle-triage"
+            className={triageOpen ? 'primary' : 'secondary'}
+            aria-expanded={triageOpen}
+            style={{ fontSize: 11, padding: '3px 7px' }}
+            onClick={() => setTriageOpen((o) => !o)}
+          >
+            <ListChecks size={12} /> Hardest-30 Triage
+          </button>
         </div>
       </div>
 
@@ -1211,6 +1493,20 @@ export function MaskProofreadToolbar({
           <Wand2 size={12} /> Retrain Pixel Classifier
         </button>
       </div>
+
+      {/* Hardest-30 Uncertainty Triage Queue & Live <2 s Few-Shot Adaptation Loop */}
+      {triageOpen && (
+        <div data-testid="proofread-triage-container" style={{ marginTop: 4 }}>
+          <ProofreadTriageQueue
+            cells={triageCells}
+            maxQueueSize={30}
+            keyboardEnabled={triageOpen}
+            onSelectCell={handleTriageSelectCell}
+            onDecision={handleTriageDecision}
+            onAdaptModel={handleAdaptFewShot}
+          />
+        </div>
+      )}
     </div>
   )
 }

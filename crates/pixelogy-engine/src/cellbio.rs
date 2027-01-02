@@ -1631,134 +1631,34 @@ fn hash_comet_report(rep: &CometAssayReport) -> String {
     h.finish()
 }
 
-/// Detect and quantify single-cell Comet Assay DNA damage (`% Tail DNA`, Tail Length, Tail Moment,
-/// and Olive Tail Moment) from a 2D SYBR/fluorescence plane.
-pub fn analyze_comet_assay(
-    image: &[f32],
+/// Estimate high-frequency pixel noise sigma via the 4-neighbor discrete Laplacian MAD.
+fn estimate_hf_noise_2d(img: &[f64], width: usize, height: usize) -> f64 {
+    if width < 3 || height < 3 {
+        return 0.0;
+    }
+    let mut vals = Vec::with_capacity((width - 2) * (height - 2));
+    for y in 1..(height - 1) {
+        let row = y * width;
+        let up = (y - 1) * width;
+        let dn = (y + 1) * width;
+        for x in 1..(width - 1) {
+            let v = img[row + x]
+                - 0.25 * (img[row + x - 1] + img[row + x + 1] + img[up + x] + img[dn + x]);
+            vals.push(det_fabs(v));
+        }
+    }
+    let med = median_f64(&vals).unwrap_or(0.0);
+    // For i.i.d. N(0, sigma^2), Var(c - 0.25*(L+R+U+D)) = 1.25 * sigma^2.
+    (1.4826 * med) / det_sqrt(1.25)
+}
+
+fn extract_comet_blobs(
+    field: &[f64],
     width: usize,
     height: usize,
-    params: &CometAssayParams,
-) -> EngineResult<CometAssayReport> {
-    let Some(n) = width.checked_mul(height) else {
-        return Err(EngineError::DimensionMismatch {
-            expected: format!("{width}x{height} (overflow)"),
-            actual: image.len().to_string(),
-        });
-    };
-    if width < 5 || height < 5 || image.len() != n {
-        return Err(EngineError::DimensionMismatch {
-            expected: format!("{width}x{height} (>=5x5)"),
-            actual: image.len().to_string(),
-        });
-    }
-    if !params.pixel_size_um.is_finite() || params.pixel_size_um <= 0.0 {
-        return Err(EngineError::InvalidInput(
-            "pixel_size_um must be finite and > 0".into(),
-        ));
-    }
-    if !params.threshold_sigma.is_finite() || params.threshold_sigma < 0.0 {
-        return Err(EngineError::InvalidInput(
-            "threshold_sigma must be finite and >= 0".into(),
-        ));
-    }
-
-    let img = sanitize_f32_to_f64(image);
-    let bg_global = median_f64(&img).unwrap_or(0.0);
-    let noise_global = mad_sigma_f64(&img).unwrap_or(0.0);
-
-    let mut min_v = f64::INFINITY;
-    let mut max_v = f64::NEG_INFINITY;
-    for &v in &img {
-        if v < min_v {
-            min_v = v;
-        }
-        if v > max_v {
-            max_v = v;
-        }
-    }
-
-    // Degenerate / constant / empty plane -> clean zero-comet report.
-    if !min_v.is_finite() || !max_v.is_finite() || (max_v - min_v) <= 1e-12 {
-        let labels = vec![0u32; n];
-        let labels_sha256 = hash_u32_le(&labels);
-        let resolved_dir = match params.tail_direction {
-            CometTailDirection::Left => CometTailDirection::Left,
-            CometTailDirection::Right | CometTailDirection::Auto => CometTailDirection::Right,
-        };
-        let mut rep = CometAssayReport {
-            width,
-            height,
-            pixel_size_um: params.pixel_size_um,
-            requested_tail_direction: params.tail_direction,
-            resolved_tail_direction: resolved_dir,
-            threshold_used: bg_global,
-            global_background: bg_global,
-            comet_count: 0,
-            rejected_border_count: 0,
-            rejected_debris_count: 0,
-            comets: Vec::new(),
-            cohort_summary: None,
-            labels,
-            labels_sha256,
-            report_sha256: String::new(),
-        };
-        rep.report_sha256 = hash_comet_report(&rep);
-        return Ok(rep);
-    }
-
-    // Mild Gaussian pre-smoothing suppresses shot noise while preserving faint comet tails.
-    let k_smooth = gaussian_kernel_1d(1.0);
-    let smooth = convolve_separable_2d(&img, width, height, &k_smooth, &k_smooth);
-    let bg_smooth = median_f64(&smooth).unwrap_or(bg_global);
-    let noise_smooth = mad_sigma_f64(&smooth).unwrap_or(0.0);
-    let min_smooth = smooth.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_smooth = smooth.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-
-    // Guard against bimodal bright-border / multi-panel figure surrounds (e.g. white 255 canvas
-    // surrounding dark-field microscopy panels) where global MAD explodes and pushes
-    // `bg_smooth + threshold_sigma * noise_smooth` or `min_peak_snr * noise_global` above the
-    // sensor ceiling (`max_smooth`). Only engages when the raw auto-delta exceeds 45% of remaining
-    // headroom above `bg_smooth`, keeping normal dark-field images 0-bit identical.
-    let mut eff_bg_global = bg_global;
-    let mut eff_noise_global = noise_global;
-    let threshold = match params.manual_threshold {
-        Some(t) if t.is_finite() => t,
-        _ => {
-            let dyn_range = (max_smooth - bg_smooth).max(0.0);
-            let noise_delta = params.threshold_sigma * noise_smooth;
-            let frac_delta = params.min_signal_fraction.clamp(1e-5, 0.25) * dyn_range;
-            let raw_thresh = bg_smooth + noise_delta.max(frac_delta);
-            if noise_delta >= 0.45 * dyn_range && max_smooth > min_smooth + 1e-9 {
-                let mid_cut = bg_smooth.min(0.5 * (min_smooth + max_smooth));
-                let dark_smooth: Vec<f64> =
-                    smooth.iter().copied().filter(|&v| v <= mid_cut).collect();
-                if dark_smooth.len() >= 16 {
-                    let dark_bg = median_f64(&dark_smooth).unwrap_or(min_smooth);
-                    let dark_mad = mad_sigma_f64(&dark_smooth).unwrap_or(0.0);
-                    let dark_dyn = (max_smooth - dark_bg).max(0.0);
-                    let dark_frac = params.min_signal_fraction.clamp(1e-5, 0.25) * dark_dyn;
-                    let dark_delta = (params.threshold_sigma * dark_mad).max(dark_frac);
-                    eff_bg_global = dark_bg;
-                    eff_noise_global = dark_mad;
-                    (dark_bg + dark_delta).min(min_smooth + 0.85 * (max_smooth - min_smooth))
-                } else {
-                    raw_thresh.min(min_smooth + 0.85 * (max_smooth - min_smooth))
-                }
-            } else {
-                raw_thresh
-            }
-        }
-    };
-    if params.min_peak_snr * eff_noise_global >= 0.45 * (max_v - min_v) && max_v > min_v + 1e-9 {
-        let mid_cut = bg_global.min(0.5 * (min_v + max_v));
-        let dark_raw: Vec<f64> = img.iter().copied().filter(|&v| v <= mid_cut).collect();
-        if dark_raw.len() >= 16 {
-            eff_bg_global = median_f64(&dark_raw).unwrap_or(min_v);
-            eff_noise_global = mad_sigma_f64(&dark_raw).unwrap_or(0.0);
-        }
-    }
-
-    // 8-connected components on smoothed foreground mask.
+    threshold: f64,
+) -> (Vec<u32>, Vec<ConnectedBlob>) {
+    let n = width * height;
     let mut raw_labels = vec![0u32; n];
     let mut next_raw_id = 0u32;
     let mut raw_components: Vec<ConnectedBlob> = Vec::new();
@@ -1767,7 +1667,7 @@ pub fn analyze_comet_assay(
     for sy in 0..height {
         for sx in 0..width {
             let s_idx = sy * width + sx;
-            if raw_labels[s_idx] != 0 || smooth[s_idx] <= threshold {
+            if raw_labels[s_idx] != 0 || field[s_idx] <= threshold {
                 continue;
             }
             next_raw_id += 1;
@@ -1801,7 +1701,7 @@ pub fn analyze_comet_assay(
                     let row = ny * width;
                     for nx in nx_lo..=nx_hi {
                         let ni = row + nx;
-                        if raw_labels[ni] == 0 && smooth[ni] > threshold {
+                        if raw_labels[ni] == 0 && field[ni] > threshold {
                             raw_labels[ni] = next_raw_id;
                             queue.push_back((nx, ny));
                         }
@@ -1818,8 +1718,21 @@ pub fn analyze_comet_assay(
             });
         }
     }
+    (raw_labels, raw_components)
+}
 
-    // Filter border-touching objects and debris; estimate local background & skewness per candidate.
+#[allow(clippy::too_many_arguments)]
+fn filter_comet_candidates(
+    img: &[f64],
+    raw_labels: &[u32],
+    raw_components: Vec<ConnectedBlob>,
+    width: usize,
+    height: usize,
+    params: &CometAssayParams,
+    eff_bg_global: f64,
+    eff_noise_global: f64,
+    use_local_ring_noise: bool,
+) -> (Vec<RawCometComponent>, usize, usize) {
     let mut rejected_border = 0usize;
     let mut rejected_debris = 0usize;
     let mut candidates: Vec<RawCometComponent> = Vec::new();
@@ -1885,13 +1798,20 @@ pub fn analyze_comet_assay(
                 peak_above_bg = v;
             }
         }
-        let peak_gate = (params.min_peak_snr * eff_noise_global).max(1e-6);
+        let noise_ref = if use_local_ring_noise && bg_ring.len() >= 12 {
+            mad_sigma_f64(&bg_ring)
+                .unwrap_or(eff_noise_global)
+                .max(eff_noise_global)
+        } else {
+            eff_noise_global
+        };
+        let peak_gate = (params.min_peak_snr * noise_ref).max(1e-6);
         if peak_above_bg < peak_gate {
             rejected_debris += 1;
             continue;
         }
 
-        let (skew_x, flux_est) = compute_component_skewness_x(&img, width, &pixels, local_bg);
+        let (skew_x, flux_est) = compute_component_skewness_x(img, width, &pixels, local_bg);
         candidates.push(RawCometComponent {
             raw_id,
             pixels,
@@ -1903,6 +1823,277 @@ pub fn analyze_comet_assay(
             skewness_x: skew_x,
             total_flux_est: flux_est,
         });
+    }
+
+    (candidates, rejected_border, rejected_debris)
+}
+
+/// Detect and quantify single-cell Comet Assay DNA damage (`% Tail DNA`, Tail Length, Tail Moment,
+/// and Olive Tail Moment) from a 2D SYBR/fluorescence or brightfield/silver-stained plane.
+pub fn analyze_comet_assay(
+    image: &[f32],
+    width: usize,
+    height: usize,
+    params: &CometAssayParams,
+) -> EngineResult<CometAssayReport> {
+    let Some(n) = width.checked_mul(height) else {
+        return Err(EngineError::DimensionMismatch {
+            expected: format!("{width}x{height} (overflow)"),
+            actual: image.len().to_string(),
+        });
+    };
+    if width < 5 || height < 5 || image.len() != n {
+        return Err(EngineError::DimensionMismatch {
+            expected: format!("{width}x{height} (>=5x5)"),
+            actual: image.len().to_string(),
+        });
+    }
+    if !params.pixel_size_um.is_finite() || params.pixel_size_um <= 0.0 {
+        return Err(EngineError::InvalidInput(
+            "pixel_size_um must be finite and > 0".into(),
+        ));
+    }
+    if !params.threshold_sigma.is_finite() || params.threshold_sigma < 0.0 {
+        return Err(EngineError::InvalidInput(
+            "threshold_sigma must be finite and >= 0".into(),
+        ));
+    }
+
+    let raw_img = sanitize_f32_to_f64(image);
+    let raw_bg_global = median_f64(&raw_img).unwrap_or(0.0);
+    let raw_noise_global = mad_sigma_f64(&raw_img).unwrap_or(0.0);
+
+    let mut raw_min_v = f64::INFINITY;
+    let mut raw_max_v = f64::NEG_INFINITY;
+    for &v in &raw_img {
+        if v < raw_min_v {
+            raw_min_v = v;
+        }
+        if v > raw_max_v {
+            raw_max_v = v;
+        }
+    }
+
+    // Degenerate / constant / empty plane -> clean zero-comet report.
+    if !raw_min_v.is_finite() || !raw_max_v.is_finite() || (raw_max_v - raw_min_v) <= 1e-12 {
+        let labels = vec![0u32; n];
+        let labels_sha256 = hash_u32_le(&labels);
+        let resolved_dir = match params.tail_direction {
+            CometTailDirection::Left => CometTailDirection::Left,
+            CometTailDirection::Right | CometTailDirection::Auto => CometTailDirection::Right,
+        };
+        let mut rep = CometAssayReport {
+            width,
+            height,
+            pixel_size_um: params.pixel_size_um,
+            requested_tail_direction: params.tail_direction,
+            resolved_tail_direction: resolved_dir,
+            threshold_used: raw_bg_global,
+            global_background: raw_bg_global,
+            comet_count: 0,
+            rejected_border_count: 0,
+            rejected_debris_count: 0,
+            comets: Vec::new(),
+            cohort_summary: None,
+            labels,
+            labels_sha256,
+            report_sha256: String::new(),
+        };
+        rep.report_sha256 = hash_comet_report(&rep);
+        return Ok(rep);
+    }
+
+    // Mild Gaussian pre-smoothing suppresses shot noise while preserving faint comet tails.
+    let k_smooth = gaussian_kernel_1d(1.0);
+    let raw_smooth = convolve_separable_2d(&raw_img, width, height, &k_smooth, &k_smooth);
+    let raw_bg_smooth = median_f64(&raw_smooth).unwrap_or(raw_bg_global);
+    let raw_noise_smooth = mad_sigma_f64(&raw_smooth).unwrap_or(0.0);
+    let raw_min_smooth = raw_smooth.iter().copied().fold(f64::INFINITY, f64::min);
+    let raw_max_smooth = raw_smooth.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let raw_span_smooth = (raw_max_smooth - raw_min_smooth).max(0.0);
+
+    // Auto-detect dark-on-bright polarity (e.g., silver-stained / brightfield comet assays)
+    // while keeping bright-on-dark fluorescence and bimodal white-surround panels 0-bit identical.
+    let is_dark_on_bright = if params.manual_threshold.is_none() && raw_span_smooth > 1e-9 {
+        let p01_smooth = percentile_f64(&raw_smooth, 1.0).unwrap_or(raw_min_smooth);
+        let p99_smooth = percentile_f64(&raw_smooth, 99.0).unwrap_or(raw_max_smooth);
+        let bright_excursion = (raw_max_smooth - raw_bg_smooth).max(0.0);
+        let dark_excursion = (raw_bg_smooth - raw_min_smooth).max(0.0);
+        let bright_tail = (p99_smooth - raw_bg_smooth).max(0.0);
+        let dark_tail = (raw_bg_smooth - p01_smooth).max(0.0);
+
+        let no_bright_fg = bright_excursion
+            <= (params.threshold_sigma * raw_noise_smooth).max(0.02 * raw_span_smooth)
+            || (dark_tail > 3.0 * bright_tail
+                && raw_bg_smooth >= raw_min_smooth + 0.65 * raw_span_smooth);
+        let strong_dark_fg = dark_excursion
+            > (params.min_peak_snr * raw_noise_smooth).max(0.04 * raw_span_smooth)
+            && dark_tail > (3.5 * raw_noise_smooth).max(0.02 * raw_span_smooth);
+        no_bright_fg && strong_dark_fg
+    } else {
+        false
+    };
+
+    let (
+        mut img,
+        smooth,
+        bg_global,
+        noise_global,
+        min_v,
+        max_v,
+        bg_smooth,
+        noise_smooth,
+        min_smooth,
+        max_smooth,
+    ) = if is_dark_on_bright {
+        let inv_img: Vec<f64> = raw_img.iter().map(|&v| raw_max_v - v).collect();
+        let inv_smooth: Vec<f64> = raw_smooth.iter().map(|&v| raw_max_v - v).collect();
+        (
+            inv_img,
+            inv_smooth,
+            raw_max_v - raw_bg_global,
+            raw_noise_global,
+            0.0,
+            raw_max_v - raw_min_v,
+            raw_max_v - raw_bg_smooth,
+            raw_noise_smooth,
+            raw_max_v - raw_max_smooth,
+            raw_max_v - raw_min_smooth,
+        )
+    } else {
+        (
+            raw_img,
+            raw_smooth,
+            raw_bg_global,
+            raw_noise_global,
+            raw_min_v,
+            raw_max_v,
+            raw_bg_smooth,
+            raw_noise_smooth,
+            raw_min_smooth,
+            raw_max_smooth,
+        )
+    };
+
+    // Guard against bimodal bright-border / multi-panel figure surrounds (e.g. white 255 canvas
+    // surrounding dark-field microscopy panels) where global MAD explodes and pushes
+    // `bg_smooth + threshold_sigma * noise_smooth` or `min_peak_snr * noise_global` above the
+    // sensor ceiling (`max_smooth`). Only engages when the raw auto-delta exceeds 45% of remaining
+    // headroom above `bg_smooth`, keeping normal dark-field images 0-bit identical.
+    let mut eff_bg_global = bg_global;
+    let mut eff_noise_global = noise_global;
+    let hf_noise_raw = estimate_hf_noise_2d(&img, width, height);
+    let bimodal_surround_smooth = noise_smooth > 1.5 * hf_noise_raw;
+    let bimodal_surround_raw = eff_noise_global > 1.5 * hf_noise_raw;
+    let mut threshold = match params.manual_threshold {
+        Some(t) if t.is_finite() => t,
+        _ => {
+            let dyn_range = (max_smooth - bg_smooth).max(0.0);
+            let noise_delta = params.threshold_sigma * noise_smooth;
+            let frac_delta = params.min_signal_fraction.clamp(1e-5, 0.25) * dyn_range;
+            let raw_thresh = bg_smooth + noise_delta.max(frac_delta);
+            if bimodal_surround_smooth
+                && noise_delta >= 0.45 * dyn_range
+                && max_smooth > min_smooth + 1e-9
+            {
+                let mid_cut = bg_smooth.min(0.5 * (min_smooth + max_smooth));
+                let dark_smooth: Vec<f64> =
+                    smooth.iter().copied().filter(|&v| v <= mid_cut).collect();
+                if dark_smooth.len() >= 16 {
+                    let dark_bg = median_f64(&dark_smooth).unwrap_or(min_smooth);
+                    let dark_mad = mad_sigma_f64(&dark_smooth).unwrap_or(0.0);
+                    let dark_dyn = (max_smooth - dark_bg).max(0.0);
+                    let dark_frac = params.min_signal_fraction.clamp(1e-5, 0.25) * dark_dyn;
+                    let dark_delta = (params.threshold_sigma * dark_mad).max(dark_frac);
+                    eff_bg_global = dark_bg;
+                    eff_noise_global = dark_mad;
+                    (dark_bg + dark_delta).min(min_smooth + 0.85 * (max_smooth - min_smooth))
+                } else {
+                    raw_thresh.min(min_smooth + 0.85 * (max_smooth - min_smooth))
+                }
+            } else {
+                raw_thresh
+            }
+        }
+    };
+    if bimodal_surround_raw
+        && params.min_peak_snr * eff_noise_global >= 0.45 * (max_v - min_v)
+        && max_v > min_v + 1e-9
+    {
+        let mid_cut = bg_global.min(0.5 * (min_v + max_v));
+        let dark_raw: Vec<f64> = img.iter().copied().filter(|&v| v <= mid_cut).collect();
+        if dark_raw.len() >= 16 {
+            eff_bg_global = median_f64(&dark_raw).unwrap_or(min_v);
+            eff_noise_global = mad_sigma_f64(&dark_raw).unwrap_or(0.0);
+        }
+    }
+
+    // 8-connected components on smoothed foreground mask.
+    let (mut raw_labels, raw_components) = extract_comet_blobs(&smooth, width, height, threshold);
+
+    // Filter border-touching objects and debris; estimate local background & skewness per candidate.
+    let (mut candidates, mut rejected_border, mut rejected_debris) = filter_comet_candidates(
+        &img,
+        &raw_labels,
+        raw_components,
+        width,
+        height,
+        params,
+        eff_bg_global,
+        eff_noise_global,
+        false,
+    );
+
+    // Multi-scale local-contrast top-hat fallback when global threshold collapses on uneven
+    // illumination / low-SNR gradients, guarded strictly by residual MAD + high-frequency noise
+    // floor so blank / uniform / white-noise planes always return 0 comets.
+    if candidates.is_empty() && params.manual_threshold.is_none() && width >= 16 && height >= 16 {
+        let sigma_bg = ((width.min(height) as f64) / 14.0).clamp(8.0, 20.0);
+        let k_bg = gaussian_kernel_1d(sigma_bg);
+        let bg_local = convolve_separable_2d(&img, width, height, &k_bg, &k_bg);
+        let resid: Vec<f64> = smooth
+            .iter()
+            .zip(bg_local.iter())
+            .map(|(&s, &b)| s - b)
+            .collect();
+        let med_r = median_f64(&resid).unwrap_or(0.0);
+        let mad_r = mad_sigma_f64(&resid).unwrap_or(0.0);
+        let noise_hf = estimate_hf_noise_2d(&img, width, height);
+        let sigma_r = mad_r.max(0.28 * noise_hf);
+        let max_pos_resid = resid.iter().map(|&v| v - med_r).fold(0.0_f64, f64::max);
+        let peak_snr_gate = (params.min_peak_snr.max(5.5) * sigma_r).max(1e-6);
+
+        if max_pos_resid >= peak_snr_gate {
+            let th_local =
+                med_r + (params.threshold_sigma.max(4.0) * sigma_r).max(0.05 * max_pos_resid);
+            let (loc_labels, loc_blobs) = extract_comet_blobs(&resid, width, height, th_local);
+            let flat_img: Vec<f64> = img
+                .iter()
+                .zip(bg_local.iter())
+                .map(|(&v, &b)| v - b)
+                .collect();
+            let loc_noise_floor = (0.5 * noise_hf).max(sigma_r);
+            let (loc_cands, loc_rej_b, loc_rej_d) = filter_comet_candidates(
+                &flat_img,
+                &loc_labels,
+                loc_blobs,
+                width,
+                height,
+                params,
+                med_r,
+                loc_noise_floor,
+                true,
+            );
+            if !loc_cands.is_empty() {
+                img = flat_img;
+                raw_labels = loc_labels;
+                candidates = loc_cands;
+                rejected_border = loc_rej_b;
+                rejected_debris = loc_rej_d;
+                threshold = th_local;
+                eff_noise_global = loc_noise_floor;
+            }
+        }
     }
 
     // Resolve global electrophoresis tail direction (Right / Left / Auto via flux-weighted skewness).
@@ -3413,5 +3604,113 @@ mod tests {
             &bad_params,
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_comet_inverted_brightfield_and_shaded_low_contrast() {
+        let (w, h) = (180usize, 120usize);
+
+        // 1. Dark-on-bright silver-stained / brightfield comet slide (255 white background)
+        let mut bf = vec![255.0_f32; w * h];
+        for &(hx, hy) in &[(45.0_f64, 38.0_f64), (50.0, 84.0)] {
+            for y in 0..h {
+                for x in 0..w {
+                    let dx = (x as f64) - hx;
+                    let dy = (y as f64) - hy;
+                    let head = 190.0 * det_exp(-0.5 * (dx * dx + dy * dy) / (5.0 * 5.0));
+                    let tail = if dx > 0.0 {
+                        85.0 * (1.0 - det_exp(-dx / 6.0))
+                            * det_exp(-dx / 18.0)
+                            * det_exp(-0.5 * (dy * dy) / (5.5 * 5.5))
+                    } else {
+                        0.0
+                    };
+                    bf[y * w + x] = (bf[y * w + x] - (head + tail) as f32).max(0.0);
+                }
+            }
+        }
+        let rep_bf = analyze_comet_assay(&bf, w, h, &CometAssayParams::default()).unwrap();
+        assert_eq!(
+            rep_bf.comet_count, 2,
+            "dark-on-bright comet slide must detect 2 comets (thresh={})",
+            rep_bf.threshold_used
+        );
+        assert!(rep_bf.threshold_used < 255.0);
+        let cs = rep_bf.cohort_summary.as_ref().expect("cohort summary");
+        assert!(
+            cs.tail_dna_pct.mean > 15.0 && cs.tail_dna_pct.mean < 70.0,
+            "unexpected brightfield tail_dna_pct={:.2}",
+            cs.tail_dna_pct.mean
+        );
+        assert!(cs.olive_tail_moment.mean > 0.5);
+
+        // 2. Shaded low-contrast fluorescence slide (steep illumination ramp 20..130 + dim comets +32)
+        let mut rng = crate::math::deterministic_rng(31415);
+        let mut shaded = vec![0.0_f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let ramp = 20.0 + 110.0 * ((x as f64) / ((w - 1) as f64));
+                let noise = 1.5 * crate::math::next_normal_f64(&mut rng);
+                shaded[y * w + x] = (ramp + noise) as f32;
+            }
+        }
+        for &(hx, hy) in &[(42.0_f64, 38.0_f64), (110.0, 82.0)] {
+            for y in 0..h {
+                for x in 0..w {
+                    let dx = (x as f64) - hx;
+                    let dy = (y as f64) - hy;
+                    let head = 32.0 * det_exp(-0.5 * (dx * dx + dy * dy) / (4.8 * 4.8));
+                    let tail = if dx > 2.0 {
+                        12.0 * det_exp(-(dx - 2.0) / 12.0) * det_exp(-0.5 * (dy * dy) / (5.0 * 5.0))
+                    } else {
+                        0.0
+                    };
+                    shaded[y * w + x] += (head + tail) as f32;
+                }
+            }
+        }
+        let rep_sh = analyze_comet_assay(&shaded, w, h, &CometAssayParams::default()).unwrap();
+        assert_eq!(
+            rep_sh.comet_count, 2,
+            "shaded low-contrast comet slide must detect 2 comets (thresh={})",
+            rep_sh.threshold_used
+        );
+    }
+
+    #[test]
+    fn test_comet_blank_uniform_and_noise_zero_fp() {
+        let (w, h) = (128usize, 128usize);
+        let mut rng = crate::math::deterministic_rng(9001);
+
+        let blank_dark = vec![0.0_f32; w * h];
+        let blank_bright = vec![255.0_f32; w * h];
+        let gauss_mid: Vec<f32> = (0..(w * h))
+            .map(|_| {
+                (120.0 + 10.0 * crate::math::next_normal_f64(&mut rng)).clamp(0.0, 255.0) as f32
+            })
+            .collect();
+        let gauss_bright_clipped: Vec<f32> = (0..(w * h))
+            .map(|_| {
+                (250.0 + 3.0 * crate::math::next_normal_f64(&mut rng)).clamp(0.0, 255.0) as f32
+            })
+            .collect();
+        let uniform_noise: Vec<f32> = (0..(w * h))
+            .map(|_| (240.0 + 15.0 * crate::math::next_f64_unit(&mut rng)) as f32)
+            .collect();
+
+        for (label, buf) in [
+            ("blank_dark", &blank_dark),
+            ("blank_bright", &blank_bright),
+            ("gauss_mid", &gauss_mid),
+            ("gauss_bright_clipped", &gauss_bright_clipped),
+            ("uniform_noise", &uniform_noise),
+        ] {
+            let rep = analyze_comet_assay(buf, w, h, &CometAssayParams::default()).unwrap();
+            assert_eq!(
+                rep.comet_count, 0,
+                "{label} must yield 0 false-positive comets, got {}",
+                rep.comet_count
+            );
+        }
     }
 }

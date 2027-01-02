@@ -524,7 +524,7 @@ def main(argv: list[str] | None = None) -> int:
             "git_sha": verdict.get("git_sha", current_sha),
             "counts": counts,
             "elapsed_s": verdict.get("elapsed_s", verdict.get("wall_seconds")),
-            "verdict_file": str(args.verdicts_dir / f"{stem}.json"),
+            "verdict_file": f"$PIXELOLOGY_VV_VERDICTS/{stem}.json",
         }
 
     # Include pre-existing pillar JSONs in verdicts_dir ONLY when git_sha matches HEAD
@@ -542,7 +542,7 @@ def main(argv: list[str] | None = None) -> int:
                     stale_verdicts_ignored.append(
                         {
                             "pillar": key,
-                            "verdict_file": str(extra_json),
+                            "verdict_file": f"$PIXELOLOGY_VV_VERDICTS/{extra_json.name}",
                             "found_git_sha": found_sha,
                             "expected_git_sha": current_sha,
                             "reason": "git_sha_mismatch_or_missing",
@@ -556,14 +556,15 @@ def main(argv: list[str] | None = None) -> int:
                     continue
                 pillars_data[key] = loaded
                 ok = _pillar_passed(loaded)
+                m_pnum = __import__("re").match(r"pillar(\d+)", key)
                 pillar_status[key] = {
-                    "pillar_number": None,
+                    "pillar_number": int(m_pnum.group(1)) if m_pnum else None,
                     "status": "PASS" if ok else str(loaded.get("status", "FAIL")),
                     "passed": ok,
                     "git_sha": found_sha,
                     "counts": _extract_check_counts(loaded),
                     "elapsed_s": loaded.get("elapsed_s", loaded.get("wall_seconds")),
-                    "verdict_file": str(extra_json),
+                    "verdict_file": f"$PIXELOLOGY_VV_VERDICTS/{extra_json.name}",
                     "loaded_from_existing": True,
                 }
             except Exception:
@@ -597,7 +598,7 @@ def main(argv: list[str] | None = None) -> int:
         "suite": "Pixelogy Comprehensive V&V Suite",
         "version": "v0.3.0",
         "git_sha": current_sha,
-        "cli_binary": str(cli),
+        "cli_binary": f"target/release/{cli.name}",
         "cli_version": cli_version(cli),
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "quick_mode": args.quick,
@@ -625,7 +626,7 @@ def main(argv: list[str] | None = None) -> int:
         "stale_verdicts_ignored": stale_verdicts_ignored,
         "domain_rollup": domains_rollup,
         "codec_rollup": codecs_rollup,
-        "verdicts_dir": str(args.verdicts_dir),
+        "verdicts_dir": "$PIXELOLOGY_VV_VERDICTS",
     }
     write_verdict(args.master_out, master_verdict)
     write_verdict(args.verdicts_dir / "VV_MASTER_VERDICT.json", master_verdict)

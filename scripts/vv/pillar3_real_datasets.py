@@ -1736,9 +1736,15 @@ def stage_c_expanded_domain_benchmarks(
         limit: int | None = None,
         exclude_masks: bool = True,
         verification_tier: str = "T1b_SMOKE_ONLY",
+        name_filter=None,
     ) -> None:
-        all_candidates = _find_files(ds_dir, exts, limit=(limit or max_per_ds) * 4, exclude_masks=False)
-        files = _find_files(ds_dir, exts, limit=limit or max_per_ds, exclude_masks=exclude_masks)
+        eff_limit = limit or max_per_ds
+        all_candidates = _find_files(ds_dir, exts, limit=eff_limit * 4, exclude_masks=False)
+        if name_filter is not None:
+            raw_files = _find_files(ds_dir, exts, limit=max(64, eff_limit * 8), exclude_masks=exclude_masks)
+            files = [f for f in raw_files if name_filter(f)][:eff_limit]
+        else:
+            files = _find_files(ds_dir, exts, limit=eff_limit, exclude_masks=exclude_masks)
         if not files:
             if exclude_masks and all_candidates:
                 _record_domain_result(
@@ -2313,7 +2319,23 @@ def stage_c_expanded_domain_benchmarks(
         ("zenodo_elispot_13288868", "v2:microbio:elispot", lambda fp: ["v2", "--json", "microbio", "--assay", "elispot", str(fp)]),
     ]
     for ds_id, assay_lbl, cmd_fn in micro_specs:
-        run_simple_cli_batch(f"domain_h_{ds_id}", "H_microbio", ds_id, cache / "zenodo" / ds_id, {".tif", ".tiff", ".png", ".jpg", ".jpeg"}, assay_lbl, cmd_fn)
+        # Zenodo 7504499 bundles Figure 2 wound-healing scratch panels alongside Figure 6/7
+        # Transwell migration/invasion panels; restrict the Transwell assay to Transwell panels.
+        nf = (
+            (lambda fp: not fp.name.startswith("Fig.2"))
+            if ds_id == "zenodo_transwell_7504499"
+            else None
+        )
+        run_simple_cli_batch(
+            f"domain_h_{ds_id}",
+            "H_microbio",
+            ds_id,
+            cache / "zenodo" / ds_id,
+            {".tif", ".tiff", ".png", ".jpg", ".jpeg"},
+            assay_lbl,
+            cmd_fn,
+            name_filter=nf,
+        )
 
     # 7. Domain D & E: Histology, Quantitative IHC GT Gates (DeepLIIF, ADEL HER2, TNBC Ki-67/PD-L1) & Pathology AI (RUO enforced!)
     # 7A. DeepLIIF Breast Ki-67 (451 tiles) & Bladder+Lung Ki-67 (91 tiles) [T1a_QUANTITATIVE_GT]

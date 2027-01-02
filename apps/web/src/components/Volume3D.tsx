@@ -6,8 +6,23 @@ import {
   useState,
   type PointerEvent as ReactPointer,
 } from 'react'
-import { evaluateLutRgb, LUT_NAMES, simulateCvdSrgb, type LutPresetName } from '@pixelogy/gpu'
 import {
+  buildOctreeLevelSpecs,
+  evaluateLutRgb,
+  LUT_NAMES,
+  ObliqueMprPlane,
+  Octree3dBrickCache,
+  sampleObliqueSliceCpu,
+  simulateCvdSrgb,
+  type CanonicalMprOrientation,
+  type LutPresetName,
+  type ObliqueSlabMode,
+  type ObliqueSliceResult,
+  type Octree3dBrickCacheStats,
+  type OctreeLevelSpec,
+} from '@pixelogy/gpu'
+import {
+  Compass,
   Film,
   Layers,
   Pause,
@@ -1005,6 +1020,176 @@ function createWebGl2Raymarcher(): VolumeGpuRaymarcher | null {
  * live X/Y/Z clipping planes, physical dz/dx aspect ratio readout, click-to-select 3D nuclei,
  * and 1-click 360° turntable movie export.
  */
+export interface Volume3dOctreeState {
+  readonly cache: Octree3dBrickCache
+  readonly levels: readonly OctreeLevelSpec[]
+  readonly voxelUm: readonly [number, number, number]
+  readonly stats: Octree3dBrickCacheStats
+  readonly backendMode: 'webgpu-octree' | 'cpu-fallback'
+}
+
+export interface ObliqueMprControlState {
+  orientation: CanonicalMprOrientation
+  tiltDeg: number
+  rollDeg: number
+  offsetFrac: number
+  slabThicknessUm: number
+  slabMode: ObliqueSlabMode
+}
+
+/**
+ * Populate a bounded-VRAM `Octree3dBrickCache` from resampled 3D volume scalar voxels
+ * with automatic empty-space skipping and graceful CPU mirror fallback when `navigator.gpu` is absent.
+ */
+export function createVolume3dOctreeController(params: {
+  vx: number
+  vy: number
+  nz: number
+  scalar: Uint8Array | Float32Array
+  voxelUm: readonly [number, number, number]
+  maxVramBytes?: number
+}): Volume3dOctreeState {
+  const { vx, vy, nz, scalar, voxelUm } = params
+  const maxDim = Math.max(vx, vy, nz)
+  const brickSize = maxDim <= 64 ? 16 : maxDim <= 256 ? 32 : 64
+  const levels = buildOctreeLevelSpecs({
+    dims: [Math.max(1, vx), Math.max(1, vy), Math.max(1, nz)],
+    voxelUm,
+    brickSize,
+  })
+  const cache = new Octree3dBrickCache({
+    brickSize,
+    dtype: 'f32',
+    maxVramBytes: params.maxVramBytes ?? 64 * 1024 * 1024,
+    keepCpuMirror: true,
+    skipEmptyBricks: true,
+    emptyThreshold: 0.001,
+  })
+
+  const level0 = levels[0]!
+  const [gx, gy, gz] = level0.brickGrid
+  const bVoxels = brickSize * brickSize * brickSize
+  const xyStride = vx * vy
+  const isU8 = scalar instanceof Uint8Array
+
+  for (let bz = 0; bz < gz; bz++) {
+    for (let by = 0; by < gy; by++) {
+      for (let bx = 0; bx < gx; bx++) {
+        const brick = new Float32Array(bVoxels)
+        const z0 = bz * brickSize
+        const y0 = by * brickSize
+        const x0 = bx * brickSize
+        const zEnd = Math.min(nz, z0 + brickSize)
+        const yEnd = Math.min(vy, y0 + brickSize)
+        const xEnd = Math.min(vx, x0 + brickSize)
+        for (let z = z0; z < zEnd; z++) {
+          const lz = z - z0
+          const srcZ = z * xyStride
+          const dstZ = lz * brickSize * brickSize
+          for (let y = y0; y < yEnd; y++) {
+            const ly = y - y0
+            const srcRow = srcZ + y * vx
+            const dstRow = dstZ + ly * brickSize
+            for (let x = x0; x < xEnd; x++) {
+              const raw = scalar[srcRow + x]!
+              brick[dstRow + (x - x0)] = isU8 ? raw / 255 : raw
+            }
+          }
+        }
+        cache.put({ level: 0, channel: 0, bx, by, bz }, brick, { pinned: gx * gy * gz <= 8 })
+      }
+    }
+  }
+
+  const hasWebGpu = typeof navigator !== 'undefined' && Boolean((navigator as { gpu?: unknown }).gpu)
+  return {
+    cache,
+    levels,
+    voxelUm,
+    stats: cache.getStats(),
+    backendMode: hasWebGpu ? 'webgpu-octree' : 'cpu-fallback',
+  }
+}
+
+/**
+ * Construct an `ObliqueMprPlane` and sample an arbitrary oblique slice (or thick MIP/MinIP/Mean slab)
+ * directly from the `Octree3dBrickCache` — works identically in headless / non-WebGPU environments.
+ */
+export function sampleVolume3dObliqueSlice(
+  octree: Volume3dOctreeState,
+  ctrl: ObliqueMprControlState,
+  sliceWidth = 144,
+  sliceHeight = 144,
+): { plane: ObliqueMprPlane; slice: ObliqueSliceResult } {
+  const level0 = octree.levels[0]!
+  const [vx, vy, nz] = level0.dims
+  const [dx, dy, dz] = octree.voxelUm
+  const physX = vx * dx
+  const physY = vy * dy
+  const physZ = nz * dz
+  const baseOrigin: [number, number, number] = [physX * 0.5, physY * 0.5, physZ * 0.5]
+  const pixelSpacingUm = Math.max(dx, dy, dz) * Math.max(vx, vy, nz) / Math.max(32, Math.min(sliceWidth, sliceHeight))
+
+  const basePlane = ObliqueMprPlane.preset(ctrl.orientation, baseOrigin, octree.voxelUm, {
+    pixelSpacingUm,
+    slabThicknessUm: Math.max(0, ctrl.slabThicknessUm),
+    slabMode: ctrl.slabMode,
+  })
+
+  // Apply arbitrary oblique tilt (around plane U axis) and roll (around plane V axis)
+  const tiltRad = (ctrl.tiltDeg * Math.PI) / 180
+  const rollRad = (ctrl.rollDeg * Math.PI) / 180
+  const n0 = basePlane.normal
+  const u0 = basePlane.axisU
+  const v0 = basePlane.axisV
+
+  const ct = Math.cos(tiltRad),
+    st = Math.sin(tiltRad)
+  const n1: [number, number, number] = [
+    n0[0] * ct + v0[0] * st,
+    n0[1] * ct + v0[1] * st,
+    n0[2] * ct + v0[2] * st,
+  ]
+  const cr = Math.cos(rollRad),
+    sr = Math.sin(rollRad)
+  const n2: [number, number, number] = [
+    n1[0] * cr + u0[0] * sr,
+    n1[1] * cr + u0[1] * sr,
+    n1[2] * cr + u0[2] * sr,
+  ]
+  const nLen = Math.hypot(n2[0], n2[1], n2[2]) || 1
+  const normal: [number, number, number] = [n2[0] / nLen, n2[1] / nLen, n2[2] / nLen]
+
+  const halfDiag = 0.5 * Math.hypot(physX, physY, physZ)
+  const offsetUm = clamp(ctrl.offsetFrac, -0.5, 0.5) * halfDiag
+  const originUm: [number, number, number] = [
+    baseOrigin[0] + normal[0] * offsetUm,
+    baseOrigin[1] + normal[1] * offsetUm,
+    baseOrigin[2] + normal[2] * offsetUm,
+  ]
+
+  const plane = ObliqueMprPlane.fromNormal(originUm, normal, octree.voxelUm, {
+    pixelSpacingUm,
+    slabThicknessUm: Math.max(0, ctrl.slabThicknessUm),
+    slabMode: ctrl.slabMode,
+    interpolation: 'trilinear',
+  })
+
+  const slice = sampleObliqueSliceCpu(
+    {
+      kind: 'octree',
+      cache: octree.cache,
+      levels: octree.levels,
+      channel: 0,
+      baseLevel: 0,
+    },
+    plane,
+    sliceWidth,
+    sliceHeight,
+  )
+  return { plane, slice }
+}
+
 export function Volume3D({
   d,
   s,
@@ -1033,6 +1218,16 @@ export function Volume3D({
   const [zoom, setZoom] = useState(1.0)
   const [zScale, setZScale] = useState(() => physDzDx.ratio)
   const [clipOpen, setClipOpen] = useState(false)
+  const [obliqueOpen, setObliqueOpen] = useState(false)
+  const [obliqueCtrl, setObliqueCtrl] = useState<ObliqueMprControlState>({
+    orientation: 'axial',
+    tiltDeg: 0,
+    rollDeg: 0,
+    offsetFrac: 0,
+    slabThicknessUm: 0,
+    slabMode: 'slice',
+  })
+  const obliqueCanvasRef = useRef<HTMLCanvasElement>(null)
   const [clip, setClip] = useState<VolumeClipBounds>({
     xMin: 0,
     xMax: 1,
@@ -1233,6 +1428,54 @@ export function Volume3D({
 
     return { vx, vy, nz, channels, scalar, colorRgba, resampledLabels, labelRgba, markerChan }
   }, [rawVolume, s.channels, labels3d, d.width, d.height, d.planes.length])
+
+  // Build Octree3dBrickCache for multi-resolution brick streaming & ObliqueMprPlane slicing
+  const octreeController = useMemo(() => {
+    const dxUm = physDzDx.dxUm ?? 1.0
+    const dzUm = physDzDx.dzUm ?? dxUm * zScale
+    return createVolume3dOctreeController({
+      vx: volume.vx,
+      vy: volume.vy,
+      nz: volume.nz,
+      scalar: volume.scalar,
+      voxelUm: [dxUm, dxUm, Math.max(0.05, dzUm)],
+    })
+  }, [volume.vx, volume.vy, volume.nz, volume.scalar, physDzDx.dxUm, physDzDx.dzUm, zScale])
+
+  useEffect(() => () => octreeController.cache.dispose(), [octreeController])
+
+  // Render live oblique MPR preview canvas when Oblique MPR drawer is open
+  useEffect(() => {
+    if (!obliqueOpen) return
+    const canvas = obliqueCanvasRef.current
+    if (!canvas) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    const w = 160
+    const h = 160
+    if (canvas.width !== w) canvas.width = w
+    if (canvas.height !== h) canvas.height = h
+    const { slice } = sampleVolume3dObliqueSlice(octreeController, obliqueCtrl, w, h)
+    const img = ctx.createImageData(w, h)
+    const span = Math.max(1e-5, slice.maxVal - slice.minVal)
+    for (let i = 0; i < w * h; i++) {
+      const off = i * 4
+      if (!slice.insideMask[i]) {
+        img.data[off] = 11
+        img.data[off + 1] = 12
+        img.data[off + 2] = 15
+        img.data[off + 3] = 255
+        continue
+      }
+      const norm = clamp((slice.data[i]! - slice.minVal) / span, 0, 1)
+      const [r, g, b] = evaluateLutRgb('viridis', norm)
+      img.data[off] = Math.round(r * 255)
+      img.data[off + 1] = Math.round(g * 255)
+      img.data[off + 2] = Math.round(b * 255)
+      img.data[off + 3] = 255
+    }
+    ctx.putImageData(img, 0, 0)
+  }, [obliqueOpen, octreeController, obliqueCtrl])
 
   // Upload 3D textures to GPU whenever volume or active GPU backend changes
   useEffect(() => {
@@ -1882,6 +2125,13 @@ export function Volume3D({
         >
           <span style={{ color: '#38bdf8' }}>{backendLabel}</span>
           <span>·</span>
+          <span
+            data-testid="volume3d-octree-status"
+            title={`Octree3dBrickCache (${octreeController.backendMode}) · ${octreeController.stats.emptySkipped} empty bricks skipped`}
+          >
+            Octree {octreeController.stats.residentCount}b
+          </span>
+          <span>·</span>
           <span title="Physical Z/X voxel aspect ratio">
             {physDzDx.calibrated
               ? `dz/dx ${physDzDx.ratio.toFixed(2)}× (${physDzDx.dzUm!.toFixed(2)}/${physDzDx.dxUm!.toFixed(2)} µm)`
@@ -1890,6 +2140,166 @@ export function Volume3D({
           {selectedId ? <span style={{ color: '#fbbf24' }}>· Nucleus #{selectedId}</span> : null}
         </div>
       </div>
+
+      {/* Collapsible Oblique MPR Slicer (Octree3dBrickCache + ObliqueMprPlane) */}
+      {obliqueOpen && (
+        <div
+          data-testid="volume3d-oblique-panel"
+          style={{
+            position: 'absolute',
+            left: 12,
+            bottom: 58,
+            width: 248,
+            padding: '9px 11px',
+            borderRadius: 7,
+            border: '1px solid rgba(255,255,255,0.16)',
+            background: 'rgba(14,15,18,0.94)',
+            color: '#f3f4f6',
+            font: '11px/1.4 var(--mono)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 7,
+            zIndex: 5,
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <Compass size={11} /> Oblique MPR Plane
+            </strong>
+            <button
+              type="button"
+              className="volume3d-btn"
+              onClick={() =>
+                setObliqueCtrl({
+                  orientation: 'axial',
+                  tiltDeg: 0,
+                  rollDeg: 0,
+                  offsetFrac: 0,
+                  slabThicknessUm: 0,
+                  slabMode: 'slice',
+                })
+              }
+            >
+              Reset
+            </button>
+          </div>
+          <canvas
+            ref={obliqueCanvasRef}
+            data-testid="volume3d-oblique-canvas"
+            width={160}
+            height={160}
+            style={{
+              width: '100%',
+              height: 132,
+              objectFit: 'contain',
+              borderRadius: 5,
+              border: '1px solid rgba(255,255,255,0.12)',
+              background: '#0b0c0f',
+            }}
+          />
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 4 }}>
+            {(['axial', 'coronal', 'sagittal'] as const).map((orient) => (
+              <button
+                key={orient}
+                type="button"
+                className="volume3d-btn"
+                style={
+                  obliqueCtrl.orientation === orient
+                    ? { background: '#38bdf8', color: '#09090b', borderColor: '#38bdf8', fontWeight: 600 }
+                    : undefined
+                }
+                onClick={() => setObliqueCtrl((c) => ({ ...c, orientation: orient, tiltDeg: 0, rollDeg: 0 }))}
+              >
+                {orient.slice(0, 1).toUpperCase() + orient.slice(1)}
+              </button>
+            ))}
+          </div>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <span style={{ display: 'flex', justifyContent: 'space-between', color: '#cbd5e1' }}>
+              <span>Oblique Tilt</span>
+              <span>{obliqueCtrl.tiltDeg}°</span>
+            </span>
+            <input
+              type="range"
+              aria-label="Oblique tilt degrees"
+              min={-85}
+              max={85}
+              step={1}
+              value={obliqueCtrl.tiltDeg}
+              onChange={(e) => setObliqueCtrl((c) => ({ ...c, tiltDeg: Number(e.target.value) }))}
+            />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <span style={{ display: 'flex', justifyContent: 'space-between', color: '#cbd5e1' }}>
+              <span>Oblique Roll</span>
+              <span>{obliqueCtrl.rollDeg}°</span>
+            </span>
+            <input
+              type="range"
+              aria-label="Oblique roll degrees"
+              min={-85}
+              max={85}
+              step={1}
+              value={obliqueCtrl.rollDeg}
+              onChange={(e) => setObliqueCtrl((c) => ({ ...c, rollDeg: Number(e.target.value) }))}
+            />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <span style={{ display: 'flex', justifyContent: 'space-between', color: '#cbd5e1' }}>
+              <span>Slice Offset</span>
+              <span>{Math.round(obliqueCtrl.offsetFrac * 100)}%</span>
+            </span>
+            <input
+              type="range"
+              aria-label="Oblique slice offset"
+              min={-0.45}
+              max={0.45}
+              step={0.02}
+              value={obliqueCtrl.offsetFrac}
+              onChange={(e) => setObliqueCtrl((c) => ({ ...c, offsetFrac: Number(e.target.value) }))}
+            />
+          </label>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 6, alignItems: 'center' }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              <span style={{ display: 'flex', justifyContent: 'space-between', color: '#cbd5e1' }}>
+                <span>Slab (µm)</span>
+                <span>{obliqueCtrl.slabThicknessUm.toFixed(1)}</span>
+              </span>
+              <input
+                type="range"
+                aria-label="Oblique slab thickness"
+                min={0}
+                max={20}
+                step={0.5}
+                value={obliqueCtrl.slabThicknessUm}
+                onChange={(e) => setObliqueCtrl((c) => ({ ...c, slabThicknessUm: Number(e.target.value) }))}
+              />
+            </label>
+            <select
+              aria-label="Oblique slab mode"
+              value={obliqueCtrl.slabMode}
+              onChange={(e) => setObliqueCtrl((c) => ({ ...c, slabMode: e.target.value as ObliqueSlabMode }))}
+              style={{
+                background: '#111827',
+                color: '#f3f4f6',
+                border: '1px solid rgba(255,255,255,0.18)',
+                borderRadius: 4,
+                padding: '3px 5px',
+                fontSize: 11,
+              }}
+            >
+              <option value="slice">Slice</option>
+              <option value="mip">MIP</option>
+              <option value="minip">MinIP</option>
+              <option value="mean">Mean</option>
+            </select>
+          </div>
+          <small style={{ color: '#94a3b8', fontSize: 10 }}>
+            Octree: {octreeController.stats.residentCount} resident · {octreeController.stats.emptySkipped} empty skipped ·{' '}
+            {octreeController.backendMode === 'webgpu-octree' ? 'WebGPU' : 'CPU fallback'}
+          </small>
+        </div>
+      )}
 
       {/* Collapsible X/Y/Z Orthogonal Clipping Sliders */}
       {clipOpen && (
@@ -2031,6 +2441,17 @@ export function Volume3D({
           />
           <span>{zScale.toFixed(1)}×</span>
         </label>
+
+        <button
+          type="button"
+          className="volume3d-btn"
+          data-testid="volume3d-oblique-toggle"
+          title="Toggle arbitrary Oblique MPR slicer (Octree3dBrickCache + ObliqueMprPlane)"
+          style={obliqueOpen ? { borderColor: '#38bdf8', color: '#38bdf8' } : undefined}
+          onClick={() => setObliqueOpen((o) => !o)}
+        >
+          <Compass size={12} /> Oblique MPR
+        </button>
 
         <button
           type="button"

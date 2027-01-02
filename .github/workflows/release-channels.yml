@@ -1,0 +1,797 @@
+name: Release Channels & Packaging Gates
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to verify/package (e.g. v0.3.0; defaults to package.json version)'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Run all gates, builds, and smoke tests without publishing to PyPI or GHCR'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  MAX_BUNDLE_MIB: '35.0'
+
+concurrency:
+  group: release-channels-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  policy-and-manifest-gates:
+    name: Cargo-Deny, Size Gate Self-Test & Manifest Dry-Run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.resolve_version.outputs.version }}
+      tag: ${{ steps.resolve_version.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Resolve release version & tag
+        id: resolve_version
+        shell: bash
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            VER=$(python3 -c "import json; print(json.load(open('package.json'))['version'])")
+            TAG="v${VER}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=${TAG}, version=${VERSION}"
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Enforce permissive MIT/Apache/BSD license policy (cargo-deny)
+        run: |
+          set -euo pipefail
+          mkdir -p apps/web/dist
+          cargo deny check licenses
+          cargo deny --manifest-path apps/desktop/src-tauri/Cargo.toml check licenses
+          cargo deny --manifest-path crates/tauri-plugin-pixelogy/Cargo.toml --config apps/desktop/src-tauri/deny.toml check licenses
+          for crate in pixelogy-verify pixelogy-wgpu pixelogy-serve pixelogy-vault pixelogy-py; do
+            cargo deny --manifest-path "crates/${crate}/Cargo.toml" --config deny.toml check licenses
+          done
+
+      - name: Verify bundle-size CI gate, manifest updater & V&V evaluator tests
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+        run: |
+          set -euo pipefail
+          python3 -m py_compile scripts/check_bundle_size.py packaging/update_manifests.py
+          python3 scripts/check_bundle_size.py --self-test
+          python3 packaging/update_manifests.py --version "${{ steps.resolve_version.outputs.version }}" --dry-run
+          test -f packaging/biocontainers/Dockerfile
+          test -f packaging/biocontainers/Dockerfile.serve
+          test -f packaging/biocontainers/Dockerfile.vault
+          python3 -m pip install --quiet pyyaml numpy scipy pytest
+          pytest -v scripts/vv/test_eval_grandplan_sota.py
+
+      - name: Validate workflow & packaging YAML manifests
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, yaml
+
+          for p in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+              data = yaml.safe_load(p.read_text(encoding="utf-8"))
+              assert isinstance(data, dict) and "jobs" in data, f"{p} did not parse as workflow mapping"
+              print(f"OK: {p}")
+
+          for p in sorted(
+              list(pathlib.Path("packaging").rglob("*.yml"))
+              + list(pathlib.Path("packaging").rglob("*.yaml"))
+          ):
+              raw = p.read_text(encoding="utf-8")
+              if p.as_posix().endswith("conda-forge/meta.yaml"):
+                  raw = re.sub(r"\{%.*?%\}", "", raw)
+                  raw = re.sub(r"\{\{.*?\}\}", "placeholder", raw)
+              data = yaml.safe_load(raw)
+              assert isinstance(data, dict), f"{p} did not parse as YAML mapping"
+              if p.as_posix().endswith("conda-forge/meta.yaml"):
+                  assert "outputs" in data
+              print(f"OK: {p}")
+          PY
+
+  build-web-dist:
+    name: Build Shared Web Studio + WASM Bundle
+    needs: [policy-and-manifest-gates]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts (wasm)
+        uses: swatinem/rust-cache@v2
+        with:
+          shared-key: "release-channels-wasm"
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - name: Build WASM + Web Studio bundle
+        run: |
+          npm ci
+          npm run build
+
+      - name: Upload built Web Studio + WASM bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist-channels
+          path: apps/web/dist
+          if-no-files-found: error
+
+  macos-sign-notarize:
+    name: macOS Universal Bundle (<35 MiB Gate + Notarization Hook)
+    needs: [policy-and-manifest-gates, build-web-dist]
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust stable (Universal macOS targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      - name: Download built Web Studio + WASM bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist-channels
+          path: apps/web/dist
+
+      - name: Build macOS Universal Pixelogy.app
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd apps/desktop && npx --yes @tauri-apps/cli@2.13.1 build --bundles app --target universal-apple-darwin)
+          APP_PATH="apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos/Pixelogy.app"
+          test -d "$APP_PATH"
+          lipo -info "$APP_PATH/Contents/MacOS/pixelogy-desktop"
+
+      - name: Sign macOS Universal app (Developer ID when secrets exist, else ad-hoc)
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          APP_PATH="apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos/Pixelogy.app"
+          if [ -n "${APPLE_CERTIFICATE_P12_BASE64:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            echo "Developer ID signing secrets present; importing certificate into ephemeral keychain."
+            KEYCHAIN_PATH="${RUNNER_TEMP}/pixelogy-signing.keychain-db"
+            CERT_PATH="${RUNNER_TEMP}/developer_id.p12"
+            KEYCHAIN_PASS="$(openssl rand -hex 32)"
+            printf '%s' "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            rm -f "$CERT_PATH"
+            codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_PATH"
+          else
+            echo "::notice::macOS Developer ID secrets not configured (expected on forks/dry-run); using ad-hoc codesign."
+            codesign --force --deep --sign - "$APP_PATH"
+          fi
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+
+      - name: Package deterministic DMG & enforce strict <35 MiB gate
+        shell: bash
+        env:
+          PKG_VER: ${{ needs.policy-and-manifest-gates.outputs.version }}
+        run: |
+          set -euo pipefail
+          APP_PATH="apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos/Pixelogy.app"
+          STAGE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_DIR"' EXIT
+          cp -R "$APP_PATH" "$STAGE_DIR/"
+          ln -s /Applications "$STAGE_DIR/Applications"
+          mkdir -p release-artifacts
+          DMG_PATH="release-artifacts/Pixelogy_${PKG_VER}_universal.dmg"
+          hdiutil create -volname "Pixelogy" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH"
+          python3 scripts/check_bundle_size.py \
+            --max-mib "${MAX_BUNDLE_MIB}" \
+            --github-step-summary \
+            "$APP_PATH" "$DMG_PATH"
+
+      - name: Notarize & staple macOS DMG (strictly gated on Apple credentials)
+        shell: bash
+        env:
+          PKG_VER: ${{ needs.policy-and-manifest-gates.outputs.version }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          DMG_PATH="release-artifacts/Pixelogy_${PKG_VER}_universal.dmg"
+          if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            echo "Apple notarization credentials present; signing DMG and submitting to notarytool."
+            codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG_PATH"
+            xcrun notarytool submit "$DMG_PATH" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+              --wait
+            xcrun stapler staple "$DMG_PATH"
+            xcrun stapler validate "$DMG_PATH"
+          else
+            echo "::notice::Apple notarization secrets not configured (expected on forks/dry-run); skipping notarization."
+          fi
+
+      - name: Cleanup ephemeral macOS signing artifacts
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${RUNNER_TEMP}/developer_id.p12"
+          if [ -f "${RUNNER_TEMP}/pixelogy-signing.keychain-db" ]; then
+            security delete-keychain "${RUNNER_TEMP}/pixelogy-signing.keychain-db" || true
+          fi
+
+      - name: Upload macOS release-channel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: channel-macos-universal
+          path: release-artifacts/*.dmg
+          if-no-files-found: error
+
+  windows-sign-authenticode:
+    name: Windows x64 Installers (<35 MiB Gate + Authenticode Hook)
+    needs: [policy-and-manifest-gates, build-web-dist]
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      - name: Download built Web Studio + WASM bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist-channels
+          path: apps/web/dist
+
+      - name: Build Windows NSIS & WiX MSI installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          pwsh -NoProfile -Command 'try { Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:CARGO_HOME -ErrorAction SilentlyContinue } catch {}' || true
+          (cd apps/desktop && npx --yes @tauri-apps/cli@2.13.1 build --bundles nsis,msi)
+          mkdir -p release-artifacts
+          cp apps/desktop/src-tauri/target/release/bundle/nsis/*.exe release-artifacts/
+          cp apps/desktop/src-tauri/target/release/bundle/msi/*.msi release-artifacts/
+
+      - name: Enforce strict <35 MiB bundle gate (Windows installers)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/check_bundle_size.py \
+            --dir release-artifacts \
+            --max-mib "${MAX_BUNDLE_MIB}" \
+            --github-step-summary
+
+      - name: Sign Windows installers with Authenticode (strictly gated on secrets)
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_PFX_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrEmpty($env:WINDOWS_CERTIFICATE_PFX_BASE64) -or [string]::IsNullOrEmpty($env:WINDOWS_CERTIFICATE_PASSWORD)) {
+            Write-Host "::notice::Windows Authenticode secrets not configured (expected on forks/dry-run); skipping Authenticode signing."
+            exit 0
+          }
+          $signtool = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
+            Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            throw "signtool.exe not found in Windows Kits 10"
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "pixelogy-authenticode.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_PFX_BASE64))
+            Get-ChildItem -Path "release-artifacts" -Include *.exe,*.msi -File | ForEach-Object {
+              & $signtool sign /f $pfxPath /p $env:WINDOWS_CERTIFICATE_PASSWORD /fd sha256 /tr $env:WINDOWS_TIMESTAMP_URL /td sha256 $_.FullName
+              if ($LASTEXITCODE -ne 0) { throw "signtool sign failed for $($_.Name)" }
+              & $signtool verify /pa /v $_.FullName
+              if ($LASTEXITCODE -ne 0) { throw "signtool verify failed for $($_.Name)" }
+            }
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+          }
+
+      - name: Upload Windows release-channel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: channel-windows-x64
+          path: |
+            release-artifacts/*.exe
+            release-artifacts/*.msi
+          if-no-files-found: error
+
+  linux-bundle-gate:
+    name: Linux x64 Packages (<35 MiB Gate)
+    needs: [policy-and-manifest-gates, build-web-dist]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      - name: Install Linux Tauri bundler dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            rpm \
+            squashfs-tools \
+            libfuse2
+
+      - name: Download built Web Studio + WASM bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist-channels
+          path: apps/web/dist
+
+      - name: Build Linux .deb, .rpm, .AppImage & enforce strict <35 MiB gate
+        shell: bash
+        env:
+          NO_STRIP: 'true'
+        run: |
+          set -euo pipefail
+          (cd apps/desktop && npx --yes @tauri-apps/cli@2.13.1 build --bundles deb,rpm,appimage)
+          mkdir -p release-artifacts
+          cp apps/desktop/src-tauri/target/release/bundle/deb/*.deb release-artifacts/
+          cp apps/desktop/src-tauri/target/release/bundle/rpm/*.rpm release-artifacts/
+          cp apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage release-artifacts/
+          python3 scripts/check_bundle_size.py \
+            --dir release-artifacts \
+            --max-mib "${MAX_BUNDLE_MIB}" \
+            --github-step-summary
+
+      - name: Upload Linux release-channel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: channel-linux-x64
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  pypi-maturin-wheels:
+    name: PyPI Maturin Wheels (${{ matrix.label }})
+    needs: [policy-and-manifest-gates]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x86_64
+            os: ubuntu-24.04
+            target: x86_64
+            manylinux: auto
+          - label: Linux aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: auto
+          - label: macOS arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            manylinux: ''
+          - label: macOS x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            manylinux: ''
+          - label: Windows x64
+            os: windows-latest
+            target: x64
+            manylinux: ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect pixelogy-py maturin crate
+        id: detect_py
+        shell: bash
+        run: |
+          if [ -f "crates/pixelogy-py/pyproject.toml" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "workdir=crates/pixelogy-py" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::crates/pixelogy-py/pyproject.toml not present on this ref; skipping maturin wheel build cleanly."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Python
+        if: steps.detect_py.outputs.present == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Rust stable
+        if: steps.detect_py.outputs.present == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Python wheels with maturin
+        if: steps.detect_py.outputs.present == 'true'
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          working-directory: ${{ steps.detect_py.outputs.workdir }}
+          args: --release --out dist --find-interpreter
+          manylinux: ${{ matrix.manylinux }}
+
+      - name: Upload built wheels
+        if: steps.detect_py.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-wheels-${{ matrix.target }}
+          path: crates/pixelogy-py/dist/*.whl
+          if-no-files-found: error
+
+  pypi-publish:
+    name: Publish PyPI Wheels (OIDC / Gated)
+    needs: [policy-and-manifest-gates, pypi-maturin-wheels]
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      github.repository == 'jameshyojaelee/Pixelogy' &&
+      inputs.dry_run != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download built wheel artifacts (if produced)
+        id: download_wheels
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: 'pypi-wheels-*'
+          path: dist-wheels
+          merge-multiple: true
+
+      - name: Check whether wheels were produced
+        id: check_wheels
+        shell: bash
+        run: |
+          if compgen -G "dist-wheels/*.whl" > /dev/null; then
+            echo "has_wheels=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::No PyPI wheels found to publish; skipping PyPI upload."
+            echo "has_wheels=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish wheels to PyPI via Trusted Publishing
+        if: steps.check_wheels.outputs.has_wheels == 'true' && vars.ENABLE_PYPI_PUBLISH == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-wheels/
+
+  biocontainers-oci:
+    name: BioContainers OCI Build & Air-Gapped Smoke Test (ghcr.io)
+    needs: [policy-and-manifest-gates]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU for multi-arch OCI build
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Resolve OCI publish gate
+        id: oci_gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ] && [[ "$REF" == refs/tags/v* ]] && [ "$REPO" = "jameshyojaelee/Pixelogy" ] && [ "$DRY_RUN" != "true" ]; then
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        if: steps.oci_gate.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract OCI tags & labels (pixelogy-hpc)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/jameshyojaelee/pixelogy-hpc
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.policy-and-manifest-gates.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.policy-and-manifest-gates.outputs.tag }}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Extract OCI tags & labels (pixelogy-serve)
+        id: meta_serve
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/jameshyojaelee/pixelogy-serve
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.policy-and-manifest-gates.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.policy-and-manifest-gates.outputs.tag }}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Extract OCI tags & labels (pixelogy-vault)
+        id: meta_vault
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/jameshyojaelee/pixelogy-vault
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.policy-and-manifest-gates.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.policy-and-manifest-gates.outputs.tag }}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build single-arch pixelogy-hpc image locally for air-gapped smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/biocontainers/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: pixelogy-hpc:smoke
+          build-args: |
+            VERSION=${{ needs.policy-and-manifest-gates.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp || '1970-01-01T00:00:00Z' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build single-arch pixelogy-serve image locally for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/biocontainers/Dockerfile.serve
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: pixelogy-serve:smoke
+          build-args: |
+            VERSION=${{ needs.policy-and-manifest-gates.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp || '1970-01-01T00:00:00Z' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build single-arch pixelogy-vault image locally for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/biocontainers/Dockerfile.vault
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: pixelogy-vault:smoke
+          build-args: |
+            VERSION=${{ needs.policy-and-manifest-gates.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp || '1970-01-01T00:00:00Z' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify non-root user & air-gapped defaults across BioContainers
+        shell: bash
+        run: |
+          set -euo pipefail
+          for img in pixelogy-hpc:smoke pixelogy-serve:smoke pixelogy-vault:smoke; do
+            IMAGE_USER="$(docker inspect --format '{{.Config.User}}' "$img")"
+            test "$IMAGE_USER" = "65532:65532"
+            docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$img" | grep -qx 'PIXELOGY_AIRGAPPED=1'
+            docker run --rm "$img" --version
+            docker run --rm "$img" --help >/dev/null
+          done
+          docker run --rm pixelogy-hpc:smoke --airgapped --help >/dev/null
+          if docker run --rm pixelogy-hpc:smoke --airgapped models pull pixelogy-nuclei-2d-fluo >/tmp/airgap.out 2>&1; then
+            echo "ERROR: remote model pull succeeded despite --airgapped!" >&2
+            exit 1
+          fi
+          grep -qi "AIRGAPPED_MODE_BLOCKED" /tmp/airgap.out
+          echo "Verified non-root BioContainers (uid=65532:65532) and strict air-gapped defaults."
+
+      - name: Build & push multi-arch pixelogy-hpc OCI image to GHCR
+        if: steps.oci_gate.outputs.push == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/biocontainers/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ needs.policy-and-manifest-gates.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp || '1970-01-01T00:00:00Z' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build & push multi-arch pixelogy-serve OCI image to GHCR
+        if: steps.oci_gate.outputs.push == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/biocontainers/Dockerfile.serve
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta_serve.outputs.tags }}
+          labels: ${{ steps.meta_serve.outputs.labels }}
+          build-args: |
+            VERSION=${{ needs.policy-and-manifest-gates.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp || '1970-01-01T00:00:00Z' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build & push multi-arch pixelogy-vault OCI image to GHCR
+        if: steps.oci_gate.outputs.push == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/biocontainers/Dockerfile.vault
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta_vault.outputs.tags }}
+          labels: ${{ steps.meta_vault.outputs.labels }}
+          build-args: |
+            VERSION=${{ needs.policy-and-manifest-gates.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp || '1970-01-01T00:00:00Z' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  render-channel-manifests:
+    name: Stage Updated Channel Manifests (Homebrew / Winget / Flathub / Conda-Forge)
+    needs: [policy-and-manifest-gates, macos-sign-notarize, windows-sign-authenticode, linux-bundle-gate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: 'channel-*'
+          path: staged-installers
+          merge-multiple: true
+
+      - name: Compute SHA256SUMS.txt & render populated channel manifests
+        shell: bash
+        env:
+          PKG_VER: ${{ needs.policy-and-manifest-gates.outputs.version }}
+        run: |
+          set -euo pipefail
+          (
+            cd staged-installers
+            LC_ALL=C find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' \
+              | LC_ALL=C sort \
+              | while IFS= read -r fname; do
+                  sha256sum "$fname"
+                done > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          RELEASE_DATE="$(date -u +%Y-%m-%d)"
+          python3 packaging/update_manifests.py \
+            --version "$PKG_VER" \
+            --checksums staged-installers/SHA256SUMS.txt \
+            --release-date "$RELEASE_DATE"
+          cp staged-installers/SHA256SUMS.txt packaging/SHA256SUMS.txt
+
+      - name: Upload rendered packaging manifests artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rendered-channel-manifests
+          path: packaging/
+          if-no-files-found: error

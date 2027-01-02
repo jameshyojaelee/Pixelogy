@@ -9,11 +9,18 @@ import {
 import {
   extractOrthoSlice,
   createTileRenderer,
+  QuadtreeTileAtlas,
   SpringCameraController,
+  tileKey,
+  type AtlasVramStats,
   type ChannelRenderConfig,
+  type PyramidTileSource,
   type RenderOverlayState,
+  type TileDataPayload,
+  type TilePixelFormat,
   type ViewportCamera,
   type TileRenderer,
+  type VirtualPyramidPlan,
 } from '@pixelogy/gpu'
 import { Box, Maximize, Minus, Plus, Scan } from 'lucide-react'
 import { motion, useReducedMotion } from 'framer-motion'
@@ -55,6 +62,131 @@ export interface ViewportProps {
   onAddBandPeak?: (laneIdx: number, y: number) => void
   onRemoveBandPeak?: (laneIdx: number, y: number) => void
   onNudgeLane?: (laneIdx: number, dx: number) => void
+}
+
+export interface ViewportQuadtreeTelemetry {
+  readonly backendMode: 'webgpu-quadtree' | 'canvas2d-fallback'
+  readonly levels: number
+  readonly activeLevel: number
+  readonly downsample: number
+  readonly visibleTiles: number
+  readonly residentSlots: number
+  readonly usedVramBytes: number
+  readonly pageTableExact: number
+  readonly pageTableFallback: number
+}
+
+/**
+ * Create a bounded-VRAM `QuadtreeTileAtlas` for gigapixel WSI / multiscale pyramid streaming.
+ * Works identically in WebGPU browsers and headless Canvas2D environments (`navigator.gpu === undefined`).
+ */
+export function createViewportQuadtreeAtlas(
+  d: Pick<Dataset, 'width' | 'height' | 'names' | 'planes'>,
+  options?: {
+    tileSize?: number
+    maxVramBytes?: number
+    source?: PyramidTileSource
+  },
+): QuadtreeTileAtlas {
+  const firstPlane = d.planes[0]?.[0]
+  const format: TilePixelFormat = firstPlane instanceof Float32Array ? 'f32' : 'u16'
+  const channels = clamp(Math.max(1, d.names.length), 1, 40)
+  const tileSize = options?.tileSize ?? 512
+  return new QuadtreeTileAtlas({
+    width: Math.max(1, Math.floor(d.width)),
+    height: Math.max(1, Math.floor(d.height)),
+    channels,
+    tileSize,
+    format,
+    maxVramBytes: options?.maxVramBytes ?? 256 * 1024 * 1024,
+    source: options?.source,
+    pinRootTiles: true,
+  })
+}
+
+/**
+ * Evaluate the visible quadtree pyramid plan, seed coarsest root fallback + visible tiles
+ * into the LRU atlas, and build the page table without requiring WebGPU (`navigator.gpu`).
+ */
+export function evaluateViewportQuadtreeState(
+  atlas: QuadtreeTileAtlas,
+  camera: ViewportCamera,
+  viewportWidth: number,
+  viewportHeight: number,
+  channels: readonly number[] = [0],
+  webgpuAvailable = typeof navigator !== 'undefined' && Boolean((navigator as { gpu?: unknown }).gpu),
+): {
+  plan: VirtualPyramidPlan
+  stats: AtlasVramStats & { readonly inFlightCount: number }
+  telemetry: ViewportQuadtreeTelemetry
+} {
+  const safeW = Math.max(1, Math.round(Number.isFinite(viewportWidth) ? viewportWidth : 1))
+  const safeH = Math.max(1, Math.round(Number.isFinite(viewportHeight) ? viewportHeight : 1))
+  const safeZoom = Number.isFinite(camera.zoom) && camera.zoom > 0 ? camera.zoom : 1
+  const safePanX = Number.isFinite(camera.panX) ? camera.panX : 0
+  const safePanY = Number.isFinite(camera.panY) ? camera.panY : 0
+  const validChannels = channels.filter((c) => Number.isInteger(c) && c >= 0 && c < atlas.channels)
+  const chList = validChannels.length > 0 ? validChannels : [0]
+
+  // Always keep coarsest root tile pinned for zero-flash fallback during rapid zoom/pan
+  const rootLevel = atlas.coarsestLevel
+  for (const ch of chList) {
+    const rootCoord = { level: rootLevel.level, tx: 0, ty: 0, channel: ch }
+    if (!atlas.hasTile(rootCoord)) {
+      const dummyPayload: TileDataPayload = {
+        coord: rootCoord,
+        width: Math.min(atlas.tileSize, rootLevel.width),
+        height: Math.min(atlas.tileSize, rootLevel.height),
+        format: atlas.format,
+        data: atlas.format === 'f32' ? new Float32Array(0) : new Uint16Array(0),
+      }
+      atlas.insertTile(rootCoord, dummyPayload, true)
+    }
+  }
+
+  const plan = atlas.planViewport(
+    {
+      panX: safePanX,
+      panY: safePanY,
+      zoom: safeZoom,
+      viewportWidth: safeW,
+      viewportHeight: safeH,
+    },
+    1,
+    { channels: chList },
+  )
+
+  // Register visible in-viewport tiles as resident when backed by in-memory planes (no remote source)
+  if (!atlas.source) {
+    for (const tile of plan.tiles) {
+      if (!tile.inViewport) continue
+      const coord = { level: tile.level, tx: tile.tx, ty: tile.ty, channel: tile.channel }
+      if (!atlas.hasTile(coord)) {
+        atlas.insertTile(coord)
+      }
+    }
+  } else {
+    // Keep track of canonical keys for potential async streaming without blocking synchronous render
+    void tileKey({ level: plan.level.level, tx: 0, ty: 0, channel: chList[0]! })
+  }
+
+  const pageTable = atlas.buildPageTable(plan, 'rgba16uint', chList[0]!, true)
+  const stats = atlas.stats()
+  return {
+    plan,
+    stats,
+    telemetry: {
+      backendMode: webgpuAvailable ? 'webgpu-quadtree' : 'canvas2d-fallback',
+      levels: atlas.levels.length,
+      activeLevel: plan.level.level,
+      downsample: plan.level.downsample,
+      visibleTiles: plan.tiles.filter((t) => t.inViewport).length,
+      residentSlots: stats.usedSlots,
+      usedVramBytes: stats.usedVramBytes,
+      pageTableExact: pageTable.exactCount,
+      pageTableFallback: pageTable.fallbackCount,
+    },
+  }
 }
 
 type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'p1' | 'p2'
@@ -584,6 +716,28 @@ export function Viewport({
   const ctrl = useMemo(() => new SpringCameraController(undefined, !!reduced), [reduced])
   const planes = useMemo(() => project(d, s.z, s.projection), [d, s.z, s.projection])
   const isFloatPlane = useMemo(() => planes.some((p) => p instanceof Float32Array), [planes])
+  const quadtreeAtlas = useMemo(
+    () => createViewportQuadtreeAtlas(d, { tileSize: 512 }),
+    [d.width, d.height, d.names.length, isFloatPlane],
+  )
+  useEffect(() => () => quadtreeAtlas.dispose(), [quadtreeAtlas])
+  const quadtreeTelemetry = useMemo<ViewportQuadtreeTelemetry>(() => {
+    const el = ref.current
+    const vpW = Math.max(1, el?.clientWidth || d.width)
+    const vpH = Math.max(1, el?.clientHeight || d.height)
+    const visChannels = s.channels
+      .map((c, idx) => (c.visible ? idx : -1))
+      .filter((idx) => idx >= 0 && idx < quadtreeAtlas.channels)
+    const hasWebGpu = typeof navigator !== 'undefined' && Boolean((navigator as { gpu?: unknown }).gpu)
+    return evaluateViewportQuadtreeState(
+      quadtreeAtlas,
+      view,
+      vpW,
+      vpH,
+      visChannels.length > 0 ? visChannels : [0],
+      hasWebGpu,
+    ).telemetry
+  }, [quadtreeAtlas, view, s.channels, d.width, d.height])
   const tileCount = v.split ? s.channels.filter((c) => c.visible).length + 1 : 0
   const stainOd = stainPlane(v)
   const frame = useRef(0),
@@ -595,7 +749,7 @@ export function Viewport({
       v.setBackend(r.backend)
     }
   }
-  const dpi = () => window.devicePixelRatio || 1
+  const dpi = () => (typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1)
   const pixSize = effectivePixelSize(d, s)
 
   const patchStage = (patch: Partial<Stage>) => {
@@ -1974,6 +2128,15 @@ export function Viewport({
               ' OD · '
             : ''}
           {d.width} × {d.height} · {d.sourceDtype}
+          {quadtreeTelemetry.levels > 1 && (
+            <span
+              data-testid="viewport-quadtree-status"
+              style={{ marginLeft: 8, opacity: 0.85 }}
+              title={`Quadtree pyramid (${quadtreeTelemetry.backendMode}) · ${quadtreeTelemetry.residentSlots} resident tiles`}
+            >
+              · Pyr L{quadtreeTelemetry.activeLevel}/{quadtreeTelemetry.levels - 1} ({quadtreeTelemetry.visibleTiles}t)
+            </span>
+          )}
         </div>
         {d.pngDisplayAlpha && (
           <div className="opacity-note">

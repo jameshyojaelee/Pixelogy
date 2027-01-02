@@ -3,7 +3,7 @@
 //! and neural assay inference helpers for `pixelogy-hpc`.
 
 use crate::exit_codes::{CliError, EXIT_INTEGRITY_BLOCKER, EXIT_OK};
-use clap::ValueEnum;
+use clap::{Subcommand, ValueEnum};
 use flate2::read::GzDecoder;
 use pixelogy_engine::onnx::{
     blend_image_to_image_tiles, blend_image_to_image_tiles_3d, constant_time_eq,
@@ -23,8 +23,10 @@ use pixelogy_engine::onnx::{
 };
 use pixelogy_engine::provenance::{bytes_to_hex, hash_bytes_sha256};
 use pixelogy_ort::{
-    default_runtimes_dir as ort_default_runtimes_dir, platform_ort_dylib_candidates,
-    probe_ort_runtime, verify_ort_runtime_in_dir, NamedInputTensor, OrtSessionPool,
+    default_runtimes_dir as ort_default_runtimes_dir, pinned_ort_release_registry,
+    platform_ort_dylib_candidates, probe_ort_runtime, resolve_pinned_ort_release_for_host,
+    verify_ort_runtime_in_dir, NamedInputTensor, OrtExecutionProviderPreference, OrtRuntimeReport,
+    OrtSessionPool, PinnedOrtReleaseSpec,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -67,6 +69,7 @@ const ALLOWED_RUNTIME_URL_PREFIXES: &[&str] = &[
     "https://github.com/microsoft/onnxruntime/releases/download/",
     "https://objects.githubusercontent.com/",
     "https://release-assets.githubusercontent.com/",
+    "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/",
     "https://huggingface.co/jameshyojaelee/pixelogy-models/",
     "https://cdn-lfs.hf.co/",
     "https://cdn-lfs-us-1.hf.co/",
@@ -1706,10 +1709,17 @@ pub fn install_ort_runtime_cli(
     let lower_url = url.to_ascii_lowercase();
     let raw_bytes = read_regular_file_bounded(&tmp_path, MAX_CLI_RUNTIME_BYTES, "ORT runtime")?;
     let _ = fs::remove_file(&tmp_path);
+    let is_zip = lower_url.ends_with(".zip")
+        || lower_url.ends_with(".nupkg")
+        || (raw_bytes.len() >= 4
+            && raw_bytes[0] == b'P'
+            && raw_bytes[1] == b'K'
+            && raw_bytes[2] == 0x03
+            && raw_bytes[3] == 0x04);
     let is_tgz = lower_url.ends_with(".tgz")
         || lower_url.ends_with(".tar.gz")
         || (raw_bytes.len() >= 2 && raw_bytes[0] == 0x1f && raw_bytes[1] == 0x8b);
-    let dylib_bytes = if lower_url.ends_with(".zip") {
+    let dylib_bytes = if is_zip {
         extract_dylib_from_zip(&raw_bytes, dylib_name)?
     } else if is_tgz {
         extract_dylib_from_tgz(&raw_bytes, MAX_CLI_MODEL_BYTES)?
@@ -1741,8 +1751,17 @@ pub fn install_ort_runtime_cli(
 }
 
 fn extract_dylib_from_zip(zip_bytes: &[u8], target_dylib_name: &str) -> Result<Vec<u8>, CliError> {
+    extract_dylib_from_zip_with_hint(zip_bytes, target_dylib_name, None)
+}
+
+fn extract_dylib_from_zip_with_hint(
+    zip_bytes: &[u8],
+    target_dylib_name: &str,
+    member_path_hint: Option<&str>,
+) -> Result<Vec<u8>, CliError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
         .map_err(|e| CliError::FormatOrIo(format!("Invalid ZIP archive: {e}")))?;
+    let target_member = member_path_hint.map(|h| h.trim_start_matches('/').replace('\\', "/"));
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
@@ -1750,8 +1769,13 @@ fn extract_dylib_from_zip(zip_bytes: &[u8], target_dylib_name: &str) -> Result<V
         let Some(enclosed) = entry.enclosed_name() else {
             continue;
         };
+        let normalized = enclosed.to_string_lossy().replace('\\', "/");
         let fname = enclosed.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if fname == target_dylib_name {
+        let matched = match target_member.as_deref() {
+            Some(expected_path) => normalized == expected_path,
+            None => fname == target_dylib_name,
+        };
+        if matched {
             if entry.size() > MAX_CLI_RUNTIME_BYTES {
                 return Err(CliError::UsageOrSchema(
                     "Extracted ONNX Runtime library exceeds size limit".to_string(),
@@ -1770,9 +1794,561 @@ fn extract_dylib_from_zip(zip_bytes: &[u8], target_dylib_name: &str) -> Result<V
             return Ok(buf);
         }
     }
-    Err(CliError::FormatOrIo(format!(
-        "ZIP archive did not contain '{target_dylib_name}'"
-    )))
+    Err(CliError::FormatOrIo(match target_member {
+        Some(expected_path) => format!("ZIP archive did not contain '{expected_path}'"),
+        None => format!("ZIP archive did not contain '{target_dylib_name}'"),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// `runtime status`, `runtime verify`, `runtime install --provider ... --dry-run`
+// ---------------------------------------------------------------------------
+
+/// Execution provider choice exposed to `runtime status` and `runtime install`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuntimeProviderChoice {
+    #[default]
+    Auto,
+    Cpu,
+    #[value(name = "coreml", alias = "core-ml")]
+    CoreMl,
+    #[value(name = "directml", alias = "direct-ml", alias = "dml")]
+    DirectMl,
+    Cuda,
+    #[value(name = "tensorrt", alias = "tensor-rt", alias = "trt")]
+    TensorRt,
+}
+
+impl RuntimeProviderChoice {
+    pub fn to_ort_preference(self, device_id: i32) -> OrtExecutionProviderPreference {
+        match self {
+            Self::Auto => OrtExecutionProviderPreference::Auto,
+            Self::Cpu => OrtExecutionProviderPreference::Cpu,
+            Self::CoreMl => OrtExecutionProviderPreference::CoreMl,
+            Self::DirectMl => OrtExecutionProviderPreference::DirectMl,
+            Self::Cuda => OrtExecutionProviderPreference::Cuda { device_id },
+            Self::TensorRt => OrtExecutionProviderPreference::TensorRt { device_id },
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cpu => "cpu",
+            Self::CoreMl => "coreml",
+            Self::DirectMl => "directml",
+            Self::Cuda => "cuda",
+            Self::TensorRt => "tensorrt",
+        }
+    }
+}
+
+/// Subcommands for `runtime` (`status`, `verify`, `install`).
+#[derive(Debug, Clone, Subcommand)]
+pub enum RuntimeAction {
+    /// Inspect verified ONNX Runtime status, active/available execution providers, and FP16 capability.
+    Status {
+        /// Execution provider preference (`auto`, `cpu`, `coreml`, `directml`, `cuda`, `tensorrt`).
+        #[arg(long, value_enum, default_value_t = RuntimeProviderChoice::Auto)]
+        provider: RuntimeProviderChoice,
+        /// GPU device ordinal for CUDA / TensorRT providers.
+        #[arg(long, default_value_t = 0)]
+        device_id: i32,
+        /// Override runtimes directory (defaults to ~/.pixelogy/runtimes).
+        #[arg(long)]
+        runtimes_dir: Option<PathBuf>,
+    },
+    /// Verify `O_NOFOLLOW` non-symlink integrity, owner-only permissions, and constant-time SHA-256 sidecar.
+    Verify {
+        /// Override runtimes directory (defaults to ~/.pixelogy/runtimes).
+        #[arg(long)]
+        runtimes_dir: Option<PathBuf>,
+        /// Optional expected 64-character SHA-256 digest to cross-check against the verified dylib.
+        #[arg(long)]
+        expected_sha256: Option<String>,
+    },
+    /// Resolve or install a pinned, SHA-256-verified ONNX Runtime binary for the selected provider.
+    Install {
+        /// Target execution provider (`auto`, `cpu`, `coreml`, `directml`, `cuda`, `tensorrt`).
+        #[arg(long, value_enum, default_value_t = RuntimeProviderChoice::Auto)]
+        provider: RuntimeProviderChoice,
+        /// Preview the pinned release URL, SHA-256, and destination paths without network I/O or disk writes.
+        #[arg(long)]
+        dry_run: bool,
+        /// GPU device ordinal for CUDA / TensorRT providers.
+        #[arg(long, default_value_t = 0)]
+        device_id: i32,
+        /// Optional explicit HTTPS download URL override (must pass HTTPS allowlist + SSRF guard).
+        #[arg(long)]
+        url: Option<String>,
+        /// Optional explicit 64-character SHA-256 digest override (defaults to pinned manifest digest).
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Official ONNX Runtime release version (default 1.20.1).
+        #[arg(long, default_value = DEFAULT_ORT_VERSION)]
+        version: String,
+        /// Override runtimes directory (defaults to ~/.pixelogy/runtimes).
+        #[arg(long)]
+        runtimes_dir: Option<PathBuf>,
+    },
+}
+
+/// Structured output for `runtime status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeStatusCliReport {
+    pub runtimes_dir: String,
+    pub installed: bool,
+    pub verified: bool,
+    pub airgapped: bool,
+    pub requested_provider: String,
+    pub fallback_to_tract: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    pub report: OrtRuntimeReport,
+    pub pinned_registry_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_release: Option<PinnedOrtReleaseSpec>,
+    pub message: String,
+}
+
+/// Structured output for `runtime verify`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeVerifyCliReport {
+    pub runtimes_dir: String,
+    pub valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dylib_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_len: Option<u64>,
+    pub owner_only_verified: bool,
+    pub symlink_free_verified: bool,
+    pub constant_time_sha256_verified: bool,
+    pub reasons: Vec<String>,
+}
+
+/// Structured output for `runtime install` (both live and `--dry-run`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeInstallCliReport {
+    pub dry_run: bool,
+    pub installed: bool,
+    pub airgapped: bool,
+    pub provider: String,
+    pub runtimes_dir: String,
+    pub source_url: String,
+    pub expected_sha256: String,
+    pub destination_dylib_path: String,
+    pub destination_sidecar_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_spec: Option<PinnedOrtReleaseSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_dylib_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_dylib_bytes: Option<u64>,
+    pub message: String,
+}
+
+/// Inspect verified dynamic ONNX Runtime status and active/fallback provider diagnostics.
+pub fn runtime_status_cli(
+    runtimes_dir: &Path,
+    provider: RuntimeProviderChoice,
+    device_id: i32,
+    airgapped: bool,
+) -> RuntimeStatusCliReport {
+    let airgap_active = is_airgapped_active(airgapped);
+    let pref = provider.to_ort_preference(device_id);
+    let probe = probe_ort_runtime(Some(runtimes_dir));
+    let pool =
+        OrtSessionPool::with_runtimes_dir_and_provider(runtimes_dir.to_path_buf(), pref, 2, 4);
+    let report = pool.runtime_report();
+    let registry = pinned_ort_release_registry();
+    let recommended_release = if airgap_active {
+        None
+    } else {
+        resolve_pinned_ort_release_for_host(pref, false).ok()
+    };
+
+    RuntimeStatusCliReport {
+        runtimes_dir: runtimes_dir.to_string_lossy().to_string(),
+        installed: probe.available,
+        verified: probe.verified,
+        airgapped: airgap_active,
+        requested_provider: provider.as_str().to_string(),
+        fallback_to_tract: probe.fallback_to_tract,
+        error_code: probe.error_code,
+        report,
+        pinned_registry_count: registry.len(),
+        recommended_release,
+        message: probe.message,
+    }
+}
+
+/// Verify on-disk ONNX Runtime binary and `.sha256` sidecar (`O_NOFOLLOW`, owner-only permissions,
+/// constant-time SHA-256 verification, and optional explicit digest cross-check).
+pub fn runtime_verify_cli(
+    runtimes_dir: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<(RuntimeVerifyCliReport, i32), CliError> {
+    let expected_norm = match expected_sha256 {
+        Some(raw) => Some(validate_sha256_hex_non_placeholder(
+            raw,
+            "--expected-sha256",
+        )?),
+        None => None,
+    };
+
+    match verify_ort_runtime_in_dir(runtimes_dir) {
+        Ok(verified) => {
+            let mut reasons = Vec::new();
+            let mut owner_only_verified = true;
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                for (label, path) in [
+                    ("ONNX Runtime library", &verified.dylib_path),
+                    ("SHA-256 sidecar", &verified.sidecar_path),
+                ] {
+                    match fs::symlink_metadata(path) {
+                        Ok(meta) => {
+                            let mode = meta.mode() & 0o7777;
+                            if (mode & 0o022) != 0 {
+                                owner_only_verified = false;
+                                reasons.push(format!(
+                                    "{label} '{}' has unsafe group/world-writable mode {:o}",
+                                    path.display(),
+                                    mode
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            owner_only_verified = false;
+                            reasons.push(format!(
+                                "Failed to re-verify permissions on {label} '{}': {e}",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let mut digest_ok = true;
+            if let Some(exp) = expected_norm.as_deref() {
+                if !constant_time_eq(verified.sha256.as_bytes(), exp.as_bytes()) {
+                    digest_ok = false;
+                    reasons.push(format!(
+                        "Expected SHA-256 mismatch: expected {exp}, got {}",
+                        verified.sha256
+                    ));
+                }
+            }
+
+            let valid = owner_only_verified && digest_ok && reasons.is_empty();
+            let code = if valid {
+                EXIT_OK
+            } else {
+                EXIT_INTEGRITY_BLOCKER
+            };
+            let report = RuntimeVerifyCliReport {
+                runtimes_dir: runtimes_dir.to_string_lossy().to_string(),
+                valid,
+                error_code: if valid {
+                    None
+                } else {
+                    Some("ORT_INTEGRITY_MISMATCH".to_string())
+                },
+                dylib_path: Some(verified.dylib_path.to_string_lossy().to_string()),
+                sidecar_path: Some(verified.sidecar_path.to_string_lossy().to_string()),
+                sha256: Some(verified.sha256),
+                byte_len: Some(verified.byte_len),
+                owner_only_verified,
+                symlink_free_verified: true,
+                constant_time_sha256_verified: digest_ok,
+                reasons,
+            };
+            Ok((report, code))
+        }
+        Err(err) => {
+            let report = RuntimeVerifyCliReport {
+                runtimes_dir: runtimes_dir.to_string_lossy().to_string(),
+                valid: false,
+                error_code: Some(err.code().to_string()),
+                dylib_path: None,
+                sidecar_path: None,
+                sha256: None,
+                byte_len: None,
+                owner_only_verified: false,
+                symlink_free_verified: false,
+                constant_time_sha256_verified: false,
+                reasons: vec![err.to_string()],
+            };
+            Ok((report, EXIT_INTEGRITY_BLOCKER))
+        }
+    }
+}
+
+/// Resolve or install a pinned, SHA-256-verified ONNX Runtime binary for the requested provider.
+/// Enforces hard `--airgapped` refusal, HTTPS allowlist + SSRF guard, constant-time SHA-256
+/// verification, bounded archive extraction, and `0600` owner-only atomic writes.
+#[allow(clippy::too_many_arguments)]
+pub fn runtime_install_cli(
+    provider: RuntimeProviderChoice,
+    device_id: i32,
+    dry_run: bool,
+    url_override: Option<&str>,
+    sha256_override: Option<&str>,
+    version: &str,
+    runtimes_dir: &Path,
+    airgapped: bool,
+) -> Result<RuntimeInstallCliReport, CliError> {
+    if is_airgapped_active(airgapped) {
+        return Err(CliError::IntegrityBlocker(
+            "AIRGAPPED_MODE_BLOCKED: Refusing ONNX Runtime remote install/resolution in --airgapped mode. Stage a verified local libonnxruntime + .sha256 sidecar instead."
+                .to_string(),
+        ));
+    }
+
+    let pref = provider.to_ort_preference(device_id);
+    let pinned_spec = if url_override.is_none()
+        && version.trim().trim_start_matches('v') == DEFAULT_ORT_VERSION
+    {
+        Some(
+            resolve_pinned_ort_release_for_host(pref, false)
+                .map_err(|e| CliError::UsageOrSchema(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+
+    let raw_url = match (url_override, pinned_spec.as_ref()) {
+        (Some(u), _) => u.to_string(),
+        (None, Some(spec)) => spec.archive_url.clone(),
+        (None, None) => default_ort_release_url(version),
+    };
+    let validated_url = validate_https_download_url(&raw_url, ALLOWED_RUNTIME_URL_PREFIXES)?;
+
+    let expected_raw = sha256_override
+        .map(str::to_string)
+        .or_else(|| pinned_spec.as_ref().map(|s| s.archive_sha256.clone()))
+        .ok_or_else(|| {
+            CliError::UsageOrSchema(
+                "runtime install requires a pinned 64-character --sha256 digest when overriding the pinned release manifest"
+                    .to_string(),
+            )
+        })?;
+    let expected_sha = validate_sha256_hex_non_placeholder(&expected_raw, "--sha256")?;
+
+    let dylib_name = pinned_spec
+        .as_ref()
+        .map(|s| s.dylib_filename.as_str())
+        .unwrap_or_else(|| platform_ort_dylib_candidates()[0]);
+    let dylib_dest = runtimes_dir.join(dylib_name);
+    let sidecar_dest = runtimes_dir.join(format!("{dylib_name}.sha256"));
+
+    if dry_run {
+        return Ok(RuntimeInstallCliReport {
+            dry_run: true,
+            installed: false,
+            airgapped: false,
+            provider: provider.as_str().to_string(),
+            runtimes_dir: runtimes_dir.to_string_lossy().to_string(),
+            source_url: validated_url,
+            expected_sha256: expected_sha,
+            destination_dylib_path: dylib_dest.to_string_lossy().to_string(),
+            destination_sidecar_path: sidecar_dest.to_string_lossy().to_string(),
+            pinned_spec,
+            download_bytes: None,
+            verified_dylib_sha256: None,
+            verified_dylib_bytes: None,
+            message: format!(
+                "Dry-run: verified pinned ONNX Runtime plan ready for provider '{}' (no network or disk writes performed)",
+                provider.as_str()
+            ),
+        });
+    }
+
+    let (tmp_path, actual_sha, byte_len) = download_https_to_temp_file(
+        &validated_url,
+        runtimes_dir,
+        "ort-runtime",
+        MAX_CLI_RUNTIME_BYTES,
+        ALLOWED_RUNTIME_URL_PREFIXES,
+    )?;
+
+    if !constant_time_eq(actual_sha.as_bytes(), expected_sha.as_bytes()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CliError::IntegrityBlocker(format!(
+            "ONNX Runtime archive SHA-256 verification failed: expected {expected_sha}, got {actual_sha}"
+        )));
+    }
+
+    let raw_bytes = read_regular_file_bounded(&tmp_path, MAX_CLI_RUNTIME_BYTES, "ORT runtime")?;
+    let _ = fs::remove_file(&tmp_path);
+    let lower_url = validated_url.to_ascii_lowercase();
+    let is_zip = lower_url.ends_with(".zip")
+        || lower_url.ends_with(".nupkg")
+        || (raw_bytes.len() >= 4
+            && raw_bytes[0] == b'P'
+            && raw_bytes[1] == b'K'
+            && raw_bytes[2] == 0x03
+            && raw_bytes[3] == 0x04);
+    let is_tgz = lower_url.ends_with(".tgz")
+        || lower_url.ends_with(".tar.gz")
+        || (raw_bytes.len() >= 2 && raw_bytes[0] == 0x1f && raw_bytes[1] == 0x8b);
+    let member_hint = pinned_spec
+        .as_ref()
+        .and_then(|s| s.archive_member_path.as_deref());
+    let dylib_bytes = if is_zip {
+        extract_dylib_from_zip_with_hint(&raw_bytes, dylib_name, member_hint)?
+    } else if is_tgz {
+        extract_dylib_from_tgz(&raw_bytes, MAX_CLI_MODEL_BYTES)?
+    } else {
+        raw_bytes
+    };
+
+    let dylib_sha = hash_bytes_sha256(&dylib_bytes);
+    write_atomic_private(&dylib_dest, &dylib_bytes)?;
+    write_atomic_private(
+        &sidecar_dest,
+        format!("{dylib_sha}  {dylib_name}\n").as_bytes(),
+    )?;
+
+    let verified = verify_ort_runtime_in_dir(runtimes_dir)
+        .map_err(|e| CliError::IntegrityBlocker(e.to_string()))?;
+
+    Ok(RuntimeInstallCliReport {
+        dry_run: false,
+        installed: true,
+        airgapped: false,
+        provider: provider.as_str().to_string(),
+        runtimes_dir: runtimes_dir.to_string_lossy().to_string(),
+        source_url: validated_url,
+        expected_sha256: expected_sha,
+        destination_dylib_path: verified.dylib_path.to_string_lossy().to_string(),
+        destination_sidecar_path: verified.sidecar_path.to_string_lossy().to_string(),
+        pinned_spec,
+        download_bytes: Some(byte_len),
+        verified_dylib_sha256: Some(verified.sha256.clone()),
+        verified_dylib_bytes: Some(verified.byte_len),
+        message: format!(
+            "Installed and verified ONNX Runtime for provider '{}' -> {}",
+            provider.as_str(),
+            verified.dylib_path.display()
+        ),
+    })
+}
+
+/// Dispatch `runtime status`, `runtime verify`, or `runtime install` respecting `--json` and `--airgapped`.
+pub fn run_runtime_command(
+    action: RuntimeAction,
+    json_mode: bool,
+    airgapped: bool,
+) -> Result<(String, i32), CliError> {
+    match action {
+        RuntimeAction::Status {
+            provider,
+            device_id,
+            runtimes_dir,
+        } => {
+            let dir = runtimes_dir.unwrap_or_else(ort_default_runtimes_dir);
+            let status = runtime_status_cli(&dir, provider, device_id, airgapped);
+            let text = if json_mode {
+                serde_json::to_string_pretty(&status)?
+            } else {
+                let fallback_note = status
+                    .report
+                    .fallback_reason
+                    .as_deref()
+                    .map(|r| format!(" fallback={r}"))
+                    .unwrap_or_default();
+                format!(
+                    "runtime status: installed={} verified={} active_provider={} fp16_capable={} airgapped={} available={:?}{}",
+                    status.installed,
+                    status.verified,
+                    status.report.active_provider,
+                    status.report.fp16_capable,
+                    status.airgapped,
+                    status.report.available_providers,
+                    fallback_note
+                )
+            };
+            Ok((text, EXIT_OK))
+        }
+        RuntimeAction::Verify {
+            runtimes_dir,
+            expected_sha256,
+        } => {
+            let dir = runtimes_dir.unwrap_or_else(ort_default_runtimes_dir);
+            let (report, code) = runtime_verify_cli(&dir, expected_sha256.as_deref())?;
+            let text = if json_mode {
+                serde_json::to_string_pretty(&report)?
+            } else if report.valid {
+                format!(
+                    "ONNX Runtime VERIFIED: {} (sha256={}, bytes={}, owner_only={}, symlink_free={})",
+                    report.dylib_path.as_deref().unwrap_or(""),
+                    report.sha256.as_deref().unwrap_or(""),
+                    report.byte_len.unwrap_or(0),
+                    report.owner_only_verified,
+                    report.symlink_free_verified
+                )
+            } else {
+                format!(
+                    "ONNX Runtime VERIFY FAILED ({}): {}",
+                    report.error_code.as_deref().unwrap_or("ORT_VERIFY_FAILED"),
+                    report.reasons.join("; ")
+                )
+            };
+            Ok((text, code))
+        }
+        RuntimeAction::Install {
+            provider,
+            dry_run,
+            device_id,
+            url,
+            sha256,
+            version,
+            runtimes_dir,
+        } => {
+            let dir = runtimes_dir.unwrap_or_else(ort_default_runtimes_dir);
+            let report = runtime_install_cli(
+                provider,
+                device_id,
+                dry_run,
+                url.as_deref(),
+                sha256.as_deref(),
+                &version,
+                &dir,
+                airgapped,
+            )?;
+            let text = if json_mode {
+                serde_json::to_string_pretty(&report)?
+            } else if report.dry_run {
+                format!(
+                    "DRY-RUN runtime install (provider={}): url={} expected_sha256={} -> {}",
+                    report.provider,
+                    report.source_url,
+                    report.expected_sha256,
+                    report.destination_dylib_path
+                )
+            } else {
+                format!(
+                    "Installed verified ONNX Runtime (provider={}): {} (sha256={})",
+                    report.provider,
+                    report.destination_dylib_path,
+                    report.verified_dylib_sha256.as_deref().unwrap_or("")
+                )
+            };
+            Ok((text, EXIT_OK))
+        }
+    }
 }
 
 fn parse_tar_octal_or_base256(field: &[u8]) -> Result<u64, CliError> {
@@ -4396,5 +4972,188 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_runtime_status_verify_and_install_dry_run_respect_airgapped_and_json() {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "pixelogy_cli_runtime_handlers_{}_{seq}",
+            std::process::id()
+        ));
+        let rt_dir = base.join("runtimes");
+        ensure_owner_dir(&rt_dir).unwrap();
+
+        // 1. `runtime status --json` on an empty directory reports graceful fallback.
+        let (status_json, status_code) = run_runtime_command(
+            RuntimeAction::Status {
+                provider: RuntimeProviderChoice::Auto,
+                device_id: 0,
+                runtimes_dir: Some(rt_dir.clone()),
+            },
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(status_code, EXIT_OK);
+        let status_val: serde_json::Value = serde_json::from_str(&status_json).unwrap();
+        assert_eq!(status_val["installed"], false);
+        assert_eq!(status_val["verified"], false);
+        assert_eq!(status_val["fallback_to_tract"], true);
+        assert_eq!(
+            status_val["report"]["active_provider"],
+            "CPUExecutionProvider"
+        );
+        assert!(status_val["pinned_registry_count"].as_u64().unwrap() >= 4);
+
+        // 2. `runtime verify --json` fails cleanly with EXIT_INTEGRITY_BLOCKER when missing.
+        let (verify_missing_json, verify_missing_code) = run_runtime_command(
+            RuntimeAction::Verify {
+                runtimes_dir: Some(rt_dir.clone()),
+                expected_sha256: None,
+            },
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(verify_missing_code, EXIT_INTEGRITY_BLOCKER);
+        let vm_val: serde_json::Value = serde_json::from_str(&verify_missing_json).unwrap();
+        assert_eq!(vm_val["valid"], false);
+        assert_eq!(vm_val["error_code"], "ORT_RUNTIME_NOT_INSTALLED");
+
+        // 3. `runtime install --provider cpu --dry-run --json` resolves pinned spec without writing files.
+        let (dry_json, dry_code) = run_runtime_command(
+            RuntimeAction::Install {
+                provider: RuntimeProviderChoice::Cpu,
+                dry_run: true,
+                device_id: 0,
+                url: None,
+                sha256: None,
+                version: DEFAULT_ORT_VERSION.to_string(),
+                runtimes_dir: Some(rt_dir.clone()),
+            },
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(dry_code, EXIT_OK);
+        let dry_val: serde_json::Value = serde_json::from_str(&dry_json).unwrap();
+        assert_eq!(dry_val["dry_run"], true);
+        assert_eq!(dry_val["installed"], false);
+        assert_eq!(dry_val["provider"], "cpu");
+        assert!(dry_val["source_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://"));
+        assert_eq!(dry_val["expected_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(fs::read_dir(&rt_dir).unwrap().count(), 0);
+
+        // 4. `runtime install --dry-run` is hard-blocked in `--airgapped` mode.
+        let airgap_err = run_runtime_command(
+            RuntimeAction::Install {
+                provider: RuntimeProviderChoice::Auto,
+                dry_run: true,
+                device_id: 0,
+                url: None,
+                sha256: None,
+                version: DEFAULT_ORT_VERSION.to_string(),
+                runtimes_dir: Some(rt_dir.clone()),
+            },
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(airgap_err, CliError::IntegrityBlocker(_)));
+        assert!(airgap_err.to_string().contains("AIRGAPPED_MODE_BLOCKED"));
+
+        // 5. Stage a verified 0600 dylib + .sha256 sidecar -> `runtime verify` passes and
+        //    `runtime status` reports verified=true + dylib_sha256.
+        let dylib_name = platform_ort_dylib_candidates()[0];
+        let payload = b"verified-local-onnxruntime-payload-for-cli-tests";
+        let digest = hash_bytes_sha256(payload);
+        write_atomic_private(&rt_dir.join(dylib_name), payload).unwrap();
+        write_atomic_private(
+            &rt_dir.join(format!("{dylib_name}.sha256")),
+            format!("{digest}  {dylib_name}\n").as_bytes(),
+        )
+        .unwrap();
+
+        let (verify_ok_json, verify_ok_code) = run_runtime_command(
+            RuntimeAction::Verify {
+                runtimes_dir: Some(rt_dir.clone()),
+                expected_sha256: Some(digest.clone()),
+            },
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(verify_ok_code, EXIT_OK);
+        let vok: serde_json::Value = serde_json::from_str(&verify_ok_json).unwrap();
+        assert_eq!(vok["valid"], true);
+        assert_eq!(vok["owner_only_verified"], true);
+        assert_eq!(vok["symlink_free_verified"], true);
+        assert_eq!(vok["constant_time_sha256_verified"], true);
+        assert_eq!(vok["sha256"], digest);
+
+        // Wrong expected SHA-256 triggers integrity blocker.
+        let (_bad_json, bad_code) = run_runtime_command(
+            RuntimeAction::Verify {
+                runtimes_dir: Some(rt_dir.clone()),
+                expected_sha256: Some("b".repeat(64)),
+            },
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(bad_code, EXIT_INTEGRITY_BLOCKER);
+
+        // Status in airgapped mode still works offline and hides remote recommendations.
+        let (airgap_status_text, airgap_status_code) = run_runtime_command(
+            RuntimeAction::Status {
+                provider: RuntimeProviderChoice::Cpu,
+                device_id: 0,
+                runtimes_dir: Some(rt_dir.clone()),
+            },
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(airgap_status_code, EXIT_OK);
+        assert!(airgap_status_text.contains("installed=true"));
+        assert!(airgap_status_text.contains("verified=true"));
+        assert!(airgap_status_text.contains("airgapped=true"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_nupkg_zip_member_hint_selects_exact_win_x64_dll() {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("runtimes/win-arm64/native/onnxruntime.dll", opts)
+                .unwrap();
+            zw.write_all(b"arm64-wrong-arch-dll").unwrap();
+            zw.start_file("runtimes/win-x64/native/onnxruntime.dll", opts)
+                .unwrap();
+            zw.write_all(b"win-x64-directml-exact-dll").unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_bytes = cursor.into_inner();
+        let extracted = extract_dylib_from_zip_with_hint(
+            &zip_bytes,
+            "onnxruntime.dll",
+            Some("runtimes/win-x64/native/onnxruntime.dll"),
+        )
+        .unwrap();
+        assert_eq!(extracted, b"win-x64-directml-exact-dll");
+
+        // NuGet DirectML pinned URL passes the runtime HTTPS allowlist.
+        assert!(validate_https_download_url(
+            "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.20.1/microsoft.ml.onnxruntime.directml.1.20.1.nupkg",
+            ALLOWED_RUNTIME_URL_PREFIXES,
+        )
+        .is_ok());
     }
 }

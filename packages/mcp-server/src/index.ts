@@ -12,6 +12,9 @@ export * from './tools.js';
 export * from './types.js';
 export * from './v2-tools.js';
 export * from './v3-tools.js';
+export * from './pilot-agent.js';
+export * from './smart-microscopy.js';
+export * from './grandplan-tools.js';
 export {
   OSI_HANDOFF_V2_PAYLOAD_CONTRACTS,
   OSI_HANDOFF_V2_SCHEMA_VERSION,

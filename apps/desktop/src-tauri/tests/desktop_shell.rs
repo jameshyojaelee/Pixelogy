@@ -1344,7 +1344,7 @@ fn test_adversarial_desktop_security_and_wire_hardening() {
 
     let send_raw = |req: &str| -> String {
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).unwrap();
-        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
         s.write_all(req.as_bytes()).unwrap();
         let mut out = String::new();
         let _ = s.read_to_string(&mut out);

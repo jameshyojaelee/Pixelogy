@@ -170,3 +170,123 @@ jobs:
           cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
           cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
           cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --no-tests=pass
+
+  verify-standalone-crates:
+    name: Standalone v0.4 Crates (License, Check & Tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install clang & mold linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang mold
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts (standalone crates)
+        uses: swatinem/rust-cache@v2
+        with:
+          shared-key: "rust-standalone-v04"
+          cache-on-failure: true
+
+      - name: Install cargo-deny & cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,nextest
+
+      - name: Enforce permissive license policy on standalone v0.4 crates
+        run: |
+          set -euo pipefail
+          for crate in pixelogy-verify pixelogy-wgpu pixelogy-serve pixelogy-vault pixelogy-py; do
+            cargo deny --manifest-path "crates/${crate}/Cargo.toml" --config deny.toml check licenses
+          done
+
+      - name: Check & test standalone crates (verify, wgpu, serve, vault, py)
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+        run: |
+          set -euo pipefail
+          for crate in pixelogy-verify pixelogy-wgpu pixelogy-serve pixelogy-vault; do
+            cargo check --manifest-path "crates/${crate}/Cargo.toml" --all-targets
+            cargo nextest run --manifest-path "crates/${crate}/Cargo.toml" --no-fail-fast
+          done
+          cargo check --manifest-path crates/pixelogy-py/Cargo.toml --no-default-features
+
+  verify-python-and-gates:
+    name: Python Gates, V&V Harness & pixelogy-py Wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts (pixelogy-py)
+        uses: swatinem/rust-cache@v2
+        with:
+          shared-key: "pixelogy-py-ci"
+          cache-on-failure: true
+
+      - name: Install Python test & maturin build dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pytest numpy scipy pyyaml pyarrow maturin setuptools
+
+      - name: Verify bundle-size gate, packaging manifests & workflow YAML
+        run: |
+          set -euo pipefail
+          python3 -m py_compile scripts/check_bundle_size.py packaging/update_manifests.py
+          python3 scripts/check_bundle_size.py --self-test
+          python3 packaging/update_manifests.py --dry-run
+          python3 - <<'PY'
+          import pathlib, re, yaml
+
+          for p in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+              data = yaml.safe_load(p.read_text(encoding="utf-8"))
+              assert isinstance(data, dict) and "jobs" in data, f"Invalid workflow YAML: {p}"
+              print(f"OK: {p}")
+
+          for p in sorted(
+              list(pathlib.Path("packaging").rglob("*.yml"))
+              + list(pathlib.Path("packaging").rglob("*.yaml"))
+          ):
+              raw = p.read_text(encoding="utf-8")
+              if p.as_posix().endswith("conda-forge/meta.yaml"):
+                  raw = re.sub(r"\{%.*?%\}", "", raw)
+                  raw = re.sub(r"\{\{.*?\}\}", "placeholder", raw)
+              data = yaml.safe_load(raw)
+              assert isinstance(data, dict), f"Invalid packaging YAML: {p}"
+              print(f"OK: {p}")
+          PY
+
+      - name: Run Grand Plan SOTA V&V evaluator unit tests
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+        run: pytest -v scripts/vv/test_eval_grandplan_sota.py
+
+      - name: Build pixelogy-py wheel (maturin) & run pixelogy + napari-pixelogy tests
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+        run: |
+          set -euo pipefail
+          maturin build --release \
+            --manifest-path crates/pixelogy-py/Cargo.toml \
+            --interpreter python3 \
+            --out dist-wheels
+          python3 -m pip install --no-deps --force-reinstall dist-wheels/pixelogy-*.whl
+          python3 -m pip install --no-deps --no-build-isolation -e packages/napari-pixelogy
+          pytest -v crates/pixelogy-py/tests packages/napari-pixelogy/tests

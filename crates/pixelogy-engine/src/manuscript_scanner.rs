@@ -2777,6 +2777,7 @@ struct AlignedPatchForensics {
     max_self_sym: f64,
     hp_to_std_ratio: f64,
     synthetic_overlay: bool,
+    periodic_pattern: bool,
 }
 
 impl AlignedPatchForensics {
@@ -2787,6 +2788,102 @@ impl AlignedPatchForensics {
     fn is_synthetic_graphic_overlay(&self) -> bool {
         self.synthetic_overlay
     }
+}
+
+/// Detect strongly periodic 1D repeating patterns (e.g., millimeter ruler tick marks,
+/// calibration grids, striped scale bars) via oscillatory translational autocorrelation:
+/// requires a genuine rebound peak (`r(k) >= 0.85` and `r(k) - min_{j < k} r(j) >= 0.25`
+/// for lag `k >= 3`) confirmed by strong 1D high-pass periodicity (`r_hp(k) >= 0.65`).
+/// Monotonically smooth biological structures (e.g., Western blot bands, cell nuclei)
+/// have near-zero rebound and near-zero high-pass periodicity and are never flagged.
+fn patch_is_periodic_1d_pattern(p: &[f64], w: usize, h: usize) -> bool {
+    let shifted_corr_x = |buf: &[f64], bw: usize, bh: usize, lag: usize| -> f64 {
+        let len = (bw - lag) * bh;
+        if len < 16 {
+            return 0.0;
+        }
+        let n = len as f64;
+        let mut sa = 0.0;
+        let mut sb = 0.0;
+        for y in 0..bh {
+            let r = y * bw;
+            for x in 0..(bw - lag) {
+                sa += buf[r + x];
+                sb += buf[r + x + lag];
+            }
+        }
+        let ma = sa / n;
+        let mb = sb / n;
+        let mut num = 0.0;
+        let mut da2 = 0.0;
+        let mut db2 = 0.0;
+        for y in 0..bh {
+            let r = y * bw;
+            for x in 0..(bw - lag) {
+                let a = buf[r + x] - ma;
+                let b = buf[r + x + lag] - mb;
+                num += a * b;
+                da2 += a * a;
+                db2 += b * b;
+            }
+        }
+        let den = det_sqrt(da2.max(0.0) * db2.max(0.0));
+        if den > 1e-12 {
+            (num / den).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+
+    let check_horizontal = |buf: &[f64], bw: usize, bh: usize| -> bool {
+        if bw < 12 || bh < 6 {
+            return false;
+        }
+        let max_lag = (bw / 2).min(24);
+        let mut min_so_far = 1.0_f64;
+        let mut hp_buf: Option<Vec<f64>> = None;
+        let hp_w = bw - 2;
+        for lag in 1..=max_lag {
+            let r = shifted_corr_x(buf, bw, bh, lag);
+            if lag >= 3 && r >= 0.85 && (r - min_so_far) >= 0.25 && lag <= hp_w / 2 {
+                let hp = hp_buf.get_or_insert_with(|| {
+                    let mut v = vec![0.0_f64; hp_w * bh];
+                    for y in 0..bh {
+                        let sr = y * bw;
+                        let dr = y * hp_w;
+                        for x in 1..(bw - 1) {
+                            v[dr + (x - 1)] =
+                                buf[sr + x] - 0.5 * (buf[sr + x - 1] + buf[sr + x + 1]);
+                        }
+                    }
+                    v
+                });
+                if shifted_corr_x(hp, hp_w, bh, lag) >= 0.65 {
+                    return true;
+                }
+            }
+            if r < min_so_far {
+                min_so_far = r;
+            }
+        }
+        false
+    };
+
+    if check_horizontal(p, w, h) {
+        return true;
+    }
+    if h >= 12 && w >= 6 {
+        let mut transposed = vec![0.0_f64; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                transposed[x * h + y] = p[y * w + x];
+            }
+        }
+        if check_horizontal(&transposed, h, w) {
+            return true;
+        }
+    }
+    false
 }
 
 fn patch_is_synthetic_graphic_overlay(p: &[f64], w: usize, h: usize, panel_range: f64) -> bool {
@@ -2856,6 +2953,7 @@ fn compute_aligned_patch_forensics(
             max_self_sym: 0.0,
             hp_to_std_ratio: 1.0,
             synthetic_overlay: false,
+            periodic_pattern: false,
         };
     }
 
@@ -3035,12 +3133,15 @@ fn compute_aligned_patch_forensics(
     // noisy blot margins on one side of a drawn MW ladder / label never bypass the gate!
     let synthetic_overlay = patch_is_synthetic_graphic_overlay(pa, w, h, panel_range)
         || patch_is_synthetic_graphic_overlay(pb, w, h, panel_range);
+    let periodic_pattern =
+        patch_is_periodic_1d_pattern(pa, w, h) || patch_is_periodic_1d_pattern(pb, w, h);
     AlignedPatchForensics {
         min_dir_hp,
         biharmonic_ncc,
         max_self_sym,
         hp_to_std_ratio,
         synthetic_overlay,
+        periodic_pattern,
     }
 }
 
@@ -3062,6 +3163,7 @@ fn compute_region_forensics(
             max_self_sym: 0.0,
             hp_to_std_ratio: 1.0,
             synthetic_overlay: false,
+            periodic_pattern: false,
         };
     }
     let wa = panel_a.width;
@@ -3186,6 +3288,9 @@ fn corr_passes_verified(
                 return false;
             }
             if forensics.is_synthetic_graphic_overlay() {
+                return false;
+            }
+            if forensics.periodic_pattern && (abs_ncc < 0.995 || abs_hp3 < 0.92) {
                 return false;
             }
         }
@@ -7259,6 +7364,9 @@ fn detect_resized_cross_panel_matches(
                                         || ((sg * ec.high_pass_ncc) < 0.72
                                             && exp_fg.biharmonic_ncc < 0.03)
                                         || exp_fg.is_synthetic_graphic_overlay()
+                                        || (exp_fg.periodic_pattern
+                                            && ((sg * ec.ncc) < 0.995
+                                                || (sg * ec.high_pass_ncc) < 0.92))
                                         || (exp_fg.max_self_sym >= 0.88
                                             && ((sg * ec.high_pass_ncc) < 0.68
                                                 || exp_fg.min_dir_hp < 0.55))
@@ -7520,6 +7628,102 @@ fn validate_splice_params(params: &SpliceSeamParams) -> EngineResult<()> {
     Ok(())
 }
 
+/// Compute upper-trimmed mean dropping the highest `trim = (len / 10).max(1)` entries so
+/// a single genuine on-grid splice seam never inflates the periodic 8x8 DCT blockiness baseline.
+fn upper_trimmed_mean(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable_by(|a, b| a.total_cmp(b));
+    let trim = if sorted.len() >= 3 {
+        (sorted.len() / 10).max(1)
+    } else {
+        0
+    };
+    let keep = sorted.len().saturating_sub(trim).max(1);
+    let mut sum = NeumaierSum::new();
+    for &v in &sorted[..keep] {
+        sum.add(v);
+    }
+    sum.total() / (keep as f64)
+}
+
+/// Measure periodic 8-pixel JPEG DCT boundary step energy ratio (`E_8 / E_non8`) along X and Y.
+/// Boundary index `c` separates `c - 1` and `c`, so JPEG 8x8 macroblock seams sit at `c % 8 == 0`.
+fn compute_jpeg_8x8_blockiness_ratios(pixels: &[f64], width: usize, height: usize) -> (f64, f64) {
+    let ratio_x = if width >= 32 && height >= 4 {
+        let mut on8 = Vec::with_capacity(width / 8);
+        let mut off8 = Vec::with_capacity(width);
+        let h_f = height as f64;
+        for x in 1..width {
+            let mut sum = NeumaierSum::new();
+            for y in 0..height {
+                let idx = y * width + x;
+                sum.add(det_fabs(pixels[idx] - pixels[idx - 1]));
+            }
+            let e = sum.total() / h_f;
+            if x % 8 == 0 {
+                on8.push(e);
+            } else {
+                off8.push(e);
+            }
+        }
+        if on8.len() >= 3 && off8.len() >= 8 {
+            let e8 = upper_trimmed_mean(&on8);
+            let e_non8 = upper_trimmed_mean(&off8);
+            if e_non8 > 1e-9 {
+                e8 / e_non8
+            } else if e8 > 1e-9 {
+                10.0
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+
+    let ratio_y = if height >= 32 && width >= 4 {
+        let mut on8 = Vec::with_capacity(height / 8);
+        let mut off8 = Vec::with_capacity(height);
+        let w_f = width as f64;
+        for y in 1..height {
+            let r_cur = y * width;
+            let r_prev = (y - 1) * width;
+            let mut sum = NeumaierSum::new();
+            for x in 0..width {
+                sum.add(det_fabs(pixels[r_cur + x] - pixels[r_prev + x]));
+            }
+            let e = sum.total() / w_f;
+            if y % 8 == 0 {
+                on8.push(e);
+            } else {
+                off8.push(e);
+            }
+        }
+        if on8.len() >= 3 && off8.len() >= 8 {
+            let e8 = upper_trimmed_mean(&on8);
+            let e_non8 = upper_trimmed_mean(&off8);
+            if e_non8 > 1e-9 {
+                e8 / e_non8
+            } else if e8 > 1e-9 {
+                10.0
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+
+    (ratio_x, ratio_y)
+}
+
 fn detect_blot_splice_seams_sanitized(
     pixels: &[f64],
     width: usize,
@@ -7527,6 +7731,7 @@ fn detect_blot_splice_seams_sanitized(
     panel_id: &str,
     params: &SpliceSeamParams,
 ) -> Vec<SpliceSeamFinding> {
+    let (block_ratio_x, block_ratio_y) = compute_jpeg_8x8_blockiness_ratios(pixels, width, height);
     let mut findings = Vec::new();
     if params.detect_vertical {
         findings.extend(detect_vertical_seams_1d(
@@ -7536,6 +7741,8 @@ fn detect_blot_splice_seams_sanitized(
             panel_id,
             SeamOrientation::Vertical,
             params,
+            block_ratio_x,
+            block_ratio_y,
         ));
     }
     if params.detect_horizontal {
@@ -7552,6 +7759,8 @@ fn detect_blot_splice_seams_sanitized(
             panel_id,
             SeamOrientation::Horizontal,
             params,
+            block_ratio_y,
+            block_ratio_x,
         ));
     }
 
@@ -7587,6 +7796,7 @@ fn flanking_median(
     median_f64(&vals).unwrap_or(0.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detect_vertical_seams_1d(
     img: &[f64],
     w: usize,
@@ -7594,6 +7804,8 @@ fn detect_vertical_seams_1d(
     panel_id: &str,
     orientation: SeamOrientation,
     params: &SpliceSeamParams,
+    axis_block_ratio: f64,
+    cross_block_ratio: f64,
 ) -> Vec<SpliceSeamFinding> {
     let margin = params.border_margin_px.max(4);
     if w < margin.saturating_mul(2).saturating_add(5) || h < 12 {
@@ -7972,6 +8184,45 @@ fn detect_vertical_seams_1d(
     let med_ln_mad = median_f64(&interior_ln_mad).unwrap_or(0.0);
     let scale_ln_mad = mad_sigma_f64(&interior_ln_mad).unwrap_or(0.0).max(0.08);
 
+    // JPEG 8x8 DCT-blockiness periodicity & quantization-step baseline along the scan axis.
+    // Separate on-grid (x % 8 == 0) vs off-grid (x % 8 != 0) Sobel step energy and noise-floor
+    // MAD ratios so periodic 8x8 DCT block edges or coarsely quantized GIF bands never trigger
+    // false splice seams, while genuine on-grid cuts exceeding the periodic baseline by >= 4.5 MAD
+    // remain detected with full recall.
+    let mut grid8_abs: Vec<f64> = Vec::with_capacity((x_hi - x_lo) / 8 + 2);
+    let mut non8_abs: Vec<f64> = Vec::with_capacity(x_hi - x_lo + 1);
+    let mut grid8_ln_mad: Vec<f64> = Vec::with_capacity((x_hi - x_lo) / 8 + 2);
+    for x in x_lo..=x_hi {
+        if x % 8 == 0 {
+            grid8_abs.push(abs_med[x]);
+            grid8_ln_mad.push(ln_mad_ratio_arr[x]);
+        } else {
+            non8_abs.push(abs_med[x]);
+        }
+    }
+    let has_grid8_stats = grid8_abs.len() >= 3 && non8_abs.len() >= 8;
+    let e8_sobel = upper_trimmed_mean(&grid8_abs);
+    let e_non8_sobel = upper_trimmed_mean(&non8_abs);
+    let sobel_block_ratio = if has_grid8_stats {
+        if e_non8_sobel > 1e-9 {
+            e8_sobel / e_non8_sobel
+        } else if e8_sobel > 1e-9 {
+            10.0
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+    let med_grid8_abs = median_f64(&grid8_abs).unwrap_or(0.0);
+    let mad_grid8_abs = mad_sigma_f64(&grid8_abs).unwrap_or(0.0);
+    let med_grid8_ln_mad = median_f64(&grid8_ln_mad).unwrap_or(0.0);
+    let mad_grid8_ln_mad = mad_sigma_f64(&grid8_ln_mad).unwrap_or(0.0);
+    let jpeg_axis_blocky =
+        has_grid8_stats && (axis_block_ratio >= 1.15 || sobel_block_ratio >= 1.25);
+    let jpeg_image_blocky = jpeg_axis_blocky || cross_block_ratio >= 1.20;
+    let lossy_grid_artifact_prone = jpeg_image_blocky || coarse_quant_step > 0.0;
+
     // Per-column high-frequency noise profile for 1-px sharp noise-step impulse gating
     // (distinguishes razor-sharp 1-px noise splices from gradual multi-pixel noise ramps).
     // Floor at `hf_quant_floor` so smooth quantization/saturation transitions to 0 MAD never
@@ -8066,20 +8317,25 @@ fn detect_vertical_seams_1d(
             max_2_abs
         };
 
+        let offgrid_jpeg_blur = jpeg_image_blocky && x % 8 != 0;
+        let adj_sh_cap = if offgrid_jpeg_blur { 0.65 } else { 0.35 };
+        let adj2_sh_cap = if offgrid_jpeg_blur { 0.42 } else { 0.26 };
+        let min_adj_cap = if offgrid_jpeg_blur { 0.70 } else { 0.55 };
         let signed_shoulder_ok =
-            max_adj_signed <= 0.35 * peak_signed || max_2_signed <= 0.26 * peak_signed;
-        let abs_shoulder_ok = max_adj_abs <= 0.35 * peak_abs || max_2_abs <= 0.26 * peak_abs;
+            max_adj_signed <= adj_sh_cap * peak_signed || max_2_signed <= adj2_sh_cap * peak_signed;
+        let abs_shoulder_ok =
+            max_adj_abs <= adj_sh_cap * peak_abs || max_2_abs <= adj2_sh_cap * peak_abs;
         let signed_sharp = peak_signed > 0.0
             && peak_signed >= max_adj_signed
             && peak_signed >= 2.0 * max_2_signed.max(1e-9)
             && peak_signed >= 2.2 * max_3_signed.max(1e-9)
-            && min_adj_signed <= 0.55 * peak_signed
+            && min_adj_signed <= min_adj_cap * peak_signed
             && signed_shoulder_ok;
         let abs_sharp = peak_abs > 0.0
             && peak_abs >= max_adj_abs
             && peak_abs >= 2.0 * max_2_abs.max(1e-9)
             && peak_abs >= 2.2 * max_3_abs.max(1e-9)
-            && min_adj_abs <= 0.55 * peak_abs
+            && min_adj_abs <= min_adj_cap * peak_abs
             && abs_shoulder_ok;
         let is_sharp_impulse = signed_sharp || abs_sharp;
 
@@ -8137,12 +8393,25 @@ fn detect_vertical_seams_1d(
             0.0
         };
         let strips_homogeneous = peak_dn >= 3.0 * within_l_med.max(within_r_med).max(0.12);
+        // True 1-pixel noise-floor splices concentrate the bulk of the strip log-noise jump at
+        // the exact cut `x - 1 -> x` with stable plateaus on both flanks, rejecting multi-pixel
+        // biological texture ramps (e.g., diatom striae, ruler ticks, or GIF palette transitions).
+        let med_col_hf_l = median_f64(&col_hf_mad[l0_n..x]).unwrap_or(hf_floor);
+        let med_col_hf_r = median_f64(&col_hf_mad[x..r1_n]).unwrap_or(hf_floor);
+        let total_strip_dn = det_fabs(det_ln(med_col_hf_r) - det_ln(med_col_hf_l));
+        let left_edge_drift = det_fabs(det_ln(col_hf_mad[x - 1]) - det_ln(med_col_hf_l));
+        let right_edge_drift = det_fabs(det_ln(col_hf_mad[x]) - det_ln(med_col_hf_r));
+        let noise_step_pure = total_strip_dn > 0.45
+            && peak_dn >= 0.68 * total_strip_dn
+            && left_edge_drift <= 0.40 * total_strip_dn
+            && right_edge_drift <= 0.40 * total_strip_dn;
         let is_sharp_noise_impulse = peak_dn > 0.65
             && dn_same_dir
             && peak_dn >= max_adj_dn
             && peak_dn >= 2.0 * max_2_dn.max(1e-9)
             && min_adj_dn <= 0.50 * peak_dn
-            && strips_homogeneous;
+            && strips_homogeneous
+            && noise_step_pure;
 
         // Full-height quartile coherence (requires discontinuity across >= 3/4 of lane height)
         let mut q_signed_agree = 0usize;
@@ -8219,25 +8488,121 @@ fn detect_vertical_seams_1d(
                 && has_physical_bg
                 && detrended_jump >= 0.06 * panel_range);
 
-        let sobel_triggered = (is_sharp_impulse
+        let mut sobel_triggered = (is_sharp_impulse
             && step_polarity_ok
             && has_physical_step
             && has_physical_bg
             && z_sobel >= params.min_z_score
             && effective_bg_ok)
             || (is_razor_1px_splice && z_sobel >= params.min_z_score * 1.5 && q_abs_agree >= 3);
-        let bg_triggered = is_sharp_impulse
+        let mut bg_triggered = is_sharp_impulse
             && step_polarity_ok
             && has_physical_step
             && has_physical_bg
             && bg_level_sigma >= params.min_bg_step_sigma * 2.0
             && z_sobel >= params.min_z_score * 0.65;
-        let mad_noise_triggered = is_sharp_noise_impulse
+        let mut mad_noise_triggered = is_sharp_noise_impulse
             && membrane_flat_arr[x]
             && has_physical_noise_step
             && mad_ratio_arr[x] >= 1.75
             && bg_mad_z >= params.min_z_score
             && q_mad_ratio_ok[x] >= params.min_coherence;
+
+        // JPEG 8x8 DCT-blockiness & coarse GIF quantization grid guard:
+        // When an image exhibits strong 8x8 blockiness (or quantized banding) and a candidate
+        // seam lands on an 8-pixel macroblock boundary (`x % 8 == 0`), require both non-periodic
+        // step amplitude and flanking noise-floor discontinuity to exceed the periodic 8-pixel
+        // baseline by >= 4.5 MAD before flagging a splice.
+        if (sobel_triggered || bg_triggered || mad_noise_triggered)
+            && x % 8 == 0
+            && lossy_grid_artifact_prone
+            && has_grid8_stats
+        {
+            let periodic_step_base = med_grid8_abs.max(e8_sobel);
+            let periodic_step_scale = mad_grid8_abs
+                .max(0.25 * periodic_step_base)
+                .max(1e-6 * panel_range);
+            let periodic_step_z = (abs_med[x] - periodic_step_base) / periodic_step_scale;
+            let periodic_step_ok = periodic_step_z >= 4.5
+                && abs_med[x] >= 2.2 * periodic_step_base.max(1e-6 * panel_range);
+            if !periodic_step_ok {
+                sobel_triggered = false;
+                bg_triggered = false;
+            }
+            if mad_noise_triggered {
+                let periodic_mad_scale = mad_grid8_ln_mad.max(0.12);
+                let periodic_mad_z = (ln_mad_ratio_arr[x] - med_grid8_ln_mad) / periodic_mad_scale;
+                if periodic_mad_z < 4.5 {
+                    mad_noise_triggered = false;
+                }
+            }
+        }
+
+        // Exact 1-pixel axis-aligned straightness gate for intensity-step seams:
+        // Genuine digital blot splices sit on one exact pixel boundary across all 4 quartiles
+        // (even after JPEG Q=50..85 compression), whereas curved natural structures (tree rings,
+        // diatoms) or slightly tilted photographic edges (rulers) drift ±1..4 px across quartiles.
+        if sobel_triggered || bg_triggered {
+            let win_q_lo = x.saturating_sub(4).max(1);
+            let win_q_hi = (x + 4).min(w - 1);
+            let offgrid_jpeg = jpeg_image_blocky && x % 8 != 0;
+            let q_peak_tol = if offgrid_jpeg { 0.85 } else { 0.98 };
+            let mut q_exact_peaks = 0usize;
+            for q in 0..4 {
+                let mut q_max = 0.0_f64;
+                for col in q_abs_med.iter().take(win_q_hi + 1).skip(win_q_lo) {
+                    if col[q] > q_max {
+                        q_max = col[q];
+                    }
+                }
+                if q_max > 0.0 && q_abs_med[x][q] >= q_peak_tol * q_max {
+                    q_exact_peaks += 1;
+                }
+            }
+
+            let win_r_lo = x.saturating_sub(3).max(1);
+            let win_r_hi = (x + 3).min(w - 1);
+            let mut exact_rows = 0usize;
+            let mut active_rows = 0usize;
+            for y in 1..(h - 1) {
+                let r_prev = (y - 1) * w;
+                let r_cur = y * w;
+                let r_next = (y + 1) * w;
+                let mut local_max = 0.0_f64;
+                let mut at_x = 0.0_f64;
+                for c in win_r_lo..=win_r_hi {
+                    let d = det_fabs(
+                        0.25 * (img[r_prev + c] - img[r_prev + c - 1])
+                            + 0.50 * (img[r_cur + c] - img[r_cur + c - 1])
+                            + 0.25 * (img[r_next + c] - img[r_next + c - 1]),
+                    );
+                    if d > local_max {
+                        local_max = d;
+                    }
+                    if c == x {
+                        at_x = d;
+                    }
+                }
+                if local_max > 1e-9 {
+                    active_rows += 1;
+                    if at_x >= local_max - 1e-9 {
+                        exact_rows += 1;
+                    }
+                }
+            }
+            let row_exact_frac = if active_rows > 0 {
+                (exact_rows as f64) / (active_rows as f64)
+            } else {
+                0.0
+            };
+            let min_row_frac_4q = if offgrid_jpeg { 0.30 } else { 0.45 };
+            let straight_1px_seam = (q_exact_peaks == 4 && row_exact_frac >= min_row_frac_4q)
+                || (q_exact_peaks >= 3 && row_exact_frac >= 0.68);
+            if !straight_1px_seam {
+                sobel_triggered = false;
+                bg_triggered = false;
+            }
+        }
 
         if sobel_triggered || bg_triggered || mad_noise_triggered {
             let noise_only = mad_noise_triggered && !sobel_triggered && !bg_triggered;
@@ -8510,6 +8875,353 @@ mod tests {
         assert_ne!(
             r1.provenance_sha256, r2.provenance_sha256,
             "provenance hash must change when scan parameters change"
+        );
+    }
+
+    fn make_synthetic_blot_panel(w: usize, h: usize, bg: f64, sigma: f64, seed: u32) -> Vec<f64> {
+        let mut st = seed;
+        let mut next_u = || -> f64 {
+            // Irwin-Hall approximate N(0, 1) using deterministic LCG (0-bit portable)
+            let mut acc = 0.0;
+            for _ in 0..12 {
+                st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                acc += ((st >> 8) as f64) / 16_777_216.0;
+            }
+            acc - 6.0
+        };
+        let mut img = vec![0.0_f64; w * h];
+        for y in 0..h {
+            let yf = y as f64;
+            for x in 0..w {
+                let xf = x as f64;
+                let mut v = bg + sigma * next_u();
+                for lane in 0..5 {
+                    let cx = ((lane as f64) + 0.5) * (w as f64) / 5.0;
+                    let dx = xf - cx;
+                    for &(by_frac, amp) in &[(0.30_f64, 85.0), (0.65_f64, 65.0)] {
+                        let dy = yf - by_frac * (h as f64);
+                        let e = (dx * dx) / (2.0 * 9.0 * 9.0) + (dy * dy) / (2.0 * 4.5 * 4.5);
+                        if e < 12.0 {
+                            v -= amp * crate::math::det_exp(-e);
+                        }
+                    }
+                }
+                img[y * w + x] = v.clamp(0.0, 255.0);
+            }
+        }
+        img
+    }
+
+    /// Deterministic pure-Rust 8x8 Type-II DCT + Annex-K luminance quantization + IDCT simulator
+    /// reproducing genuine JPEG 8x8 macroblock boundary steps without external crates.
+    fn simulate_jpeg_8x8_quantize(img: &[f64], w: usize, h: usize, quality: u32) -> Vec<f64> {
+        const Q50: [[f64; 8]; 8] = [
+            [16.0, 11.0, 10.0, 16.0, 24.0, 40.0, 51.0, 61.0],
+            [12.0, 12.0, 14.0, 19.0, 26.0, 58.0, 60.0, 55.0],
+            [14.0, 13.0, 16.0, 24.0, 40.0, 57.0, 69.0, 56.0],
+            [14.0, 17.0, 22.0, 29.0, 51.0, 87.0, 80.0, 62.0],
+            [18.0, 22.0, 37.0, 56.0, 68.0, 109.0, 103.0, 77.0],
+            [24.0, 35.0, 55.0, 64.0, 81.0, 104.0, 113.0, 92.0],
+            [49.0, 64.0, 78.0, 87.0, 103.0, 121.0, 120.0, 101.0],
+            [72.0, 92.0, 95.0, 98.0, 112.0, 100.0, 103.0, 99.0],
+        ];
+        let q = quality.clamp(1, 100) as f64;
+        let scale = if q < 50.0 {
+            5000.0 / q
+        } else {
+            200.0 - 2.0 * q
+        };
+        let mut qtab = [[1.0_f64; 8]; 8];
+        for v in 0..8 {
+            for u in 0..8 {
+                let s = det_floor((Q50[v][u] * scale + 50.0) / 100.0).clamp(1.0, 255.0);
+                qtab[v][u] = s;
+            }
+        }
+        let mut cos_tab = [[0.0_f64; 8]; 8];
+        for (k, row) in cos_tab.iter_mut().enumerate() {
+            for (n, slot) in row.iter_mut().enumerate() {
+                *slot = det_cos(((2 * n + 1) * k) as f64 * PI / 16.0);
+            }
+        }
+        let alpha = |k: usize| if k == 0 { 1.0 / SQRT_2 } else { 1.0 };
+
+        let mut out = vec![0.0_f64; w * h];
+        let mut block = [[0.0_f64; 8]; 8];
+        let mut coeff = [[0.0_f64; 8]; 8];
+        let mut tmp = [[0.0_f64; 8]; 8];
+
+        let mut by = 0usize;
+        while by < h {
+            let mut bx = 0usize;
+            while bx < w {
+                for (dy, row) in block.iter_mut().enumerate() {
+                    let sy = (by + dy).min(h - 1);
+                    for (dx, slot) in row.iter_mut().enumerate() {
+                        let sx = (bx + dx).min(w - 1);
+                        *slot = img[sy * w + sx] - 128.0;
+                    }
+                }
+                // Forward 2D DCT (separable)
+                for y in 0..8 {
+                    for u in 0..8 {
+                        let mut s = 0.0;
+                        for x in 0..8 {
+                            s += block[y][x] * cos_tab[u][x];
+                        }
+                        tmp[y][u] = 0.5 * alpha(u) * s;
+                    }
+                }
+                for v in 0..8 {
+                    for u in 0..8 {
+                        let mut s = 0.0;
+                        for y in 0..8 {
+                            s += tmp[y][u] * cos_tab[v][y];
+                        }
+                        let c = 0.5 * alpha(v) * s;
+                        let qv = qtab[v][u];
+                        coeff[v][u] = det_floor(c / qv + 0.5) * qv;
+                    }
+                }
+                // Inverse 2D DCT (separable)
+                for v in 0..8 {
+                    for x in 0..8 {
+                        let mut s = 0.0;
+                        for u in 0..8 {
+                            s += alpha(u) * coeff[v][u] * cos_tab[u][x];
+                        }
+                        tmp[v][x] = 0.5 * s;
+                    }
+                }
+                #[allow(clippy::needless_range_loop)]
+                for dy in 0..8 {
+                    let sy = by + dy;
+                    if sy >= h {
+                        continue;
+                    }
+                    for dx in 0..8 {
+                        let sx = bx + dx;
+                        if sx >= w {
+                            continue;
+                        }
+                        let mut s = 0.0;
+                        for v in 0..8 {
+                            s += alpha(v) * tmp[v][dx] * cos_tab[v][dy];
+                        }
+                        out[sy * w + sx] = det_floor((s * 0.5 + 128.0).clamp(0.0, 255.0) + 0.5);
+                    }
+                }
+                bx += 8;
+            }
+            by += 8;
+        }
+        out
+    }
+
+    #[test]
+    fn test_jpeg_8x8_blocky_clean_blots_and_quantized_gif_zero_fp() {
+        let (w, h) = (160usize, 128usize);
+        let clean = make_synthetic_blot_panel(w, h, 205.0, 4.0, 8101);
+        // Also build a clean blot with a steep smooth illumination gradient (maximizes 8x8 DCT steps)
+        let mut grad = clean.clone();
+        for y in 0..h {
+            for x in 0..w {
+                grad[y * w + x] = (grad[y * w + x] + 0.35 * (x as f64) - 0.25 * (y as f64) - 20.0)
+                    .clamp(0.0, 255.0);
+            }
+        }
+
+        let (rx_clean, ry_clean) = compute_jpeg_8x8_blockiness_ratios(&clean, w, h);
+        assert!(
+            rx_clean < 1.15 && ry_clean < 1.15,
+            "uncompressed clean blot should have ~1.0 8x8 ratio, got ({rx_clean:.3}, {ry_clean:.3})"
+        );
+
+        for &q in &[30u32, 50, 70] {
+            for (tag, src) in [("flat", &clean), ("grad", &grad)] {
+                let jpg = simulate_jpeg_8x8_quantize(src, w, h, q);
+                let (rx, ry) = compute_jpeg_8x8_blockiness_ratios(&jpg, w, h);
+                assert!(
+                    rx > 1.25 && ry > 1.25,
+                    "JPEG Q={q} {tag} blot must show measurable 8x8 blockiness > 1.25, got ({rx:.3}, {ry:.3})"
+                );
+                let seams = detect_blot_splice_seams(
+                    &jpg,
+                    w,
+                    h,
+                    &format!("clean_{tag}_q{q}"),
+                    &SpliceSeamParams::default(),
+                )
+                .unwrap();
+                assert!(
+                    seams.is_empty(),
+                    "clean JPEG Q={q} {tag} blot with 8x8 blockiness must produce 0 FP seams, got {:?}",
+                    seams
+                );
+            }
+        }
+
+        // Coarsely quantized GIF-like 16-level palette blot -> 0 FP seams
+        let gif16: Vec<f64> = grad
+            .iter()
+            .map(|&v| (det_floor(v / 16.0 + 0.5) * 16.0).clamp(0.0, 255.0))
+            .collect();
+        let gif_seams =
+            detect_blot_splice_seams(&gif16, w, h, "clean_gif16", &SpliceSeamParams::default())
+                .unwrap();
+        assert!(
+            gif_seams.is_empty(),
+            "coarsely quantized GIF-like clean blot must produce 0 FP seams, got {:?}",
+            gif_seams
+        );
+    }
+
+    #[test]
+    fn test_genuine_spliced_blots_offgrid_ongrid_and_jpeg_compressed() {
+        let (w, h) = (160usize, 128usize);
+        let left = make_synthetic_blot_panel(w, h, 198.0, 3.5, 8201);
+        let right = make_synthetic_blot_panel(w, h, 216.0, 3.5, 8202);
+
+        // 1. Vertical splices: off-grid (x = 82) & on-grid (x = 80), lossless + JPEG Q=70 & Q=50
+        for &(x_cut, tag) in &[(82usize, "offgrid_82"), (80usize, "ongrid_80")] {
+            let mut v_spliced = vec![0.0_f64; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    v_spliced[y * w + x] = if x < x_cut {
+                        left[y * w + x]
+                    } else {
+                        right[y * w + x]
+                    };
+                }
+            }
+            for &(q_opt, q_tag) in &[
+                (None, "lossless"),
+                (Some(70u32), "q70"),
+                (Some(50u32), "q50"),
+            ] {
+                let img = match q_opt {
+                    Some(q) => simulate_jpeg_8x8_quantize(&v_spliced, w, h, q),
+                    None => v_spliced.clone(),
+                };
+                let seams = detect_blot_splice_seams(
+                    &img,
+                    w,
+                    h,
+                    &format!("v_{tag}_{q_tag}"),
+                    &SpliceSeamParams::default(),
+                )
+                .unwrap();
+                assert!(
+                    seams.iter().any(|s| s.orientation == SeamOrientation::Vertical
+                        && s.coordinate.abs_diff(x_cut) <= 1),
+                    "genuine vertical blot splice ({tag}, {q_tag}) at x={x_cut} must be detected, got {:?}",
+                    seams
+                );
+            }
+        }
+
+        // 2. Horizontal on-grid (y = 64) splice under JPEG Q=70
+        let y_cut = 64usize;
+        let mut h_spliced = vec![0.0_f64; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                h_spliced[y * w + x] = if y < y_cut {
+                    left[y * w + x]
+                } else {
+                    right[y * w + x]
+                };
+            }
+        }
+        let h_q70 = simulate_jpeg_8x8_quantize(&h_spliced, w, h, 70);
+        let h_seams = detect_blot_splice_seams(
+            &h_q70,
+            w,
+            h,
+            "h_ongrid_64_q70",
+            &SpliceSeamParams::default(),
+        )
+        .unwrap();
+        assert!(
+            h_seams
+                .iter()
+                .any(|s| s.orientation == SeamOrientation::Horizontal
+                    && s.coordinate.abs_diff(y_cut) <= 1),
+            "genuine on-grid horizontal JPEG Q=70 blot splice at y={y_cut} must be detected, got {:?}",
+            h_seams
+        );
+
+        // 3. On-grid matched-mean noise-floor MAD splice at x = 80
+        let quiet = make_synthetic_blot_panel(w, h, 200.0, 2.0, 8205);
+        let noisy = make_synthetic_blot_panel(w, h, 200.0, 8.5, 8206);
+        let mut mad_spliced = vec![0.0_f64; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                mad_spliced[y * w + x] = if x < 80 {
+                    quiet[y * w + x]
+                } else {
+                    noisy[y * w + x]
+                };
+            }
+        }
+        let mad_seams = detect_blot_splice_seams(
+            &mad_spliced,
+            w,
+            h,
+            "mad_ongrid_80",
+            &SpliceSeamParams::default(),
+        )
+        .unwrap();
+        assert!(
+            mad_seams
+                .iter()
+                .any(|s| s.orientation == SeamOrientation::Vertical
+                    && s.coordinate.abs_diff(80) <= 1),
+            "genuine on-grid noise-floor MAD splice at x=80 must be detected, got {:?}",
+            mad_seams
+        );
+    }
+
+    #[test]
+    fn test_curved_striations_and_periodic_ruler_zero_fp() {
+        // 1. Curved vertical tree-ring-like striations must produce 0 false splice seams
+        let (w, h) = (320usize, 160usize);
+        let mut rings = vec![0.0_f64; w * h];
+        for y in 0..h {
+            let yn = ((y as f64) / (h as f64) - 0.5) * 2.0;
+            let curve = 4.5 * yn * yn; // gentle 4.5-px ring curvature across height
+            for x in 0..w {
+                let phase = ((x as f64) + curve) % 28.0;
+                // Sawtooth earlywood/latewood annual ring transition
+                rings[y * w + x] = 60.0 + (phase / 28.0) * 65.0;
+            }
+        }
+        let ring_seams =
+            detect_blot_splice_seams(&rings, w, h, "curved_rings", &SpliceSeamParams::default())
+                .unwrap();
+        assert!(
+            ring_seams.is_empty(),
+            "curved natural striations must produce 0 false splice seams, got {:?}",
+            ring_seams
+        );
+
+        // 2. Periodic 1D ruler tick patch must be flagged by periodic-pattern detector,
+        //    whereas natural textured panels must not.
+        let (rw, rh) = (56usize, 48usize);
+        let mut ruler = vec![170.0_f64; rw * rh];
+        for y in 0..rh {
+            for x in 0..rw {
+                let tick = (x % 6 == 0 && y >= 14) || (x % 30 == 0 && y >= 4);
+                ruler[y * rw + x] = if tick { 55.0 } else { 172.0 };
+            }
+        }
+        assert!(
+            patch_is_periodic_1d_pattern(&ruler, rw, rh),
+            "periodic millimeter ruler patch must be recognized as a 1D periodic pattern"
+        );
+        let bio = make_textured_test_panel(rw, rh, 9911);
+        assert!(
+            !patch_is_periodic_1d_pattern(&bio, rw, rh),
+            "natural textured biological patch must NOT be flagged as a 1D periodic pattern"
         );
     }
 }

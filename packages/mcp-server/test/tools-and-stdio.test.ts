@@ -4,6 +4,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  GRANDPLAN_MCP_TOOL_NAMES,
   PixelogyMcpServer,
   V2_MCP_TOOL_NAMES,
   V3_MCP_TOOL_NAMES,
@@ -47,6 +48,7 @@ const EXPECTED_TOOLS = [
   ...EXPECTED_V1_TOOLS,
   ...V2_MCP_TOOL_NAMES,
   ...V3_MCP_TOOL_NAMES,
+  ...GRANDPLAN_MCP_TOOL_NAMES,
 ] as const;
 
 const tempDirs: string[] = [];

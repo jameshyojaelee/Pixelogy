@@ -115,12 +115,25 @@ jobs:
         with:
           tool: cargo-deny,nextest,wasm-pack
 
-      - name: Check license purity (root workspace)
-        run: cargo deny check licenses
+      - name: Check license purity (root workspace & standalone crates)
+        run: |
+          set -euo pipefail
+          cargo deny check licenses
+          for crate in pixelogy-verify pixelogy-wgpu pixelogy-serve pixelogy-vault pixelogy-py; do
+            cargo deny --manifest-path "crates/${crate}/Cargo.toml" --config deny.toml check licenses
+          done
 
-      - name: Check Clippy and Rust tests (root workspace)
+      - name: Verify bundle-size CI gate & packaging manifests (dry-run)
+        run: |
+          set -euo pipefail
+          python3 -m py_compile scripts/check_bundle_size.py packaging/update_manifests.py
+          python3 scripts/check_bundle_size.py --self-test
+          python3 packaging/update_manifests.py --dry-run
+
+      - name: Check Clippy (native & wasm32) and Rust tests (root workspace)
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p pixelogy-codecs -p pixelogy-engine -p pixelogy-wasm --target wasm32-unknown-unknown --lib -- -D warnings
           cargo nextest run --workspace --release --no-fail-fast
 
       - name: Build WASM, all TypeScript packages & Web Studio
@@ -410,10 +423,13 @@ jobs:
           cp -R "$APP_PATH" "$STAGE_DIR/"
           ln -s /Applications "$STAGE_DIR/Applications"
           mkdir -p release-artifacts
-          hdiutil create -volname "Pixelogy" -srcfolder "$STAGE_DIR" -ov -format UDZO "release-artifacts/Pixelogy_${PKG_VER}_universal.dmg"
+          DMG_PATH="release-artifacts/Pixelogy_${PKG_VER}_universal.dmg"
+          hdiutil create -volname "Pixelogy" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH"
+          python3 scripts/check_bundle_size.py --max-mib 35.0 --github-step-summary "$APP_PATH" "$DMG_PATH"
           if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
             TAR_PATH="release-artifacts/Pixelogy_${PKG_VER}_universal.app.tar.gz"
             tar -czf "$TAR_PATH" -C "$STAGE_DIR" Pixelogy.app
+            python3 scripts/check_bundle_size.py --max-mib 35.0 "$TAR_PATH"
             npx --yes @tauri-apps/cli@2.13.1 signer sign "$TAR_PATH"
             test -s "${TAR_PATH}.sig"
           fi
@@ -431,6 +447,7 @@ jobs:
           mkdir -p release-artifacts
           cp apps/desktop/src-tauri/target/release/bundle/nsis/*.exe release-artifacts/
           cp apps/desktop/src-tauri/target/release/bundle/msi/*.msi release-artifacts/
+          python scripts/check_bundle_size.py --dir release-artifacts --max-mib 35.0 --github-step-summary
           if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
             for exe in release-artifacts/*_x64-setup.exe; do
               [ -f "$exe" ] && npx --yes @tauri-apps/cli@2.13.1 signer sign "$exe" && test -s "${exe}.sig"
@@ -460,6 +477,7 @@ jobs:
             apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage; do
             cp "$f" release-artifacts/
           done
+          python3 scripts/check_bundle_size.py --dir release-artifacts --max-mib 35.0 --github-step-summary
           if [ "$ARCH" = "x86_64" ] && [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
             for appimg in release-artifacts/*_amd64.AppImage; do
               [ -f "$appimg" ] && npx --yes @tauri-apps/cli@2.13.1 signer sign "$appimg" && test -s "${appimg}.sig"
