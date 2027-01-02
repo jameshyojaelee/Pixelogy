@@ -1440,10 +1440,32 @@ def _webp_part(job):
     return b"".join(out)
 
 
+def _parts_have_alpha(joined: bytes) -> bool:
+    """Return True if any ANMF chunk carries an ALPH or VP8L subchunk (requires VP8X alpha flag per RFC 9649)."""
+    pos = 0
+    end = len(joined)
+    while pos + 8 <= end:
+        tag = joined[pos:pos + 4]
+        n = struct.unpack_from("<I", joined, pos + 4)[0]
+        if tag == b"ANMF":
+            payload_end = min(end, pos + 8 + n)
+            sp = pos + 24  # 8-byte ANMF header + 16-byte ANMF frame metadata
+            while sp + 8 <= payload_end:
+                st = joined[sp:sp + 4]
+                sn = struct.unpack_from("<I", joined, sp + 4)[0]
+                if st in (b"ALPH", b"VP8L"):
+                    return True
+                sp += 8 + sn + (sn & 1)
+        pos += 8 + n + (n & 1)
+    return False
+
+
 def join_webp(parts, w, h):
     """One looping animation from the parts. Every hold starts a part, so held frames carry no residue from earlier ones."""
-    head = b"VP8X" + struct.pack("<I", 10) + bytes([2, 0, 0, 0]) + (w - 1).to_bytes(3, "little") + (h - 1).to_bytes(3, "little")
-    body = b"WEBP" + head + b"ANIM" + struct.pack("<IIH", 6, 0xFFFFFFFF, 0) + b"".join(parts)
+    joined = b"".join(parts)
+    flags = 0x02 | (0x10 if _parts_have_alpha(joined) else 0x00)
+    head = b"VP8X" + struct.pack("<I", 10) + bytes([flags, 0, 0, 0]) + (w - 1).to_bytes(3, "little") + (h - 1).to_bytes(3, "little")
+    body = b"WEBP" + head + b"ANIM" + struct.pack("<IIH", 6, 0xFFFFFFFF, 0) + joined
     return b"RIFF" + struct.pack("<I", len(body)) + body
 
 

@@ -272,6 +272,93 @@ def _save_contact_sheet_4x5(frames: list[tuple[int, Image.Image]], out_png: Path
     return out_png
 
 
+def _inspect_webp_container(path: Path) -> dict[str, Any]:
+    """Validate RIFF/VP8X/ANMF container invariants including RFC 9649 VP8X alpha flag."""
+    data = path.read_bytes()
+    errors: list[str] = []
+    valid_riff = len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    if not valid_riff:
+        return {
+            "ok": False,
+            "valid_riff": False,
+            "vp8x_flags_hex": None,
+            "has_vp8x_anim": False,
+            "has_alph_subchunk": False,
+            "alpha_flag_ok": False,
+            "frames_in_bounds": False,
+            "container_errors": ["invalid RIFF/WEBP header"],
+        }
+    declared_len = struct.unpack_from("<I", data, 4)[0]
+    if declared_len != len(data) - 8:
+        errors.append(f"RIFF length mismatch: declared={declared_len}, actual={len(data) - 8}")
+    pos = 12
+    vp8x_flags: int | None = None
+    canvas_w = 0
+    canvas_h = 0
+    has_alph_subchunk = False
+    frames_in_bounds = True
+    n_anmf = 0
+    while pos + 8 <= len(data):
+        tag = data[pos : pos + 4]
+        sz = struct.unpack_from("<I", data, pos + 4)[0]
+        if pos + 8 + sz > len(data):
+            errors.append(f"truncated chunk {tag!r} at offset {pos}")
+            frames_in_bounds = False
+            break
+        payload = data[pos + 8 : pos + 8 + sz]
+        if tag == b"VP8X" and len(payload) >= 10:
+            vp8x_flags = payload[0]
+            canvas_w = 1 + int.from_bytes(payload[4:7], "little")
+            canvas_h = 1 + int.from_bytes(payload[7:10], "little")
+        elif tag == b"ANMF":
+            n_anmf += 1
+            if len(payload) < 16:
+                errors.append(f"ANMF frame {n_anmf - 1} payload too short ({len(payload)} bytes)")
+                frames_in_bounds = False
+            else:
+                fx = int.from_bytes(payload[0:3], "little") * 2
+                fy = int.from_bytes(payload[3:6], "little") * 2
+                fw = 1 + int.from_bytes(payload[6:9], "little")
+                fh = 1 + int.from_bytes(payload[9:12], "little")
+                if canvas_w > 0 and canvas_h > 0 and (fx + fw > canvas_w or fy + fh > canvas_h):
+                    errors.append(
+                        f"ANMF frame {n_anmf - 1} out of bounds: ({fx},{fy})+{fw}x{fh} > {canvas_w}x{canvas_h}"
+                    )
+                    frames_in_bounds = False
+                sp = 16
+                while sp + 8 <= len(payload):
+                    st = payload[sp : sp + 4]
+                    ss = struct.unpack_from("<I", payload, sp + 4)[0]
+                    if st == b"ALPH":
+                        has_alph_subchunk = True
+                    sp += 8 + ss + (ss & 1)
+                if sp != len(payload):
+                    errors.append(f"ANMF frame {n_anmf - 1} subchunk tail {sp} != {len(payload)}")
+                    frames_in_bounds = False
+        pos += 8 + sz + (sz & 1)
+    if pos != len(data):
+        errors.append(f"trailing bytes after RIFF chunks: pos={pos}, len={len(data)}")
+    has_vp8x_anim = vp8x_flags is not None and bool(vp8x_flags & 0x02)
+    if not has_vp8x_anim:
+        errors.append("missing VP8X ANIM flag (bit 0x02)")
+    alpha_flag_ok = (not has_alph_subchunk) or (vp8x_flags is not None and bool(vp8x_flags & 0x10))
+    if not alpha_flag_ok:
+        errors.append(
+            f"ANMF contains ALPH subchunks but VP8X ALPHA bit (0x10) is unset (flags=0x{(vp8x_flags or 0):02x})"
+        )
+    ok = valid_riff and has_vp8x_anim and frames_in_bounds and alpha_flag_ok and not errors
+    return {
+        "ok": ok,
+        "valid_riff": valid_riff,
+        "vp8x_flags_hex": f"0x{vp8x_flags:02x}" if vp8x_flags is not None else None,
+        "has_vp8x_anim": has_vp8x_anim,
+        "has_alph_subchunk": has_alph_subchunk,
+        "alpha_flag_ok": alpha_flag_ok,
+        "frames_in_bounds": frames_in_bounds,
+        "container_errors": errors,
+    }
+
+
 def _check_webp_demo(
     path: Path,
     max_webp_mb: float,
@@ -283,11 +370,12 @@ def _check_webp_demo(
             "animated_webp",
             False,
             {"file": path.name, "exists": False},
-            tolerance=f"exists, <= {max_webp_mb} MB, >= 2 animated frames, non-black/non-frozen",
+            tolerance=f"exists, <= {max_webp_mb} MB, >= 2 animated frames, non-black/non-frozen, RFC 9649 VP8X valid",
         )
     size_bytes = path.stat().st_size
     size_mb = size_bytes / (1024.0 * 1024.0)
     try:
+        container = _inspect_webp_container(path)
         with Image.open(path) as im:
             n_frames = int(getattr(im, "n_frames", 1))
             w, h = im.size
@@ -324,6 +412,7 @@ def _check_webp_demo(
             and std_open > 5.0
             and std_mid > 5.0
             and mean_diff > 1.0
+            and bool(container["ok"])
         )
         return _record(
             f"media_webp_{path.stem}",
@@ -339,9 +428,13 @@ def _check_webp_demo(
                 "opening_luma_std": round(std_open, 2),
                 "mid_luma_std": round(std_mid, 2),
                 "open_vs_mid_mean_abs_diff": round(mean_diff, 2),
+                "vp8x_flags_hex": container["vp8x_flags_hex"],
+                "has_alph_subchunk": container["has_alph_subchunk"],
+                "alpha_flag_ok": container["alpha_flag_ok"],
+                "container_errors": container["container_errors"],
                 "contact_sheet_png": contact_path_str,
             },
-            tolerance=f"size <= {max_webp_mb} MB, n_frames >= 2, opening/mid luma std > 5.0, open-vs-mid diff > 1.0",
+            tolerance=f"size <= {max_webp_mb} MB, n_frames >= 2, opening/mid luma std > 5.0, open-vs-mid diff > 1.0, RFC 9649 VP8X ALPHA/ANIM & ANMF bounds valid",
         )
     except Exception as exc:
         return _record(
