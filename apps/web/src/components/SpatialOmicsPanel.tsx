@@ -1,13 +1,28 @@
-import { useCallback, useEffect, useMemo, useState, type DragEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
 import {
   Dna,
   FolderOpen,
   Layers,
   MapPin,
+  Minus,
+  Plus,
+  RotateCcw,
   Search,
   Sparkles,
   Upload,
 } from 'lucide-react'
+import {
+  buildGeneColorLut,
+  buildGeneDensityGrid,
+  createGeneBitmask,
+  createTranscriptRenderer,
+  selectVisibleTranscriptChunks,
+  setGeneBit,
+  SpatialTranscriptIndex,
+  type TranscriptRendererHandle,
+  type TranscriptSelectionResult,
+  type ViewportCamera,
+} from '@pixelogy/gpu'
 import type { Session } from '../studio'
 import { clamp, effectivePixelSize, type Dataset } from '../lib/model'
 import { isTauriDesktop } from '../lib/desktop-bridge'
@@ -481,6 +496,184 @@ export function useSpatialOverlayBridge(dataset: Dataset): SpatialBridgeEntry {
 }
 
 // ---------------------------------------------------------------------------
+// 50M-Ready Hilbert Transcript Index & WebGPU / Canvas2D Fallback Renderer
+// ---------------------------------------------------------------------------
+
+export type HilbertViewMode = 'selected_gene' | 'all_genes' | 'coexpression_density'
+
+export interface HilbertTranscriptRuntimeState {
+  readonly backend: 'webgpu' | 'software'
+  readonly totalTranscripts: number
+  readonly visibleChunks: number
+  readonly drawnInstances: number
+  readonly effectiveLodPct: number
+  readonly culledByGeneMask: number
+}
+
+/**
+ * Expand single-molecule RNA transcripts from spot/cell counts into a Hilbert-ordered,
+ * 64-stratum prefix-LOD `SpatialTranscriptIndex` ready for 50M-transcript WebGPU streaming.
+ */
+export function buildHilbertTranscriptIndexFromSpots(
+  dataset: SpatialOmicsDataset,
+  maxTranscripts = 60_000,
+): SpatialTranscriptIndex {
+  const genes = dataset.genes
+  const geneIndexMap = new Map<string, number>()
+  genes.forEach((g, idx) => geneIndexMap.set(g, idx))
+
+  // First pass: estimate raw molecule count to determine deterministic downsampling ratio if huge
+  let rawTotal = 0
+  for (const spot of dataset.spots) {
+    for (const g of genes) {
+      rawTotal += Math.max(0, Math.round(spot.rawCounts[g] ?? 0))
+    }
+  }
+  const scale = rawTotal > maxTranscripts && rawTotal > 0 ? maxTranscripts / rawTotal : 1
+  const estCount = Math.max(0, Math.min(maxTranscripts, Math.ceil(rawTotal * scale)))
+  const xs: number[] = []
+  const ys: number[] = []
+  const gIds: number[] = []
+  const cIds: number[] = []
+
+  let seed = 1
+  for (let sIdx = 0; sIdx < dataset.spots.length && xs.length < maxTranscripts; sIdx++) {
+    const spot = dataset.spots[sIdx]!
+    const cellId = sIdx + 1
+    const rad = Math.max(1.5, spot.radiusPx)
+    for (let gIdx = 0; gIdx < genes.length && xs.length < maxTranscripts; gIdx++) {
+      const gene = genes[gIdx]!
+      const rawCount = Math.max(0, Math.round(spot.rawCounts[gene] ?? 0))
+      if (rawCount === 0) continue
+      const emitCount = Math.max(1, Math.round(rawCount * scale))
+      for (let k = 0; k < emitCount && xs.length < maxTranscripts; k++) {
+        const a = hashUnit(seed++ * 13 + gIdx * 7) * Math.PI * 2
+        const r = Math.sqrt(hashUnit(seed++ * 29 + cellId * 5)) * rad
+        xs.push(spot.xPx + Math.cos(a) * r)
+        ys.push(spot.yPx + Math.sin(a) * r)
+        gIds.push(geneIndexMap.get(gene) ?? gIdx)
+        cIds.push(cellId)
+      }
+    }
+  }
+
+  void estCount
+  return SpatialTranscriptIndex.build(
+    {
+      x: Float32Array.from(xs),
+      y: Float32Array.from(ys),
+      geneIds: Uint16Array.from(gIds),
+      cellIds: Uint32Array.from(cIds),
+      geneNames: genes,
+    },
+    { layout: 'compact12', geneCount: Math.max(1, genes.length) },
+  )
+}
+
+/**
+ * Initialize `createTranscriptRenderer` from `@pixelogy/gpu` with automatic graceful fallback
+ * to software/Canvas2D when `navigator.gpu` is undefined.
+ */
+export async function createSpatialHilbertSession(
+  canvas: HTMLCanvasElement | null,
+  index: SpatialTranscriptIndex,
+): Promise<{
+  handle: TranscriptRendererHandle
+  backend: 'webgpu' | 'software'
+}> {
+  const handle = await createTranscriptRenderer(canvas, {
+    layout: index.layout,
+    palette: 'glasbey',
+  })
+  handle.setIndex(index)
+  return { handle, backend: handle.backend }
+}
+
+/**
+ * Render Hilbert-culled transcripts (or dual-gene co-expression density grid) onto a 2D canvas
+ * when running in Canvas2D fallback mode (e.g. headless Playwright / CI without WebGPU).
+ */
+export function renderHilbertTranscripts2dFallback(params: {
+  canvas: HTMLCanvasElement
+  index: SpatialTranscriptIndex
+  selection: TranscriptSelectionResult
+  camera: ViewportCamera
+  viewMode: HilbertViewMode
+  primaryGeneIdx: number
+  secondaryGeneIdx: number
+  activeGeneMask: Uint32Array | null
+  geneLut: Float32Array
+}): void {
+  const {
+    canvas,
+    index,
+    selection,
+    camera,
+    viewMode,
+    primaryGeneIdx,
+    secondaryGeneIdx,
+    activeGeneMask,
+    geneLut,
+  } = params
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+  const w = canvas.width
+  const h = canvas.height
+  ctx.fillStyle = '#090b10'
+  ctx.fillRect(0, 0, w, h)
+
+  if (index.count === 0) return
+
+  if (viewMode === 'coexpression_density') {
+    const gridW = Math.min(96, Math.max(24, Math.floor(w / 3)))
+    const gridH = Math.min(64, Math.max(24, Math.floor(h / 3)))
+    const density = buildGeneDensityGrid(index, {
+      gridWidth: gridW,
+      gridHeight: gridH,
+      geneA: primaryGeneIdx,
+      geneB: secondaryGeneIdx !== primaryGeneIdx ? secondaryGeneIdx : null,
+      bounds: index.bounds,
+      logScale: true,
+    })
+    const off = document.createElement('canvas')
+    off.width = gridW
+    off.height = gridH
+    const octx = off.getContext('2d')
+    if (octx) {
+      octx.putImageData(new ImageData(new Uint8ClampedArray(density.rgba), gridW, gridH), 0, 0)
+      ctx.imageSmoothingEnabled = true
+      ctx.drawImage(off, 0, 0, w, h)
+    }
+    return
+  }
+
+  // Draw Hilbert-culled prefix LOD transcripts directly in Canvas2D
+  const maxDraw = 18_000
+  let drawn = 0
+  for (let dIdx = 0; dIdx < selection.draws.length && drawn < maxDraw; dIdx++) {
+    const draw = selection.draws[dIdx]!
+    const end = draw.firstInstance + draw.instanceCount
+    for (let i = draw.firstInstance; i < end && drawn < maxDraw; i++) {
+      const rec = index.readTranscript(i)
+      if (activeGeneMask) {
+        const word = activeGeneMask[rec.geneId >>> 5] ?? 0
+        if (((word >>> (rec.geneId & 31)) & 1) === 0) continue
+      }
+      const sx = rec.x * camera.zoom + camera.panX
+      const sy = rec.y * camera.zoom + camera.panY
+      if (sx < -2 || sy < -2 || sx > w + 2 || sy > h + 2) continue
+      const lutOff = (rec.geneId % Math.max(1, geneLut.length / 4)) * 4
+      const r = Math.round((geneLut[lutOff] ?? 0.2) * 255)
+      const g = Math.round((geneLut[lutOff + 1] ?? 0.85) * 255)
+      const b = Math.round((geneLut[lutOff + 2] ?? 1.0) * 255)
+      ctx.fillStyle = `rgba(${r},${g},${b},0.88)`
+      ctx.fillRect(sx - 1, sy - 1, 2.2, 2.2)
+      drawn++
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // SpatialOmicsPanel Component
 // ---------------------------------------------------------------------------
 
@@ -506,6 +699,141 @@ export function SpatialOmicsPanel({ v, onOverlayChange }: SpatialOmicsPanelProps
   const [selectedSpotId, setSelectedSpotId] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
   const [loadError, setLoadError] = useState('')
+  const [hilbertZoom, setHilbertZoom] = useState(1.0)
+  const [hilbertViewMode, setHilbertViewMode] = useState<HilbertViewMode>('selected_gene')
+  const [hilbertState, setHilbertState] = useState<HilbertTranscriptRuntimeState>({
+    backend: 'software',
+    totalTranscripts: 0,
+    visibleChunks: 0,
+    drawnInstances: 0,
+    effectiveLodPct: 100,
+    culledByGeneMask: 0,
+  })
+  const hilbertCanvasRef = useRef<HTMLCanvasElement>(null)
+  const hilbertHandleRef = useRef<TranscriptRendererHandle | null>(null)
+
+  const hilbertIndex = useMemo(
+    () => (spatialData ? buildHilbertTranscriptIndexFromSpots(spatialData) : null),
+    [spatialData],
+  )
+
+  const hilbertGeneLut = useMemo(
+    () => buildGeneColorLut(Math.max(1, spatialData?.genes.length ?? 1), { palette: 'glasbey' }),
+    [spatialData?.genes.length],
+  )
+
+  // Initialize WebGPU Hilbert transcript renderer with automatic software/Canvas2D fallback
+  useEffect(() => {
+    if (!hilbertIndex) {
+      hilbertHandleRef.current?.dispose()
+      hilbertHandleRef.current = null
+      return
+    }
+    let active = true
+    const hasGpu = typeof navigator !== 'undefined' && Boolean((navigator as { gpu?: unknown }).gpu)
+    // Only bind WebGPU context directly to canvas when WebGPU is present; otherwise leave canvas free for 2D fallback
+    const gpuCanvas = hasGpu ? hilbertCanvasRef.current : null
+    void createSpatialHilbertSession(gpuCanvas, hilbertIndex)
+      .then(({ handle }) => {
+        if (!active) {
+          handle.dispose()
+          return
+        }
+        hilbertHandleRef.current?.dispose()
+        hilbertHandleRef.current = handle
+        handle.setGeneLut(hilbertGeneLut)
+        setHilbertState((prev) => ({
+          ...prev,
+          backend: handle.backend,
+          totalTranscripts: hilbertIndex.count,
+        }))
+      })
+      .catch(() => {
+        if (active) {
+          setHilbertState((prev) => ({
+            ...prev,
+            backend: 'software',
+            totalTranscripts: hilbertIndex.count,
+          }))
+        }
+      })
+    return () => {
+      active = false
+      hilbertHandleRef.current?.dispose()
+      hilbertHandleRef.current = null
+    }
+  }, [hilbertIndex, hilbertGeneLut])
+
+  // Render Hilbert transcripts (WebGPU instanced or Canvas2D fallback) on zoom / gene / mode change
+  useEffect(() => {
+    if (!hilbertIndex || !spatialData) return
+    const canvas = hilbertCanvasRef.current
+    const w = 260
+    const h = 156
+    if (canvas) {
+      if (canvas.width !== w) canvas.width = w
+      if (canvas.height !== h) canvas.height = h
+    }
+    const spanX = Math.max(1, hilbertIndex.bounds.maxX - hilbertIndex.bounds.minX)
+    const spanY = Math.max(1, hilbertIndex.bounds.maxY - hilbertIndex.bounds.minY)
+    const baseZoom = Math.min((w - 16) / spanX, (h - 16) / spanY)
+    const zoom = baseZoom * hilbertZoom
+    const cx = (hilbertIndex.bounds.minX + hilbertIndex.bounds.maxX) * 0.5
+    const cy = (hilbertIndex.bounds.minY + hilbertIndex.bounds.maxY) * 0.5
+    const camera: ViewportCamera = {
+      zoom,
+      panX: w * 0.5 - cx * zoom,
+      panY: h * 0.5 - cy * zoom,
+    }
+
+    const geneIdx = Math.max(0, spatialData.genes.indexOf(selectedGene))
+    const secondaryGeneIdx = spatialData.genes.length > 1 ? (geneIdx + 1) % spatialData.genes.length : geneIdx
+    let activeMask: Uint32Array | null = null
+    if (hilbertViewMode === 'selected_gene') {
+      activeMask = createGeneBitmask(Math.max(1, spatialData.genes.length))
+      setGeneBit(activeMask, geneIdx, true)
+    }
+
+    const handle = hilbertHandleRef.current
+    const selection: TranscriptSelectionResult = handle
+      ? handle.render({
+          camera,
+          viewportWidth: w,
+          viewportHeight: h,
+          activeGeneMask: activeMask,
+          maxPointsPerFrame: 2_000_000,
+        })
+      : selectVisibleTranscriptChunks(hilbertIndex, {
+          camera,
+          viewportWidth: w,
+          viewportHeight: h,
+          activeGeneMask: activeMask,
+          maxPointsPerFrame: 2_000_000,
+        })
+
+    if (canvas && (!handle || handle.backend === 'software' || hilbertViewMode === 'coexpression_density')) {
+      renderHilbertTranscripts2dFallback({
+        canvas,
+        index: hilbertIndex,
+        selection,
+        camera,
+        viewMode: hilbertViewMode,
+        primaryGeneIdx: geneIdx,
+        secondaryGeneIdx,
+        activeGeneMask: activeMask,
+        geneLut: hilbertGeneLut,
+      })
+    }
+
+    setHilbertState({
+      backend: handle?.backend ?? 'software',
+      totalTranscripts: hilbertIndex.count,
+      visibleChunks: selection.visibleChunkCount,
+      drawnInstances: selection.totalDrawnInstances,
+      effectiveLodPct: Math.round(selection.effectiveLodFraction * 100),
+      culledByGeneMask: selection.culledByGeneMask,
+    })
+  }, [hilbertIndex, spatialData, selectedGene, hilbertZoom, hilbertViewMode, hilbertGeneLut])
 
   // Clear spatial dataset cleanly when switching underlying image
   useEffect(() => {
@@ -965,6 +1293,93 @@ export function SpatialOmicsPanel({ v, onOverlayChange }: SpatialOmicsPanelProps
               set={setSpotRadiusScale}
             />
           </div>
+
+          {/* 50M-Transcript Hilbert WebGPU / Canvas2D Interactive Renderer */}
+          {hilbertIndex && (
+            <div className="card stack" data-testid="spatial-hilbert-viewport" style={{ gap: 7 }}>
+              <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                <strong style={{ fontSize: 12 }}>Hilbert Transcript Engine</strong>
+                <span
+                  className={'tag ' + (hilbertState.backend === 'webgpu' ? 'green' : '')}
+                  data-testid="spatial-hilbert-backend"
+                >
+                  {hilbertState.backend === 'webgpu' ? 'WebGPU Instanced' : 'Canvas2D Fallback'}
+                </span>
+              </div>
+              <div className="segment" role="group" aria-label="Hilbert transcript filter mode">
+                <button
+                  type="button"
+                  className={hilbertViewMode === 'selected_gene' ? 'active' : ''}
+                  onClick={() => setHilbertViewMode('selected_gene')}
+                >
+                  {selectedGene}
+                </button>
+                <button
+                  type="button"
+                  className={hilbertViewMode === 'all_genes' ? 'active' : ''}
+                  onClick={() => setHilbertViewMode('all_genes')}
+                >
+                  All Genes
+                </button>
+                <button
+                  type="button"
+                  className={hilbertViewMode === 'coexpression_density' ? 'active' : ''}
+                  onClick={() => setHilbertViewMode('coexpression_density')}
+                >
+                  Co-Expr Grid
+                </button>
+              </div>
+              <canvas
+                ref={hilbertCanvasRef}
+                data-testid="spatial-hilbert-canvas"
+                width={260}
+                height={156}
+                style={{
+                  width: '100%',
+                  height: 140,
+                  borderRadius: 5,
+                  border: '1px solid var(--line)',
+                  background: '#090b10',
+                  display: 'block',
+                }}
+              />
+              <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                <small className="mono" style={{ color: 'var(--sub)', fontSize: 10.5 }}>
+                  {hilbertState.drawnInstances.toLocaleString()} / {hilbertState.totalTranscripts.toLocaleString()} tx ·{' '}
+                  {hilbertState.visibleChunks} chunks · LOD {hilbertState.effectiveLodPct}%
+                </small>
+                <div className="row" style={{ gap: 3 }}>
+                  <button
+                    type="button"
+                    className="secondary"
+                    aria-label="Zoom out Hilbert transcripts"
+                    style={{ padding: '2px 5px' }}
+                    onClick={() => setHilbertZoom((z) => clamp(z * 0.75, 0.5, 16))}
+                  >
+                    <Minus size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    aria-label="Zoom in Hilbert transcripts"
+                    style={{ padding: '2px 5px' }}
+                    onClick={() => setHilbertZoom((z) => clamp(z * 1.35, 0.5, 16))}
+                  >
+                    <Plus size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    aria-label="Reset Hilbert transcript zoom"
+                    style={{ padding: '2px 5px' }}
+                    onClick={() => setHilbertZoom(1.0)}
+                  >
+                    <RotateCcw size={11} />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Clicked Spot / Cell Inspector + Neighborhood Stats */}
           {neighborhood ? (
