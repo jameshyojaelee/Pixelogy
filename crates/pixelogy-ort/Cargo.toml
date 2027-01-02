@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version = "1.92"
 license.workspace = true
 repository.workspace = true
-description = "Verified dynamic ONNX Runtime execution provider bridge for Pixelogy (CoreML, DirectML, CUDA, CPU)"
+description = "Verified dynamic ONNX Runtime execution provider bridge for Pixelogy (CoreML, DirectML, CUDA, TensorRT, CPU)"
 
 [dependencies]
 pixelogy-engine = { version = "0.3.0", path = "../pixelogy-engine" }
@@ -19,4 +19,4 @@ blake3.workspace = true
 libc = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-17", "coreml", "directml", "cuda"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-17", "coreml", "directml", "cuda", "tensorrt"] }
