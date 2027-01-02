@@ -8,6 +8,7 @@ pub mod quantify;
 pub mod slurm;
 pub mod study_cli;
 pub mod v2_commands;
+pub mod v4_commands;
 
 use crate::batch::{run_batch_cohort_with_options, BatchRunOptions};
 use crate::exit_codes::{CliError, EXIT_OK};
@@ -24,6 +25,7 @@ use crate::v2_commands::{
     ModelsAction, ScanManuscriptArgs, ScanManuscriptOutput, V2AssayCommand, V2CommandOutput,
     V2RuntimeOptions,
 };
+use crate::v4_commands::{run_v4_command, V4Command};
 use clap::{Parser, Subcommand};
 use pixelogy_codecs::types::PixelBuffer;
 use pixelogy_codecs::{encode_tiff_f32, encode_tiff_u16, encode_tiff_u8};
@@ -190,6 +192,13 @@ pub enum HpcCommand {
     V2 {
         #[command(subcommand)]
         assay: V2AssayCommand,
+    },
+    /// Execute Wave Alpha / v0.4 scientific engines (few-shot, triage, DAG, tiled, stitching,
+    /// light-sheet, 3D surfaces/filaments, 4D lineage, Baysor, TMA, CLEM, QPI, SuperPlots, MDE,
+    /// calibration, blinding, rep-picker, reviewer-sandbox, zarr-shard, flows, verify-figure).
+    V4 {
+        #[command(subcommand)]
+        action: V4Command,
     },
 }
 
@@ -985,6 +994,7 @@ pub fn execute_cli(cli: HpcCli) -> Result<(String, i32), CliError> {
                 };
                 Ok((text, EXIT_OK))
             }
+            HpcCommand::V4 { action } => run_v4_command(action, cli.json),
         }
     };
 

@@ -10,3 +10,4 @@ export * from './v2-molbio-bridge.js';
 export * from './v2-onnx-bridge.js';
 export * from './v2-pathology-ai-bridge.js';
 export * from './v2-preclinical-biophys-bridge.js';
+export * from './v4-bridge.js';

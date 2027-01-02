@@ -854,6 +854,769 @@ pub mod commands {
         .await
         .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
     }
+
+    // -----------------------------------------------------------------------
+    // Wave Alpha / v0.4 Desktop IPC Commands (zero breaking changes to v0.3)
+    // -----------------------------------------------------------------------
+
+    #[derive(Debug, Clone, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct V4OmeZarrRegionRequest {
+        pub store_path: String,
+        pub level: usize,
+        pub t: usize,
+        pub c: usize,
+        pub z0: usize,
+        pub z1: usize,
+        pub y0: usize,
+        pub y1: usize,
+        pub x0: usize,
+        pub x1: usize,
+    }
+
+    fn v4_parse_opt_default<T>(raw: Option<&str>) -> Result<T, DesktopError>
+    where
+        T: serde::de::DeserializeOwned + Default,
+    {
+        match raw {
+            Some(s) if !s.trim().is_empty() => Ok(serde_json::from_str(s)?),
+            _ => Ok(T::default()),
+        }
+    }
+
+    #[tauri::command]
+    pub async fn v4_fit_predict_fewshot(
+        payload_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            #[derive(serde::Deserialize)]
+            struct Req {
+                channels: usize,
+                height: usize,
+                width: usize,
+                pixels_chw: Vec<f32>,
+                labels: Vec<u32>,
+                #[serde(default)]
+                edited_roi_mask: Option<Vec<u8>>,
+                #[serde(default)]
+                feature_config: pixelogy_engine::fewshot_adapt::LightweightFeatureConfig,
+                #[serde(default)]
+                fit_config: pixelogy_engine::fewshot_adapt::FewShotFitConfig,
+                #[serde(default)]
+                predict_config: pixelogy_engine::fewshot_adapt::FewShotPredictConfig,
+            }
+            let req: Req = serde_json::from_str(&payload_json)?;
+            let features = pixelogy_engine::fewshot_adapt::extract_lightweight_multiscale_features(
+                req.channels,
+                req.height,
+                req.width,
+                &req.pixels_chw,
+                &req.feature_config,
+            )?;
+            let adapter = pixelogy_engine::fewshot_adapt::fit_fewshot_adapter(
+                &features,
+                &req.labels,
+                req.height,
+                req.width,
+                req.edited_roi_mask.as_deref(),
+                &req.fit_config,
+            )?;
+            let prediction = pixelogy_engine::fewshot_adapt::predict_fewshot_adapter(
+                &adapter,
+                &features,
+                &req.predict_config,
+            )?;
+            Ok(serde_json::json!({
+                "adapter_artifact": adapter.artifact,
+                "prediction": prediction,
+            }))
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_build_triage_queue(
+        payload_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            #[derive(serde::Deserialize)]
+            struct Req {
+                width: usize,
+                height: usize,
+                primary_labels: Vec<u32>,
+                #[serde(default)]
+                tta_views: Vec<Vec<u32>>,
+                #[serde(default)]
+                prob_map: Option<Vec<f32>>,
+                #[serde(default)]
+                config: pixelogy_engine::uncertainty::TriageConfig,
+            }
+            let req: Req = serde_json::from_str(&payload_json)?;
+            let slices: Vec<&[u32]> = req.tta_views.iter().map(Vec::as_slice).collect();
+            let res = pixelogy_engine::uncertainty::build_triage_queue(
+                &req.primary_labels,
+                &slices,
+                req.prob_map.as_deref(),
+                req.width,
+                req.height,
+                &req.config,
+            )?;
+            Ok(serde_json::to_value(&res)?)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_plan_tiled_grid(
+        volume_shape_zyx: [usize; 3],
+        config_json: Option<String>,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            let cfg: pixelogy_engine::tiled_executor::HaloTileConfig =
+                v4_parse_opt_default(config_json.as_deref())?;
+            let plan =
+                pixelogy_engine::tiled_executor::TileGridPlan::plan(volume_shape_zyx, cfg)?;
+            Ok(serde_json::json!({
+                "volume_shape_zyx": plan.volume_shape_zyx(),
+                "grid_shape_zyx": plan.grid_shape_zyx(),
+                "tile_count": plan.num_tiles(),
+                "estimated_single_tile_bytes": plan.estimated_single_tile_bytes(),
+                "tiles": plan.tiles(),
+            }))
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_validate_dag_recipe(
+        recipe_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            let recipe: pixelogy_engine::dag_runner::PipelineRecipeV1 =
+                serde_json::from_str(&recipe_json)?;
+            let validation = recipe.validate(None)?;
+            let sha256 = recipe.compute_recipe_sha256()?;
+            Ok(serde_json::json!({
+                "recipe_name": recipe.name,
+                "schema_version": recipe.schema_version,
+                "recipe_sha256": sha256,
+                "validation": validation,
+            }))
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_export_dag_workflow(
+        recipe_json: String,
+        target: String,
+        config_json: Option<String>,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            let recipe: pixelogy_engine::dag_runner::PipelineRecipeV1 =
+                serde_json::from_str(&recipe_json)?;
+            let script = match target.trim().to_ascii_lowercase().as_str() {
+                "slurm" => {
+                    let cfg: pixelogy_engine::dag_runner::SlurmExportConfig =
+                        v4_parse_opt_default(config_json.as_deref())?;
+                    pixelogy_engine::dag_runner::export_slurm_array_script(&recipe, &cfg)?
+                }
+                "nextflow" => {
+                    let cfg: pixelogy_engine::dag_runner::NextflowExportConfig =
+                        v4_parse_opt_default(config_json.as_deref())?;
+                    pixelogy_engine::dag_runner::export_nextflow_module(&recipe, &cfg)?
+                }
+                "snakemake" => {
+                    let cfg: pixelogy_engine::dag_runner::SnakemakeExportConfig =
+                        v4_parse_opt_default(config_json.as_deref())?;
+                    pixelogy_engine::dag_runner::export_snakemake_rule(&recipe, &cfg)?
+                }
+                other => {
+                    return Err(DesktopError::BadRequest(format!(
+                        "unsupported workflow target '{other}' (expected slurm, nextflow, or snakemake)"
+                    )));
+                }
+            };
+            Ok(serde_json::json!({
+                "target": target,
+                "recipe_sha256": recipe.compute_recipe_sha256()?,
+                "script": script,
+            }))
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_estimate_basic_shading(
+        payload_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            #[derive(serde::Deserialize)]
+            struct Req {
+                width: usize,
+                height: usize,
+                tiles: Vec<Vec<f64>>,
+                #[serde(default)]
+                params: pixelogy_engine::stitching::BasicShadingParams,
+            }
+            let req: Req = serde_json::from_str(&payload_json)?;
+            let refs: Vec<&[f64]> = req.tiles.iter().map(Vec::as_slice).collect();
+            let model = pixelogy_engine::stitching::estimate_basic_shading(
+                &refs,
+                req.width,
+                req.height,
+                &req.params,
+            )?;
+            Ok(serde_json::to_value(&model)?)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_stitch_mosaic_grid(
+        payload_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            #[derive(serde::Deserialize)]
+            struct Req {
+                tile_width: usize,
+                tile_height: usize,
+                grid_rows: usize,
+                grid_cols: usize,
+                overlap_frac: f64,
+                tiles: Vec<Vec<f64>>,
+                #[serde(default)]
+                params: pixelogy_engine::stitching::MosaicStitchParams,
+            }
+            let req: Req = serde_json::from_str(&payload_json)?;
+            let refs: Vec<&[f64]> = req.tiles.iter().map(Vec::as_slice).collect();
+            let mosaic = pixelogy_engine::stitching::stitch_mosaic_grid(
+                &refs,
+                req.tile_width,
+                req.tile_height,
+                req.grid_rows,
+                req.grid_cols,
+                req.overlap_frac,
+                &req.params,
+            )?;
+            Ok(serde_json::to_value(&mosaic)?)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_register_lightsheet_beads(
+        payload_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            #[derive(serde::Deserialize)]
+            struct Req {
+                ref_beads: Vec<pixelogy_engine::lightsheet::BeadPoint3d>,
+                mov_beads: Vec<pixelogy_engine::lightsheet::BeadPoint3d>,
+                #[serde(default)]
+                params: pixelogy_engine::lightsheet::BeadRegistrationParams,
+            }
+            let req: Req = serde_json::from_str(&payload_json)?;
+            let res = pixelogy_engine::lightsheet::register_multiview_beads_3d(
+                &req.ref_beads,
+                &req.mov_beads,
+                &req.params,
+            )?;
+            Ok(serde_json::to_value(&res)?)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_fuse_lightsheet_volumes(
+        payload_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            #[derive(serde::Deserialize)]
+            struct Req {
+                volumes: Vec<pixelogy_engine::lightsheet::Volume3d>,
+                transforms: Vec<pixelogy_engine::lightsheet::Transform3d>,
+                #[serde(default)]
+                mode: pixelogy_engine::lightsheet::FusionWeightMode,
+                #[serde(default)]
+                params: pixelogy_engine::lightsheet::FusionParams,
+            }
+            let req: Req = serde_json::from_str(&payload_json)?;
+            let fused = pixelogy_engine::lightsheet::fuse_multiview_volumes_3d_with_params(
+                &req.volumes,
+                &req.transforms,
+                req.mode,
+                &req.params,
+            )?;
+            let sharpness =
+                pixelogy_engine::lightsheet::compute_volume_sharpness_metric(&fused.volume)?;
+            Ok(serde_json::json!({
+                "fused": fused,
+                "fused_sharpness_metric": sharpness,
+            }))
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_extract_surface_mesh_3d(
+        payload_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            #[derive(serde::Deserialize)]
+            struct Req {
+                dims: [usize; 3],
+                voxel_um: [f64; 3],
+                #[serde(default)]
+                field: Option<Vec<f32>>,
+                #[serde(default)]
+                iso_value: Option<f32>,
+                #[serde(default)]
+                labels: Option<Vec<u32>>,
+                #[serde(default)]
+                label_id: Option<u32>,
+                #[serde(default)]
+                smooth_iterations: usize,
+                #[serde(default)]
+                export_format: Option<String>,
+            }
+            let req: Req = serde_json::from_str(&payload_json)?;
+            let mesh = if let Some(labels) = &req.labels {
+                pixelogy_engine::surfaces3d::extract_label_surface_mesh_3d(
+                    labels,
+                    req.dims,
+                    req.voxel_um,
+                    req.label_id.unwrap_or(1),
+                    req.smooth_iterations,
+                )?
+            } else if let Some(field) = &req.field {
+                pixelogy_engine::surfaces3d::extract_surface_mesh_3d(
+                    field,
+                    req.dims,
+                    req.voxel_um,
+                    req.iso_value.unwrap_or(0.5),
+                )?
+            } else {
+                return Err(DesktopError::BadRequest(
+                    "extract_surface_mesh_3d requires `field` or `labels`".to_string(),
+                ));
+            };
+            let exported_text = match req
+                .export_format
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("obj") => Some(pixelogy_engine::surfaces3d::export_mesh_obj(&mesh)),
+                Some("gltf") => Some(pixelogy_engine::surfaces3d::export_mesh_gltf_json(&mesh)),
+                _ => None,
+            };
+            Ok(serde_json::json!({
+                "mesh": mesh,
+                "exported_text": exported_text,
+            }))
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_trace_filaments_3d(
+        payload_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            #[derive(serde::Deserialize)]
+            struct Req {
+                dims: [usize; 3],
+                voxel_um: [f64; 3],
+                volume: Vec<f32>,
+                soma_seeds: Vec<[f64; 3]>,
+                #[serde(default)]
+                params: pixelogy_engine::filament3d::FilamentTraceParams,
+            }
+            let req: Req = serde_json::from_str(&payload_json)?;
+            let tree = pixelogy_engine::filament3d::trace_filaments_3d(
+                &req.volume,
+                req.dims,
+                req.voxel_um,
+                &req.soma_seeds,
+                &req.params,
+            )?;
+            Ok(serde_json::to_value(&tree)?)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_link_lineage_4d(
+        payload_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            #[derive(serde::Deserialize)]
+            struct Req {
+                frames: Vec<Vec<pixelogy_engine::tracking::TrackDetection3D>>,
+                #[serde(default)]
+                params: pixelogy_engine::tracking::LineageTrackingParams,
+                #[serde(default)]
+                edge_scores: Option<pixelogy_engine::tracking::TrackastraEdgeScores>,
+            }
+            let req: Req = serde_json::from_str(&payload_json)?;
+            let forest = pixelogy_engine::tracking::link_lineage_4d(
+                &req.frames,
+                &req.params,
+                req.edge_scores.as_ref(),
+            )?;
+            Ok(serde_json::to_value(&forest)?)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_reassign_transcripts_baysor(
+        payload_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            #[derive(serde::Deserialize)]
+            struct Req {
+                transcripts: Vec<pixelogy_engine::spatial_reassign::TranscriptObservation>,
+                cells: Vec<pixelogy_engine::spatial_reassign::CellMorphologyPrior>,
+                #[serde(default)]
+                params: pixelogy_engine::spatial_reassign::BaysorReassignParams,
+            }
+            let req: Req = serde_json::from_str(&payload_json)?;
+            let res = pixelogy_engine::spatial_reassign::reassign_transcripts_baysor_style(
+                &req.transcripts,
+                &req.cells,
+                &req.params,
+            )?;
+            Ok(serde_json::to_value(&res)?)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_dearray_tma_slide(
+        payload_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            #[derive(serde::Deserialize)]
+            struct Req {
+                width: usize,
+                height: usize,
+                um_per_px: f64,
+                thumbnail_gray: Vec<f64>,
+                #[serde(default)]
+                params: pixelogy_engine::tma::TmaDearrayParams,
+            }
+            let req: Req = serde_json::from_str(&payload_json)?;
+            let res = pixelogy_engine::tma::dearray_tma_slide(
+                &req.thumbnail_gray,
+                req.width,
+                req.height,
+                req.um_per_px,
+                &req.params,
+            )?;
+            Ok(serde_json::to_value(&res)?)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_compute_clem_loocv_2d(
+        payload_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            fn default_um() -> f64 {
+                1.0
+            }
+            #[derive(serde::Deserialize)]
+            struct Req {
+                src_points: Vec<[f64; 2]>,
+                dst_points: Vec<[f64; 2]>,
+                #[serde(default)]
+                regularization: f64,
+                #[serde(default = "default_um")]
+                um_per_unit: f64,
+                #[serde(default)]
+                query_points: Vec<[f64; 2]>,
+                #[serde(default)]
+                error_map_spec: Option<pixelogy_engine::clem::SpatialErrorMapSpec>,
+            }
+            let req: Req = serde_json::from_str(&payload_json)?;
+            let report = pixelogy_engine::clem::compute_clem_loocv_uncertainty(
+                &req.src_points,
+                &req.dst_points,
+                req.regularization,
+                req.um_per_unit,
+                &req.query_points,
+                req.error_map_spec.as_ref(),
+            )?;
+            Ok(serde_json::to_value(&report)?)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_quantify_qpi_dry_mass(
+        payload_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            #[derive(serde::Deserialize)]
+            struct FrameOwned {
+                time_hr: f64,
+                phase_rad: Vec<f64>,
+                labels: Vec<u32>,
+            }
+            #[derive(serde::Deserialize)]
+            struct Req {
+                width: usize,
+                height: usize,
+                config: pixelogy_engine::qpi::QpiDryMassConfig,
+                frames: Vec<FrameOwned>,
+            }
+            let req: Req = serde_json::from_str(&payload_json)?;
+            let borrowed: Vec<pixelogy_engine::qpi::QpiFrameInput<'_>> = req
+                .frames
+                .iter()
+                .map(|f| pixelogy_engine::qpi::QpiFrameInput {
+                    time_hr: f.time_hr,
+                    phase_rad: &f.phase_rad,
+                    labels: &f.labels,
+                })
+                .collect();
+            let report = pixelogy_engine::qpi::quantify_qpi_dry_mass(
+                &borrowed,
+                req.width,
+                req.height,
+                &req.config,
+            )?;
+            Ok(serde_json::json!({
+                "report": report,
+                "ruo_notice": pixelogy_engine::qpi::QPI_RUO_NOTICE,
+            }))
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_compare_conditions_hierarchical(
+        observations_json: String,
+        control_condition: String,
+        treatment_condition: String,
+        seed: u64,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            let obs: Vec<pixelogy_engine::stats::HierarchicalObservation> =
+                serde_json::from_str(&observations_json)?;
+            let report = pixelogy_engine::stats::compare_conditions_hierarchical(
+                &obs,
+                &control_condition,
+                &treatment_condition,
+                seed,
+            )?;
+            Ok(serde_json::to_value(&report)?)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_audit_assay_sensitivity(
+        spec_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            let spec: pixelogy_engine::simulator::AssaySensitivitySpec =
+                serde_json::from_str(&spec_json)?;
+            let report = pixelogy_engine::simulator::audit_assay_sensitivity(
+                &spec,
+                pixelogy_engine::simulator::baseline_threshold_evaluator,
+            )?;
+            Ok(serde_json::to_value(&report)?)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_audit_acquisition_qc(
+        payload_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            #[derive(serde::Deserialize)]
+            struct Req {
+                channels: Vec<pixelogy_engine::calibration::AcquisitionChannelInput>,
+                #[serde(default)]
+                config: pixelogy_engine::calibration::AcquisitionQcConfig,
+            }
+            let req: Req = serde_json::from_str(&payload_json)?;
+            let report =
+                pixelogy_engine::calibration::audit_acquisition_qc(&req.channels, &req.config)?;
+            Ok(serde_json::to_value(&report)?)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_blind_study(
+        samples_json: String,
+        passphrase: String,
+        seed: u64,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            let samples: Vec<pixelogy_engine::study::BlindingSampleInput> =
+                serde_json::from_str(&samples_json)?;
+            let state = pixelogy_engine::study::blind_study(&samples, &passphrase, seed)?;
+            Ok(serde_json::to_value(&state)?)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_unblind_study(
+        state_json: String,
+        passphrase: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            let state: pixelogy_engine::study::StudyBlindingState =
+                serde_json::from_str(&state_json)?;
+            let res = pixelogy_engine::study::unblind_study(&state, &passphrase)?;
+            Ok(serde_json::to_value(&res)?)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_select_representative_fovs(
+        cohort_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            let cohort: Vec<pixelogy_engine::study::FovMetricRecord> =
+                serde_json::from_str(&cohort_json)?;
+            let report = pixelogy_engine::study::select_objective_representative_fovs(&cohort)?;
+            Ok(serde_json::to_value(&report)?)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_decode_gradient_flows_2d(
+        payload_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            #[derive(serde::Deserialize)]
+            struct Req {
+                height: usize,
+                width: usize,
+                flow_y: Vec<f32>,
+                flow_x: Vec<f32>,
+                cellprob: Vec<f32>,
+                #[serde(default)]
+                params: pixelogy_engine::flows::GradientFlowParams,
+            }
+            let req: Req = serde_json::from_str(&payload_json)?;
+            let res = pixelogy_engine::flows::decode_gradient_flows_2d(
+                &req.flow_y,
+                &req.flow_x,
+                &req.cellprob,
+                req.height,
+                req.width,
+                &req.params,
+            )?;
+            Ok(serde_json::to_value(&res)?)
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_inspect_zarr_sharding(
+        zarr_json: String,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            let meta: serde_json::Value = serde_json::from_str(&zarr_json)?;
+            let cfg = pixelogy_codecs::zarr::ShardingIndexedConfig::from_zarr_v3_metadata(&meta)?;
+            match cfg {
+                Some(c) => {
+                    let chunks_per_shard = c.chunks_per_shard()?;
+                    let index_byte_len = c.index_byte_len()?;
+                    Ok(serde_json::json!({
+                        "sharded": true,
+                        "shard_shape": c.shard_shape,
+                        "inner_chunk_shape": c.inner_chunk_shape,
+                        "chunks_per_shard": chunks_per_shard,
+                        "index_location": format!("{:?}", c.index_location),
+                        "index_crc32c": c.index_crc32c,
+                        "index_byte_len": index_byte_len,
+                        "inner_bytes_codecs": c.inner_bytes_codecs,
+                    }))
+                }
+                None => Ok(serde_json::json!({
+                    "sharded": false,
+                    "shard_shape": serde_json::Value::Null,
+                    "inner_chunk_shape": serde_json::Value::Null,
+                    "chunks_per_shard": serde_json::Value::Null,
+                    "index_location": serde_json::Value::Null,
+                    "index_crc32c": serde_json::Value::Null,
+                    "index_byte_len": serde_json::Value::Null,
+                    "inner_bytes_codecs": serde_json::Value::Null,
+                })),
+            }
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
+
+    #[tauri::command]
+    pub async fn v4_read_ome_zarr_region(
+        request: V4OmeZarrRegionRequest,
+    ) -> Result<serde_json::Value, DesktopError> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, DesktopError> {
+            let path = PathBuf::from(&request.store_path);
+            let req = pixelogy_codecs::zarr::OmeZarrRegionRequest {
+                level: request.level,
+                t: request.t,
+                c: request.c,
+                z: request.z0..request.z1,
+                y: request.y0..request.y1,
+                x: request.x0..request.x1,
+            };
+            let region = pixelogy_codecs::zarr::read_ome_zarr_region_path(&path, &req)?;
+            Ok(serde_json::json!({
+                "format": format!("{:?}", region.format),
+                "level": region.level,
+                "t": region.t,
+                "c": region.c,
+                "size_z": region.size_z,
+                "size_y": region.size_y,
+                "size_x": region.size_x,
+                "source_pixel_type": format!("{:?}", region.source_pixel_type),
+                "effective_bit_depth": region.effective_bit_depth,
+                "pixel_count": region.pixels.len(),
+                "calibration": region.calibration,
+            }))
+        })
+        .await
+        .map_err(|e| DesktopError::ToolError(format!("Worker join error: {e}")))?
+    }
 }
 
 fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
@@ -1069,6 +1832,31 @@ pub fn run() {
             commands::open_guide_window,
             commands::check_latest_release,
             commands::install_signed_update,
+            commands::v4_fit_predict_fewshot,
+            commands::v4_build_triage_queue,
+            commands::v4_plan_tiled_grid,
+            commands::v4_validate_dag_recipe,
+            commands::v4_export_dag_workflow,
+            commands::v4_estimate_basic_shading,
+            commands::v4_stitch_mosaic_grid,
+            commands::v4_register_lightsheet_beads,
+            commands::v4_fuse_lightsheet_volumes,
+            commands::v4_extract_surface_mesh_3d,
+            commands::v4_trace_filaments_3d,
+            commands::v4_link_lineage_4d,
+            commands::v4_reassign_transcripts_baysor,
+            commands::v4_dearray_tma_slide,
+            commands::v4_compute_clem_loocv_2d,
+            commands::v4_quantify_qpi_dry_mass,
+            commands::v4_compare_conditions_hierarchical,
+            commands::v4_audit_assay_sensitivity,
+            commands::v4_audit_acquisition_qc,
+            commands::v4_blind_study,
+            commands::v4_unblind_study,
+            commands::v4_select_representative_fovs,
+            commands::v4_decode_gradient_flows_2d,
+            commands::v4_inspect_zarr_sharding,
+            commands::v4_read_ome_zarr_region,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Pixelogy desktop application");
