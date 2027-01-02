@@ -80,37 +80,47 @@ jobs:
           cargo deny check licenses
           cargo deny --manifest-path apps/desktop/src-tauri/Cargo.toml check licenses
           cargo deny --manifest-path crates/tauri-plugin-pixelogy/Cargo.toml --config apps/desktop/src-tauri/deny.toml check licenses
+          for crate in pixelogy-verify pixelogy-wgpu pixelogy-serve pixelogy-vault pixelogy-py; do
+            cargo deny --manifest-path "crates/${crate}/Cargo.toml" --config deny.toml check licenses
+          done
 
-      - name: Verify bundle-size CI gate & manifest updater (dry-run)
+      - name: Verify bundle-size CI gate, manifest updater & V&V evaluator tests
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
         run: |
           set -euo pipefail
           python3 -m py_compile scripts/check_bundle_size.py packaging/update_manifests.py
           python3 scripts/check_bundle_size.py --self-test
           python3 packaging/update_manifests.py --version "${{ steps.resolve_version.outputs.version }}" --dry-run
+          test -f packaging/biocontainers/Dockerfile
+          test -f packaging/biocontainers/Dockerfile.serve
+          test -f packaging/biocontainers/Dockerfile.vault
+          python3 -m pip install --quiet pyyaml numpy scipy pytest
+          pytest -v scripts/vv/test_eval_grandplan_sota.py
 
-      - name: Validate packaging YAML manifests
+      - name: Validate workflow & packaging YAML manifests
         run: |
-          python3 -m pip install --quiet pyyaml
           python3 - <<'PY'
           import pathlib, re, yaml
 
-          for p in [
-              "packaging/winget/JamesHyojaeLee.Pixelogy.yaml",
-              "packaging/winget/JamesHyojaeLee.Pixelogy.installer.yaml",
-              "packaging/winget/JamesHyojaeLee.Pixelogy.locale.en-US.yaml",
-              "packaging/flathub/org.openscienceinfra.Pixelogy.yml",
-          ]:
-              data = yaml.safe_load(pathlib.Path(p).read_text(encoding="utf-8"))
-              assert isinstance(data, dict), f"{p} did not parse as YAML mapping"
+          for p in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+              data = yaml.safe_load(p.read_text(encoding="utf-8"))
+              assert isinstance(data, dict) and "jobs" in data, f"{p} did not parse as workflow mapping"
               print(f"OK: {p}")
 
-          # Render Jinja2 placeholders in Conda-Forge recipe before YAML parse
-          raw = pathlib.Path("packaging/conda-forge/meta.yaml").read_text(encoding="utf-8")
-          rendered = re.sub(r"\{%.*?%\}", "", raw)
-          rendered = re.sub(r"\{\{.*?\}\}", "placeholder", rendered)
-          meta = yaml.safe_load(rendered)
-          assert isinstance(meta, dict) and "outputs" in meta
-          print("OK: packaging/conda-forge/meta.yaml")
+          for p in sorted(
+              list(pathlib.Path("packaging").rglob("*.yml"))
+              + list(pathlib.Path("packaging").rglob("*.yaml"))
+          ):
+              raw = p.read_text(encoding="utf-8")
+              if p.as_posix().endswith("conda-forge/meta.yaml"):
+                  raw = re.sub(r"\{%.*?%\}", "", raw)
+                  raw = re.sub(r"\{\{.*?\}\}", "placeholder", raw)
+              data = yaml.safe_load(raw)
+              assert isinstance(data, dict), f"{p} did not parse as YAML mapping"
+              if p.as_posix().endswith("conda-forge/meta.yaml"):
+                  assert "outputs" in data
+              print(f"OK: {p}")
           PY
 
   build-web-dist:
@@ -593,7 +603,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract OCI tags & labels
+      - name: Extract OCI tags & labels (pixelogy-hpc)
         id: meta
         uses: docker/metadata-action@v5
         with:
@@ -603,7 +613,27 @@ jobs:
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.policy-and-manifest-gates.outputs.tag }}
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - name: Build single-arch image locally for air-gapped smoke test
+      - name: Extract OCI tags & labels (pixelogy-serve)
+        id: meta_serve
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/jameshyojaelee/pixelogy-serve
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.policy-and-manifest-gates.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.policy-and-manifest-gates.outputs.tag }}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Extract OCI tags & labels (pixelogy-vault)
+        id: meta_vault
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/jameshyojaelee/pixelogy-vault
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.policy-and-manifest-gates.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.policy-and-manifest-gates.outputs.tag }}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build single-arch pixelogy-hpc image locally for air-gapped smoke test
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -619,22 +649,58 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Verify non-root user & --airgapped enforcement in BioContainer
+      - name: Build single-arch pixelogy-serve image locally for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/biocontainers/Dockerfile.serve
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: pixelogy-serve:smoke
+          build-args: |
+            VERSION=${{ needs.policy-and-manifest-gates.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp || '1970-01-01T00:00:00Z' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build single-arch pixelogy-vault image locally for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/biocontainers/Dockerfile.vault
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: pixelogy-vault:smoke
+          build-args: |
+            VERSION=${{ needs.policy-and-manifest-gates.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp || '1970-01-01T00:00:00Z' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify non-root user & air-gapped defaults across BioContainers
         shell: bash
         run: |
           set -euo pipefail
-          IMAGE_USER="$(docker inspect --format '{{.Config.User}}' pixelogy-hpc:smoke)"
-          test "$IMAGE_USER" = "65532:65532"
-          docker run --rm pixelogy-hpc:smoke --version
+          for img in pixelogy-hpc:smoke pixelogy-serve:smoke pixelogy-vault:smoke; do
+            IMAGE_USER="$(docker inspect --format '{{.Config.User}}' "$img")"
+            test "$IMAGE_USER" = "65532:65532"
+            docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$img" | grep -qx 'PIXELOGY_AIRGAPPED=1'
+            docker run --rm "$img" --version
+            docker run --rm "$img" --help >/dev/null
+          done
           docker run --rm pixelogy-hpc:smoke --airgapped --help >/dev/null
           if docker run --rm pixelogy-hpc:smoke --airgapped models pull pixelogy-nuclei-2d-fluo >/tmp/airgap.out 2>&1; then
             echo "ERROR: remote model pull succeeded despite --airgapped!" >&2
             exit 1
           fi
           grep -qi "AIRGAPPED_MODE_BLOCKED" /tmp/airgap.out
-          echo "Verified non-root BioContainer (uid=${IMAGE_USER}) and strict --airgapped block."
+          echo "Verified non-root BioContainers (uid=65532:65532) and strict air-gapped defaults."
 
-      - name: Build & push multi-arch BioContainers OCI image to GHCR
+      - name: Build & push multi-arch pixelogy-hpc OCI image to GHCR
         if: steps.oci_gate.outputs.push == 'true'
         uses: docker/build-push-action@v6
         with:
@@ -644,6 +710,40 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ needs.policy-and-manifest-gates.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp || '1970-01-01T00:00:00Z' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build & push multi-arch pixelogy-serve OCI image to GHCR
+        if: steps.oci_gate.outputs.push == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/biocontainers/Dockerfile.serve
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta_serve.outputs.tags }}
+          labels: ${{ steps.meta_serve.outputs.labels }}
+          build-args: |
+            VERSION=${{ needs.policy-and-manifest-gates.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp || '1970-01-01T00:00:00Z' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build & push multi-arch pixelogy-vault OCI image to GHCR
+        if: steps.oci_gate.outputs.push == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/biocontainers/Dockerfile.vault
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta_vault.outputs.tags }}
+          labels: ${{ steps.meta_vault.outputs.labels }}
           build-args: |
             VERSION=${{ needs.policy-and-manifest-gates.outputs.version }}
             VCS_REF=${{ github.sha }}

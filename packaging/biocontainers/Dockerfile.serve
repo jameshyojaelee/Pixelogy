@@ -1,0 +1,107 @@
+# syntax=docker/dockerfile:1.7
+# Minimal multi-stage BioContainers OCI image for pixelogy-serve:
+#   ghcr.io/jameshyojaelee/pixelogy-serve
+#
+# Build (repo root as build context):
+#   docker build -f packaging/biocontainers/Dockerfile.serve \
+#     --build-arg VERSION=0.3.0 \
+#     --build-arg VCS_REF=$(git rev-parse --short HEAD) \
+#     --build-arg BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+#     -t ghcr.io/jameshyojaelee/pixelogy-serve:0.3.0 .
+#
+# Run (read-only lab NAS mount, non-root UID 65532, loopback default):
+#   docker run --rm -p 127.0.0.1:47860:47860 -v "/mnt/lab-nas:/data:ro" \
+#     -e PIXELOGY_SERVE_TOKEN="replace-with-strong-token" \
+#     ghcr.io/jameshyojaelee/pixelogy-serve:0.3.0 \
+#     --root /data --bind 0.0.0.0:47860
+
+ARG RUST_VERSION=1.85
+
+FROM rust:${RUST_VERSION}-alpine AS builder
+
+ARG TARGETARCH
+ENV CARGO_INCREMENTAL=0 \
+    CARGO_TARGET_DIR=/tmp/cargo-target
+
+RUN apk add --no-cache \
+      build-base \
+      musl-dev \
+      g++ \
+      libstdc++-dev \
+      binutils
+
+WORKDIR /src
+
+# Copy workspace manifests, license notices, and crate sources
+COPY Cargo.toml Cargo.lock LICENSE NOTICE ./
+COPY crates/ crates/
+
+# Build a fully static musl pixelogy-serve binary for the target architecture
+RUN set -eux; \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) RUST_TARGET="x86_64-unknown-linux-musl" ;; \
+      arm64) RUST_TARGET="aarch64-unknown-linux-musl" ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    rustup target add "${RUST_TARGET}"; \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=g++ \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=g++ \
+    RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static -C link-arg=-static" \
+      cargo build --release --locked \
+        --manifest-path crates/pixelogy-serve/Cargo.toml \
+        --target "${RUST_TARGET}" \
+        --bin pixelogy-serve; \
+    strip "${CARGO_TARGET_DIR}/${RUST_TARGET}/release/pixelogy-serve"; \
+    install -Dm755 "${CARGO_TARGET_DIR}/${RUST_TARGET}/release/pixelogy-serve" /out/usr/local/bin/pixelogy-serve; \
+    install -Dm644 LICENSE /out/usr/share/licenses/pixelogy/LICENSE; \
+    install -Dm644 NOTICE /out/usr/share/licenses/pixelogy/NOTICE; \
+    mkdir -p /out/data /out/tmp; \
+    chown -R 65532:65532 /out/data /out/tmp
+
+# Minimal distroless runtime image (non-root UID/GID 65532, zero shell, zero package manager)
+FROM gcr.io/distroless/static-debian12:nonroot AS runtime
+
+ARG VERSION=0.3.0
+ARG VCS_REF=unknown
+ARG BUILD_DATE=unknown
+
+# Standard OCI Image Spec metadata
+LABEL org.opencontainers.image.title="pixelogy-serve" \
+      org.opencontainers.image.description="Single-binary zero-admin read-only lab NAS tile & OME-Zarr HTTP server for Pixelogy" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.created="${BUILD_DATE}" \
+      org.opencontainers.image.authors="James Hyojae Lee" \
+      org.opencontainers.image.vendor="Open Science Infra" \
+      org.opencontainers.image.source="https://github.com/jameshyojaelee/Pixelogy" \
+      org.opencontainers.image.url="https://ghcr.io/jameshyojaelee/pixelogy-serve" \
+      org.opencontainers.image.documentation="https://jameshyojaelee.github.io/Pixelogy/guide/" \
+      org.opencontainers.image.licenses="MIT"
+
+# BioContainers metadata conventions
+LABEL base_image="gcr.io/distroless/static-debian12:nonroot" \
+      software="pixelogy-serve" \
+      software.version="${VERSION}" \
+      about.summary="Zero-admin read-only pure-Rust lab NAS pyramid tile and OME-Zarr HTTP server" \
+      about.home="https://github.com/jameshyojaelee/Pixelogy" \
+      about.documentation="https://jameshyojaelee.github.io/Pixelogy/guide/" \
+      about.license="SPDX:MIT" \
+      about.license_file="/usr/share/licenses/pixelogy/LICENSE" \
+      about.tags="Biology,Imaging,Microscopy,OME-Zarr,Whole-Slide-Imaging,Tile-Server" \
+      maintainer="James Hyojae Lee <https://github.com/jameshyojaelee>"
+
+COPY --from=builder /out/usr/local/bin/pixelogy-serve /usr/local/bin/pixelogy-serve
+COPY --from=builder /out/usr/share/licenses/pixelogy /usr/share/licenses/pixelogy
+COPY --from=builder --chown=65532:65532 /out/data /data
+COPY --from=builder --chown=65532:65532 /out/tmp /tmp
+
+# Air-gapped default (no outbound network calls; read-only local dataset serving only)
+ENV PIXELOGY_AIRGAPPED="1" \
+    TMPDIR="/tmp"
+
+USER 65532:65532
+WORKDIR /data
+EXPOSE 47860
+
+ENTRYPOINT ["/usr/local/bin/pixelogy-serve"]
+CMD ["--root", "/data", "--bind", "127.0.0.1:47860"]
