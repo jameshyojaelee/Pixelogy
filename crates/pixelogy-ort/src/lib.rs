@@ -1688,7 +1688,7 @@ mod native_ort {
         model_bytes: &[u8],
         ep_dispatch: ep::ExecutionProviderDispatch,
     ) -> Result<Session, String> {
-        let builder = Session::builder(env)
+        let mut builder = Session::builder(env)
             .map_err(|e| format!("session builder init failed: {e}"))?
             .with_no_environment_execution_providers()
             .map_err(|e| format!("disable env EPs failed: {e}"))?

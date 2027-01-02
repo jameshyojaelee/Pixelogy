@@ -8316,20 +8316,25 @@ fn detect_vertical_seams_1d(
             max_2_abs
         };
 
+        let offgrid_jpeg_blur = jpeg_image_blocky && x % 8 != 0;
+        let adj_sh_cap = if offgrid_jpeg_blur { 0.65 } else { 0.35 };
+        let adj2_sh_cap = if offgrid_jpeg_blur { 0.42 } else { 0.26 };
+        let min_adj_cap = if offgrid_jpeg_blur { 0.70 } else { 0.55 };
         let signed_shoulder_ok =
-            max_adj_signed <= 0.35 * peak_signed || max_2_signed <= 0.26 * peak_signed;
-        let abs_shoulder_ok = max_adj_abs <= 0.35 * peak_abs || max_2_abs <= 0.26 * peak_abs;
+            max_adj_signed <= adj_sh_cap * peak_signed || max_2_signed <= adj2_sh_cap * peak_signed;
+        let abs_shoulder_ok =
+            max_adj_abs <= adj_sh_cap * peak_abs || max_2_abs <= adj2_sh_cap * peak_abs;
         let signed_sharp = peak_signed > 0.0
             && peak_signed >= max_adj_signed
             && peak_signed >= 2.0 * max_2_signed.max(1e-9)
             && peak_signed >= 2.2 * max_3_signed.max(1e-9)
-            && min_adj_signed <= 0.55 * peak_signed
+            && min_adj_signed <= min_adj_cap * peak_signed
             && signed_shoulder_ok;
         let abs_sharp = peak_abs > 0.0
             && peak_abs >= max_adj_abs
             && peak_abs >= 2.0 * max_2_abs.max(1e-9)
             && peak_abs >= 2.2 * max_3_abs.max(1e-9)
-            && min_adj_abs <= 0.55 * peak_abs
+            && min_adj_abs <= min_adj_cap * peak_abs
             && abs_shoulder_ok;
         let is_sharp_impulse = signed_sharp || abs_sharp;
 
@@ -8540,6 +8545,8 @@ fn detect_vertical_seams_1d(
         if sobel_triggered || bg_triggered {
             let win_q_lo = x.saturating_sub(4).max(1);
             let win_q_hi = (x + 4).min(w - 1);
+            let offgrid_jpeg = jpeg_image_blocky && x % 8 != 0;
+            let q_peak_tol = if offgrid_jpeg { 0.85 } else { 0.98 };
             let mut q_exact_peaks = 0usize;
             for q in 0..4 {
                 let mut q_max = 0.0_f64;
@@ -8548,7 +8555,7 @@ fn detect_vertical_seams_1d(
                         q_max = q_abs_med[c][q];
                     }
                 }
-                if q_max > 0.0 && q_abs_med[x][q] >= 0.98 * q_max {
+                if q_max > 0.0 && q_abs_med[x][q] >= q_peak_tol * q_max {
                     q_exact_peaks += 1;
                 }
             }
@@ -8588,7 +8595,8 @@ fn detect_vertical_seams_1d(
             } else {
                 0.0
             };
-            let straight_1px_seam = (q_exact_peaks == 4 && row_exact_frac >= 0.45)
+            let min_row_frac_4q = if offgrid_jpeg { 0.30 } else { 0.45 };
+            let straight_1px_seam = (q_exact_peaks == 4 && row_exact_frac >= min_row_frac_4q)
                 || (q_exact_peaks >= 3 && row_exact_frac >= 0.68);
             if !straight_1px_seam {
                 sobel_triggered = false;

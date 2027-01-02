@@ -2913,13 +2913,12 @@ fn analyze_dendritic_spines_multi_branch(
         }
 
         let sub_edt = euclidean_distance_transform_2d(&sub_fg, bw, bh);
-        let nz_edts: Vec<f64> = sub_fg
-            .iter()
-            .zip(sub_edt.iter())
-            .filter(|(&on, _)| on)
-            .map(|(_, &d)| d)
+        let full_skel = zhang_suen_thinning(&sub_fg, bw, bh, 256);
+        let skel_edts: Vec<f64> = (0..(bw * bh))
+            .filter(|&i| full_skel[i] > 0)
+            .map(|i| sub_edt[i])
             .collect();
-        if nz_edts.is_empty() {
+        if skel_edts.is_empty() {
             continue;
         }
         let r_edt = params
@@ -2927,31 +2926,108 @@ fn analyze_dendritic_spines_multi_branch(
             .filter(|r| r.is_finite() && *r > 0.0)
             .map(|r| r + 1.0)
             .unwrap_or_else(|| {
-                percentile_f64(&nz_edts, 75.0)
+                percentile_f64(&skel_edts, 90.0)
                     .unwrap_or(2.5)
                     .clamp(1.8, 12.0)
             });
-        let r_open = (0.75 * r_edt).max(1.5);
+        let r_open = (0.72 * r_edt).max(1.5);
         let eroded: Vec<bool> = sub_edt.iter().map(|&d| d >= r_open).collect();
-        if !eroded.iter().any(|&v| v) {
+        let (er_cc, er_cnt) = connected_components_2d(&eroded, bw, bh);
+        if er_cnt == 0 {
             continue;
         }
+        // Keep only the largest eroded connected component (the shaft core) so large bulbous
+        // mushroom spine heads that survive erosion are never absorbed into the shaft mask.
+        let mut er_areas = vec![0usize; (er_cnt as usize) + 1];
+        for &c in &er_cc {
+            if c > 0 {
+                er_areas[c as usize] += 1;
+            }
+        }
+        let main_er = (1..=(er_cnt as usize))
+            .max_by_key(|&c| er_areas[c])
+            .unwrap_or(1) as u32;
+        let shaft_core: Vec<bool> = er_cc.iter().map(|&c| c == main_er).collect();
 
-        let er_skel = zhang_suen_thinning(&eroded, bw, bh, 256);
-        let (_, branch_len_px) = longest_skeleton_path(&er_skel, bw, bh);
+        let er_skel = zhang_suen_thinning(&shaft_core, bw, bh, 256);
+        let (mut backbone, _) = longest_skeleton_path(&er_skel, bw, bh);
+        if backbone.is_empty() {
+            continue;
+        }
+        // Extend both eroded shaft centerline ends straight along local tangents to true ends.
+        let extend_end = |path: &mut Vec<usize>, from_start: bool| {
+            if path.len() < 2 {
+                return;
+            }
+            let step_ref = path.len().min(9) - 1;
+            let (end_idx, ref_idx) = if from_start {
+                (path[0], path[step_ref])
+            } else {
+                (path[path.len() - 1], path[path.len() - 1 - step_ref])
+            };
+            let ex = (end_idx % bw) as f64;
+            let ey = (end_idx / bw) as f64;
+            let rx = (ref_idx % bw) as f64;
+            let ry = (ref_idx / bw) as f64;
+            let dx = ex - rx;
+            let dy = ey - ry;
+            let len = det_hypot(dx, dy);
+            if len <= 1e-6 {
+                return;
+            }
+            let ux = dx / len;
+            let uy = dy / len;
+            let max_ext = (det_ceil(r_edt * 1.6) as usize).max(2);
+            let mut added = Vec::new();
+            for s in 1..=max_ext {
+                let nx = det_floor(ex + ux * (s as f64) + 0.5) as isize;
+                let ny = det_floor(ey + uy * (s as f64) + 0.5) as isize;
+                if nx < 0 || ny < 0 || nx >= bw as isize || ny >= bh as isize {
+                    break;
+                }
+                let nidx = (ny as usize) * bw + (nx as usize);
+                if !sub_fg[nidx] {
+                    break;
+                }
+                if added.last().copied() != Some(nidx) {
+                    added.push(nidx);
+                }
+            }
+            if from_start {
+                added.reverse();
+                added.extend_from_slice(path);
+                *path = added;
+            } else {
+                path.extend(added);
+            }
+        };
+        extend_end(&mut backbone, true);
+        extend_end(&mut backbone, false);
+
+        let mut branch_len_sum = NeumaierSum::new();
+        for win in backbone.windows(2) {
+            let dx = ((win[1] % bw) as f64) - ((win[0] % bw) as f64);
+            let dy = ((win[1] / bw) as f64) - ((win[0] / bw) as f64);
+            branch_len_sum.add(det_hypot(dx, dy));
+        }
+        let branch_len_px = branch_len_sum.total();
         if branch_len_px < 8.0 {
             continue;
         }
 
-        let not_eroded: Vec<bool> = eroded.iter().map(|&v| !v).collect();
-        let dist_to_er = euclidean_distance_transform_2d(&not_eroded, bw, bh);
-        let cutoff = r_edt + 0.35;
+        let est_r = (r_edt - 1.0).max(0.5);
+        let mut not_bb = vec![true; bw * bh];
+        for &idx in &backbone {
+            not_bb[idx] = false;
+        }
+        let dist_to_bb = euclidean_distance_transform_2d(&not_bb, bw, bh);
+        let cutoff = est_r + 0.35;
         let sub_shaft: Vec<bool> = (0..(bw * bh))
-            .map(|i| sub_fg[i] && dist_to_er[i] <= cutoff)
+            .map(|i| sub_fg[i] && dist_to_bb[i] <= cutoff)
             .collect();
 
         total_len_px.add(branch_len_px);
-        shaft_rads.push((r_edt - 1.0).max(0.5));
+        shaft_rads.push(est_r);
 
         let off_x = (b.x0 as f64) - 1.0;
         let off_y = (b.y0 as f64) - 1.0;
@@ -3271,16 +3347,34 @@ pub fn analyze_dendritic_spines(
 
     // Multi-branch local-caliber fallback when a binary mask contains an out-of-focus thick soma
     // or multiple separate dendrite branches that caused global p90 shaft erosion to drop spiny branches.
-    if spines.is_empty() && shaft_mask.is_none() && fg_count * 2 < n {
-        let mb = analyze_dendritic_spines_multi_branch(&fg, width, height, params);
-        if !mb.spines.is_empty() {
-            spines = mb.spines;
-            dendrite_length_px = mb.dendrite_length_px;
-            estimated_shaft_radius_px = mb.estimated_shaft_radius_px;
-            mushroom_count = mb.mushroom_count;
-            stubby_count = mb.stubby_count;
-            thin_count = mb.thin_count;
-            filopodia_count = mb.filopodia_count;
+    if shaft_mask.is_none() && fg_count * 2 < n {
+        let mut try_multi = spines.is_empty();
+        if !try_multi {
+            let (cc_all, cc_n) = connected_components_2d(&fg, width, height);
+            if cc_n >= 2 {
+                let mut areas = vec![0usize; (cc_n as usize) + 1];
+                for &c in &cc_all {
+                    if c > 0 {
+                        areas[c as usize] += 1;
+                    }
+                }
+                let large_cc = areas.iter().skip(1).filter(|&&a| a >= 120).count();
+                if large_cc >= 2 {
+                    try_multi = true;
+                }
+            }
+        }
+        if try_multi {
+            let mb = analyze_dendritic_spines_multi_branch(&fg, width, height, params);
+            if mb.spines.len() > spines.len() {
+                spines = mb.spines;
+                dendrite_length_px = mb.dendrite_length_px;
+                estimated_shaft_radius_px = mb.estimated_shaft_radius_px;
+                mushroom_count = mb.mushroom_count;
+                stubby_count = mb.stubby_count;
+                thin_count = mb.thin_count;
+                filopodia_count = mb.filopodia_count;
+            }
         }
     }
 

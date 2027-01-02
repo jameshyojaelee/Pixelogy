@@ -288,7 +288,6 @@ fn build_entry_and_record(
             plane.width as usize,
             plane.height as usize,
             plane.effective_bit_depth,
-            None,
         );
         if sat.saturated_fraction > max_sat_fraction {
             max_sat_fraction = sat.saturated_fraction;

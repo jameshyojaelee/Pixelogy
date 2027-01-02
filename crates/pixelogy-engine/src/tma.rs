@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, EngineResult};
 use crate::math::{
-    det_atan2, det_ceil, det_cos, det_fabs, det_floor, det_hypot, det_round, det_sin, det_sqrt,
+    det_atan2, det_ceil, det_fabs, det_floor, det_hypot, det_round, det_sin, det_sqrt,
     deterministic_rng, median_f64, next_u64_below, percentile_f64, solve_linear_system,
     NeumaierSum, PI, SQRT_2,
 };
@@ -304,6 +304,7 @@ pub fn normalize_core_id(raw: &str) -> String {
 // ===========================================================================
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 struct BlobComponent {
     pixels: Vec<(usize, usize)>,
     area_px: usize,
@@ -1522,6 +1523,7 @@ pub fn join_tma_clinical_map(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det_cos;
     use std::collections::BTreeSet;
 
     fn render_synthetic_tma(

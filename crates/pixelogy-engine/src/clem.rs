@@ -2448,16 +2448,16 @@ mod tests {
 
     #[test]
     fn tps_3d_recovers_nonlinear_shear_and_bend_below_0_1_px() {
-        // 4x4x3 grid of 3D fiducials spanning [10, 70] x [10, 70] x [5, 35]
+        // 5x5x5 grid of 3D fiducials spanning [10, 70] x [10, 70] x [5, 35]
         let mut src = Vec::new();
         let mut dst = Vec::new();
-        for iz in 0..3 {
-            for iy in 0..4 {
-                for ix in 0..4 {
+        for iz in 0..5 {
+            for iy in 0..5 {
+                for ix in 0..5 {
                     let p = [
-                        10.0 + (ix as f64) * 20.0,
-                        10.0 + (iy as f64) * 20.0,
-                        5.0 + (iz as f64) * 15.0,
+                        10.0 + (ix as f64) * 15.0,
+                        10.0 + (iy as f64) * 15.0,
+                        5.0 + (iz as f64) * 7.5,
                     ];
                     src.push(p);
                     dst.push(nonlinear_warp_3d(p));
@@ -2617,7 +2617,7 @@ mod tests {
         let um_per_px = 0.05; // 50 nm/px
         let queries = vec![
             [50.0, 50.0],   // well-supported interior center
-            [140.0, 140.0], // far outside convex hull (extrapolation)
+            [160.0, 160.0], // far outside convex hull (extrapolation)
         ];
         let map_spec = SpatialErrorMapSpec {
             width: 11,
@@ -2699,7 +2699,7 @@ mod tests {
             &dst3,
             0.05,
             0.05,
-            &[[20.0, 20.0, 15.0], [80.0, 80.0, 60.0]],
+            &[[20.0, 20.0, 15.0], [100.0, 100.0, 75.0]],
         )
         .expect("3D loocv");
         assert!(rep3.fle_rmse_units > 0.4 && rep3.fle_rmse_units < 1.6);

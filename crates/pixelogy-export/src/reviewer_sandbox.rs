@@ -2385,7 +2385,7 @@ canvas {
 .hidden { display: none; }
 "#;
 
-const STATIC_JS: &str = r#"
+const STATIC_JS: &str = r##"
 (function () {
   "use strict";
 
@@ -3448,7 +3448,7 @@ const STATIC_JS: &str = r#"
   initSuperPlotPanel();
   renderProvenancePanel();
 })();
-"#;
+"##;
 
 #[cfg(test)]
 mod tests {

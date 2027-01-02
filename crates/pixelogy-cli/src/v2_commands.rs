@@ -3767,7 +3767,36 @@ pub fn run_v2_command_with_options(
                     })?;
                     let (img, _, prov, _) = load_input_image(&in_path)?;
                     let (w, h, gray) = extract_plane0_f64(&img)?;
-                    let dend_mask: Vec<u8> = gray.into_iter().map(|v| u8::from(v > 0.0)).collect();
+                    let mut min_v = f64::INFINITY;
+                    let mut max_v = f64::NEG_INFINITY;
+                    let mut distinct = [f64::NAN; 3];
+                    let mut distinct_n = 0usize;
+                    for &v in &gray {
+                        if v.is_finite() {
+                            if v < min_v {
+                                min_v = v;
+                            }
+                            if v > max_v {
+                                max_v = v;
+                            }
+                            if distinct_n < 3 && !distinct[..distinct_n].contains(&v) {
+                                distinct[distinct_n] = v;
+                                distinct_n += 1;
+                            }
+                        }
+                    }
+                    let dend_mask: Vec<u8> = if distinct_n <= 2 {
+                        gray.into_iter().map(|v| u8::from(v > 0.0)).collect()
+                    } else if min_v >= 0.0 && max_v <= 255.0 && max_v > 1.0 {
+                        gray.into_iter()
+                            .map(|v| v.clamp(0.0, 255.0).round() as u8)
+                            .collect()
+                    } else {
+                        let span = (max_v - min_v).max(1e-12);
+                        gray.into_iter()
+                            .map(|v| (((v - min_v) / span).clamp(0.0, 1.0) * 255.0).round() as u8)
+                            .collect()
+                    };
                     let shaft_mask = match secondary {
                         Some(ref s) => Some(load_u8_mask(s, w * h)?),
                         None => None,

@@ -1934,7 +1934,7 @@ pub fn analyze_comet_assay(
         false
     };
 
-    let (img, smooth, bg_global, noise_global, min_v, max_v, bg_smooth, noise_smooth, min_smooth, max_smooth) =
+    let (mut img, smooth, bg_global, noise_global, min_v, max_v, bg_smooth, noise_smooth, min_smooth, max_smooth) =
         if is_dark_on_bright {
             let inv_img: Vec<f64> = raw_img.iter().map(|&v| raw_max_v - v).collect();
             let inv_smooth: Vec<f64> = raw_smooth.iter().map(|&v| raw_max_v - v).collect();
@@ -1972,6 +1972,9 @@ pub fn analyze_comet_assay(
     // headroom above `bg_smooth`, keeping normal dark-field images 0-bit identical.
     let mut eff_bg_global = bg_global;
     let mut eff_noise_global = noise_global;
+    let hf_noise_raw = estimate_hf_noise_2d(&img, width, height);
+    let bimodal_surround_smooth = noise_smooth > 1.5 * hf_noise_raw;
+    let bimodal_surround_raw = eff_noise_global > 1.5 * hf_noise_raw;
     let mut threshold = match params.manual_threshold {
         Some(t) if t.is_finite() => t,
         _ => {
@@ -1979,7 +1982,10 @@ pub fn analyze_comet_assay(
             let noise_delta = params.threshold_sigma * noise_smooth;
             let frac_delta = params.min_signal_fraction.clamp(1e-5, 0.25) * dyn_range;
             let raw_thresh = bg_smooth + noise_delta.max(frac_delta);
-            if noise_delta >= 0.45 * dyn_range && max_smooth > min_smooth + 1e-9 {
+            if bimodal_surround_smooth
+                && noise_delta >= 0.45 * dyn_range
+                && max_smooth > min_smooth + 1e-9
+            {
                 let mid_cut = bg_smooth.min(0.5 * (min_smooth + max_smooth));
                 let dark_smooth: Vec<f64> =
                     smooth.iter().copied().filter(|&v| v <= mid_cut).collect();
@@ -2000,7 +2006,10 @@ pub fn analyze_comet_assay(
             }
         }
     };
-    if params.min_peak_snr * eff_noise_global >= 0.45 * (max_v - min_v) && max_v > min_v + 1e-9 {
+    if bimodal_surround_raw
+        && params.min_peak_snr * eff_noise_global >= 0.45 * (max_v - min_v)
+        && max_v > min_v + 1e-9
+    {
         let mid_cut = bg_global.min(0.5 * (min_v + max_v));
         let dark_raw: Vec<f64> = img.iter().copied().filter(|&v| v <= mid_cut).collect();
         if dark_raw.len() >= 16 {
@@ -2048,19 +2057,25 @@ pub fn analyze_comet_assay(
             let th_local = med_r
                 + (params.threshold_sigma.max(4.0) * sigma_r).max(0.05 * max_pos_resid);
             let (loc_labels, loc_blobs) = extract_comet_blobs(&resid, width, height, th_local);
+            let flat_img: Vec<f64> = img
+                .iter()
+                .zip(bg_local.iter())
+                .map(|(&v, &b)| v - b)
+                .collect();
             let loc_noise_floor = (0.5 * noise_hf).max(sigma_r);
             let (loc_cands, loc_rej_b, loc_rej_d) = filter_comet_candidates(
-                &img,
+                &flat_img,
                 &loc_labels,
                 loc_blobs,
                 width,
                 height,
                 params,
-                eff_bg_global,
+                med_r,
                 loc_noise_floor,
                 true,
             );
             if !loc_cands.is_empty() {
+                img = flat_img;
                 raw_labels = loc_labels;
                 candidates = loc_cands;
                 rejected_border = loc_rej_b;
@@ -3593,8 +3608,9 @@ mod tests {
                     let dx = (x as f64) - hx;
                     let dy = (y as f64) - hy;
                     let head = 190.0 * det_exp(-0.5 * (dx * dx + dy * dy) / (5.0 * 5.0));
-                    let tail = if dx > 2.5 {
-                        60.0 * det_exp(-(dx - 2.5) / 14.0)
+                    let tail = if dx > 0.0 {
+                        85.0 * (1.0 - det_exp(-dx / 6.0))
+                            * det_exp(-dx / 18.0)
                             * det_exp(-0.5 * (dy * dy) / (5.5 * 5.5))
                     } else {
                         0.0

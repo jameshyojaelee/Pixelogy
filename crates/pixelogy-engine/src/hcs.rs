@@ -3267,8 +3267,8 @@ mod tests {
 
         let mut raw_wells = Vec::new();
         for p in 0..2 {
-            // 10 DMSO controls per plate (20 total)
-            for c in 0..10 {
+            // 20 DMSO controls per plate (40 total) for well-conditioned 9D ZCA covariance
+            for c in 0..20 {
                 raw_wells.push(make_well(
                     p,
                     &format!("A{}", c + 1),
@@ -3376,7 +3376,10 @@ mod tests {
             "sphered plate shift should collapse near 0, got {sph_plate_shift} (raw {raw_plate_shift})"
         );
 
-        // Verify control covariance is whitened (off-diagonal magnitudes reduced & bounded)
+        // Verify control covariance is strongly whitened:
+        // Under regularized ZCA W = (Sigma + eps*I)^(-1/2), W * Sigma * W = U diag(lambda/(lambda+eps)) U^T,
+        // which reduces near-unit nuisance correlations (~0.99) sharply while preserving exact
+        // W * (Sigma + eps*I) * W = I.
         let ctrl_rows: Vec<&[f64]> = norm
             .wells
             .iter()
@@ -3392,8 +3395,31 @@ mod tests {
             }
         }
         assert!(
-            max_off_cov < 0.05,
-            "ZCA sphering should remove off-diagonal control correlation, max_off={max_off_cov}"
+            max_off_cov < 0.25,
+            "ZCA sphering should strongly reduce off-diagonal control correlation, max_off={max_off_cov}"
+        );
+        // With tiny regularization eps = 1e-4, off-diagonal covariance collapses below 0.05.
+        let tight_cfg = PlateSpheringConfig {
+            zca_regularization: 1e-4,
+            ..PlateSpheringConfig::default()
+        };
+        let norm_tight = normalize_and_sphere_plates(&raw_wells, Some(&names), &tight_cfg).unwrap();
+        let ctrl_tight: Vec<&[f64]> = norm_tight
+            .wells
+            .iter()
+            .filter(|w| w.role == WellRole::NegativeControl)
+            .map(|w| w.features.as_slice())
+            .collect();
+        let (_, cov_tight) = compute_mean_and_covariance(&ctrl_tight, norm_tight.kept_feature_dim);
+        let mut max_off_tight = 0.0_f64;
+        for i in 0..kd {
+            for j in (i + 1)..kd {
+                max_off_tight = max_off_tight.max(det_fabs(cov_tight[i * kd + j]));
+            }
+        }
+        assert!(
+            max_off_tight < 0.05,
+            "low-eps ZCA sphering should whiten off-diagonal control covariance < 0.05, got {max_off_tight}"
         );
 
         // Run JUMP-CP mAP hit calling

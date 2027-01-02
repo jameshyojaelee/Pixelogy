@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BinaryHeap};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, EngineResult};
-use crate::math::{det_ceil, det_fabs, det_floor, det_round, det_sqrt, NeumaierSum, PI};
+use crate::math::{det_ceil, det_fabs, det_round, det_sqrt, NeumaierSum, PI};
 use crate::microscopy::threshold_otsu;
 use crate::objects3d::euclidean_distance_transform_3d;
 use crate::vesselness::{frangi_vesselness_3d, FrangiParams, VesselPolarity};
@@ -1246,6 +1246,34 @@ pub fn trace_filaments_3d(
             continue;
         }
 
+        // Trim outer hemispherical end-cap voxels at the branch tip where EDT increases
+        // monotonically toward the medial axis endpoint (APP2 tip-to-medial-center retraction).
+        let mut tip_trim = 0usize;
+        while tip_trim + 2 < rev_path.len()
+            && edt_um[rev_path[tip_trim + 1]] > edt_um[rev_path[tip_trim]] + 1e-6
+        {
+            tip_trim += 1;
+        }
+        if tip_trim > 0 {
+            for &v in &rev_path[..tip_trim] {
+                if !covered[v] {
+                    let r_um = estimate_radius_um(v);
+                    let cover_r = (params.coverage_radius_factor * r_um).max(min_cover_r);
+                    mark_tube_coverage(
+                        v,
+                        attach_node,
+                        cover_r,
+                        dims,
+                        voxel_um,
+                        &mut covered,
+                        &mut owner_node,
+                        &mut owner_dist2,
+                    );
+                }
+            }
+            rev_path.drain(..tip_trim);
+        }
+
         // Commit branch from parent attachment outward to `tip_vox`.
         let mut cur_parent = attach_node;
         for &v in rev_path.iter().rev() {
@@ -1642,6 +1670,7 @@ pub fn classify_dendritic_spines_3d_with_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det_floor;
 
     /// Rasterize a smooth Gaussian-edged 3D cylindrical tube segment from `p0` to `p1`
     /// with physical radius `radius_um` into a `f32` volume.

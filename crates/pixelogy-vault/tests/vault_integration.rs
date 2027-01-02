@@ -45,10 +45,11 @@ fn synth_microscopy_field(w: usize, h: usize, seed: u64) -> Vec<f64> {
             }
         }
     }
-    // Add subtle deterministic sensor texture so every local tile is unique.
+    // Add subtle deterministic sensor texture and soft-compress bright overlaps (avoiding flat-top clipping).
+    let max_v = img.iter().copied().fold(1.0_f64, f64::max);
     for v in &mut img {
         let noise = (next_f64() - 0.5) * 0.04;
-        *v = (*v + noise).clamp(0.0, 1.0);
+        *v = ((*v / max_v) + noise).clamp(0.01, 0.99);
     }
     img
 }
@@ -75,7 +76,7 @@ fn write_u16_tiff(path: &Path, w: usize, h: usize, field: &[f64], saturate_patch
     }
     let mut px: Vec<u16> = field
         .iter()
-        .map(|&v| (v.clamp(0.0, 0.90) * 55000.0).round() as u16)
+        .map(|&v| (v.clamp(0.0, 1.0) * 50000.0).round() as u16)
         .collect();
     if saturate_patch {
         // Inject a clear 10x10 saturated detector ceiling plateau at 65535.
@@ -85,7 +86,7 @@ fn write_u16_tiff(path: &Path, w: usize, h: usize, field: &[f64], saturate_patch
             }
         }
     }
-    let bytes = encode_tiff_u16(w as u32, h as u32, &px).expect("encode u16 tiff");
+    let bytes = encode_tiff_u16(w as u32, h as u32, 1, &px, None).expect("encode u16 tiff");
     fs::write(path, bytes).unwrap();
 }
 
@@ -95,9 +96,9 @@ fn write_u8_tiff(path: &Path, w: usize, h: usize, field: &[f64]) {
     }
     let px: Vec<u8> = field
         .iter()
-        .map(|&v| (v.clamp(0.0, 0.95) * 240.0).round() as u8)
+        .map(|&v| (v.clamp(0.0, 1.0) * 220.0).round() as u8)
         .collect();
-    let bytes = encode_tiff_u8(w as u32, h as u32, &px).expect("encode u8 tiff");
+    let bytes = encode_tiff_u8(w as u32, h as u32, 1, &px, None).expect("encode u8 tiff");
     fs::write(path, bytes).unwrap();
 }
 

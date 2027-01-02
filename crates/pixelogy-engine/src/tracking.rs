@@ -634,7 +634,7 @@ pub struct TrackDetection3D {
 }
 
 fn default_drift_inlier_radius_um() -> f64 {
-    10.0
+    5.0
 }
 fn default_drift_max_iters() -> usize {
     10
@@ -643,7 +643,7 @@ fn default_drift_tol_um() -> f64 {
     1e-6
 }
 fn default_drift_temporal_reg() -> f64 {
-    1e-4
+    0.25
 }
 
 /// Parameters controlling robust 3D stage drift estimation across frames.
@@ -870,11 +870,22 @@ fn refine_icp_shift_3d(
         let xs: Vec<f64> = inliers.iter().map(|&(_, v)| v[0]).collect();
         let ys: Vec<f64> = inliers.iter().map(|&(_, v)| v[1]).collect();
         let zs: Vec<f64> = inliers.iter().map(|&(_, v)| v[2]).collect();
-        let d_next = [
+        let mut d_next = [
             median_f64(&xs).unwrap_or(d[0]),
             median_f64(&ys).unwrap_or(d[1]),
             median_f64(&zs).unwrap_or(d[2]),
         ];
+        // When only 1-2 cells are matched (e.g. during single-cell occlusion), damp step
+        // updates toward the temporal continuity prior so individual cell migration does not
+        // masquerade as global stage drift.
+        if inliers.len() <= 2 && params.temporal_regularization > 0.0 {
+            let n_in = inliers.len() as f64;
+            let w_prior = params.temporal_regularization;
+            let denom = n_in + w_prior;
+            for k in 0..3 {
+                d_next[k] = (n_in * d_next[k] + w_prior * prior_shift[k]) / denom;
+            }
+        }
         let step_change = dist3(d_next, d);
         d = d_next;
         if step_change <= params.convergence_tol_um {
@@ -1382,16 +1393,38 @@ fn biophysical_link_score(
     dt_frames: usize,
     params: &LineageTrackingParams,
 ) -> Option<f64> {
+    biophysical_link_score_with_velocity(u, v, dt_frames, params, None)
+}
+
+fn biophysical_link_score_with_velocity(
+    u: &TrackDetection3D,
+    v: &TrackDetection3D,
+    dt_frames: usize,
+    params: &LineageTrackingParams,
+    vel_per_frame: Option<[f64; 3]>,
+) -> Option<f64> {
     if dt_frames == 0 {
         return None;
     }
     let dt = dt_frames as f64;
-    let dist = dist3(det_pos(u), det_pos(v));
-    let step_dist = dist / dt;
+    let raw_dist = dist3(det_pos(u), det_pos(v));
+    let step_dist = raw_dist / dt;
     if step_dist > params.max_link_distance_um {
         return None;
     }
-    let norm_d = step_dist / params.max_link_distance_um;
+    let eff_dist = if let Some(vel) = vel_per_frame {
+        // Constant-velocity motion prediction (damped slightly for Brownian noise) prevents
+        // identity swaps when two migrating cells cross paths at close range.
+        let pred = [
+            u.x_um + 0.85 * vel[0] * dt,
+            u.y_um + 0.85 * vel[1] * dt,
+            u.z_um + 0.85 * vel[2] * dt,
+        ];
+        dist3(pred, det_pos(v)).min(raw_dist)
+    } else {
+        raw_dist
+    };
+    let norm_d = (eff_dist / dt) / params.max_link_distance_um;
     let c_disp = norm_d * norm_d;
     let c_vol = if u.volume_um3 > 1e-12 && v.volume_um3 > 1e-12 {
         let lr = det_ln(v.volume_um3 / u.volume_um3);
@@ -2760,11 +2793,31 @@ pub fn link_lineage_4d(
                     }
                 }
             } else {
-                // Deterministic biophysical cost model.
+                // Deterministic biophysical cost model (with constant-velocity prediction for
+                // established tracklets to avoid identity swaps when migrating cells cross).
                 for (i, p) in prev.iter().enumerate() {
+                    let tl_dets = &tracklets[prev_owners[i]].detections;
+                    let vel_opt = if tl_dets.len() >= 2 {
+                        let a = &tl_dets[tl_dets.len() - 2];
+                        let b = &tl_dets[tl_dets.len() - 1];
+                        let dtf = b.frame_t.saturating_sub(a.frame_t) as f64;
+                        if dtf > 0.0 {
+                            Some([
+                                (b.x_um - a.x_um) / dtf,
+                                (b.y_um - a.y_um) / dtf,
+                                (b.z_um - a.z_um) / dtf,
+                            ])
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     let mut near_daughters: Vec<usize> = Vec::new();
                     for (j, c) in curr.iter().enumerate() {
-                        if let Some(score) = biophysical_link_score(p, c, dt_frames, params) {
+                        if let Some(score) =
+                            biophysical_link_score_with_velocity(p, c, dt_frames, params, vel_opt)
+                        {
                             let rew = link_score_to_reward(score, params.min_link_score);
                             if rew > 0.0 {
                                 step_link_edges.push((i, j, rew));
@@ -3176,9 +3229,6 @@ pub fn apply_lineage_edit(
                     *s
                 }
                 None => {
-                    let mut relaxed = LineageTrackingParams::default();
-                    relaxed.min_division_score = 0.0;
-                    relaxed.max_division_distance_um = f64::INFINITY;
                     let vol_asym = volume_asymmetry_between(d1_first, d2_first);
                     let p_pos = det_pos(p_last);
                     let mid = [

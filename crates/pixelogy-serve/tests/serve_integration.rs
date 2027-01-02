@@ -97,7 +97,7 @@ fn build_fixture_lab_nas(nas_dir: &Path, outside_secret: &Path) -> (Vec<u16>, Ve
             pixels.push(((y * 257 + x * 13) % 65535) as u16);
         }
     }
-    let tiff_bytes = encode_tiff_u16(w, h, &pixels).expect("encode synthetic 16-bit TIFF");
+    let tiff_bytes = encode_tiff_u16(w, h, 1, &pixels, None).expect("encode synthetic 16-bit TIFF");
     fs::write(exp_dir.join("nuclei_dapi.tif"), &tiff_bytes).unwrap();
 
     // 2. Write a minimal OME-Zarr v0.5 store with metadata + binary chunk.

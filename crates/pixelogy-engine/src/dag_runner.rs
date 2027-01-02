@@ -34,7 +34,7 @@ use crate::dag::{
 };
 use crate::error::{EngineError, EngineResult};
 use crate::math::{
-    det_fabs, det_round, mean_std_f64, median_f64, neumaier_sum_f64, pixel_buffer_to_f64,
+    det_round, mean_std_f64, median_f64, neumaier_sum_f64, pixel_buffer_to_f64,
 };
 use crate::microscopy::{
     auto_threshold, compute_colocalization, detect_puncta_dog_in_roi, detect_puncta_log_in_roi,
@@ -3474,7 +3474,7 @@ pub fn export_snakemake_rule(
 mod tests {
     use super::*;
     use crate::dag::{DisplayNode, DisplayNodeId, DisplayOp};
-    use crate::math::{det_exp, det_sqrt};
+    use crate::math::{det_exp, det_fabs, det_sqrt};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn make_synthetic_nuclei_plane(width: usize, height: usize) -> QuantPlane {

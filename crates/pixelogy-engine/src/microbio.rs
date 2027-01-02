@@ -4883,8 +4883,37 @@ pub fn analyze_transwell_invasion(
     ) as usize)
         .max(50);
 
-    let mut cls =
-        classify_transwell_foreground(&fg, &od, width, height, px_um, max_cell_area_px, params);
+    // Detect severe uneven brightfield illumination (e.g., illumination ramp where global p85 OD
+    // turns the darker half of the membrane background into spurious foreground) and route
+    // directly to local Beer-Lambert / top-hat segmentation while keeping flat slides 0-bit identical.
+    let mut precomputed_bg: Option<Vec<f64>> = None;
+    let strong_bf_shading = if params.manual_threshold_od.is_none()
+        && !is_fluorescence
+        && width >= 16
+        && height >= 16
+    {
+        let bg_est = gaussian_blur_2d(&img, width, height, 14.0);
+        let bg_p10 = percentile_f64(&bg_est, 10.0).unwrap_or(p85);
+        let bg_p90 = percentile_f64(&bg_est, 90.0).unwrap_or(p85);
+        let shaded = (bg_p90 - bg_p10) > 0.15 * p85.max(1.0);
+        precomputed_bg = Some(bg_est);
+        shaded
+    } else {
+        false
+    };
+
+    let mut cls = if strong_bf_shading {
+        TranswellClassification {
+            cells: Vec::new(),
+            rejected_pores: Vec::new(),
+            rejected_debris_count: 0,
+            total_cell_area_px: 0,
+            cell_area_um2_sum: 0.0,
+            cell_od_sum: 0.0,
+        }
+    } else {
+        classify_transwell_foreground(&fg, &od, width, height, px_um, max_cell_area_px, params)
+    };
 
     // Multi-scale local-contrast fallback when global OD collapses on uneven illumination or
     // unstained phase-contrast migration/invasion images. Strictly gated against white/uniform
@@ -4896,7 +4925,7 @@ pub fn analyze_transwell_invasion(
         && height >= 16
     {
         let s1 = gaussian_blur_2d(&img, width, height, 1.0);
-        let bg = gaussian_blur_2d(&img, width, height, 14.0);
+        let bg = precomputed_bg.unwrap_or_else(|| gaussian_blur_2d(&img, width, height, 14.0));
         let noise_hf = estimate_hf_noise_2d(&img, width, height);
 
         // Pass 2a: Local dark top-hat (recovers shaded / low-contrast stained brightfield cells)
@@ -4932,21 +4961,23 @@ pub fn analyze_transwell_invasion(
         }
 
         // Pass 2b: Bipolar phase-contrast local contrast energy (dark cell cores + bright halos).
-        // Rejects white/uniform noise (mad_d / noise_hf ~ 0.25 << 0.90) AND unipolar dark
-        // pores-only membranes (p95_bright << p95_dark).
+        // Uses 99th-percentile dark/bright excursions against the local smoothed noise floor so
+        // sparse cells covering 2-15% of the field are detected while white/uniform noise
+        // (p99(s1-bg) ~ 0.65 * noise_hf << 3.0 * noise_hf) and unipolar dark pores-only membranes
+        // (p99_bright << 0.40 * p99_dark) remain strictly rejected with 0 false positives.
         if cls.cells.is_empty() {
             let diff: Vec<f64> = (0..n).map(|i| s1[i] - bg[i]).collect();
             let mad_d = mad_sigma_f64(&diff).unwrap_or(0.0);
             let dark_th: Vec<f64> = diff.iter().map(|&d| (-d).max(0.0)).collect();
             let bright_th: Vec<f64> = diff.iter().map(|&d| d.max(0.0)).collect();
-            let p95_dark = percentile_f64(&dark_th, 95.0).unwrap_or(0.0);
-            let p95_bright = percentile_f64(&bright_th, 95.0).unwrap_or(0.0);
-            let hi_p95 = p95_dark.max(p95_bright);
-            let lo_p95 = p95_dark.min(p95_bright);
-            let min_contrast = (0.06 * span).min(12.0).max(2.5 * noise_hf);
-            let is_bipolar_pc = mad_d >= 0.90 * noise_hf.max(1e-6)
-                && hi_p95 >= min_contrast
-                && lo_p95 >= 0.45 * hi_p95.max(1e-6);
+            let p99_dark = percentile_f64(&dark_th, 99.0).unwrap_or(0.0);
+            let p99_bright = percentile_f64(&bright_th, 99.0).unwrap_or(0.0);
+            let hi_p99 = p99_dark.max(p99_bright);
+            let lo_p99 = p99_dark.min(p99_bright);
+            let sigma_d = mad_d.max(0.30 * noise_hf);
+            let min_contrast = (0.06 * span).min(12.0).max(3.5 * noise_hf).max(6.0 * sigma_d);
+            let is_bipolar_pc =
+                hi_p99 >= min_contrast && lo_p99 >= 0.40 * hi_p99.max(1e-6);
 
             if is_bipolar_pc {
                 let abs_diff: Vec<f64> = diff.iter().map(|&d| det_fabs(d)).collect();

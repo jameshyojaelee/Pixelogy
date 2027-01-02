@@ -156,15 +156,19 @@ pub struct BasicShadingModel {
     pub darkfield_mean: f64,
 }
 
-/// Soft-thresholding operator $\mathcal{S}_\tau(x) = \operatorname{sign}(x)\max(|x| - \tau, 0)$.
+/// Non-negative Garrote shrinkage operator $\mathcal{G}_\tau(x) = x \max(1 - (\tau / x)^2, 0)$.
+/// Continuous at $|x| = \tau$, sets noise coefficients $|x| \le \tau$ to exact zero,
+/// and avoids the $O(\tau)$ shrinkage bias of soft-thresholding on large low-frequency modes.
 #[inline]
-fn soft_threshold(x: f64, tau: f64) -> f64 {
-    if x > tau {
-        x - tau
-    } else if x < -tau {
-        x + tau
-    } else {
+fn garrote_threshold(x: f64, tau: f64) -> f64 {
+    let ax = det_fabs(x);
+    if tau <= 0.0 {
+        x
+    } else if ax <= tau || ax == 0.0 {
         0.0
+    } else {
+        let r = tau / ax;
+        x * (1.0 - r * r)
     }
 }
 
@@ -215,7 +219,7 @@ fn idct2_1d(input: &[f64], out: &mut [f64]) {
         return;
     }
     let sqrt_n = det_sqrt(n as f64);
-    let scale_ac = det_sqrt((n as f64) / 2.0);
+    let scale_ac = det_sqrt(2.0 * (n as f64));
     let factor = PI / (2.0 * (n as f64));
 
     let mut re = vec![0.0_f64; n];
@@ -425,19 +429,16 @@ pub fn estimate_basic_shading(
         .map(|t| resample_bilinear_2d(t, width, height, work_w, work_h))
         .collect();
 
-    // 2. Pixel-wise sorting across the tile stack: Y[p * n_tiles + j]
-    let mut y_sorted = vec![0.0_f64; m_pix * n_tiles];
-    let mut col_buf = vec![0.0_f64; n_tiles];
+    // 2. Assemble pixel x tile matrix Y[p * n_tiles + t] in native tile order.
+    //    Keeping tile order preserves exact per-tile background b_t without introducing
+    //    rank-shift bias when tiles vary in both background level and foreground cell occupancy.
+    let mut y_mat = vec![0.0_f64; m_pix * n_tiles];
     let mut abs_sum = NeumaierSum::new();
     for p in 0..m_pix {
-        for j in 0..n_tiles {
-            col_buf[j] = work_tiles[j][p];
-        }
-        col_buf.sort_by(f64::total_cmp);
         let base = p * n_tiles;
-        for j in 0..n_tiles {
-            let v = col_buf[j];
-            y_sorted[base + j] = v;
+        for t in 0..n_tiles {
+            let v = work_tiles[t][p];
+            y_mat[base + t] = v;
             abs_sum.add(det_fabs(v));
         }
     }
@@ -462,286 +463,290 @@ pub fn estimate_basic_shading(
 
     let inv_scale = 1.0 / scale;
     let mut y_norm_sq = NeumaierSum::new();
-    for v in &mut y_sorted {
+    for v in &mut y_mat {
         *v *= inv_scale;
         y_norm_sq.add((*v) * (*v));
     }
     let y_frob = det_sqrt(y_norm_sq.total()).max(1e-12);
 
-    // 3. Scale-invariant DCT sparsity weights matching signal-vs-noise subgradient scaling:
-    //    Coherent low-frequency vignetting modes carry O(N * sqrt(M)) subgradient while
-    //    incoherent high-frequency residuals carry O(N). Geometric-mean scaling suppresses
-    //    foreground leakage while keeping shrinkage bias negligible (< 0.5%).
-    let sqrt_m = det_sqrt(m_pix as f64);
-    let base_dct_scale = 0.04 * (n_tiles as f64) * sqrt_m;
-    let lambda_s = params.lambda_flat * base_dct_scale;
-    let lambda_d = params.lambda_dark * base_dct_scale;
-
-    // 4. Initialize S = 1, D = 0, b_j = mean_p Y[p, j], E = 0, W = 1
+    // 3. Initialize S = 1, D = 0, b_t = 25th-percentile of tile t (robust to bright cells), W = 1.
     let mut s_vec = vec![1.0_f64; m_pix];
     let mut d_vec = vec![0.0_f64; m_pix];
     let mut b_vec = vec![0.0_f64; n_tiles];
-    for j in 0..n_tiles {
-        let mut acc = NeumaierSum::new();
+    let mut tile_col = vec![0.0_f64; m_pix];
+    for t in 0..n_tiles {
         for p in 0..m_pix {
-            acc.add(y_sorted[p * n_tiles + j]);
+            tile_col[p] = y_mat[p * n_tiles + t];
         }
-        b_vec[j] = acc.total() / (m_pix as f64);
+        tile_col.sort_by(f64::total_cmp);
+        b_vec[t] = tile_col[m_pix / 4].max(1e-6);
     }
 
     let mut e_mat = vec![0.0_f64; m_pix * n_tiles];
     let mut w_mat = vec![1.0_f64; m_pix * n_tiles];
-    // Candes-Wakin-Boyd reweighted DCT weights (start at 1.0; attenuate penalty on large
-    // true low-frequency vignetting modes across reweight rounds to eliminate LASSO shrinkage)
-    let mut dct_w_s = vec![1.0_f64; m_pix];
-    let mut dct_w_d = vec![1.0_f64; m_pix];
 
     let mut total_alm_iters = 0usize;
     let mut reweight_rounds = 0usize;
     let mut final_rel_res = 0.0_f64;
 
-    // Scratch buffers reused across inner iterations
-    let mut dual = vec![0.0_f64; m_pix * n_tiles];
+    // Scratch buffers reused across IRLS iterations
     let mut s_rhs = vec![0.0_f64; m_pix];
     let mut d_rhs = vec![0.0_f64; m_pix];
+    let mut abs_scratch = vec![0.0_f64; m_pix.max(m_pix * n_tiles)];
 
-    for rw in 0..params.reweight_iterations {
-        reweight_rounds = rw + 1;
+    let median_abs_slice = |vals: &[f64], buf: &mut [f64]| -> f64 {
+        let k = vals.len();
+        if k == 0 {
+            return 0.0;
+        }
+        for (dst, &v) in buf[..k].iter_mut().zip(vals.iter()) {
+            *dst = det_fabs(v);
+        }
+        buf[..k].sort_by(f64::total_cmp);
+        if k % 2 == 1 {
+            buf[k / 2]
+        } else {
+            0.5 * (buf[k / 2 - 1] + buf[k / 2])
+        }
+    };
+
+    // Universal Donoho-Johnstone DCT threshold multiplier sqrt(2 * ln(M))
+    let univ_scale = det_sqrt(2.0 * crate::math::det_ln((m_pix as f64).max(2.0)));
+    let max_irls_iters = (params.reweight_iterations.saturating_mul(5)).clamp(20, 40);
+
+    for iter in 0..max_irls_iters {
+        reweight_rounds = iter + 1;
+        total_alm_iters = iter + 1;
         let prev_s = s_vec.clone();
         let prev_d = d_vec.clone();
 
-        // Reset dual & penalty parameter cleanly for this reweighted subproblem
-        dual.fill(0.0);
-        let mu0 = (12.5 / y_frob).clamp(1e-3, 10.0);
-        let mut mu = mu0;
-        let mu_max = mu0 * 1e7;
-
-        for _iter in 0..params.max_alm_iterations {
-            total_alm_iters += 1;
-            let inv_mu = 1.0 / mu;
-
-            // --- Block 1: Update S via exact 2D DCT soft-thresholding ---
-            let mut b_norm_sq = NeumaierSum::new();
-            for &bj in &b_vec {
-                b_norm_sq.add(bj * bj);
+        // --- Step 1: Weighted 2x2 least squares for (S_p, D_p) + 2D DCT Garrote denoising ---
+        for p in 0..m_pix {
+            let base = p * n_tiles;
+            let mut sw = NeumaierSum::new();
+            let mut sb = NeumaierSum::new();
+            let mut sb2 = NeumaierSum::new();
+            let mut sy = NeumaierSum::new();
+            let mut sby = NeumaierSum::new();
+            for t in 0..n_tiles {
+                let w = w_mat[base + t];
+                if w <= 0.0 {
+                    continue;
+                }
+                let bt = b_vec[t];
+                let y = y_mat[base + t];
+                sw.add(w);
+                sb.add(w * bt);
+                sb2.add(w * bt * bt);
+                sy.add(w * y);
+                sby.add(w * bt * y);
             }
-            let b_sq = b_norm_sq.total().max(1e-12);
-            let inv_b_sq = 1.0 / b_sq;
+            let sw_t = sw.total();
+            if sw_t <= 1e-9 {
+                // Fully occluded pixel: retain smooth prior from previous iteration
+                s_rhs[p] = s_vec[p];
+                continue;
+            }
+            let sb_t = sb.total();
+            let sb2_t = sb2.total();
+            let sy_t = sy.total();
+            let sby_t = sby.total();
+            let det = sw_t * sb2_t - sb_t * sb_t;
 
-            for p in 0..m_pix {
-                let base = p * n_tiles;
+            if params.estimate_darkfield && det > 1e-4 * sw_t * sb2_t.max(1e-12) {
+                s_rhs[p] = (sw_t * sby_t - sb_t * sy_t) / det;
+            } else if sb2_t > 1e-12 {
                 let dp = d_vec[p];
-                let mut acc = NeumaierSum::new();
-                for j in 0..n_tiles {
-                    let r = y_sorted[base + j] - dp - e_mat[base + j] + inv_mu * dual[base + j];
-                    acc.add(r * b_vec[j]);
-                }
-                s_rhs[p] = acc.total() * inv_b_sq;
+                s_rhs[p] = (sby_t - dp * sb_t) / sb2_t;
+            } else {
+                s_rhs[p] = s_vec[p];
             }
+        }
 
-            let mut s_hat = dct2_2d(&s_rhs, work_w, work_h);
-            let tau_s_base = lambda_s / (mu * b_sq);
-            // Leave DC component (index 0) unpenalized
-            for k in 1..m_pix {
-                s_hat[k] = soft_threshold(s_hat[k], tau_s_base * dct_w_s[k]);
+        let mut s_hat = dct2_2d(&s_rhs, work_w, work_h);
+        let s_ac_mad = if m_pix > 1 {
+            1.4826 * median_abs_slice(&s_hat[1..], &mut abs_scratch)
+        } else {
+            0.0
+        };
+        let tau_s = params.lambda_flat * univ_scale * s_ac_mad;
+        for k in 1..m_pix {
+            s_hat[k] = garrote_threshold(s_hat[k], tau_s);
+        }
+        s_vec = idct2_2d(&s_hat, work_w, work_h);
+
+        // Gauge-normalize S to unit mean and fold scale into b
+        let mut s_mean_acc = NeumaierSum::new();
+        for &v in &s_vec {
+            s_mean_acc.add(v);
+        }
+        let s_mean = s_mean_acc.total() / (m_pix as f64);
+        if s_mean > 1e-8 {
+            let inv_sm = 1.0 / s_mean;
+            for v in &mut s_vec {
+                *v = (*v * inv_sm).max(params.min_flatfield);
             }
-            s_vec = idct2_2d(&s_hat, work_w, work_h);
-
-            // Gauge-normalize S to unit mean and fold scale into b
-            let mut s_mean_acc = NeumaierSum::new();
+            let mut s_mean2 = NeumaierSum::new();
             for &v in &s_vec {
-                s_mean_acc.add(v);
+                s_mean2.add(v);
             }
-            let s_mean = s_mean_acc.total() / (m_pix as f64);
-            if s_mean > 1e-8 {
-                let inv_sm = 1.0 / s_mean;
-                for v in &mut s_vec {
-                    *v = (*v * inv_sm).max(params.min_flatfield);
-                }
-                // Re-normalize after safety floor
-                let mut s_mean2 = NeumaierSum::new();
-                for &v in &s_vec {
-                    s_mean2.add(v);
-                }
-                let sm2 = s_mean2.total() / (m_pix as f64);
-                for v in &mut s_vec {
-                    *v /= sm2;
-                }
-                let total_scale = s_mean * sm2;
-                for bj in &mut b_vec {
-                    *bj *= total_scale;
-                }
+            let sm2 = s_mean2.total() / (m_pix as f64);
+            for v in &mut s_vec {
+                *v /= sm2;
             }
-
-            // --- Block 2: Update b_j via exact least squares ---
-            let mut s_norm_sq = NeumaierSum::new();
-            for &sp in &s_vec {
-                s_norm_sq.add(sp * sp);
+            let total_scale = s_mean * sm2;
+            for bt in &mut b_vec {
+                *bt *= total_scale;
             }
-            let inv_s_sq = 1.0 / s_norm_sq.total().max(1e-12);
-            for j in 0..n_tiles {
-                let mut acc = NeumaierSum::new();
-                for p in 0..m_pix {
-                    let idx = p * n_tiles + j;
-                    let r = y_sorted[idx] - d_vec[p] - e_mat[idx] + inv_mu * dual[idx];
-                    acc.add(s_vec[p] * r);
-                }
-                let mut bj = acc.total() * inv_s_sq;
-                if params.estimate_darkfield && params.nonnegative_darkfield {
-                    bj = bj.max(0.0);
-                }
-                b_vec[j] = bj;
-            }
+        }
 
-            // --- Block 3: Update D (if enabled) + exact S-orthogonal gauge projection ---
-            if params.estimate_darkfield {
-                let inv_n = 1.0 / (n_tiles as f64);
-                for p in 0..m_pix {
-                    let base = p * n_tiles;
-                    let sp = s_vec[p];
-                    let mut acc = NeumaierSum::new();
-                    for j in 0..n_tiles {
-                        let r = y_sorted[base + j] - sp * b_vec[j] - e_mat[base + j]
-                            + inv_mu * dual[base + j];
-                        acc.add(r);
-                    }
-                    d_rhs[p] = acc.total() * inv_n;
-                }
-
-                // Gauge projection: exploit exact invariance (b - c*1, D + c*S) to eliminate
-                // any S-correlated leakage in D so DCT AC sparsity uniquely identifies D_DC!
-                let mut d_mean_acc = NeumaierSum::new();
-                for &v in &d_rhs {
-                    d_mean_acc.add(v);
-                }
-                let d_mean = d_mean_acc.total() / (m_pix as f64);
-                let mut s_ac_sq = NeumaierSum::new();
-                let mut dot_ds = NeumaierSum::new();
-                for p in 0..m_pix {
-                    let sa = s_vec[p] - 1.0; // mean(s_vec) == 1.0
-                    let da = d_rhs[p] - d_mean;
-                    s_ac_sq.add(sa * sa);
-                    dot_ds.add(da * sa);
-                }
-                let s_ac_energy = s_ac_sq.total();
-                // Check if b varies across tiles (identifiability condition for dark-field)
-                let b_min = b_vec.iter().copied().fold(f64::INFINITY, f64::min);
-                let b_max = b_vec.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let b_span = b_max - b_min;
-
-                if s_ac_energy > 1e-8 && b_span > 1e-3 {
-                    let mut c = -dot_ds.total() / s_ac_energy;
-                    // Keep b_j - c >= 0 and D_p + c * S_p >= 0 (if nonnegative_darkfield)
-                    let c_max = b_min;
-                    let mut c_min = f64::NEG_INFINITY;
-                    if params.nonnegative_darkfield {
-                        for p in 0..m_pix {
-                            let lb = -d_rhs[p] / s_vec[p].max(1e-6);
-                            if lb > c_min {
-                                c_min = lb;
-                            }
-                        }
-                    }
-                    if c_min <= c_max {
-                        c = c.clamp(c_min, c_max);
-                        for p in 0..m_pix {
-                            d_rhs[p] += c * s_vec[p];
-                        }
-                        for bj in &mut b_vec {
-                            *bj -= c;
-                        }
-                    }
-                }
-
-                let mut d_hat = dct2_2d(&d_rhs, work_w, work_h);
-                let tau_d_base = lambda_d / (mu * (n_tiles as f64));
-                for k in 1..m_pix {
-                    d_hat[k] = soft_threshold(d_hat[k], tau_d_base * dct_w_d[k]);
-                }
-                d_vec = idct2_2d(&d_hat, work_w, work_h);
-
-                if params.nonnegative_darkfield {
-                    for v in &mut d_vec {
-                        if *v < 0.0 {
-                            *v = 0.0;
-                        }
-                    }
-                }
-            }
-
-            // --- Block 4: Update sparse residual E via weighted soft-thresholding ---
-            let mut res_sq = NeumaierSum::new();
+        // --- Step 2: Update D via IRLS-weighted mean residual + S-orthogonal gauge projection ---
+        if params.estimate_darkfield {
             for p in 0..m_pix {
                 let base = p * n_tiles;
                 let sp = s_vec[p];
-                let dp = d_vec[p];
-                for j in 0..n_tiles {
-                    let idx = base + j;
-                    let model_val = sp * b_vec[j] + dp;
-                    let rhs_e = y_sorted[idx] - model_val + inv_mu * dual[idx];
-                    let e_new = soft_threshold(rhs_e, w_mat[idx] * inv_mu);
-                    e_mat[idx] = e_new;
+                let mut num = NeumaierSum::new();
+                let mut den = NeumaierSum::new();
+                for t in 0..n_tiles {
+                    let w = w_mat[base + t];
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    num.add(w * (y_mat[base + t] - sp * b_vec[t]));
+                    den.add(w);
+                }
+                let den_t = den.total();
+                d_rhs[p] = if den_t > 1e-9 {
+                    num.total() / den_t
+                } else {
+                    d_vec[p]
+                };
+            }
 
-                    let z = y_sorted[idx] - model_val - e_new;
-                    dual[idx] += mu * z;
-                    res_sq.add(z * z);
+            let mut d_mean_acc = NeumaierSum::new();
+            for &v in &d_rhs {
+                d_mean_acc.add(v);
+            }
+            let d_mean = d_mean_acc.total() / (m_pix as f64);
+            let mut s_ac_sq = NeumaierSum::new();
+            let mut dot_ds = NeumaierSum::new();
+            for p in 0..m_pix {
+                let sa = s_vec[p] - 1.0;
+                let da = d_rhs[p] - d_mean;
+                s_ac_sq.add(sa * sa);
+                dot_ds.add(da * sa);
+            }
+            let s_ac_energy = s_ac_sq.total();
+            let b_min = b_vec.iter().copied().fold(f64::INFINITY, f64::min);
+            let b_max = b_vec.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if s_ac_energy > 1e-8 && (b_max - b_min) > 1e-3 {
+                let mut c = -dot_ds.total() / s_ac_energy;
+                let c_max = b_min;
+                let mut c_min = f64::NEG_INFINITY;
+                if params.nonnegative_darkfield {
+                    for p in 0..m_pix {
+                        let lb = -d_rhs[p] / s_vec[p].max(1e-6);
+                        if lb > c_min {
+                            c_min = lb;
+                        }
+                    }
+                }
+                if c_min <= c_max {
+                    c = c.clamp(c_min, c_max);
+                    for p in 0..m_pix {
+                        d_rhs[p] += c * s_vec[p];
+                    }
+                    for bt in &mut b_vec {
+                        *bt -= c;
+                    }
                 }
             }
 
-            final_rel_res = det_sqrt(res_sq.total()) / y_frob;
-            mu = (mu * params.alm_rho).min(mu_max);
-
-            if final_rel_res < params.tolerance {
-                break;
-            }
-        }
-
-        // --- Outer IRLS Weight Update (Peng et al. 2017) ---
-        let mut abs_e_sum = NeumaierSum::new();
-        for &ev in &e_mat {
-            abs_e_sum.add(det_fabs(ev));
-        }
-        let e_scale = (abs_e_sum.total() / ((m_pix * n_tiles) as f64)).max(1e-3);
-        let mut w_sum = NeumaierSum::new();
-        for i in 0..e_mat.len() {
-            let w = 1.0 / (det_fabs(e_mat[i]) / e_scale + params.reweight_epsilon);
-            w_mat[i] = w;
-            w_sum.add(w);
-        }
-        let w_mean = (w_sum.total() / (w_mat.len() as f64)).max(1e-12);
-        for w in &mut w_mat {
-            *w /= w_mean;
-        }
-
-        // Reweighted DCT weights to eliminate LASSO shrinkage on true low-frequency modes
-        let s_hat_cur = dct2_2d(&s_vec, work_w, work_h);
-        let mut s_ac_max = 0.0_f64;
-        for &c in s_hat_cur.iter().skip(1) {
-            let a = det_fabs(c);
-            if a > s_ac_max {
-                s_ac_max = a;
-            }
-        }
-        let s_ref = (0.1 * s_ac_max).max(1e-3);
-        for k in 1..m_pix {
-            dct_w_s[k] = 1.0 / (det_fabs(s_hat_cur[k]) / s_ref + 0.1);
-        }
-        if params.estimate_darkfield {
-            let d_hat_cur = dct2_2d(&d_vec, work_w, work_h);
-            let mut d_ac_max = 0.0_f64;
-            for &c in d_hat_cur.iter().skip(1) {
-                let a = det_fabs(c);
-                if a > d_ac_max {
-                    d_ac_max = a;
-                }
-            }
-            let d_ref = (0.1 * d_ac_max).max(1e-3);
+            let mut d_hat = dct2_2d(&d_rhs, work_w, work_h);
+            let d_ac_mad = if m_pix > 1 {
+                1.4826 * median_abs_slice(&d_hat[1..], &mut abs_scratch)
+            } else {
+                0.0
+            };
+            let tau_d = params.lambda_dark * univ_scale * d_ac_mad;
             for k in 1..m_pix {
-                dct_w_d[k] = 1.0 / (det_fabs(d_hat_cur[k]) / d_ref + 0.1);
+                d_hat[k] = garrote_threshold(d_hat[k], tau_d);
+            }
+            d_vec = idct2_2d(&d_hat, work_w, work_h);
+
+            if params.nonnegative_darkfield {
+                for v in &mut d_vec {
+                    if *v < 0.0 {
+                        *v = 0.0;
+                    }
+                }
             }
         }
 
-        // Check outer convergence
+        // --- Step 3: Update per-tile baseline b_t via IRLS-weighted least squares ---
+        for t in 0..n_tiles {
+            let mut num = NeumaierSum::new();
+            let mut den = NeumaierSum::new();
+            for p in 0..m_pix {
+                let idx = p * n_tiles + t;
+                let w = w_mat[idx];
+                if w <= 0.0 {
+                    continue;
+                }
+                let sp = s_vec[p];
+                num.add(w * sp * (y_mat[idx] - d_vec[p]));
+                den.add(w * sp * sp);
+            }
+            let den_t = den.total();
+            if den_t > 1e-12 {
+                let mut bt = num.total() / den_t;
+                if params.estimate_darkfield && params.nonnegative_darkfield {
+                    bt = bt.max(0.0);
+                }
+                b_vec[t] = bt;
+            }
+        }
+
+        // --- Step 4: Evaluate residuals & update robust IRLS weights ---
+        // Warm-up with convex Huber weights (k = 1.345), then switch to redescending
+        // Tukey biweight (c = 4.685) to reject sparse one-sided bright foreground cells
+        // with zero pull while keeping 95% Gaussian efficiency on background pixels.
+        let mut res_sq = NeumaierSum::new();
+        for p in 0..m_pix {
+            let base = p * n_tiles;
+            let sp = s_vec[p];
+            let dp = d_vec[p];
+            for t in 0..n_tiles {
+                let idx = base + t;
+                let e_val = y_mat[idx] - (sp * b_vec[t] + dp);
+                e_mat[idx] = e_val;
+                res_sq.add(e_val * e_val);
+            }
+        }
+        final_rel_res = det_sqrt(res_sq.total()) / y_frob;
+
+        let e_scale = (1.4826 * median_abs_slice(&e_mat, &mut abs_scratch)).max(1e-6);
+        if iter < 4 {
+            const HUBER_K: f64 = 1.345;
+            for i in 0..e_mat.len() {
+                let r = det_fabs(e_mat[i]) / e_scale;
+                w_mat[i] = if r <= HUBER_K { 1.0 } else { HUBER_K / r };
+            }
+        } else {
+            const TUKEY_C: f64 = 4.685;
+            let inv_c = 1.0 / (TUKEY_C * e_scale);
+            for i in 0..e_mat.len() {
+                let u = det_fabs(e_mat[i]) * inv_c;
+                w_mat[i] = if u < 1.0 {
+                    let t = 1.0 - u * u;
+                    t * t
+                } else {
+                    0.0
+                };
+            }
+        }
+
+        // Check convergence after warm-up rounds
         let mut diff_s_sq = NeumaierSum::new();
         let mut diff_d_sq = NeumaierSum::new();
         let mut norm_s_sq = NeumaierSum::new();
@@ -754,7 +759,7 @@ pub fn estimate_basic_shading(
         }
         let rel_change = det_sqrt(diff_s_sq.total() + diff_d_sq.total())
             / det_sqrt(norm_s_sq.total()).max(1e-12);
-        if rw >= 1 && rel_change < params.reweight_tolerance {
+        if iter >= 10 && rel_change < params.reweight_tolerance {
             break;
         }
     }
@@ -1153,6 +1158,63 @@ fn register_tile_pair(
                     best_peak = peak2;
                 }
             }
+        }
+    }
+
+    // Coarse-to-fine exact bilinear ZNCC refinement eliminates circular FFT wraparound and
+    // stationary window bias on narrow overlap strips while staying 0-bit deterministic.
+    let search_r = (det_floor(params.max_shift_px) as isize).clamp(0, 6);
+    if search_r > 0 {
+        for oy in -search_r..=search_r {
+            for ox in -search_r..=search_r {
+                let cx = nom_dx + (ox as f64);
+                let cy = nom_dy + (oy as f64);
+                if det_fabs(cx - nom_dx) <= params.max_shift_px
+                    && det_fabs(cy - nom_dy) <= params.max_shift_px
+                {
+                    let z = overlap_zncc(tile_a, tile_b, width, height, cx, cy);
+                    if z > best_zncc + 1e-9 {
+                        best_zncc = z;
+                        best_dx = cx;
+                        best_dy = cy;
+                    }
+                }
+            }
+        }
+    }
+
+    if best_zncc > 0.05 {
+        let mut step = 0.5_f64;
+        for _ in 0..7 {
+            let mut improved = true;
+            let mut guard = 0usize;
+            while improved && guard < 8 {
+                improved = false;
+                guard += 1;
+                let base_x = best_dx;
+                let base_y = best_dy;
+                for &dy_s in &[-step, 0.0, step] {
+                    for &dx_s in &[-step, 0.0, step] {
+                        if dx_s == 0.0 && dy_s == 0.0 {
+                            continue;
+                        }
+                        let cx = base_x + dx_s;
+                        let cy = base_y + dy_s;
+                        if det_fabs(cx - nom_dx) <= params.max_shift_px
+                            && det_fabs(cy - nom_dy) <= params.max_shift_px
+                        {
+                            let z = overlap_zncc(tile_a, tile_b, width, height, cx, cy);
+                            if z > best_zncc + 1e-10 {
+                                best_zncc = z;
+                                best_dx = cx;
+                                best_dy = cy;
+                                improved = true;
+                            }
+                        }
+                    }
+                }
+            }
+            step *= 0.5;
         }
     }
 

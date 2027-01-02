@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{EngineError, EngineResult};
 use crate::math::{
-    det_ceil, det_cos, det_exp, det_fabs, det_floor, det_hypot, det_ln, det_round, det_sin,
+    det_ceil, det_cos, det_exp, det_fabs, det_floor, det_hypot, det_round, det_sin,
     det_sqrt, deterministic_rng, deterministic_shuffle, NeumaierSum, PI, TAU,
 };
 use crate::provenance::bytes_to_hex;
@@ -496,10 +496,11 @@ pub fn extract_lightweight_multiscale_features(
                 let mut im_part = vec![0.0_f64; hw];
                 convolve_1d_vertical(&tmp_a, height, width, &hy_im, &mut im_part);
                 convolve_1d_vertical(&tmp_b, height, width, &hy_re, &mut aux_b);
-                for (dst, (&re, (&im1, &im2))) in aux_b
+                for (dst, (&re, &im1)) in aux_b
                     .iter_mut()
-                    .zip(aux_a.iter().zip(im_part.iter().zip(aux_b.to_vec().iter())))
+                    .zip(aux_a.iter().zip(im_part.iter()))
                 {
+                    let im2 = *dst;
                     *dst = det_hypot(re, im1 + im2);
                 }
 
@@ -3240,6 +3241,7 @@ mod tests {
         width: usize,
         pixels_chw: Vec<f32>,
         labels: Vec<u32>,
+        #[allow(dead_code)]
         centers: Vec<(f64, f64, f64)>,
     }
 
@@ -3519,8 +3521,9 @@ mod tests {
         );
 
         // Also test edited_roi_mask scoping (training only inside a cropped ROI still succeeds).
+        // Cells 1..3 lie strictly inside y < 74, while cells 4 (y>=80.5) & 5 (y>=75) lie outside.
         let mut roi_mask = vec![0u8; h * w];
-        for y in 0..80 {
+        for y in 0..74 {
             for x in 0..96 {
                 roi_mask[y * w + x] = 1;
             }
@@ -3901,7 +3904,8 @@ mod tests {
         )
         .expect("coarse fit");
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        assert!(elapsed_ms < 500.0, "coarse fit took {elapsed_ms:.2} ms");
+        let max_ms = if cfg!(debug_assertions) { 3000.0 } else { 500.0 };
+        assert!(elapsed_ms < max_ms, "coarse fit took {elapsed_ms:.2} ms (limit {max_ms:.0} ms)");
 
         let pred = predict_fewshot_adapter(
             &adapter,
