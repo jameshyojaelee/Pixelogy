@@ -11,10 +11,7 @@
     <a href="#cli-and-ai-agents"><img src="assets/btn-cli.svg" alt="CLI &amp; MCP Setup" height="40" /></a>
   </p>
 
-  <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="assets/pixelogy-commercial-poster.png" />
-    <img src="assets/pixelogy-commercial.webp" alt="Pixelogy v0.4 film in two acts. Act one, on a light background: gel and blot densitometry on raw pixels, 2D and 3D nuclei segmentation including H&amp;E (RUO), image restoration, whole slides (RUO) with 3D surfaces and lineage, and plate maps with replicate-level statistics. Act two, on a dark background: few-shot labeling, spatial omics on a 10x mouse brain section, manuscript integrity checks, signed local links to five lab apps, and the same engine on the desktop, browser, cluster, Python, and AI agents" width="100%" />
-  </picture>
+  <video src="https://github.com/user-attachments/assets/47b14bf8-7226-4038-80c7-619e8f6297bc" controls width="100%"></video>
 
   <p>
     <img src="https://img.shields.io/badge/v0.4-preview-1d4ed8.svg" alt="Pixelogy v0.4 preview" />
