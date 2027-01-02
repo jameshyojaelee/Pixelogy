@@ -16,6 +16,7 @@ pub mod embeddings;
 pub mod error;
 pub mod fewshot_adapt;
 pub mod fixtures;
+pub mod flows;
 pub mod hcs;
 pub mod histogram;
 pub mod histology;
